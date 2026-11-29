@@ -1,0 +1,23 @@
+# Gate and resource defaults that `agc run`, `agc full`, and `agc land` read from this
+# checkout. An explicit option or command on the command line replaces the default here.
+# `agc repo-config` validates this file; the coordinator guide describes every key.
+
+[gate]
+command = ["python", "-m", "pytest", "-q"]
+no_overflow = true
+
+[gate.resources]
+cpu = 4
+memory = "8G"
+tmpfs = { type = "bytes", requires = ["memory", "tmpfs_inodes"] }
+# Applies only when tmpfs is claimed, because its own dependency is tmpfs.
+tmpfs_inodes = { default = 524288, requires = ["tmpfs"] }
+
+[run]
+no_overflow = true
+
+[run.resources]
+cpu = { default = 4 }
+memory = { type = "bytes", default = "8G" }
+tmpfs = { type = "bytes", requires = ["memory", "tmpfs_inodes"] }
+tmpfs_inodes = { default = 524288, requires = ["tmpfs"] }

@@ -1498,6 +1498,118 @@ history. `passed` and `failed` carry the overall job status, `cancelled` uses th
 coordinator's cancellation status, and `interrupted` never claims a gate or publication
 verdict.
 
+## Repository gate and resource defaults
+
+A repository can state its gate command and resource claims once, in a tracked file, instead of
+repeating them on every submission. The file is optional. A repository without one submits
+exactly what the command line says.
+
+`agc` reads `agcoord.toml` at the top level of the Git worktree that contains `--checkout`, so a
+subdirectory and the top level behave alike and each linked worktree reads its own branch's
+copy. Outside a Git worktree it reads `<checkout>/agcoord.toml` and searches no parent
+directory. Only when `agcoord.toml` is absent does it read the `[tool.agcoord]` table of
+`pyproject.toml` in the same directory, with the same keys (`[tool.agcoord.gate]`,
+`[tool.agcoord.run.resources]`, and so on). The two are never merged: even an empty
+`agcoord.toml` replaces `[tool.agcoord]`.
+
+```toml
+[gate]                                  # agc full and agc land
+command = ["python", "-m", "pytest", "-q"]
+docs_command = "sphinx-build -W docs build/docs"
+no_overflow = true
+require_capabilities = ["userns"]
+
+[gate.resources]
+cpu = 4                                 # a scalar is that resource's default
+memory = "8G"
+tmpfs = { type = "bytes", requires = ["memory", "tmpfs_inodes"], max = "16G" }
+tmpfs_inodes = { default = 524288, requires = ["tmpfs"] }
+
+[run]                                   # agc run
+allow_undeclared_resources = false
+
+[run.resources]
+cpu = { default = 1, max = 8 }
+memory = { type = "bytes", default = "2G", min = "256M" }
+```
+
+The only top-level tables are `gate` and `run`, and every key is optional.
+
+| Key | Meaning |
+| --- | --- |
+| `[gate] command` | The gate for `agc full` and `agc land` when the command line gives none. A list is used as written. A string is split with Python's `shlex.split`; no shell interprets it, so pipes, `&&`, variables, and globs need an explicit `["bash", "-ec", "..."]`. It must name an executable. |
+| `[gate] docs_command` | The repository's documentation-only gate, in the same two forms. `agc` validates it and prints it from `agc repo-config` for people and tools that choose it; no `agc` submission selects it. |
+| `no_overflow` (`[gate]`, `[run]`) | `true` submits as if `--no-overflow` were passed whenever neither `--overflow` nor `--no-overflow` is on the command line. `false` or absent keeps the ordinary [overflow default](#repository-opt-in-and-the-job-image). |
+| `require_capabilities` (`[gate]`, `[run]`) | Capabilities added to those from `--require-capability`. The command line cannot remove one. |
+| `[run] allow_undeclared_resources` | Defaults to `true`. `false` makes `agc run` refuse a claim on a name that `[run.resources]` does not declare. A rule there may then require only declared names. |
+| `[gate.resources]` | One entry per resource name: a scalar default or a rule table. |
+| `[run.resources]` | One rule table per resource name. A scalar is refused. |
+
+A rule table has these optional keys:
+
+| Rule key | Meaning |
+| --- | --- |
+| `type` | `"int"` accepts integers in `default`, `min`, and `max`. `"bytes"` also accepts `"<N>[K\|M\|G\|T]"` strings: a whole number with an optional upper-case, 1024-based suffix. When `type` is absent, a string in any of the three makes the rule `"bytes"`; otherwise it is `"int"`. A scalar default follows the same rule. |
+| `required` | `true` refuses a submission whose merged claims do not include the resource. |
+| `default` | The claim used when the command line gives none. |
+| `min`, `max` | Inclusive bounds on the merged claim. A `default` must satisfy them. |
+| `requires` | Resources that must also be claimed whenever this one is. A rule cannot require itself. |
+
+`type` only describes how the file writes values. A claim on the command line is still an
+integer in the bound unit, such as `--resource memory=8589934592`.
+
+`agc run` uses only `[run]`, and `agc full` and `agc land` use only `[gate]`. Claims merge the
+same way in both:
+
+1. An explicit `--resource NAME=UNITS` always replaces that name's default.
+2. A default on a rule **without** `requires` always applies.
+3. A default on a rule **with** `requires` is conditional: it applies only when every required
+   name is claimed, either explicitly or by another default that applies. Defaults that require
+   only each other therefore apply together. A `required` rule's default always applies, so a
+   missing dependency is reported by name.
+4. The merged claims must then satisfy every `required`, `min`, `max`, `requires`, and
+   `allow_undeclared_resources` rule.
+
+In the example, a gate claims `cpu` and `memory` and no scratch. Adding
+`--resource tmpfs=8589934592` also claims `tmpfs_inodes=524288`, because `tmpfs_inodes` has a
+default whose own requirement is now met. Give such a companion default its own `requires`:
+without it the default always applies, and a broker that binds the pair as
+[bounded tmpfs scratch](#bounded-tmpfs-scratch) refuses an inode claim that has no `tmpfs`.
+These rules only shape the request. The broker still checks every merged claim against its
+configured capacities and bindings.
+
+When `agc full` or `agc land` gets no worker command (nor, for `full`, `--script`), it submits
+`[gate] command`; a command on the command line replaces it. The resource rules, `no_overflow`,
+and `require_capabilities` apply either way. `agc run` always needs its own command. Selecting
+only overflow runtimes with `--runtime` conflicts with a `no_overflow = true` default as it does
+with the flag; pass `--overflow` to override the default.
+
+The file is applied by the `agc` command alone, once, when it submits. The broker receives an
+ordinary command, claim set, and placement selection, so the file needs no broker upgrade, and
+an admitted or queued row never rereads it: a later edit, including one that arrives through
+target synchronization, does not change a row already submitted. For `full` and `land`, the
+clean exact-head requirement means a tracked `agcoord.toml` is the committed copy. The Python
+`CoordinatorClient` applies none of it. An `agc` release without the `repo-config` command
+ignores the file.
+
+Validate the file, and print what `agc` will use, without a broker or a state directory:
+
+```bash
+agc repo-config [--checkout PATH] [--json]
+```
+
+`--json` prints `root`, `source` (`null` when the repository declares nothing), and the
+normalized `gate` and `run` sections, with every byte string converted to an integer and every
+scalar default expanded to a rule.
+
+A file that cannot be used is refused with exit status 2 and the code `repo-config-invalid`
+before anything is queued: malformed TOML, text that is not UTF-8, an unreadable path
+(including a broken symlink), an unknown key, a wrong type, or contradictory bounds. This
+includes a malformed `pyproject.toml` when there is no `agcoord.toml`, because `agc` cannot
+tell whether it declares `[tool.agcoord]`. A submission whose merged claims break a rule is
+refused the same way with `repo-config-resource-refused`; the message names the resource, the
+section, and the file.
+
 ## Running checks and standalone full gates
 
 Submit a check and follow its combined output to completion:
@@ -1693,7 +1805,9 @@ boundary.
 ### Inline scripts for `run` and `full`
 
 `agc run` and `agc full` accept either the existing trailing worker command or `--script FILE`;
-the two forms are mutually exclusive, and one is required. `--script -` reads UTF-8 text from
+the two forms are mutually exclusive. One is required, except that `agc full` with neither uses
+the repository's [`[gate] command`](#repository-gate-and-resource-defaults) when it declares
+one. `--script -` reads UTF-8 text from
 standard input. A file is read as UTF-8 by the submitting client, then its text is sent as the
 worker command, so the worker does not need the submitter's script path. Missing, unreadable,
 non-UTF-8, whitespace-only, and NUL-containing scripts are refused before submission.

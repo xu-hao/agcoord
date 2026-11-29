@@ -112,6 +112,29 @@ Set `AGCOORD_AGENT` to your session name so the queue shows who submitted what.
 Fill in the resource names your broker configures. `agc --json list` prints them under
 `capacities`, and a claim on a name the broker does not know is refused rather than queued.
 
+### Declare the repeated parts once
+
+Instead of repeating a gate and its claims in every instruction file and wrapper, a repository
+can track them in `agcoord.toml` (or `[tool.agcoord]` in `pyproject.toml`):
+
+```toml
+[gate]
+command = ["./scripts/test.sh"]
+
+[gate.resources]
+cpu = 4
+memory = "8G"
+
+[run.resources]
+cpu = { default = 2 }
+```
+
+Agents then land with `agc land <pr> --label "land #<pr> <short summary>"`, check with
+`agc run --label "<short plain-English summary>" -- <command>`, and pass `--resource` only to
+change a claim. `agc repo-config` shows what applies in a checkout. The
+[repository defaults contract](coordinator.md#repository-gate-and-resource-defaults) defines
+every key and merge rule.
+
 ## The three rules, and why they exist
 
 **Declare what you use.** Admission is by declared resources. A job that claims less than it
@@ -192,6 +215,8 @@ with `agc --json show <id>` rather than parsing the log, and read the log for th
 | --- | --- | --- |
 | `agc run: error: the following arguments are required: --label` (and `full`, `land`) | `--label` has no default; every submission requires a human-readable summary. | Pass `--label "<short plain-English summary>"` describing what is checked or landed. |
 | `error: label must be a non-empty string` | `--label` was empty or whitespace-only. | Pass a concise non-empty plain-English label. |
+| code `repo-config-invalid` (`error: repository configuration … `) | The checkout's `agcoord.toml` or `[tool.agcoord]` cannot be used; no row was queued. | Fix the named file and check it with `agc repo-config`. |
+| code `repo-config-resource-refused` (`error: agc …: resource … ([gate] rules in …)`) | The merged claims break a rule the repository declares; no row was queued. | Change `--resource` as the message says; `agc repo-config` shows the rules. |
 | `error: … is not inside a Git repository; agc schedules work per repository and worktree, so run it from a checkout or pass --checkout PATH` | The working directory is not in a Git repository. | Run from inside the checkout, or pass `--checkout PATH`. |
 | `error: checkout is dirty; commit or remove changes before a full run` | `full` and `land` bind an exact clean head. | Commit or remove the changes; for `land`, push the head first. |
 | `gate-tree-checkout-missing` / `gate-tree-head-missing` | The queued gate lost its source checkout or commit. | Restore the checkout and head, then resubmit. |

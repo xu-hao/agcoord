@@ -115,6 +115,22 @@ branch names, "pre-land" tags, or raw paths. Never run agc from inside an admitt
 stale-main or head-changed refusal means: update the branch, push, and submit a new land request.
 ```
 
+To state a gate and its claims once instead, track an
+[`agcoord.toml`](docs/coordinator.md#repository-gate-and-resource-defaults) (or
+`[tool.agcoord]` in `pyproject.toml`):
+
+```toml
+[gate]
+command = ["./scripts/test.sh"]
+
+[gate.resources]
+cpu = 4
+memory = "8G"
+```
+
+`agc land 123 --label "land #123 retry budget"` then gates with that command and those claims.
+Command-line options replace the defaults, and `agc repo-config` validates the file.
+
 Install the native [agcoord Agent Skill](docs/skills.md) for Codex, Claude Code, or
 Antigravity to give agents the portable check and guarded landing workflow.
 
@@ -135,6 +151,7 @@ agc show check-0123456789ab                                                # one
 agc log land-0123456789ab --follow                                         # one combined log
 agc cancel check-0123456789ab                                              # process-group cancellation
 agc tui                                                                    # live view across repositories
+agc repo-config                                                            # validate and print repository defaults
 ```
 
 Every job implicitly holds one `jobs` slot. Repeatable `--resource NAME=UNITS` options add
