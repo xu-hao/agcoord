@@ -34,6 +34,7 @@ from .queue import (
     queue_paths,
     wait,
 )
+from .repo_config import RepoConfig, load_repo_config
 from .resources import resource_enforcement_summary
 
 
@@ -424,6 +425,10 @@ def build_parser() -> argparse.ArgumentParser:
         "(lead with what is checked or landed; omit commit SHAs, branch names, and paths)"
     )
 
+    _resource_help = (
+        "repeatable machine resource claim; replaces the repository's agcoord.toml default"
+    )
+
     def submission(name: str, help_text: str) -> argparse.ArgumentParser:
         command = state(commands.add_parser(name, help=help_text))
         command.add_argument("--label", required=True, help=_label_help)
@@ -438,7 +443,7 @@ def build_parser() -> argparse.ArgumentParser:
             action="append",
             default=[],
             metavar="NAME=UNITS",
-            help="repeatable machine resource claim",
+            help=_resource_help,
         )
         overflow_options(command)
         if name == "run":
@@ -477,7 +482,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--agent",
         help="agent identity (default: AGCOORD_AGENT or unnamed)",
     )
-    land.add_argument("--resource", action="append", default=[], metavar="NAME=UNITS")
+    land.add_argument(
+        "--resource",
+        action="append",
+        default=[],
+        metavar="NAME=UNITS",
+        help=_resource_help,
+    )
     overflow_options(land)
     land.add_argument(
         "--no-target-sync",
@@ -509,7 +520,27 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SHA",
         help="also refuse to publish anything that reaches this commit (repeatable)",
     )
-    land.add_argument("worker_command", nargs="+")
+    # nargs="+" keeps argparse from binding an empty command before the options that follow
+    # the request number; the command is still optional when the repository declares one.
+    land_command = land.add_argument(
+        "worker_command",
+        nargs="+",
+        default=[],
+        help="gate command after -- (default: the repository's [gate] command)",
+    )
+    land_command.required = False
+
+    repo_config = state(
+        commands.add_parser(
+            "repo-config",
+            help="validate and print this repository's agcoord.toml, offline",
+        )
+    )
+    repo_config.add_argument(
+        "--checkout",
+        default=".",
+        help="working tree whose repository configuration is read",
+    )
 
     avoid = state(
         commands.add_parser(
@@ -603,6 +634,20 @@ def _avoid(
             reason = f"  {entry['reason']}" if entry["reason"] else ""
             print(f"{entry['sha']}  {entry['added_at']}{reason}", file=out)
     return 0
+
+
+def _repo_config_text(config: RepoConfig) -> str:
+    if config.source is None:
+        return (
+            f"AGCoord: {config.root} declares no repository configuration "
+            "(no agcoord.toml and no [tool.agcoord] in pyproject.toml)"
+        )
+    return "\n".join(
+        [
+            f"AGCoord: {config.source} is valid",
+            json.dumps(config.as_dict(), indent=2, sort_keys=True),
+        ]
+    )
 
 
 def _bundle_path(args: argparse.Namespace) -> Path:
@@ -727,6 +772,14 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
 
     if args.command == "avoid":
         return _avoid(args, emit=emit, out=out)
+
+    if args.command == "repo-config":
+        config = load_repo_config(checkout)
+        if emit:
+            emit(config.as_dict())
+        else:
+            print(_repo_config_text(config), file=out)
+        return 0
 
     if args.command == "verify-admission":
         CoordinatorClient(
@@ -889,10 +942,22 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
     script_path = getattr(args, "script", None)
     if script_path is not None and command:
         raise CoordinatorError("--script cannot be combined with a trailing worker command")
+    repository_config = load_repo_config(checkout)
+    section = repository_config.run if args.command == "run" else repository_config.gate
+    if not command and args.command != "run" and script_path is None:
+        command = list(repository_config.gate.command or ())
     if script_path is not None:
         command = _inline_script_command(script_path)
     elif not command:
-        raise CoordinatorError(f"agc {args.command} needs a command after --")
+        hint = "" if args.command == "run" else " (or a [gate] command in agcoord.toml)"
+        raise CoordinatorError(f"agc {args.command} needs a command after --{hint}")
+    claims = repository_config.resolve_claims(args.command, claims)
+    overflow = args.overflow
+    if overflow is None and section.no_overflow:
+        overflow = False
+    selected_capabilities = list(
+        dict.fromkeys([*section.require_capabilities, *selected_capabilities])
+    )
     if args.command == "land":
         run_id = client.submit_land(
             args.adapter,
@@ -907,7 +972,7 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
             avoid_commits=args.avoid,
             reuse_full=args.reuse_full,
             deductive_bisect=args.deductive_bisect,
-            overflow=args.overflow,
+            overflow=overflow,
             require_capabilities=selected_capabilities,
             runtimes=selected_runtimes,
         )
@@ -920,7 +985,7 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
             resources=claims,
             agent=args.agent,
             repository=args.repository,
-            overflow=args.overflow,
+            overflow=overflow,
             require_capabilities=selected_capabilities,
             runtimes=selected_runtimes,
             preempt=getattr(args, "preempt", True),

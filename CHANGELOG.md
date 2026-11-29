@@ -5,6 +5,21 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Declare a repository's gate and resource policy once in a tracked `agcoord.toml`, or in
+  `[tool.agcoord]` in `pyproject.toml` when that file is absent. `agc full` and `agc land` can
+  take the gate command from `[gate]`, so the trailing command is now optional there. `agc run`,
+  `full`, and `land` merge resource defaults under explicit `--resource` claims, apply
+  `no_overflow` and required capabilities, and enforce typed `required`, `min`, `max`, and
+  `requires` rules; `agc run` can also refuse undeclared resources. A default on a rule with
+  `requires` applies only when those resources are claimed, so claiming `tmpfs` can fill
+  `tmpfs_inodes`. The new offline `agc repo-config [--json]` validates and prints the policy.
+  An invalid file (`repo-config-invalid`) or claim (`repo-config-resource-refused`) exits 2
+  before anything is queued; this includes a malformed `pyproject.toml` when there is no
+  `agcoord.toml`. The client applies the file, so the `0.10.x` broker protocol is unchanged and
+  no broker upgrade is needed. See the
+  [repository defaults contract](docs/coordinator.md#repository-gate-and-resource-defaults).
+  #437 — add repository-level `agcoord.toml` gate defaults and typed resource validation.
+
 - Ship the persistent agent trigger as a repository-root `AGENTS.snippet.md` that you can copy
   into `AGENTS.md` or `CLAUDE.md`. The [native Agent Skill guide](docs/skills.md) now includes
   that file instead of carrying its own copy, and the source distribution and the strictly
