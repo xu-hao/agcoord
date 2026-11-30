@@ -30,7 +30,7 @@ procedures listed in [docs/index.md](docs/index.md).
 - Docs-only changes (every path `README.md`, `CHANGELOG.md`, `AGENTS.md`, Markdown in `docs/`, or
   a `docs/assets/` `.png`/`.svg` with provenance in `docs/assets/README.md`) skip tests and the
   gate; verify the PR file list and diff, then merge via the forge.
-- Gate through `agc run` / `agc land <pr>` where `agc` is available; elsewhere, run `python -m pytest -q` and merge via the forge after it passes.
+- Gate and land only through `agc run` / `agc land <pr>`.
 - Never put private project names, machine-local paths, or other repositories' issue links in
   tracked files, commits, or pull requests.
 - PyPI uploads and live host or production changes need explicit owner approval per operation.
