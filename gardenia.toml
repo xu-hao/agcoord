@@ -1,8 +1,7 @@
 # Tracked repository profile managed by gardenia.
 gate = "python -m pytest -q"
-routing = "agroute"
-agcoord = "auto"
 claude_symlink = true
+tools = ["agrein", "agroute", "agcoord"]
 
 [params.gardenia]
 changelog = true
