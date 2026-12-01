@@ -695,15 +695,46 @@ def test_this_repository_declares_a_valid_policy(capsys):
     assert printed["gate"]["command"] == ["python", "-m", "pytest", "-q"]
 
 
-def _agc(state_dir: Path, *argv: str) -> subprocess.CompletedProcess[str]:
+def _agc(
+    state_dir: Path, *argv: str, cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-m", "agcoord", "--state-dir", str(state_dir), "--json", *argv],
+        cwd=cwd,
         env={**caller_environment(), "PYTHONPATH": str(ROOT / "src")},
         capture_output=True,
         text=True,
         check=False,
         timeout=120,
     )
+
+
+def test_run_with_an_empty_checkout_ignores_the_working_directory_policy(tmp_path):
+    checkout = _repository(
+        tmp_path / "checkout",
+        {"agcoord.toml": '[run.resources]\nmemory = { type = "bytes", default = "8G" }\n'},
+    )
+    empty_checkout = tmp_path / "empty"
+    _git(tmp_path, "init", "-q", "-b", "host-probe", str(empty_checkout))
+    running = RunningCoordinator(tmp_path / "state", capacities={"jobs": 2, "cpu": 2})
+    state_dir = running.paths.state_dir
+    options = ("--label", "host probe", "--resource", "cpu=1", "--", "true")
+
+    try:
+        running.start()
+        refused = _agc(state_dir, "run", *options, cwd=checkout)
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+        assert "resource 'memory' has no configured machine capacity" in refused.stderr
+
+        checked = _agc(
+            state_dir, "run", "--checkout", str(empty_checkout), *options, cwd=checkout
+        )
+        assert checked.returncode == 0, checked.stdout + checked.stderr
+        receipt = json.loads(checked.stdout)
+        assert receipt["status"] == "passed"
+        assert receipt["resource_receipt"]["requested"] == {"cpu": 1, "jobs": 1}
+    finally:
+        running.stop()
 
 
 def test_the_native_broker_admits_and_runs_the_merged_submission(tmp_path):
