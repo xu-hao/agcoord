@@ -727,7 +727,12 @@ and an identity for the job machines. The Terraform module in
 - a result-cache client service account, `agcoord-result-cache-client`, that may only read and
   add to the result cache, for workstations;
 - for each member of the optional `submitters` set, the grants to push images, start jobs as the
-  job service account, and read job output. A project owner needs none of them.
+  job service account, and read job output. A project owner needs none of them;
+- when `exempt_key_creation_org_policy = true` (default `false`), the Organization Policy API
+  (`orgpolicy.googleapis.com`) and a project-scoped `google_org_policy_policy` override on
+  `projects/PROJECT_ID/policies/iam.disableServiceAccountKeyCreation` (`enforce = "FALSE"`), so
+  `create-result-cache-key` can mint a workstation key inside an organization that enforces
+  `iam.disableServiceAccountKeyCreation` without weakening the constraint on any other project.
 
 Nothing the module creates runs or bills by itself; machines exist only while an executor runs
 a job, and stored images and cached results cost by size. The module has no provider configuration, so call it from
@@ -749,11 +754,12 @@ output "overflow" {
 ```
 
 `project_id` and `billing_account` are required. `region` defaults to `us-central1`,
-`repository_id` to `agcoord-overflow`, and `org_id` or `folder_id` place the project when an
-organization requires it. The outputs are the facts an executor needs: `project_id`, `region`,
-`registry` (the image path prefix), `runner_service_account`, and the two package names, plus
-`result_cache_url`, the `gs://` URL of the result-cache bucket, and `result_cache_client_email`,
-the email of the result-cache client service account.
+`repository_id` to `agcoord-overflow`, `exempt_key_creation_org_policy` to `false`, and `org_id`
+or `folder_id` place the project when an organization requires it. The outputs are the facts an
+executor needs: `project_id`, `region`, `registry` (the image path prefix),
+`runner_service_account`, and the two package names, plus `result_cache_url`, the `gs://` URL of
+the result-cache bucket, and `result_cache_client_email`, the email of the result-cache client
+service account.
 
 Terraform state and variable files name your project and billing account. They are operator
 state, like the broker's `config.json`: keep them in that root, never in a repository. The
@@ -763,6 +769,87 @@ exists, `terraform import` it, and any repository or enabled API it already has,
 first apply. For mapping `terraform -chdir=~/.config/agcoord/gcp-overflow output -json overflow`
 and raw byte capacities into `~/.local/state/agcoord/config.json` on a running managed host, see
 [updating configuration and overflow pools on a live host](native_host.md#updating-configuration-and-overflow-pools-on-a-live-host).
+
+##### Manual and operator setup steps
+
+Provisioning or cutting over a Google Cloud overflow project combines Terraform with a small set
+of operator-only steps that remain outside Terraform state:
+
+1. **Authenticate `gcloud` and verify organization and billing permissions.** Sign in as the
+   operator who will create the project and inspect the target organization (when using one) and
+   an open billing account:
+
+   ```bash
+   gcloud auth login
+   gcloud organizations list
+   gcloud billing accounts list --filter="open=true"
+   ```
+
+   Creating a project under an organization and linking billing requires
+   `roles/resourcemanager.projectCreator` on the organization (or folder) and
+   `roles/billing.user` (or `roles/billing.admin`) on the billing account.
+
+2. **Grant `roles/orgpolicy.policyAdmin` when overriding an organization key-creation policy.**
+   New Google Cloud Organizations enforce `iam.disableServiceAccountKeyCreation` by default, which
+   blocks `create-result-cache-key` unless the overflow project overrides the constraint. To let
+   the module apply that project-scoped exemption (`exempt_key_creation_org_policy = true`), an
+   organization administrator must grant the applying operator `roles/orgpolicy.policyAdmin` on
+   the organization:
+
+   ```bash
+   gcloud organizations add-iam-policy-binding 123456789012 \
+     --member="user:alice@example.com" \
+     --role="roles/orgpolicy.policyAdmin"
+   ```
+
+   Leave `exempt_key_creation_org_policy` at `false` when the project is not under an organization
+   that enforces `iam.disableServiceAccountKeyCreation` or when workstations do not mint a
+   result-cache key.
+
+3. **Create the uncommitted operator Terraform root and apply the module.** Keep the root and its
+   state outside any repository, restricted to the operator's user:
+
+   ```bash
+   umask 077
+   mkdir -p ~/.config/agcoord/gcp-overflow
+   chmod 0700 ~/.config/agcoord/gcp-overflow
+   ```
+
+   Write `~/.config/agcoord/gcp-overflow/main.tf` and a mode-`0600`
+   `~/.config/agcoord/gcp-overflow/terraform.tfvars` with your `project_id`, `billing_account`,
+   and optional `org_id` (or `folder_id`) and `exempt_key_creation_org_policy = true`, then
+   initialize, apply with a short-lived OAuth token from `gcloud`, and inspect the module outputs:
+
+   ```bash
+   terraform -chdir=~/.config/agcoord/gcp-overflow init
+   GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token)" \
+     terraform -chdir=~/.config/agcoord/gcp-overflow apply
+   terraform -chdir=~/.config/agcoord/gcp-overflow output -json overflow
+   ```
+
+4. **Mint the confined workstation result-cache key outside Terraform state.** Using the
+   `project_id` and `result_cache_client_email` outputs from step 3, create the mode-`0600` client
+   key on each submitting workstation:
+
+   ```bash
+   agc overflow-gcp-batch create-result-cache-key \
+     --project my-overflow-project \
+     --iam-account agcoord-result-cache-client@my-overflow-project.iam.gserviceaccount.com
+   ```
+
+   When rotating a key or migrating a workstation to a new overflow project, pass `--replace` and
+   run the printed `gcloud iam service-accounts keys delete` command to revoke the replaced key.
+
+5. **Wire or cut over the live host configuration, verify overflow placement, and retire any old
+   project.** Drain the broker, merge the `terraform output -json overflow` fields into
+   `~/.local/state/agcoord/config.json`, validate with `agc --json list`, and resume and restart
+   `agcoord-broker.service` as detailed in
+   [updating configuration and overflow pools on a live host](native_host.md#updating-configuration-and-overflow-pools-on-a-live-host).
+   Submit a check that places into the overflow pool to confirm image push, Batch or Cloud Run
+   execution, log relay, and result-cache access. If repositories point a remote cache at
+   `result_cache_url` (`gs://my-overflow-project-result-cache`), update their submitting
+   environment to the new bucket URL, and retire or shut down any superseded overflow project only
+   after every broker and workstation cache has cut over.
 
 #### GCP result cache
 
@@ -823,7 +910,11 @@ overwrite an existing file. `--replace` puts a new key in its place and prints t
 ID together with the `gcloud iam service-accounts keys delete` command that revokes it, because a
 replaced key stays valid until it is revoked. If the organization enforces the
 `iam.disableServiceAccountKeyCreation` constraint, key creation fails until an organization policy
-administrator exempts the project. List and revoke keys with `gcloud iam service-accounts keys
+administrator exempts the project—either by setting `exempt_key_creation_org_policy = true` on the
+Terraform module (which enables `orgpolicy.googleapis.com` and overrides
+`iam.disableServiceAccountKeyCreation` on `projects/PROJECT_ID` alone, leaving organization-wide
+enforcement intact; the applying operator needs `roles/orgpolicy.policyAdmin`) or by managing that
+project policy out of band. List and revoke keys with `gcloud iam service-accounts keys
 list` and `gcloud iam service-accounts keys delete`, passing the same `--iam-account`.
 
 Jobs on the workstation then find the key without any shell profile or service environment. While

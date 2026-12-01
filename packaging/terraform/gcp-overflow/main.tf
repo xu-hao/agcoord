@@ -3,7 +3,7 @@
 # only while an executor runs a job.
 
 locals {
-  services = toset([
+  services = toset(concat([
     "artifactregistry.googleapis.com",
     "batch.googleapis.com",
     "compute.googleapis.com",
@@ -11,7 +11,7 @@ locals {
     "logging.googleapis.com",
     "run.googleapis.com",
     "storage.googleapis.com",
-  ])
+  ], var.exempt_key_creation_org_policy ? ["orgpolicy.googleapis.com"] : []))
 
   # The package names executors push under.  The cleanup policies below depend on them.
   job_image_package       = "run"
@@ -201,4 +201,23 @@ resource "google_storage_bucket_iam_member" "client_result_cache_access" {
   bucket = google_storage_bucket.result_cache.name
   role   = each.value
   member = google_service_account.result_cache_client.member
+}
+
+# An organization that enforces iam.disableServiceAccountKeyCreation blocks
+# create-result-cache-key unless this project overrides the constraint.  Keeping the
+# exemption off by default avoids enabling the Organization Policy API or requiring
+# roles/orgpolicy.policyAdmin when the project has no organization policy to override.
+resource "google_org_policy_policy" "allow_result_cache_key_creation" {
+  count = var.exempt_key_creation_org_policy ? 1 : 0
+
+  name   = "projects/${google_project.overflow.project_id}/policies/iam.disableServiceAccountKeyCreation"
+  parent = "projects/${google_project.overflow.project_id}"
+
+  spec {
+    rules {
+      enforce = "FALSE"
+    }
+  }
+
+  depends_on = [google_project_service.enabled]
 }

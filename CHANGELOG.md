@@ -3,6 +3,18 @@
 All notable user-facing changes to AGCoord are recorded here. Versions follow semantic
 versioning; dates use ISO 8601.
 
+## Unreleased
+
+- Add an optional `exempt_key_creation_org_policy` boolean input (default `false`) to the GCP
+  overflow Terraform module (`packaging/terraform/gcp-overflow/`). When enabled, the module turns
+  on `orgpolicy.googleapis.com` and applies a project-scoped `google_org_policy_policy` override
+  for `iam.disableServiceAccountKeyCreation` on `projects/<project_id>` alone so
+  `create-result-cache-key` can mint a confined workstation key inside an organization that
+  enforces that constraint by default. The [coordinator guide](docs/coordinator.md) now documents
+  the input and the end-to-end manual and operator setup steps for provisioning or cutting over an
+  overflow project. #447 — add optional key-creation org-policy exemption to GCP overflow
+  Terraform module and document operator setup steps.
+
 ## 0.10.7 — 2026-12-01
 
 - Declare a repository's gate and resource policy once in a tracked `agcoord.toml`, or in
