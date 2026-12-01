@@ -172,6 +172,47 @@ run "result_cache_is_private_and_expires" {
     )
     error_message = "the client's result-cache roles are not exactly object viewer and object creator"
   }
+
+  assert {
+    condition = (
+      !contains(keys(google_project_service.enabled), "orgpolicy.googleapis.com") &&
+      length(google_org_policy_policy.allow_result_cache_key_creation) == 0
+    )
+    error_message = "the organization-policy exemption is enabled by default"
+  }
+}
+
+run "key_creation_org_policy_exemption_is_project_scoped" {
+  command = apply
+
+  variables {
+    exempt_key_creation_org_policy = true
+  }
+
+  assert {
+    condition     = google_project_service.enabled["orgpolicy.googleapis.com"].service == "orgpolicy.googleapis.com"
+    error_message = "the Organization Policy API is not enabled when the exemption is requested"
+  }
+
+  assert {
+    condition     = length(google_org_policy_policy.allow_result_cache_key_creation) == 1
+    error_message = "the project-scoped key-creation policy override was not declared"
+  }
+
+  assert {
+    condition     = google_org_policy_policy.allow_result_cache_key_creation[0].parent == "projects/overflow-example"
+    error_message = "the key-creation policy override is not scoped to the overflow project"
+  }
+
+  assert {
+    condition     = google_org_policy_policy.allow_result_cache_key_creation[0].name == "projects/overflow-example/policies/iam.disableServiceAccountKeyCreation"
+    error_message = "the key-creation policy override does not target iam.disableServiceAccountKeyCreation on the overflow project"
+  }
+
+  assert {
+    condition     = one(one(google_org_policy_policy.allow_result_cache_key_creation[0].spec).rules).enforce == "FALSE"
+    error_message = "the key-creation policy override does not disable enforcement on the overflow project"
+  }
 }
 
 run "result_cache_retention_is_configurable" {

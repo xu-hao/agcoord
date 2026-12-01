@@ -76,3 +76,9 @@ variable "submitters" {
   type        = set(string)
   default     = []
 }
+
+variable "exempt_key_creation_org_policy" {
+  description = "Exempt this project from an organization-wide iam.disableServiceAccountKeyCreation policy so create-result-cache-key can mint a workstation key."
+  type        = bool
+  default     = false
+}
