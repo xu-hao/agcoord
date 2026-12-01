@@ -3,7 +3,7 @@
 All notable user-facing changes to AGCoord are recorded here. Versions follow semantic
 versioning; dates use ISO 8601.
 
-## Unreleased
+## 0.10.7 — 2026-12-01
 
 - Declare a repository's gate and resource policy once in a tracked `agcoord.toml`, or in
   `[tool.agcoord]` in `pyproject.toml` when that file is absent. `agc full` and `agc land` can
