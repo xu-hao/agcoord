@@ -131,7 +131,9 @@ units into an [overflow pool](coordinator.md#overflow-pools) entry:
 - `capacities` and optional `max_claim` use raw positive integers (`jobs`, logical `cpu`, `memory`
   and `tmpfs` in exact bytes, and `tmpfs_inodes` in inodes). Every resource a placed job claims must
   appear in the pool's `capacities`, and each `max_claim` entry must be no larger than the pool's
-  capacity for that resource;
+  capacity for that resource. `cpu` must be no larger than the module's `granted_cpu_quota`, or the
+  project's CPU quota without it, as
+  [GCP project for overflow executors](coordinator.md#gcp-project-for-overflow-executors) explains;
 - `"privileged": true` marks the pool's containers as privileged (supported by `agc overflow-ssh`
   and `agc overflow-gcp-batch`, refused by `agc overflow-gcp-run`) and automatically implies the
   `"userns"` capability without listing `"userns"` manually in `capabilities`;

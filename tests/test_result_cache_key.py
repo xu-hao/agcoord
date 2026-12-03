@@ -77,6 +77,15 @@ def _assert_private_material_hidden(completed: subprocess.CompletedProcess[str])
     assert "PRIVATE KEY" not in output
 
 
+def test_the_key_is_created_through_the_named_account(cloud: Cloud, home: Path):
+    completed = _create(cloud, home, "--account=pool-b@example.com")
+
+    assert completed.returncode == 0, completed.stderr
+    calls = cloud.gcloud()
+    assert _keys_created(cloud)
+    assert [call for call in calls if "--account=pool-b@example.com" not in call] == []
+
+
 def test_it_creates_the_default_key_privately_and_never_prints_it(cloud: Cloud, home: Path):
     completed = _create(cloud, home)
 

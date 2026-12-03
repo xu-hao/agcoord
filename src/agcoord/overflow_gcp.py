@@ -1,7 +1,9 @@
 """What the Google Cloud overflow executors share: ``gcloud`` and the image registry.
 
 Everything goes through the operator's own ``gcloud`` command and its existing login, so
-the executors hold no credentials of their own and add no Python dependencies.
+the executors hold no credentials of their own and add no Python dependencies.  An executor
+acts as ``gcloud``'s active account unless its pool names one with ``--account``, so pools in
+projects that belong to different Google accounts run side by side.
 """
 
 from __future__ import annotations
@@ -47,14 +49,24 @@ def _format_rfc3339(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-class Gcloud:
-    """Run ``gcloud`` commands against one project."""
+#: The option that names the ``gcloud`` account an executor acts as, and its help text.
+ACCOUNT_OPTION = "--account"
+ACCOUNT_HELP = (
+    "gcloud account to act as (default: gcloud's active account); a pool in a project of "
+    "another Google account names that account's login"
+)
 
-    def __init__(self, project: str) -> None:
+
+class Gcloud:
+    """Run ``gcloud`` commands against one project, as one account when it is named."""
+
+    def __init__(self, project: str, account: str | None = None) -> None:
         self.project = project
+        self.account = account
 
     def command(self, *arguments: str) -> list[str]:
-        return ["gcloud", *arguments, f"--project={self.project}", "--quiet"]
+        account = [] if self.account is None else [f"{ACCOUNT_OPTION}={self.account}"]
+        return ["gcloud", *arguments, f"--project={self.project}", *account, "--quiet"]
 
     def run(
         self,

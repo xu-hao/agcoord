@@ -36,6 +36,8 @@ import tempfile
 from typing import Sequence
 
 from agcoord.overflow_gcp import (
+    ACCOUNT_HELP,
+    ACCOUNT_OPTION,
     CloudJobOutput,
     Gcloud,
     LogRelay,
@@ -327,6 +329,7 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--project", required=True, help="Google Cloud project ID")
+    parser.add_argument(ACCOUNT_OPTION, metavar="ACCOUNT", help=ACCOUNT_HELP)
     parser.add_argument("--region", required=True, help="region of the job, such as us-central1")
     parser.add_argument(
         "--registry",
@@ -390,7 +393,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         root = repository_root(Path.cwd())
         config = load_repository_config(root)
         tool = container_tool(args.runtime)
-        gcloud = Gcloud(args.project)
+        gcloud = Gcloud(args.project, args.account)
         registry = Registry(args.registry, tool, gcloud)
         options = RunOptions(
             region=args.region,

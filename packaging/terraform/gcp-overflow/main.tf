@@ -3,15 +3,17 @@
 # only while an executor runs a job.
 
 locals {
-  services = toset(concat([
-    "artifactregistry.googleapis.com",
-    "batch.googleapis.com",
-    "compute.googleapis.com",
-    "iam.googleapis.com",
-    "logging.googleapis.com",
-    "run.googleapis.com",
-    "storage.googleapis.com",
-  ], var.exempt_key_creation_org_policy ? ["orgpolicy.googleapis.com"] : []))
+  services = toset(concat(
+    [
+      "artifactregistry.googleapis.com",
+      "batch.googleapis.com",
+      "compute.googleapis.com",
+      "iam.googleapis.com",
+      "logging.googleapis.com",
+      "run.googleapis.com",
+    ],
+    var.cpu_quota == null ? [] : ["cloudquotas.googleapis.com"],
+  ))
 
   # The package names executors push under.  The cleanup policies below depend on them.
   job_image_package       = "run"
@@ -28,14 +30,6 @@ locals {
     "roles/batch.jobsEditor",
     "roles/logging.viewer",
     "roles/run.developer",
-  ])
-
-  # A result cache reads, lists, and adds entries; it never replaces or deletes one.  Object
-  # viewer and object creator allow exactly that: overwriting an object needs the delete
-  # permission, which neither grants.
-  result_cache_roles = toset([
-    "roles/storage.objectViewer",
-    "roles/storage.objectCreator",
   ])
 }
 
@@ -93,9 +87,9 @@ resource "google_artifact_registry_repository" "images" {
   depends_on = [google_project_service.enabled]
 }
 
-# The identity of a job machine.  It can report to Batch, write logs, read this one
-# repository, and read and add to the result cache; it holds no forge credentials and cannot
-# change the project.
+# The identity of a job machine.  It can report to Batch, write logs, and read this one
+# repository; a result cache that lists it lets it read and add entries there.  It holds no
+# forge credentials and cannot change the project.
 resource "google_service_account" "runner" {
   project      = google_project.overflow.project_id
   account_id   = "agcoord-overflow-runner"
@@ -151,73 +145,55 @@ resource "google_service_account_iam_member" "submitter_runs_as_runner" {
   member             = each.value
 }
 
-# A private bucket that jobs and workstations share as a result cache, so a check's cache
-# survives the job machine that produced it.  Anyone who can add to it can make a later job
-# reuse a result it never computed, so only the runner and the result-cache client may add
-# to it, and neither may replace or delete an entry.  Deleting entries is left to project
-# owners, through their project role.
-resource "google_storage_bucket" "result_cache" {
-  project                     = google_project.overflow.project_id
-  name                        = "${google_project.overflow.project_id}-result-cache"
-  location                    = var.region
-  uniform_bucket_level_access = true
-  public_access_prevention    = "enforced"
+# A job machine starts only while it fits under two Compute Engine CPU quotas: one across all
+# of the project's regions and one in the jobs' region.  A new project's all-regions quota is
+# often smaller than an overflow pool, and Google then leaves the pool's jobs waiting for
+# machines while the broker counts them as running.  Both are requested from one value so
+# the pool can be sized from what Google grants.  Removing a preference from the
+# configuration stops managing the quota; it does not lower it.
+resource "google_cloud_quotas_quota_preference" "cpus_all_regions" {
+  count = var.cpu_quota == null ? 0 : 1
 
-  lifecycle_rule {
-    condition {
-      age = var.result_cache_retention_days
-    }
+  parent        = "projects/${google_project.overflow.project_id}"
+  service       = "compute.googleapis.com"
+  quota_id      = "CPUS-ALL-REGIONS-per-project"
+  contact_email = var.quota_contact_email
+  justification = "AGCoord overflow: run queued check jobs on up to ${var.cpu_quota} CPUs of Batch machines at once."
 
-    action {
-      type = "Delete"
-    }
+  quota_config {
+    preferred_value = tostring(var.cpu_quota)
   }
 
   depends_on = [google_project_service.enabled]
-}
 
-resource "google_storage_bucket_iam_member" "runner_result_cache_access" {
-  for_each = local.result_cache_roles
-
-  bucket = google_storage_bucket.result_cache.name
-  role   = each.value
-  member = google_service_account.runner.member
-}
-
-# The identity a workstation uses for the result cache.  It holds no project role and no
-# grant beyond this bucket, so code that reads its key can do no more than a job can do to the
-# cache.  Its key is created outside Terraform, so no private key enters Terraform state.
-resource "google_service_account" "result_cache_client" {
-  project      = google_project.overflow.project_id
-  account_id   = "agcoord-result-cache-client"
-  display_name = "AGCoord result-cache client"
-
-  depends_on = [google_project_service.enabled]
-}
-
-resource "google_storage_bucket_iam_member" "client_result_cache_access" {
-  for_each = local.result_cache_roles
-
-  bucket = google_storage_bucket.result_cache.name
-  role   = each.value
-  member = google_service_account.result_cache_client.member
-}
-
-# An organization that enforces iam.disableServiceAccountKeyCreation blocks
-# create-result-cache-key unless this project overrides the constraint.  Keeping the
-# exemption off by default avoids enabling the Organization Policy API or requiring
-# roles/orgpolicy.policyAdmin when the project has no organization policy to override.
-resource "google_org_policy_policy" "allow_result_cache_key_creation" {
-  count = var.exempt_key_creation_org_policy ? 1 : 0
-
-  name   = "projects/${google_project.overflow.project_id}/policies/iam.disableServiceAccountKeyCreation"
-  parent = "projects/${google_project.overflow.project_id}"
-
-  spec {
-    rules {
-      enforce = "FALSE"
+  lifecycle {
+    precondition {
+      condition     = var.quota_contact_email != null
+      error_message = "quota_contact_email is required when cpu_quota is set: Google needs a contact for a quota increase."
     }
+  }
+}
+
+resource "google_cloud_quotas_quota_preference" "cpus_region" {
+  count = var.cpu_quota == null ? 0 : 1
+
+  parent        = "projects/${google_project.overflow.project_id}"
+  service       = "compute.googleapis.com"
+  quota_id      = "CPUS-per-project-region"
+  dimensions    = { region = var.region }
+  contact_email = var.quota_contact_email
+  justification = "AGCoord overflow: run queued check jobs on up to ${var.cpu_quota} CPUs of Batch machines at once in ${var.region}."
+
+  quota_config {
+    preferred_value = tostring(var.cpu_quota)
   }
 
   depends_on = [google_project_service.enabled]
+
+  lifecycle {
+    precondition {
+      condition     = var.quota_contact_email != null
+      error_message = "quota_contact_email is required when cpu_quota is set: Google needs a contact for a quota increase."
+    }
+  }
 }

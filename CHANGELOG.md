@@ -3,17 +3,44 @@
 All notable user-facing changes to AGCoord are recorded here. Versions follow semantic
 versioning; dates use ISO 8601.
 
-## Unreleased
+## 0.10.8 — 2026-12-03
 
 - Add an optional `exempt_key_creation_org_policy` boolean input (default `false`) to the GCP
-  overflow Terraform module (`packaging/terraform/gcp-overflow/`). When enabled, the module turns
-  on `orgpolicy.googleapis.com` and applies a project-scoped `google_org_policy_policy` override
-  for `iam.disableServiceAccountKeyCreation` on `projects/<project_id>` alone so
+  result-cache Terraform module (`packaging/terraform/gcp-result-cache/`). When enabled, the module
+  turns on `orgpolicy.googleapis.com` and applies a project-scoped `google_org_policy_policy`
+  override for `iam.disableServiceAccountKeyCreation` on the cache's project alone so
   `create-result-cache-key` can mint a confined workstation key inside an organization that
   enforces that constraint by default. The [coordinator guide](docs/coordinator.md) now documents
   the input and the end-to-end manual and operator setup steps for provisioning or cutting over an
   overflow project. #447 — add optional key-creation org-policy exemption to GCP overflow
   Terraform module and document operator setup steps.
+- Add optional `cpu_quota` and `quota_contact_email` inputs and a `granted_cpu_quota` output to
+  the GCP overflow Terraform module (`packaging/terraform/gcp-overflow/`). When `cpu_quota` is set,
+  the module enables `cloudquotas.googleapis.com` and requests that many CPUs under both Compute
+  Engine CPU quotas that bound how many job machines run at once, project-wide
+  (`CPUS-ALL-REGIONS-per-project`) and in the module's region (`CPUS-per-project-region`).
+  `granted_cpu_quota` reports what Google granted, the lower of the two, so an overflow pool's
+  `capacities.cpu` can be sized to machines Google will start; a larger pool leaves placed jobs
+  waiting for machines while the broker counts them as running. The
+  [coordinator guide](docs/coordinator.md) documents the inputs and the pool-sizing rule. #449 —
+  let the gcp-overflow Terraform module request the overflow project's CPU quota from a
+  configurable value.
+- Run Google Cloud overflow pools in several projects, including projects of different Google
+  accounts, sharing one result cache. `agc overflow-gcp-batch`, `agc overflow-gcp-run`, and their
+  `create-result-cache-key` accept `--account ACCOUNT`, which every `gcloud` call the executor
+  makes then uses, including the cleanup after a job; without it the active `gcloud` account is
+  used, as before. **The result cache moves out of the GCP overflow module into its own module,
+  `packaging/terraform/gcp-result-cache/`**, which takes the project that holds the bucket and a
+  `runners` map from labels to every overflow project's job service account, and grants each
+  exactly object viewer and object creator; the labels key the grants, so projects created in the
+  same apply can share the cache. The overflow module no longer creates a bucket or a result-cache
+  client account, and its `result_cache_retention_days` input and `result_cache_url` and
+  `result_cache_client_email` outputs move to the new module as `retention_days` and the same two
+  outputs. An existing root keeps its bucket and client account by adding the new module with
+  the `moved` blocks the [coordinator guide](docs/coordinator.md) lists; without them Terraform
+  plans to delete both. The guide also shows a several-project, several-account operator root
+  and broker configuration. #451 — run Google Cloud overflow pools in projects under different
+  accounts.
 
 ## 0.10.7 — 2026-12-01
 

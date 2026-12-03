@@ -714,29 +714,26 @@ and an identity for the job machines. The Terraform module in
 `packaging/terraform/gcp-overflow/` provides them as infrastructure as code. It manages:
 
 - the project and its billing link, with deletion prevented;
-- the Artifact Registry, Batch, Cloud Run, Compute Engine, Cloud Logging, Cloud Storage, and IAM
-  APIs;
+- the Artifact Registry, Batch, Cloud Run, Compute Engine, Cloud Logging, and IAM APIs;
 - one Docker repository in Artifact Registry, whose cleanup policies delete images under the
   `run` package after `job_image_retention_days` (default 2) and under the `toolchain` package
   after `toolchain_image_retention_days` (default 30). An executor deletes a job's image itself
   when the job ends; the policies are the backstop for an executor that was killed first;
-- a private result-cache bucket, `PROJECT_ID-result-cache` in the module's region, described
-  under [GCP result cache](#gcp-result-cache) below;
-- a service account for job machines that may only report to Batch, write logs, read that
-  repository, and read and add to the result cache. It holds no forge credentials;
-- a result-cache client service account, `agcoord-result-cache-client`, that may only read and
-  add to the result cache, for workstations;
+- a service account for job machines that may only report to Batch, write logs, and read that
+  repository; a [result cache](#gcp-result-cache) that lists it also lets it read and add
+  entries there. It holds no forge credentials;
 - for each member of the optional `submitters` set, the grants to push images, start jobs as the
   job service account, and read job output. A project owner needs none of them;
-- when `exempt_key_creation_org_policy = true` (default `false`), the Organization Policy API
-  (`orgpolicy.googleapis.com`) and a project-scoped `google_org_policy_policy` override on
-  `projects/PROJECT_ID/policies/iam.disableServiceAccountKeyCreation` (`enforce = "FALSE"`), so
-  `create-result-cache-key` can mint a workstation key inside an organization that enforces
-  `iam.disableServiceAccountKeyCreation` without weakening the constraint on any other project.
+- when `cpu_quota` is set (default `null`), the Cloud Quotas API and a request for that many CPUs
+  under both Compute Engine CPU quotas that bound how many job machines run at once: the
+  project-wide `CPUS-ALL-REGIONS-per-project` and `CPUS-per-project-region` in `region`.
+  `quota_contact_email`, required with it, is the contact Google needs for an increase.
 
-Nothing the module creates runs or bills by itself; machines exist only while an executor runs
-a job, and stored images and cached results cost by size. The module has no provider configuration, so call it from
-a small root of your own, kept outside any repository:
+The result cache is a separate module, `packaging/terraform/gcp-result-cache/`, described under
+[GCP result cache](#gcp-result-cache), so any number of overflow projects share one cache.
+Nothing either module creates runs or bills by itself; machines exist only while an executor runs
+a job, and stored images and cached results cost by size. The modules have no provider
+configuration, so call them from a small root of your own, kept outside any repository:
 
 ```hcl
 provider "google" {}
@@ -748,18 +745,40 @@ module "overflow" {
   billing_account = var.billing_account
 }
 
+module "result_cache" {
+  source = "/path/to/agcoord/packaging/terraform/gcp-result-cache"
+
+  project_id = module.overflow.project_id
+  runners    = { overflow = module.overflow.runner_service_account }
+}
+
 output "overflow" {
   value = module.overflow
+}
+
+output "result_cache" {
+  value = module.result_cache
 }
 ```
 
 `project_id` and `billing_account` are required. `region` defaults to `us-central1`,
-`repository_id` to `agcoord-overflow`, `exempt_key_creation_org_policy` to `false`, and `org_id`
-or `folder_id` place the project when an organization requires it. The outputs are the facts an
-executor needs: `project_id`, `region`, `registry` (the image path prefix),
-`runner_service_account`, and the two package names, plus `result_cache_url`, the `gs://` URL of
-the result-cache bucket, and `result_cache_client_email`, the email of the result-cache client
-service account.
+`repository_id` to `agcoord-overflow`, `cpu_quota` and `quota_contact_email` to `null`, and
+`org_id` or `folder_id` place the project when an organization requires it. The outputs are the
+facts an executor needs: `project_id`, `region`, `registry` (the image path prefix),
+`runner_service_account`, and the two package names, plus `granted_cpu_quota`, the CPUs Google
+grants under both CPU quotas (the lower of the two), or `null` without `cpu_quota`.
+
+A pool's `capacities.cpu` must not exceed the project's CPU quota. Google starts no job machine
+beyond it, and a job placed in the pool then waits for a machine while the broker counts it as
+running: it holds pool capacity, its `max_runtime` runs, and it is not admitted locally. A new
+project's all-regions quota is often 12 CPUs, one 8-CPU machine. Google decides each request,
+and may hold a new project ineligible for an increase until it has usage history; `gcloud beta
+quotas info describe CPUS-ALL-REGIONS-per-project --service=compute.googleapis.com
+--project=PROJECT_ID` reports that as `quotaIncreaseEligibility`. Size the pool from
+`granted_cpu_quota`, not from `cpu_quota`, after `terraform apply -refresh-only` picks up Google's
+decision. Without `cpu_quota`, read the two limits from `gcloud compute project-info describe`
+(`CPUS_ALL_REGIONS`) and `gcloud compute regions describe REGION` (`CPUS`). Returning `cpu_quota`
+to `null` removes the requests from Terraform state without lowering either quota.
 
 Terraform state and variable files name your project and billing account. They are operator
 state, like the broker's `config.json`: keep them in that root, never in a repository. The
@@ -791,8 +810,9 @@ of operator-only steps that remain outside Terraform state:
 
 2. **Grant `roles/orgpolicy.policyAdmin` when overriding an organization key-creation policy.**
    New Google Cloud Organizations enforce `iam.disableServiceAccountKeyCreation` by default, which
-   blocks `create-result-cache-key` unless the overflow project overrides the constraint. To let
-   the module apply that project-scoped exemption (`exempt_key_creation_org_policy = true`), an
+   blocks `create-result-cache-key` unless the result cache's project overrides the constraint. To
+   let the result-cache module apply that project-scoped exemption
+   (`exempt_key_creation_org_policy = true`), an
    organization administrator must grant the applying operator `roles/orgpolicy.policyAdmin` on
    the organization:
 
@@ -817,7 +837,8 @@ of operator-only steps that remain outside Terraform state:
 
    Write `~/.config/agcoord/gcp-overflow/main.tf` and a mode-`0600`
    `~/.config/agcoord/gcp-overflow/terraform.tfvars` with your `project_id`, `billing_account`,
-   and optional `org_id` (or `folder_id`) and `exempt_key_creation_org_policy = true`, then
+   and optional `org_id` (or `folder_id`), set `exempt_key_creation_org_policy = true` on the
+   result-cache module when step 2 applies, then
    initialize, apply with a short-lived OAuth token from `gcloud`, and inspect the module outputs:
 
    ```bash
@@ -825,10 +846,11 @@ of operator-only steps that remain outside Terraform state:
    GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token)" \
      terraform -chdir=~/.config/agcoord/gcp-overflow apply
    terraform -chdir=~/.config/agcoord/gcp-overflow output -json overflow
+   terraform -chdir=~/.config/agcoord/gcp-overflow output -json result_cache
    ```
 
-4. **Mint the confined workstation result-cache key outside Terraform state.** Using the
-   `project_id` and `result_cache_client_email` outputs from step 3, create the mode-`0600` client
+4. **Mint the confined workstation result-cache key outside Terraform state.** Using the cache's
+   project and the `result_cache_client_email` output from step 3, create the mode-`0600` client
    key on each submitting workstation:
 
    ```bash
@@ -846,29 +868,217 @@ of operator-only steps that remain outside Terraform state:
    `agcoord-broker.service` as detailed in
    [updating configuration and overflow pools on a live host](native_host.md#updating-configuration-and-overflow-pools-on-a-live-host).
    Submit a check that places into the overflow pool to confirm image push, Batch or Cloud Run
-   execution, log relay, and result-cache access. If repositories point a remote cache at
-   `result_cache_url` (`gs://my-overflow-project-result-cache`), update their submitting
+   execution, log relay, and result-cache access. If repositories point a remote cache at the
+   result-cache module's `result_cache_url` (`gs://my-overflow-project-result-cache`) and the cache
+   moved to another project, update their submitting
    environment to the new bucket URL, and retire or shut down any superseded overflow project only
    after every broker and workstation cache has cut over.
+
+##### Several overflow projects
+
+Each overflow project runs only as many job machines at once as its CPU quota allows, so a broker
+can place jobs in several projects, each its own pool, including projects that belong to
+different Google accounts and billing accounts. Configure one overflow module instance per
+project in the same operator root, and one result cache that lists every project's job service
+account, so a check reuses results wherever it runs. A project of another account gets its own
+provider, given that account's short-lived token; the cache's own project grants the other
+projects, so no account needs rights in another account's project:
+
+```hcl
+variable "second_access_token" {
+  type      = string
+  sensitive = true
+}
+
+provider "google" {}
+
+provider "google" {
+  alias        = "second"
+  access_token = var.second_access_token
+}
+
+module "overflow" {
+  source = "/path/to/agcoord/packaging/terraform/gcp-overflow"
+
+  project_id      = var.project_id
+  billing_account = var.billing_account
+}
+
+module "overflow_second" {
+  source    = "/path/to/agcoord/packaging/terraform/gcp-overflow"
+  providers = { google = google.second }
+
+  project_id      = var.second_project_id
+  billing_account = var.second_billing_account
+}
+
+module "result_cache" {
+  source = "/path/to/agcoord/packaging/terraform/gcp-result-cache"
+
+  project_id = module.overflow.project_id
+  runners = {
+    overflow        = module.overflow.runner_service_account
+    overflow_second = module.overflow_second.runner_service_account
+  }
+}
+
+output "overflow" {
+  value = module.overflow
+}
+
+output "overflow_second" {
+  value = module.overflow_second
+}
+
+output "result_cache" {
+  value = module.result_cache
+}
+```
+
+Apply it with a token for each account; `gcloud auth login` both accounts first:
+
+```bash
+GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token --account=alice@example.com)" \
+TF_VAR_second_access_token="$(gcloud auth print-access-token --account=ops@example.org)" \
+  terraform -chdir=~/.config/agcoord/gcp-overflow apply
+```
+
+Add a third project the same way. The broker then gets one pool per project, each executor
+naming its project, registry, job service account, and the account it acts as, and each pool's
+`capacities.cpu` sized to that project's CPU quota:
+
+```json
+"overflow_pools": [
+  {
+    "name": "gcp-batch",
+    "capacities": {"jobs": 4, "cpu": 12, "memory": 68719476736},
+    "executor": [
+      "agc", "overflow-gcp-batch", "--account", "alice@example.com",
+      "--project", "my-overflow-project", "--region", "us-central1",
+      "--registry", "us-central1-docker.pkg.dev/my-overflow-project/agcoord-overflow",
+      "--service-account", "agcoord-overflow-runner@my-overflow-project.iam.gserviceaccount.com"
+    ],
+    "max_runtime": 3600
+  },
+  {
+    "name": "gcp-batch-second",
+    "capacities": {"jobs": 4, "cpu": 12, "memory": 68719476736},
+    "executor": [
+      "agc", "overflow-gcp-batch", "--account", "ops@example.org",
+      "--project", "my-second-overflow-project", "--region", "us-central1",
+      "--registry", "us-central1-docker.pkg.dev/my-second-overflow-project/agcoord-overflow",
+      "--service-account", "agcoord-overflow-runner@my-second-overflow-project.iam.gserviceaccount.com"
+    ],
+    "max_runtime": 3600
+  }
+]
+```
+
+The broker places a job in the first pool with room, so it fills the pools in order, and each
+pool keeps its own `budget`. Repositories point their cache at the one `result_cache_url`, and
+workstations hold its one result-cache client key, whichever pool a job lands in. Each pool's
+`gcloud` account must stay signed in: a pool whose account can no longer get a token ends its
+placed jobs without a verdict. `--account` also names a service account that `gcloud auth
+activate-service-account` signed in, which does not need a person to sign in again.
+
+##### Moving a result cache out of the overflow module
+
+Before 0.10.8 the overflow module created the result cache itself. A root applied with that
+module moves the bucket, the client account, and their grants into a `result_cache` module
+instance with `moved` blocks, so Terraform renames them in its state instead of deleting the
+bucket's entries and the client account whose keys workstations hold. Add the module with the
+bucket's existing location and retention, list the project's own job service account under a
+label, and add these blocks to the root, with that label in the two grant addresses:
+
+```hcl
+module "result_cache" {
+  source = "/path/to/agcoord/packaging/terraform/gcp-result-cache"
+
+  project_id = module.overflow.project_id
+  location   = module.overflow.region
+  runners    = { overflow = module.overflow.runner_service_account }
+}
+
+moved {
+  from = module.overflow.google_storage_bucket.result_cache
+  to   = module.result_cache.google_storage_bucket.result_cache
+}
+
+moved {
+  from = module.overflow.google_service_account.result_cache_client
+  to   = module.result_cache.google_service_account.result_cache_client
+}
+
+moved {
+  from = module.overflow.google_storage_bucket_iam_member.client_result_cache_access
+  to   = module.result_cache.google_storage_bucket_iam_member.client_result_cache_access
+}
+
+moved {
+  from = module.overflow.google_storage_bucket_iam_member.runner_result_cache_access["roles/storage.objectViewer"]
+  to   = module.result_cache.google_storage_bucket_iam_member.runner_result_cache_access["overflow roles/storage.objectViewer"]
+}
+
+moved {
+  from = module.overflow.google_storage_bucket_iam_member.runner_result_cache_access["roles/storage.objectCreator"]
+  to   = module.result_cache.google_storage_bucket_iam_member.runner_result_cache_access["overflow roles/storage.objectCreator"]
+}
+
+moved {
+  from = module.overflow.google_project_service.enabled["storage.googleapis.com"]
+  to   = module.result_cache.google_project_service.enabled["storage.googleapis.com"]
+}
+```
+
+A root that had set `result_cache_retention_days` passes the same value as `retention_days`. A
+root that had set `exempt_key_creation_org_policy = true` on the overflow module sets it on the
+result-cache module instead and also moves
+`module.overflow.google_org_policy_policy.allow_result_cache_key_creation[0]` and
+`module.overflow.google_project_service.enabled["orgpolicy.googleapis.com"]` to the same
+addresses under `module.result_cache`. `terraform plan` then shows the moves, the Cloud IAM API
+enabled once more from the new module, and no resource destroyed; do not apply a plan that
+destroys the bucket or the client account.
 
 #### GCP result cache
 
 A job machine exists only for one run, so a cache a check writes inside it, such as a
 content-addressed test-result or build cache, is lost with the machine, and the next job computes
-everything again. The module's result-cache bucket gives such a cache a place that outlives the
-machine and that the submitting workstations share with the jobs they place.
+everything again. The Terraform module in `packaging/terraform/gcp-result-cache/` gives such a
+cache a place that outlives the machine and that the submitting workstations share with the jobs
+they place, in whichever overflow project those jobs run. It manages, in the existing project
+`project_id` (usually an overflow project's `project_id` output):
+
+- the Cloud Storage and IAM APIs;
+- a private bucket, `PROJECT_ID-result-cache` in `location` (default `us-central1`; use the jobs'
+  region);
+- a result-cache client service account, `agcoord-result-cache-client`, that may only read and
+  add to the bucket, for workstations;
+- the grants for every job service account in `runners`, a map from a label of your choosing,
+  such as the overflow module instance's name, to that project's `runner_service_account`
+  output. The labels, not the emails, key the grants, because a project created in the same
+  apply has no email until then;
+- when `exempt_key_creation_org_policy = true` (default `false`), the Organization Policy API
+  (`orgpolicy.googleapis.com`) and a project-scoped `google_org_policy_policy` override on
+  `projects/PROJECT_ID/policies/iam.disableServiceAccountKeyCreation` (`enforce = "FALSE"`), so
+  `create-result-cache-key` can mint a workstation key inside an organization that enforces
+  `iam.disableServiceAccountKeyCreation` without weakening the constraint on any other project.
+
+Its outputs are `result_cache_url`, the bucket's `gs://` URL, and `result_cache_client_email`, the
+client service account's email.
 
 The bucket is private: uniform bucket-level access is on, so no object carries its own access
 list, and public access prevention is enforced, so no grant can make it public. Objects are
-deleted `result_cache_retention_days` (default 30) days after they were written; a job that
-misses an expired entry computes the result again. Using the bucket is optional: a repository
-that does not point its cache at it leaves it empty, and an empty bucket costs nothing.
+deleted `retention_days` (default 30) days after they were written; a job that misses an expired
+entry computes the result again. Using the bucket is optional: a repository that does not point
+its cache at it leaves it empty, and an empty bucket costs nothing.
 
-The module grants the bucket to exactly two identities, each with `roles/storage.objectViewer`
-(read and list objects) and `roles/storage.objectCreator` (create objects):
+The module grants the bucket to exactly these identities, each with
+`roles/storage.objectViewer` (read and list objects) and `roles/storage.objectCreator` (create
+objects):
 
-- the job service account, so every command a job runs, including the code under test, holds
-  these powers;
+- each job service account in `runners`, the `runner_service_account` outputs of the overflow
+  projects whose jobs use the cache, so every command those jobs run, including the code under
+  test, holds these powers;
 - the result-cache client service account, so any process that can read a workstation's key for
   it holds them.
 
@@ -899,8 +1109,9 @@ agc overflow-gcp-batch create-result-cache-key \
   --iam-account agcoord-result-cache-client@my-overflow-project.iam.gserviceaccount.com
 ```
 
-`--project` takes the `project_id` output and `--iam-account` the `result_cache_client_email`
-output; `agc overflow-gcp-run create-result-cache-key` is the same command. It asks the operator's
+`--project` takes the project that holds the cache, the result-cache module's `project_id`, and
+`--iam-account` its `result_cache_client_email` output; `agc overflow-gcp-run
+create-result-cache-key` is the same command. It asks the operator's
 `gcloud` login for a new key and stores it at `~/.config/agcoord/result-cache-client.json`, or at
 `--output PATH`, readable only by the workstation's user: `gcloud` writes the key under umask
 `077` into a private directory beside that path, and only the complete key is moved into place,
@@ -985,7 +1196,10 @@ that run. Its options are the outputs of the Terraform module above:
 
 This machine needs Docker or Podman and a `gcloud` that is signed in with permission to push to
 the repository and submit Batch jobs; the executor holds no credentials of its own and asks for
-everything through that `gcloud`. `--machine-type` fixes the Compute Engine machine type; without
+everything through that `gcloud`. It acts as `gcloud`'s active account unless `--account
+ACCOUNT` names another signed-in account, which every `gcloud` call of the executor then uses,
+including the cleanup after the job, so a pool in a project of another Google account keeps
+acting as that account whichever account is active. `--machine-type` fixes the Compute Engine machine type; without
 it Batch chooses one that fits the job. `--spot` uses a Spot machine, which is cheaper but can be
 preempted. `--runtime` selects the local container tool, `--privileged` adds `--privileged` to
 the Batch container's `options` (also enabled automatically when `AGCOORD_OVERFLOW_PRIVILEGED=1`
@@ -1036,8 +1250,8 @@ row end the run without a verdict.
 #### GCP Cloud Run executor
 
 `agc overflow-gcp-run` runs a placed job as a Cloud Run job that exists only for that run. It
-takes the same project, region, registry, and service account as the Batch executor, and the
-same `--env` and `--result-cache-key` options; `--env` never passes
+takes the same project, region, registry, service account, and `--account` as the Batch
+executor, and the same `--env` and `--result-cache-key` options; `--env` never passes
 `GOOGLE_APPLICATION_CREDENTIALS` into the job here either. It is not faster to start: measured
 once in `us-central1`, a job's first output arrived 89 seconds after the executor started,
 against 81 seconds on Batch. What it offers is no machine to manage, at the cost of being smaller
