@@ -3,15 +3,19 @@
 # only while an executor runs a job.
 
 locals {
-  services = toset(concat([
-    "artifactregistry.googleapis.com",
-    "batch.googleapis.com",
-    "compute.googleapis.com",
-    "iam.googleapis.com",
-    "logging.googleapis.com",
-    "run.googleapis.com",
-    "storage.googleapis.com",
-  ], var.exempt_key_creation_org_policy ? ["orgpolicy.googleapis.com"] : []))
+  services = toset(concat(
+    [
+      "artifactregistry.googleapis.com",
+      "batch.googleapis.com",
+      "compute.googleapis.com",
+      "iam.googleapis.com",
+      "logging.googleapis.com",
+      "run.googleapis.com",
+      "storage.googleapis.com",
+    ],
+    var.exempt_key_creation_org_policy ? ["orgpolicy.googleapis.com"] : [],
+    var.cpu_quota == null ? [] : ["cloudquotas.googleapis.com"],
+  ))
 
   # The package names executors push under.  The cleanup policies below depend on them.
   job_image_package       = "run"
@@ -220,4 +224,57 @@ resource "google_org_policy_policy" "allow_result_cache_key_creation" {
   }
 
   depends_on = [google_project_service.enabled]
+}
+
+# A job machine starts only while it fits under two Compute Engine CPU quotas: one across all
+# of the project's regions and one in the jobs' region.  A new project's all-regions quota is
+# often smaller than an overflow pool, and Google then leaves the pool's jobs waiting for
+# machines while the broker counts them as running.  Both are requested from one value so
+# the pool can be sized from what Google grants.  Removing a preference from the
+# configuration stops managing the quota; it does not lower it.
+resource "google_cloud_quotas_quota_preference" "cpus_all_regions" {
+  count = var.cpu_quota == null ? 0 : 1
+
+  parent        = "projects/${google_project.overflow.project_id}"
+  service       = "compute.googleapis.com"
+  quota_id      = "CPUS-ALL-REGIONS-per-project"
+  contact_email = var.quota_contact_email
+  justification = "AGCoord overflow: run queued check jobs on up to ${var.cpu_quota} CPUs of Batch machines at once."
+
+  quota_config {
+    preferred_value = tostring(var.cpu_quota)
+  }
+
+  depends_on = [google_project_service.enabled]
+
+  lifecycle {
+    precondition {
+      condition     = var.quota_contact_email != null
+      error_message = "quota_contact_email is required when cpu_quota is set: Google needs a contact for a quota increase."
+    }
+  }
+}
+
+resource "google_cloud_quotas_quota_preference" "cpus_region" {
+  count = var.cpu_quota == null ? 0 : 1
+
+  parent        = "projects/${google_project.overflow.project_id}"
+  service       = "compute.googleapis.com"
+  quota_id      = "CPUS-per-project-region"
+  dimensions    = { region = var.region }
+  contact_email = var.quota_contact_email
+  justification = "AGCoord overflow: run queued check jobs on up to ${var.cpu_quota} CPUs of Batch machines at once in ${var.region}."
+
+  quota_config {
+    preferred_value = tostring(var.cpu_quota)
+  }
+
+  depends_on = [google_project_service.enabled]
+
+  lifecycle {
+    precondition {
+      condition     = var.quota_contact_email != null
+      error_message = "quota_contact_email is required when cpu_quota is set: Google needs a contact for a quota increase."
+    }
+  }
 }

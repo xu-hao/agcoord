@@ -82,3 +82,20 @@ variable "exempt_key_creation_org_policy" {
   type        = bool
   default     = false
 }
+
+variable "cpu_quota" {
+  description = "Logical CPUs to request for both Compute Engine CPU quotas that bound how many job machines run at once: the project-wide quota across all regions and the quota in region. Null leaves both quotas as Google set them. Size the pool's capacities.cpu from the granted_cpu_quota output, not from this request."
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.cpu_quota == null ? true : var.cpu_quota >= 1 && floor(var.cpu_quota) == var.cpu_quota
+    error_message = "cpu_quota must be a whole number of CPUs, at least 1, or null."
+  }
+}
+
+variable "quota_contact_email" {
+  description = "Email address Google may contact about the cpu_quota request; its account must be allowed to update the project's quotas. Required when cpu_quota is set. Keep it in an uncommitted variable file."
+  type        = string
+  default     = null
+}

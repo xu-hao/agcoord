@@ -14,6 +14,17 @@ versioning; dates use ISO 8601.
   the input and the end-to-end manual and operator setup steps for provisioning or cutting over an
   overflow project. #447 — add optional key-creation org-policy exemption to GCP overflow
   Terraform module and document operator setup steps.
+- Add optional `cpu_quota` and `quota_contact_email` inputs and a `granted_cpu_quota` output to
+  the GCP overflow Terraform module (`packaging/terraform/gcp-overflow/`). When `cpu_quota` is set,
+  the module enables `cloudquotas.googleapis.com` and requests that many CPUs under both Compute
+  Engine CPU quotas that bound how many job machines run at once, project-wide
+  (`CPUS-ALL-REGIONS-per-project`) and in the module's region (`CPUS-per-project-region`).
+  `granted_cpu_quota` reports what Google granted, the lower of the two, so an overflow pool's
+  `capacities.cpu` can be sized to machines Google will start; a larger pool leaves placed jobs
+  waiting for machines while the broker counts them as running. The
+  [coordinator guide](docs/coordinator.md) documents the inputs and the pool-sizing rule. #449 —
+  let the gcp-overflow Terraform module request the overflow project's CPU quota from a
+  configurable value.
 
 ## 0.10.7 — 2026-12-01
 

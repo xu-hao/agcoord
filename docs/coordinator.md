@@ -733,6 +733,10 @@ and an identity for the job machines. The Terraform module in
   `projects/PROJECT_ID/policies/iam.disableServiceAccountKeyCreation` (`enforce = "FALSE"`), so
   `create-result-cache-key` can mint a workstation key inside an organization that enforces
   `iam.disableServiceAccountKeyCreation` without weakening the constraint on any other project.
+- when `cpu_quota` is set (default `null`), the Cloud Quotas API and a request for that many CPUs
+  under both Compute Engine CPU quotas that bound how many job machines run at once: the
+  project-wide `CPUS-ALL-REGIONS-per-project` and `CPUS-per-project-region` in `region`.
+  `quota_contact_email`, required with it, is the contact Google needs for an increase.
 
 Nothing the module creates runs or bills by itself; machines exist only while an executor runs
 a job, and stored images and cached results cost by size. The module has no provider configuration, so call it from
@@ -754,12 +758,25 @@ output "overflow" {
 ```
 
 `project_id` and `billing_account` are required. `region` defaults to `us-central1`,
-`repository_id` to `agcoord-overflow`, `exempt_key_creation_org_policy` to `false`, and `org_id`
-or `folder_id` place the project when an organization requires it. The outputs are the facts an
-executor needs: `project_id`, `region`, `registry` (the image path prefix),
-`runner_service_account`, and the two package names, plus `result_cache_url`, the `gs://` URL of
-the result-cache bucket, and `result_cache_client_email`, the email of the result-cache client
-service account.
+`repository_id` to `agcoord-overflow`, `exempt_key_creation_org_policy` to `false`, `cpu_quota`
+and `quota_contact_email` to `null`, and `org_id` or `folder_id` place the project when an
+organization requires it. The outputs are the facts an executor needs: `project_id`, `region`,
+`registry` (the image path prefix), `runner_service_account`, and the two package names, plus
+`result_cache_url`, the `gs://` URL of the result-cache bucket, `result_cache_client_email`, the
+email of the result-cache client service account, and `granted_cpu_quota`, the CPUs Google grants
+under both CPU quotas (the lower of the two), or `null` without `cpu_quota`.
+
+A pool's `capacities.cpu` must not exceed the project's CPU quota. Google starts no job machine
+beyond it, and a job placed in the pool then waits for a machine while the broker counts it as
+running: it holds pool capacity, its `max_runtime` runs, and it is not admitted locally. A new
+project's all-regions quota is often 12 CPUs, one 8-CPU machine. Google decides each request,
+and may hold a new project ineligible for an increase until it has usage history; `gcloud beta
+quotas info describe CPUS-ALL-REGIONS-per-project --service=compute.googleapis.com
+--project=PROJECT_ID` reports that as `quotaIncreaseEligibility`. Size the pool from
+`granted_cpu_quota`, not from `cpu_quota`, after `terraform apply -refresh-only` picks up Google's
+decision. Without `cpu_quota`, read the two limits from `gcloud compute project-info describe`
+(`CPUS_ALL_REGIONS`) and `gcloud compute regions describe REGION` (`CPUS`). Returning `cpu_quota`
+to `null` removes the requests from Terraform state without lowering either quota.
 
 Terraform state and variable files name your project and billing account. They are operator
 state, like the broker's `config.json`: keep them in that root, never in a repository. The
