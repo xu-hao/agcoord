@@ -1,328 +1,92 @@
-"""Static checks of the Terraform module that provisions a GCP overflow project.
+"""Static and mock-provider checks of the Terraform module that provisions a GCP overflow project.
 
-The formatting, schema, and mock-provider checks need the ``terraform`` executable
-(1.7 or later for ``terraform test`` mocks) and a provider download, so they are opt-in:
-set ``AGCOORD_TEST_TERRAFORM=1``.  They never contact a
-cloud API and never read credentials.  Applying the module to a real project is an
-operator action, not a test.
+The checks are opt-in and never contact a cloud API; ``terraform_modules`` explains why.
 """
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
 
-import pytest
-
-
-MODULE = Path(__file__).resolve().parents[1] / "packaging" / "terraform" / "gcp-overflow"
-
-needs_terraform = pytest.mark.skipif(
-    os.environ.get("AGCOORD_TEST_TERRAFORM") != "1",
-    reason="set AGCOORD_TEST_TERRAFORM=1 to check the Terraform module",
+from terraform_modules import (
+    MODULES,
+    initialised_copy,
+    module_files,
+    needs_terraform,
+    run_terraform_test,
+    terraform,
 )
 
 
-def _terraform(*arguments: str, cwd: Path) -> subprocess.CompletedProcess[str]:
-    executable = shutil.which("terraform")
-    assert executable is not None, "AGCOORD_TEST_TERRAFORM=1 requires terraform on PATH"
-    environment = {
-        name: value
-        for name, value in os.environ.items()
-        # Validation must not depend on, or be able to use, anyone's cloud credentials.
-        if not name.startswith(("GOOGLE_", "CLOUDSDK_", "TF_VAR_"))
-    }
-    environment["TF_IN_AUTOMATION"] = "1"
-    return subprocess.run(
-        [executable, *arguments],
-        cwd=cwd,
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
+MODULE = "gcp-overflow"
 
 
 @needs_terraform
 def test_the_module_is_canonically_formatted():
-    completed = _terraform("fmt", "-check", "-diff", "-recursive", cwd=MODULE)
+    completed = terraform("fmt", "-check", "-diff", "-recursive", cwd=MODULES / MODULE)
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 @needs_terraform
 def test_the_module_is_valid_against_the_provider_schema(tmp_path: Path):
-    # Work on a copy so the provider download never lands in the repository.
-    module = tmp_path / "gcp-overflow"
-    shutil.copytree(MODULE, module, ignore=shutil.ignore_patterns(".terraform*"))
+    module = initialised_copy(MODULE, tmp_path)
+    validated = terraform("validate", "-no-color", cwd=module)
 
-    initialised = _terraform("init", "-backend=false", "-input=false", "-no-color", cwd=module)
-    assert initialised.returncode == 0, initialised.stdout + initialised.stderr
-
-    validated = _terraform("validate", "-no-color", cwd=module)
     assert validated.returncode == 0, validated.stdout + validated.stderr
 
 
-# Run against a mock provider, so nothing is created and no credentials are needed.  The
-# service accounts' identities are fixed, because the IAM grants that use them are validated.
+# Run against a mock provider, so nothing is created and no credentials are needed.  The job
+# service account's identity is fixed, because the IAM grants that use it are validated.
 MOCK_GOOGLE_PROVIDER = """
 mock_provider "google" {
   override_resource {
     target = google_service_account.runner
     values = {
       name   = "projects/overflow-example/serviceAccounts/agcoord-overflow-runner@overflow-example.iam.gserviceaccount.com"
+      email  = "agcoord-overflow-runner@overflow-example.iam.gserviceaccount.com"
       member = "serviceAccount:agcoord-overflow-runner@overflow-example.iam.gserviceaccount.com"
-    }
-  }
-
-  override_resource {
-    target = google_service_account.result_cache_client
-    values = {
-      name   = "projects/overflow-example/serviceAccounts/agcoord-result-cache-client@overflow-example.iam.gserviceaccount.com"
-      email  = "agcoord-result-cache-client@overflow-example.iam.gserviceaccount.com"
-      member = "serviceAccount:agcoord-result-cache-client@overflow-example.iam.gserviceaccount.com"
     }
   }
 }
 """
 
-RESULT_CACHE_TEST = MOCK_GOOGLE_PROVIDER + """
+PROJECT_TEST = MOCK_GOOGLE_PROVIDER + """
 
 variables {
   project_id      = "overflow-example"
   billing_account = "000000-000000-000000"
   region          = "europe-west4"
-  submitters      = ["user:alice@example.com", "group:builders@example.com"]
 }
 
-run "result_cache_is_private_and_expires" {
+run "the_job_service_account_is_reported_for_result_caches" {
   command = apply
 
   assert {
-    condition     = output.result_cache_url == "gs://overflow-example-result-cache"
-    error_message = "result_cache_url does not name the project's result-cache bucket"
+    condition     = output.runner_service_account == "agcoord-overflow-runner@overflow-example.iam.gserviceaccount.com"
+    error_message = "runner_service_account does not name the job service account"
   }
 
   assert {
-    condition = (
-      google_storage_bucket.result_cache.location == "EUROPE-WEST4" ||
-      google_storage_bucket.result_cache.location == "europe-west4"
-    )
-    error_message = "the result cache is not in the module's region"
+    condition     = !contains(keys(google_project_service.enabled), "storage.googleapis.com")
+    error_message = "the overflow project enables Cloud Storage although it holds no result cache"
   }
-
-  assert {
-    condition     = google_storage_bucket.result_cache.uniform_bucket_level_access
-    error_message = "the result cache allows per-object ACLs"
-  }
-
-  assert {
-    condition     = google_storage_bucket.result_cache.public_access_prevention == "enforced"
-    error_message = "the result cache can be made public"
-  }
-
-  assert {
-    condition = (
-      one(one(google_storage_bucket.result_cache.lifecycle_rule).action).type == "Delete" &&
-      one(one(google_storage_bucket.result_cache.lifecycle_rule).condition).age == 30
-    )
-    error_message = "result-cache objects are not deleted after the default 30 days"
-  }
-
-  assert {
-    condition     = google_project_service.enabled["storage.googleapis.com"].service == "storage.googleapis.com"
-    error_message = "the Cloud Storage API is not enabled"
-  }
-
-  assert {
-    condition = (
-      toset([for grant in google_storage_bucket_iam_member.runner_result_cache_access : grant.role]) ==
-      toset(["roles/storage.objectViewer", "roles/storage.objectCreator"]) &&
-      alltrue([
-        for grant in google_storage_bucket_iam_member.runner_result_cache_access :
-        grant.bucket == google_storage_bucket.result_cache.name &&
-        grant.member == "serviceAccount:agcoord-overflow-runner@overflow-example.iam.gserviceaccount.com"
-      ])
-    )
-    error_message = "the runner's result-cache roles are not exactly object viewer and object creator"
-  }
-
-  assert {
-    condition = (
-      google_service_account.result_cache_client.account_id == "agcoord-result-cache-client" &&
-      length(google_service_account.result_cache_client.account_id) >= 6 &&
-      length(google_service_account.result_cache_client.account_id) <= 30
-    )
-    error_message = "the result-cache client account ID is not a valid service account ID"
-  }
-
-  assert {
-    condition     = output.result_cache_client_email == "agcoord-result-cache-client@overflow-example.iam.gserviceaccount.com"
-    error_message = "result_cache_client_email does not name the result-cache client account"
-  }
-
-  assert {
-    condition = (
-      toset([for grant in google_storage_bucket_iam_member.client_result_cache_access : grant.role]) ==
-      toset(["roles/storage.objectViewer", "roles/storage.objectCreator"]) &&
-      alltrue([
-        for grant in google_storage_bucket_iam_member.client_result_cache_access :
-        grant.bucket == google_storage_bucket.result_cache.name &&
-        grant.member == "serviceAccount:agcoord-result-cache-client@overflow-example.iam.gserviceaccount.com"
-      ])
-    )
-    error_message = "the client's result-cache roles are not exactly object viewer and object creator"
-  }
-
-  assert {
-    condition = (
-      !contains(keys(google_project_service.enabled), "orgpolicy.googleapis.com") &&
-      length(google_org_policy_policy.allow_result_cache_key_creation) == 0
-    )
-    error_message = "the organization-policy exemption is enabled by default"
-  }
-
-  assert {
-    condition     = length(google_storage_bucket_iam_member.shared_runner_result_cache_access) == 0
-    error_message = "the result cache is shared with another project by default"
-  }
-}
-
-run "other_projects_job_machines_share_the_result_cache_as_runners" {
-  command = apply
-
-  variables {
-    shared_result_cache_runners = ["agcoord-overflow-runner@overflow-other.iam.gserviceaccount.com"]
-  }
-
-  assert {
-    condition = (
-      toset([
-        for grant in google_storage_bucket_iam_member.shared_runner_result_cache_access :
-        "${grant.member} ${grant.role}"
-      ]) ==
-      toset([
-        "serviceAccount:agcoord-overflow-runner@overflow-other.iam.gserviceaccount.com roles/storage.objectViewer",
-        "serviceAccount:agcoord-overflow-runner@overflow-other.iam.gserviceaccount.com roles/storage.objectCreator",
-      ]) &&
-      alltrue([
-        for grant in google_storage_bucket_iam_member.shared_runner_result_cache_access :
-        grant.bucket == google_storage_bucket.result_cache.name
-      ])
-    )
-    error_message = "another project's job service account does not get exactly the runner's result-cache roles"
-  }
-}
-
-run "shared_result_cache_runners_are_service_accounts" {
-  command = plan
-
-  variables {
-    shared_result_cache_runners = ["user:alice@example.com"]
-  }
-
-  expect_failures = [var.shared_result_cache_runners]
-}
-
-run "key_creation_org_policy_exemption_is_project_scoped" {
-  command = apply
-
-  variables {
-    exempt_key_creation_org_policy = true
-  }
-
-  assert {
-    condition     = google_project_service.enabled["orgpolicy.googleapis.com"].service == "orgpolicy.googleapis.com"
-    error_message = "the Organization Policy API is not enabled when the exemption is requested"
-  }
-
-  assert {
-    condition     = length(google_org_policy_policy.allow_result_cache_key_creation) == 1
-    error_message = "the project-scoped key-creation policy override was not declared"
-  }
-
-  assert {
-    condition     = google_org_policy_policy.allow_result_cache_key_creation[0].parent == "projects/overflow-example"
-    error_message = "the key-creation policy override is not scoped to the overflow project"
-  }
-
-  assert {
-    condition     = google_org_policy_policy.allow_result_cache_key_creation[0].name == "projects/overflow-example/policies/iam.disableServiceAccountKeyCreation"
-    error_message = "the key-creation policy override does not target iam.disableServiceAccountKeyCreation on the overflow project"
-  }
-
-  assert {
-    condition     = one(one(google_org_policy_policy.allow_result_cache_key_creation[0].spec).rules).enforce == "FALSE"
-    error_message = "the key-creation policy override does not disable enforcement on the overflow project"
-  }
-}
-
-run "result_cache_retention_is_configurable" {
-  command = apply
-
-  variables {
-    result_cache_retention_days = 7
-  }
-
-  assert {
-    condition     = one(one(google_storage_bucket.result_cache.lifecycle_rule).condition).age == 7
-    error_message = "result_cache_retention_days does not set the result cache's retention"
-  }
-}
-
-run "result_cache_retention_must_be_positive" {
-  command = plan
-
-  variables {
-    result_cache_retention_days = 0
-  }
-
-  expect_failures = [var.result_cache_retention_days]
 }
 """
 
 
-# Every grant on the result-cache bucket the module declares.  An object admin could replace
-# or delete cached results, so the bucket is granted only to the runner, the client account,
-# and the job service accounts of other overflow projects that share the cache, each as
-# object viewer and object creator; submitters use the client account, and project owners
-# reach the bucket through their project role.
-RESULT_CACHE_GRANTS = {
-    "google_storage_bucket_iam_member.client_result_cache_access",
-    "google_storage_bucket_iam_member.runner_result_cache_access",
-    "google_storage_bucket_iam_member.shared_runner_result_cache_access",
-}
-
-# Every resource that refers to the client account.  Its key may sit on a workstation that
-# runs untrusted code, so its only grants are on the result-cache bucket.
-CLIENT_ACCOUNT_USERS = {"google_storage_bucket_iam_member.client_result_cache_access"}
-
-
 @needs_terraform
-def test_the_result_cache_is_private_and_only_readable_and_appendable(tmp_path: Path):
-    module = tmp_path / "gcp-overflow"
-    shutil.copytree(MODULE, module, ignore=shutil.ignore_patterns(".terraform*"))
-    (module / "tests").mkdir()
-    (module / "tests" / "result_cache.tftest.hcl").write_text(RESULT_CACHE_TEST)
+def test_an_overflow_project_holds_no_result_cache(tmp_path: Path):
+    module = initialised_copy(MODULE, tmp_path)
+    run_terraform_test(module, "project", PROJECT_TEST)
 
-    initialised = _terraform("init", "-backend=false", "-input=false", "-no-color", cwd=module)
-    assert initialised.returncode == 0, initialised.stdout + initialised.stderr
-
-    tested = _terraform("test", "-no-color", cwd=module)
-    assert tested.returncode == 0, tested.stdout + tested.stderr
-
-    # The graph lists every resource the module declares without contacting the provider.
-    graph = _terraform("graph", cwd=module)
+    # The result cache is its own module; an overflow project declares no bucket and no
+    # result-cache client account, so a second project adds no second cache.
+    graph = terraform("graph", cwd=module)
     assert graph.returncode == 0, graph.stdout + graph.stderr
-    bucket_grants = set(re.findall(r'"(google_storage_bucket_iam_[a-z_]+\.[a-z_]+)"', graph.stdout))
-    assert bucket_grants == RESULT_CACHE_GRANTS
-    client_account_users = set(
-        re.findall(r'"([a-z_]+\.[a-z_]+)" -> "google_service_account\.result_cache_client"', graph.stdout)
-    )
-    assert client_account_users == CLIENT_ACCOUNT_USERS
+    resources = set(re.findall(r'"(google_[a-z_]+\.[a-z_]+)"', graph.stdout))
+    assert not {resource for resource in resources if resource.startswith("google_storage_")}
+    assert "google_service_account.result_cache_client" not in resources
 
 
 # The CPU quota requests, planned and applied against a mock provider.  The mock stands in for
@@ -467,21 +231,11 @@ run "cpu_quota_must_be_positive" {
 
 @needs_terraform
 def test_cpu_quota_requests_both_cpu_quotas_and_reports_the_lower_grant(tmp_path: Path):
-    module = tmp_path / "gcp-overflow"
-    shutil.copytree(MODULE, module, ignore=shutil.ignore_patterns(".terraform*"))
-    (module / "tests").mkdir()
-    (module / "tests" / "cpu_quota.tftest.hcl").write_text(CPU_QUOTA_TEST)
-
-    initialised = _terraform("init", "-backend=false", "-input=false", "-no-color", cwd=module)
-    assert initialised.returncode == 0, initialised.stdout + initialised.stderr
-
-    tested = _terraform("test", "-no-color", cwd=module)
-    assert tested.returncode == 0, tested.stdout + tested.stderr
+    module = initialised_copy(MODULE, tmp_path)
+    run_terraform_test(module, "cpu_quota", CPU_QUOTA_TEST)
 
 
 def test_the_module_carries_no_operator_values_or_state():
     # The source distribution ships everything below packaging/, so a state or variable
     # file left in the module would publish an operator's project and billing account.
-    names = {path.name for path in MODULE.rglob("*") if path.is_file()}
-
-    assert names == {"main.tf", "outputs.tf", "variables.tf", "versions.tf"}
+    assert module_files(MODULE) == {"main.tf", "outputs.tf", "variables.tf", "versions.tf"}

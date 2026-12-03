@@ -6,9 +6,9 @@ versioning; dates use ISO 8601.
 ## 0.10.8 — 2026-12-03
 
 - Add an optional `exempt_key_creation_org_policy` boolean input (default `false`) to the GCP
-  overflow Terraform module (`packaging/terraform/gcp-overflow/`). When enabled, the module turns
-  on `orgpolicy.googleapis.com` and applies a project-scoped `google_org_policy_policy` override
-  for `iam.disableServiceAccountKeyCreation` on `projects/<project_id>` alone so
+  result-cache Terraform module (`packaging/terraform/gcp-result-cache/`). When enabled, the module
+  turns on `orgpolicy.googleapis.com` and applies a project-scoped `google_org_policy_policy`
+  override for `iam.disableServiceAccountKeyCreation` on the cache's project alone so
   `create-result-cache-key` can mint a confined workstation key inside an organization that
   enforces that constraint by default. The [coordinator guide](docs/coordinator.md) now documents
   the input and the end-to-end manual and operator setup steps for provisioning or cutting over an
@@ -26,15 +26,21 @@ versioning; dates use ISO 8601.
   let the gcp-overflow Terraform module request the overflow project's CPU quota from a
   configurable value.
 - Run Google Cloud overflow pools in several projects, including projects of different Google
-  accounts. `agc overflow-gcp-batch`, `agc overflow-gcp-run`, and their `create-result-cache-key`
-  accept `--account ACCOUNT`, which every `gcloud` call the executor makes then uses, including
-  the cleanup after a job; without it the active `gcloud` account is used, as before. The GCP
-  overflow Terraform module accepts `shared_result_cache_runners`, the job service accounts of
-  other overflow projects, and grants each exactly the runner's result-cache roles, so jobs
-  placed in any project share one result cache. The
-  [coordinator guide](docs/coordinator.md) shows a several-project, several-account operator
-  root and broker configuration. #451 — run Google Cloud overflow pools in projects under
-  different accounts.
+  accounts, sharing one result cache. `agc overflow-gcp-batch`, `agc overflow-gcp-run`, and their
+  `create-result-cache-key` accept `--account ACCOUNT`, which every `gcloud` call the executor
+  makes then uses, including the cleanup after a job; without it the active `gcloud` account is
+  used, as before. **The result cache moves out of the GCP overflow module into its own module,
+  `packaging/terraform/gcp-result-cache/`**, which takes the project that holds the bucket and a
+  `runners` map from labels to every overflow project's job service account, and grants each
+  exactly object viewer and object creator; the labels key the grants, so projects created in the
+  same apply can share the cache. The overflow module no longer creates a bucket or a result-cache
+  client account, and its `result_cache_retention_days` input and `result_cache_url` and
+  `result_cache_client_email` outputs move to the new module as `retention_days` and the same two
+  outputs. An existing root keeps its bucket and client account by adding the new module with
+  the `moved` blocks the [coordinator guide](docs/coordinator.md) lists; without them Terraform
+  plans to delete both. The guide also shows a several-project, several-account operator root
+  and broker configuration. #451 — run Google Cloud overflow pools in projects under different
+  accounts.
 
 ## 0.10.7 — 2026-12-01
 

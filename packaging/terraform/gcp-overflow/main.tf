@@ -11,9 +11,7 @@ locals {
       "iam.googleapis.com",
       "logging.googleapis.com",
       "run.googleapis.com",
-      "storage.googleapis.com",
     ],
-    var.exempt_key_creation_org_policy ? ["orgpolicy.googleapis.com"] : [],
     var.cpu_quota == null ? [] : ["cloudquotas.googleapis.com"],
   ))
 
@@ -32,14 +30,6 @@ locals {
     "roles/batch.jobsEditor",
     "roles/logging.viewer",
     "roles/run.developer",
-  ])
-
-  # A result cache reads, lists, and adds entries; it never replaces or deletes one.  Object
-  # viewer and object creator allow exactly that: overwriting an object needs the delete
-  # permission, which neither grants.
-  result_cache_roles = toset([
-    "roles/storage.objectViewer",
-    "roles/storage.objectCreator",
   ])
 }
 
@@ -97,9 +87,9 @@ resource "google_artifact_registry_repository" "images" {
   depends_on = [google_project_service.enabled]
 }
 
-# The identity of a job machine.  It can report to Batch, write logs, read this one
-# repository, and read and add to the result cache; it holds no forge credentials and cannot
-# change the project.
+# The identity of a job machine.  It can report to Batch, write logs, and read this one
+# repository; a result cache that lists it lets it read and add entries there.  It holds no
+# forge credentials and cannot change the project.
 resource "google_service_account" "runner" {
   project      = google_project.overflow.project_id
   account_id   = "agcoord-overflow-runner"
@@ -153,91 +143,6 @@ resource "google_service_account_iam_member" "submitter_runs_as_runner" {
   service_account_id = google_service_account.runner.name
   role               = "roles/iam.serviceAccountUser"
   member             = each.value
-}
-
-# A private bucket that jobs and workstations share as a result cache, so a check's cache
-# survives the job machine that produced it.  Anyone who can add to it can make a later job
-# reuse a result it never computed, so only the runner and the result-cache client may add
-# to it, and neither may replace or delete an entry.  Deleting entries is left to project
-# owners, through their project role.
-resource "google_storage_bucket" "result_cache" {
-  project                     = google_project.overflow.project_id
-  name                        = "${google_project.overflow.project_id}-result-cache"
-  location                    = var.region
-  uniform_bucket_level_access = true
-  public_access_prevention    = "enforced"
-
-  lifecycle_rule {
-    condition {
-      age = var.result_cache_retention_days
-    }
-
-    action {
-      type = "Delete"
-    }
-  }
-
-  depends_on = [google_project_service.enabled]
-}
-
-resource "google_storage_bucket_iam_member" "runner_result_cache_access" {
-  for_each = local.result_cache_roles
-
-  bucket = google_storage_bucket.result_cache.name
-  role   = each.value
-  member = google_service_account.runner.member
-}
-
-# Job machines of other overflow projects, each run by its own project's job service account,
-# use this cache as if they ran here, so a check placed in any project reuses the same
-# results.  They get the runner's roles and nothing else.
-resource "google_storage_bucket_iam_member" "shared_runner_result_cache_access" {
-  for_each = {
-    for pair in setproduct(var.shared_result_cache_runners, local.result_cache_roles) :
-    "${pair[0]} ${pair[1]}" => { email = pair[0], role = pair[1] }
-  }
-
-  bucket = google_storage_bucket.result_cache.name
-  role   = each.value.role
-  member = "serviceAccount:${each.value.email}"
-}
-
-# The identity a workstation uses for the result cache.  It holds no project role and no
-# grant beyond this bucket, so code that reads its key can do no more than a job can do to the
-# cache.  Its key is created outside Terraform, so no private key enters Terraform state.
-resource "google_service_account" "result_cache_client" {
-  project      = google_project.overflow.project_id
-  account_id   = "agcoord-result-cache-client"
-  display_name = "AGCoord result-cache client"
-
-  depends_on = [google_project_service.enabled]
-}
-
-resource "google_storage_bucket_iam_member" "client_result_cache_access" {
-  for_each = local.result_cache_roles
-
-  bucket = google_storage_bucket.result_cache.name
-  role   = each.value
-  member = google_service_account.result_cache_client.member
-}
-
-# An organization that enforces iam.disableServiceAccountKeyCreation blocks
-# create-result-cache-key unless this project overrides the constraint.  Keeping the
-# exemption off by default avoids enabling the Organization Policy API or requiring
-# roles/orgpolicy.policyAdmin when the project has no organization policy to override.
-resource "google_org_policy_policy" "allow_result_cache_key_creation" {
-  count = var.exempt_key_creation_org_policy ? 1 : 0
-
-  name   = "projects/${google_project.overflow.project_id}/policies/iam.disableServiceAccountKeyCreation"
-  parent = "projects/${google_project.overflow.project_id}"
-
-  spec {
-    rules {
-      enforce = "FALSE"
-    }
-  }
-
-  depends_on = [google_project_service.enabled]
 }
 
 # A job machine starts only while it fits under two Compute Engine CPU quotas: one across all

@@ -60,27 +60,10 @@ variable "toolchain_image_retention_days" {
   }
 }
 
-variable "result_cache_retention_days" {
-  description = "Days after which an object in the result-cache bucket is deleted. A job that misses the cache computes the result again."
-  type        = number
-  default     = 30
-
-  validation {
-    condition     = var.result_cache_retention_days >= 1
-    error_message = "result_cache_retention_days must be at least 1."
-  }
-}
-
 variable "submitters" {
   description = "IAM members, such as user:alice@example.com, allowed to run overflow jobs without being project owners."
   type        = set(string)
   default     = []
-}
-
-variable "exempt_key_creation_org_policy" {
-  description = "Exempt this project from an organization-wide iam.disableServiceAccountKeyCreation policy so create-result-cache-key can mint a workstation key."
-  type        = bool
-  default     = false
 }
 
 variable "cpu_quota" {
@@ -100,16 +83,3 @@ variable "quota_contact_email" {
   default     = null
 }
 
-variable "shared_result_cache_runners" {
-  description = "Emails of the job service accounts of other overflow projects, their runner_service_account outputs, whose jobs use this project's result cache. Each may read and add to it exactly as this project's own job service account may."
-  type        = set(string)
-  default     = []
-
-  validation {
-    condition = alltrue([
-      for email in var.shared_result_cache_runners :
-      can(regex("^[a-z][a-z0-9-]*@[a-z][a-z0-9-]*\\.iam\\.gserviceaccount\\.com$", email))
-    ])
-    error_message = "shared_result_cache_runners must hold service account emails, such as agcoord-overflow-runner@PROJECT_ID.iam.gserviceaccount.com."
-  }
-}
