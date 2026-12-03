@@ -3,7 +3,7 @@
 All notable user-facing changes to AGCoord are recorded here. Versions follow semantic
 versioning; dates use ISO 8601.
 
-## Unreleased
+## 0.10.8 — 2026-12-03
 
 - Add an optional `exempt_key_creation_org_policy` boolean input (default `false`) to the GCP
   overflow Terraform module (`packaging/terraform/gcp-overflow/`). When enabled, the module turns
