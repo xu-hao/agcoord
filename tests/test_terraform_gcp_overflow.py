@@ -184,6 +184,47 @@ run "result_cache_is_private_and_expires" {
     )
     error_message = "the organization-policy exemption is enabled by default"
   }
+
+  assert {
+    condition     = length(google_storage_bucket_iam_member.shared_runner_result_cache_access) == 0
+    error_message = "the result cache is shared with another project by default"
+  }
+}
+
+run "other_projects_job_machines_share_the_result_cache_as_runners" {
+  command = apply
+
+  variables {
+    shared_result_cache_runners = ["agcoord-overflow-runner@overflow-other.iam.gserviceaccount.com"]
+  }
+
+  assert {
+    condition = (
+      toset([
+        for grant in google_storage_bucket_iam_member.shared_runner_result_cache_access :
+        "${grant.member} ${grant.role}"
+      ]) ==
+      toset([
+        "serviceAccount:agcoord-overflow-runner@overflow-other.iam.gserviceaccount.com roles/storage.objectViewer",
+        "serviceAccount:agcoord-overflow-runner@overflow-other.iam.gserviceaccount.com roles/storage.objectCreator",
+      ]) &&
+      alltrue([
+        for grant in google_storage_bucket_iam_member.shared_runner_result_cache_access :
+        grant.bucket == google_storage_bucket.result_cache.name
+      ])
+    )
+    error_message = "another project's job service account does not get exactly the runner's result-cache roles"
+  }
+}
+
+run "shared_result_cache_runners_are_service_accounts" {
+  command = plan
+
+  variables {
+    shared_result_cache_runners = ["user:alice@example.com"]
+  }
+
+  expect_failures = [var.shared_result_cache_runners]
 }
 
 run "key_creation_org_policy_exemption_is_project_scoped" {
@@ -245,12 +286,14 @@ run "result_cache_retention_must_be_positive" {
 
 
 # Every grant on the result-cache bucket the module declares.  An object admin could replace
-# or delete cached results, so the bucket is granted only to the runner and the client
-# account, each as object viewer and object creator; submitters use the client account, and
-# project owners reach the bucket through their project role.
+# or delete cached results, so the bucket is granted only to the runner, the client account,
+# and the job service accounts of other overflow projects that share the cache, each as
+# object viewer and object creator; submitters use the client account, and project owners
+# reach the bucket through their project role.
 RESULT_CACHE_GRANTS = {
     "google_storage_bucket_iam_member.client_result_cache_access",
     "google_storage_bucket_iam_member.runner_result_cache_access",
+    "google_storage_bucket_iam_member.shared_runner_result_cache_access",
 }
 
 # Every resource that refers to the client account.  Its key may sit on a workstation that

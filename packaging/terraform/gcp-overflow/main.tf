@@ -188,6 +188,20 @@ resource "google_storage_bucket_iam_member" "runner_result_cache_access" {
   member = google_service_account.runner.member
 }
 
+# Job machines of other overflow projects, each run by its own project's job service account,
+# use this cache as if they ran here, so a check placed in any project reuses the same
+# results.  They get the runner's roles and nothing else.
+resource "google_storage_bucket_iam_member" "shared_runner_result_cache_access" {
+  for_each = {
+    for pair in setproduct(var.shared_result_cache_runners, local.result_cache_roles) :
+    "${pair[0]} ${pair[1]}" => { email = pair[0], role = pair[1] }
+  }
+
+  bucket = google_storage_bucket.result_cache.name
+  role   = each.value.role
+  member = "serviceAccount:${each.value.email}"
+}
+
 # The identity a workstation uses for the result cache.  It holds no project role and no
 # grant beyond this bucket, so code that reads its key can do no more than a job can do to the
 # cache.  Its key is created outside Terraform, so no private key enters Terraform state.

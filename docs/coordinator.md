@@ -868,6 +868,98 @@ of operator-only steps that remain outside Terraform state:
    environment to the new bucket URL, and retire or shut down any superseded overflow project only
    after every broker and workstation cache has cut over.
 
+##### Several overflow projects
+
+Each overflow project runs only as many job machines at once as its CPU quota allows, so a broker
+can place jobs in several projects, each its own pool, including projects that belong to
+different Google accounts and billing accounts. Configure one module instance per project in the
+same operator root. A project of another account gets its own provider, given that account's
+short-lived token, and shares the first project's result cache, so a check reuses results
+wherever it runs:
+
+```hcl
+variable "second_access_token" {
+  type      = string
+  sensitive = true
+}
+
+provider "google" {}
+
+provider "google" {
+  alias        = "second"
+  access_token = var.second_access_token
+}
+
+module "overflow" {
+  source = "/path/to/agcoord/packaging/terraform/gcp-overflow"
+
+  project_id                  = var.project_id
+  billing_account             = var.billing_account
+  shared_result_cache_runners = [module.overflow_second.runner_service_account]
+}
+
+module "overflow_second" {
+  source    = "/path/to/agcoord/packaging/terraform/gcp-overflow"
+  providers = { google = google.second }
+
+  project_id      = var.second_project_id
+  billing_account = var.second_billing_account
+}
+
+output "overflow" {
+  value = module.overflow
+}
+
+output "overflow_second" {
+  value = module.overflow_second
+}
+```
+
+Apply it with a token for each account; `gcloud auth login` both accounts first:
+
+```bash
+GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token --account=alice@example.com)" \
+TF_VAR_second_access_token="$(gcloud auth print-access-token --account=ops@example.org)" \
+  terraform -chdir=~/.config/agcoord/gcp-overflow apply
+```
+
+Add a third project the same way. The broker then gets one pool per project, each executor
+naming its project, registry, job service account, and the account it acts as, and each pool's
+`capacities.cpu` sized to that project's CPU quota:
+
+```json
+"overflow_pools": [
+  {
+    "name": "gcp-batch",
+    "capacities": {"jobs": 4, "cpu": 12, "memory": 68719476736},
+    "executor": [
+      "agc", "overflow-gcp-batch", "--account", "alice@example.com",
+      "--project", "my-overflow-project", "--region", "us-central1",
+      "--registry", "us-central1-docker.pkg.dev/my-overflow-project/agcoord-overflow",
+      "--service-account", "agcoord-overflow-runner@my-overflow-project.iam.gserviceaccount.com"
+    ],
+    "max_runtime": 3600
+  },
+  {
+    "name": "gcp-batch-second",
+    "capacities": {"jobs": 4, "cpu": 12, "memory": 68719476736},
+    "executor": [
+      "agc", "overflow-gcp-batch", "--account", "ops@example.org",
+      "--project", "my-second-overflow-project", "--region", "us-central1",
+      "--registry", "us-central1-docker.pkg.dev/my-second-overflow-project/agcoord-overflow",
+      "--service-account", "agcoord-overflow-runner@my-second-overflow-project.iam.gserviceaccount.com"
+    ],
+    "max_runtime": 3600
+  }
+]
+```
+
+The broker places a job in the first pool with room, so it fills the pools in order, and each
+pool keeps its own `budget`. Repositories keep pointing their cache at the first project's
+`result_cache_url`, and workstations keep that project's result-cache client key. Each account's
+`gcloud` login must stay signed in: a pool whose account can no longer get a token ends its
+placed jobs without a verdict.
+
 #### GCP result cache
 
 A job machine exists only for one run, so a cache a check writes inside it, such as a
@@ -881,13 +973,18 @@ deleted `result_cache_retention_days` (default 30) days after they were written;
 misses an expired entry computes the result again. Using the bucket is optional: a repository
 that does not point its cache at it leaves it empty, and an empty bucket costs nothing.
 
-The module grants the bucket to exactly two identities, each with `roles/storage.objectViewer`
-(read and list objects) and `roles/storage.objectCreator` (create objects):
+The module grants the bucket to exactly these identities, each with
+`roles/storage.objectViewer` (read and list objects) and `roles/storage.objectCreator` (create
+objects):
 
 - the job service account, so every command a job runs, including the code under test, holds
   these powers;
 - the result-cache client service account, so any process that can read a workstation's key for
-  it holds them.
+  it holds them;
+- each job service account named in `shared_result_cache_runners` (default empty), the
+  `runner_service_account` output of another overflow project whose jobs use this cache, so
+  every command those jobs run holds them too, as described under
+  [several overflow projects](#several-overflow-projects).
 
 Neither role can delete an object, and replacing an existing object needs the delete permission,
 so no automated identity can remove or overwrite a cached result. A repository's cache tool must
@@ -1002,7 +1099,10 @@ that run. Its options are the outputs of the Terraform module above:
 
 This machine needs Docker or Podman and a `gcloud` that is signed in with permission to push to
 the repository and submit Batch jobs; the executor holds no credentials of its own and asks for
-everything through that `gcloud`. `--machine-type` fixes the Compute Engine machine type; without
+everything through that `gcloud`. It acts as `gcloud`'s active account unless `--account
+ACCOUNT` names another signed-in account, which every `gcloud` call of the executor then uses,
+including the cleanup after the job, so a pool in a project of another Google account keeps
+acting as that account whichever account is active. `--machine-type` fixes the Compute Engine machine type; without
 it Batch chooses one that fits the job. `--spot` uses a Spot machine, which is cheaper but can be
 preempted. `--runtime` selects the local container tool, `--privileged` adds `--privileged` to
 the Batch container's `options` (also enabled automatically when `AGCOORD_OVERFLOW_PRIVILEGED=1`
@@ -1053,8 +1153,8 @@ row end the run without a verdict.
 #### GCP Cloud Run executor
 
 `agc overflow-gcp-run` runs a placed job as a Cloud Run job that exists only for that run. It
-takes the same project, region, registry, and service account as the Batch executor, and the
-same `--env` and `--result-cache-key` options; `--env` never passes
+takes the same project, region, registry, service account, and `--account` as the Batch
+executor, and the same `--env` and `--result-cache-key` options; `--env` never passes
 `GOOGLE_APPLICATION_CREDENTIALS` into the job here either. It is not faster to start: measured
 once in `us-central1`, a job's first output arrived 89 seconds after the executor started,
 against 81 seconds on Batch. What it offers is no machine to manage, at the cost of being smaller

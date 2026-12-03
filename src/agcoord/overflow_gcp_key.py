@@ -27,7 +27,7 @@ import sys
 import tempfile
 from typing import Callable, Iterable, Mapping, Sequence
 
-from agcoord.overflow_gcp import Gcloud
+from agcoord.overflow_gcp import ACCOUNT_HELP, ACCOUNT_OPTION, Gcloud
 from agcoord.overflow_image import ExecutorError
 
 
@@ -255,6 +255,7 @@ def _parser(executor: str) -> argparse.ArgumentParser:
         required=True,
         help="the overflow project ID (the Terraform module's project_id output)",
     )
+    parser.add_argument(ACCOUNT_OPTION, metavar="ACCOUNT", help=ACCOUNT_HELP)
     parser.add_argument(
         "--iam-account",
         required=True,
@@ -286,7 +287,9 @@ def create_main(executor: str, arguments: Sequence[str]) -> int:
             if args.output is None
             else Path(os.path.expanduser(args.output)).absolute()
         )
-        lines = create_key(Gcloud(args.project), args.iam_account, output, replace=args.replace)
+        lines = create_key(
+            Gcloud(args.project, args.account), args.iam_account, output, replace=args.replace
+        )
     except (ExecutorError, OSError) as error:
         print(f"agc {executor} {CREATE_COMMAND}: error: {error}", file=sys.stderr)
         return 1

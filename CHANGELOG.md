@@ -25,6 +25,16 @@ versioning; dates use ISO 8601.
   [coordinator guide](docs/coordinator.md) documents the inputs and the pool-sizing rule. #449 —
   let the gcp-overflow Terraform module request the overflow project's CPU quota from a
   configurable value.
+- Run Google Cloud overflow pools in several projects, including projects of different Google
+  accounts. `agc overflow-gcp-batch`, `agc overflow-gcp-run`, and their `create-result-cache-key`
+  accept `--account ACCOUNT`, which every `gcloud` call the executor makes then uses, including
+  the cleanup after a job; without it the active `gcloud` account is used, as before. The GCP
+  overflow Terraform module accepts `shared_result_cache_runners`, the job service accounts of
+  other overflow projects, and grants each exactly the runner's result-cache roles, so jobs
+  placed in any project share one result cache. The
+  [coordinator guide](docs/coordinator.md) shows a several-project, several-account operator
+  root and broker configuration. #451 — run Google Cloud overflow pools in projects under
+  different accounts.
 
 ## 0.10.7 — 2026-12-01
 

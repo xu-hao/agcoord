@@ -99,3 +99,17 @@ variable "quota_contact_email" {
   type        = string
   default     = null
 }
+
+variable "shared_result_cache_runners" {
+  description = "Emails of the job service accounts of other overflow projects, their runner_service_account outputs, whose jobs use this project's result cache. Each may read and add to it exactly as this project's own job service account may."
+  type        = set(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for email in var.shared_result_cache_runners :
+      can(regex("^[a-z][a-z0-9-]*@[a-z][a-z0-9-]*\\.iam\\.gserviceaccount\\.com$", email))
+    ])
+    error_message = "shared_result_cache_runners must hold service account emails, such as agcoord-overflow-runner@PROJECT_ID.iam.gserviceaccount.com."
+  }
+}
