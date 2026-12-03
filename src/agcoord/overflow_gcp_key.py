@@ -1,6 +1,6 @@
 """This workstation's key for the Google Cloud result cache, and the local jobs that use it.
 
-The ``packaging/terraform/gcp-overflow`` module creates a result-cache client service account
+The ``packaging/terraform/gcp-result-cache`` module creates a result-cache client service account
 for workstations.  A workstation holds one JSON key for it, by default at
 ``~/.config/agcoord/result-cache-client.json``.  ``agc overflow-gcp-batch
 create-result-cache-key`` (the same command exists under ``overflow-gcp-run``) creates that key
