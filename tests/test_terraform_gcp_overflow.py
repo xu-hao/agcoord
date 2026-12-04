@@ -235,6 +235,118 @@ def test_cpu_quota_requests_both_cpu_quotas_and_reports_the_lower_grant(tmp_path
     run_terraform_test(module, "cpu_quota", CPU_QUOTA_TEST)
 
 
+# An executor service account and a person both listed: each gets exactly what an executor's
+# gcloud calls need, the person keeps the grant addresses an older release planned, and nothing
+# grants the executor account anything else.
+EXECUTOR = "agcoord-overflow-executor@admin-example.iam.gserviceaccount.com"
+
+EXECUTOR_GRANTS_TEST = MOCK_GOOGLE_PROVIDER + f"""
+
+variables {{
+  project_id      = "overflow-example"
+  billing_account = "000000-000000-000000"
+  submitters      = ["user:alice@example.com"]
+  executors       = {{ ops = "{EXECUTOR}" }}
+}}
+
+run "an_executor_account_gets_what_a_submitter_gets" {{
+  command = apply
+
+  assert {{
+    condition = (
+      toset([
+        for grant in google_project_iam_member.submitter : "${{grant.member}} ${{grant.role}}"
+      ]) ==
+      toset([
+        "user:alice@example.com roles/batch.jobsEditor",
+        "user:alice@example.com roles/logging.viewer",
+        "user:alice@example.com roles/run.developer",
+        "serviceAccount:{EXECUTOR} roles/batch.jobsEditor",
+        "serviceAccount:{EXECUTOR} roles/logging.viewer",
+        "serviceAccount:{EXECUTOR} roles/run.developer",
+      ])
+    )
+    error_message = "the project roles of submitters and executors are not exactly the executor's needs"
+  }}
+
+  assert {{
+    condition = (
+      toset([
+        for grant in google_artifact_registry_repository_iam_member.submitter_manages_images :
+        "${{grant.member}} ${{grant.role}} ${{grant.repository}}"
+      ]) ==
+      toset([
+        "user:alice@example.com roles/artifactregistry.repoAdmin ${{google_artifact_registry_repository.images.name}}",
+        "serviceAccount:{EXECUTOR} roles/artifactregistry.repoAdmin ${{google_artifact_registry_repository.images.name}}",
+      ])
+    )
+    error_message = "submitters and executors cannot push and delete images in the job repository alone"
+  }}
+
+  assert {{
+    condition = (
+      toset([
+        for grant in google_service_account_iam_member.submitter_runs_as_runner :
+        "${{grant.member}} ${{grant.role}} ${{grant.service_account_id}}"
+      ]) ==
+      toset([
+        "user:alice@example.com roles/iam.serviceAccountUser ${{google_service_account.runner.name}}",
+        "serviceAccount:{EXECUTOR} roles/iam.serviceAccountUser ${{google_service_account.runner.name}}",
+      ])
+    )
+    error_message = "submitters and executors cannot start jobs as the job service account alone"
+  }}
+
+  assert {{
+    condition = !anytrue([
+      for grant in google_project_iam_member.runner : grant.member == "serviceAccount:{EXECUTOR}"
+    ])
+    error_message = "the executor account holds a job machine's project roles"
+  }}
+
+  assert {{
+    condition = (
+      contains(keys(google_project_iam_member.submitter), "user:alice@example.com roles/batch.jobsEditor") &&
+      contains(keys(google_artifact_registry_repository_iam_member.submitter_manages_images), "user:alice@example.com") &&
+      contains(keys(google_service_account_iam_member.submitter_runs_as_runner), "user:alice@example.com")
+    )
+    error_message = "a submitter's grants moved to new addresses, which an existing state would replace"
+  }}
+}}
+
+run "an_executor_must_be_a_service_account" {{
+  command = plan
+
+  variables {{
+    executors = {{ ops = "alice@example.com" }}
+  }}
+
+  expect_failures = [var.executors]
+}}
+"""
+
+# Every resource that grants an IAM member something.  An executor account must appear in no
+# other kind of grant than the three the test above checks.
+GRANT_RESOURCES = {
+    "google_artifact_registry_repository_iam_member.runner_reads_images",
+    "google_artifact_registry_repository_iam_member.submitter_manages_images",
+    "google_project_iam_member.runner",
+    "google_project_iam_member.submitter",
+    "google_service_account_iam_member.submitter_runs_as_runner",
+}
+
+
+@needs_terraform
+def test_an_executor_account_gets_exactly_what_an_executor_needs(tmp_path: Path):
+    module = initialised_copy(MODULE, tmp_path)
+    run_terraform_test(module, "executors", EXECUTOR_GRANTS_TEST)
+
+    graph = terraform("graph", cwd=module)
+    assert graph.returncode == 0, graph.stdout + graph.stderr
+    grants = set(re.findall(r'"(google_[a-z_]+_iam_[a-z_]+\.[a-z_]+)"', graph.stdout))
+    assert grants == GRANT_RESOURCES
+
+
 def test_the_module_carries_no_operator_values_or_state():
     # The source distribution ships everything below packaging/, so a state or variable
     # file left in the module would publish an operator's project and billing account.

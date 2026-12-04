@@ -66,6 +66,20 @@ variable "submitters" {
   default     = []
 }
 
+variable "executors" {
+  description = "Service accounts that executors act as, such as the email output of the gcp-overflow-executor module, each under a label of the operator's choosing. Each gets the grants a submitter gets. The labels key the grants, so an account created in the same apply can be listed."
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition = alltrue([
+      for email in values(var.executors) :
+      can(regex("^[a-z][a-z0-9-]*@[a-z][a-z0-9-]*\\.iam\\.gserviceaccount\\.com$", email))
+    ])
+    error_message = "executors must map labels to service account emails, such as agcoord-overflow-executor@PROJECT_ID.iam.gserviceaccount.com."
+  }
+}
+
 variable "cpu_quota" {
   description = "Logical CPUs to request for both Compute Engine CPU quotas that bound how many job machines run at once: the project-wide quota across all regions and the quota in region. Null leaves both quotas as Google set them. Size the pool's capacities.cpu from the granted_cpu_quota output, not from this request."
   type        = number

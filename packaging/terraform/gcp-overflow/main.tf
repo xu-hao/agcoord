@@ -31,6 +31,14 @@ locals {
     "roles/logging.viewer",
     "roles/run.developer",
   ])
+
+  # Everyone the grants below are for, keyed by a name Terraform knows when it plans: a
+  # submitter by its member, an executor service account by its label, because an account
+  # created in the same apply has no email until then.
+  job_submitters = merge(
+    { for member in var.submitters : member => member },
+    { for label, email in var.executors : "executor:${label}" => "serviceAccount:${email}" },
+  )
 }
 
 resource "google_project" "overflow" {
@@ -114,12 +122,13 @@ resource "google_artifact_registry_repository_iam_member" "runner_reads_images" 
   member     = google_service_account.runner.member
 }
 
-# A project owner needs none of the grants below.  They let other operators push job
-# images, start jobs as the runner, and read the job's output.
+# A project owner needs none of the grants below.  They let other operators, and the
+# service accounts executors act as, push and delete job images, start jobs as the runner,
+# and read the job's output: every call an executor makes, and nothing more.
 resource "google_project_iam_member" "submitter" {
   for_each = {
-    for pair in setproduct(var.submitters, local.submitter_project_roles) :
-    "${pair[0]} ${pair[1]}" => { member = pair[0], role = pair[1] }
+    for pair in setproduct(keys(local.job_submitters), local.submitter_project_roles) :
+    "${pair[0]} ${pair[1]}" => { member = local.job_submitters[pair[0]], role = pair[1] }
   }
 
   project = google_project.overflow.project_id
@@ -128,7 +137,7 @@ resource "google_project_iam_member" "submitter" {
 }
 
 resource "google_artifact_registry_repository_iam_member" "submitter_manages_images" {
-  for_each = var.submitters
+  for_each = local.job_submitters
 
   project    = google_artifact_registry_repository.images.project
   location   = google_artifact_registry_repository.images.location
@@ -138,7 +147,7 @@ resource "google_artifact_registry_repository_iam_member" "submitter_manages_ima
 }
 
 resource "google_service_account_iam_member" "submitter_runs_as_runner" {
-  for_each = var.submitters
+  for_each = local.job_submitters
 
   service_account_id = google_service_account.runner.name
   role               = "roles/iam.serviceAccountUser"

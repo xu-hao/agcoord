@@ -138,7 +138,8 @@ def _key_id(path: Path) -> str | None:
     return key_id if isinstance(key_id, str) and _KEY_ID.fullmatch(key_id) else None
 
 
-def _revoke(key_id: str, account: str, project: str) -> str:
+def revoke_command(key_id: str, account: str, project: str) -> str:
+    """Return the command that revokes one key of ``account``."""
     return (
         f"gcloud iam service-accounts keys delete {key_id} "
         f"--iam-account={account} --project={project}"
@@ -162,20 +163,20 @@ def _install(staged: Path, output: Path, *, replace: bool) -> None:
         os.rename(staged, output)
 
 
-def create_key(
+def mint_key(
     gcloud: Gcloud,
     account: str,
     output: Path,
     *,
     replace: bool = False,
-) -> list[str]:
+) -> tuple[str | None, str | None]:
     """Create a new key for ``account`` at ``output``, readable only by this user.
 
     ``gcloud`` writes the key under umask 077 into a private directory beside ``output``,
     and the complete key is moved into place from there, so a failure leaves no partial key
     and a replaced key stays in place until its successor is whole.  An existing file is
-    never overwritten unless ``replace`` is set.  Returns the lines that report what was
-    done; none of them contains private key material.
+    never overwritten unless ``replace`` is set.  Returns the new key's ID and the ID of the
+    key it replaced, each None when unknown; no private key material is ever returned.
     """
     if output.is_dir():
         raise ExecutorError(f"{output} is a directory")
@@ -186,7 +187,7 @@ def create_key(
         )
     replaced = _key_id(output) if exists else None
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".result-cache-key-", dir=output.parent))
+    staging = Path(tempfile.mkdtemp(prefix=".key-", dir=output.parent))
     staged = staging / "key.json"
     try:
         gcloud.run(
@@ -206,7 +207,7 @@ def create_key(
             _install(staged, output, replace=replace)
         except FileExistsError:
             revoke = (
-                f"; revoke it with: {_revoke(created, account, gcloud.project)}"
+                f"; revoke it with: {revoke_command(created, account, gcloud.project)}"
                 if created
                 else ""
             )
@@ -219,14 +220,30 @@ def create_key(
             staged.unlink()
         with contextlib.suppress(OSError):
             staging.rmdir()
+    return created, None if replaced == created else replaced
+
+
+def create_key(
+    gcloud: Gcloud,
+    account: str,
+    output: Path,
+    *,
+    replace: bool = False,
+) -> list[str]:
+    """Create this workstation's result-cache key, as :func:`mint_key` does.
+
+    Returns the lines that report what was done and how local jobs find the key; none of
+    them contains private key material.
+    """
+    created, replaced = mint_key(gcloud, account, output, replace=replace)
     lines = [
         f"created key {created or '(unknown ID)'} for {account} at {output}, "
         "readable only by you"
     ]
-    if replaced is not None and replaced != created:
+    if replaced is not None:
         lines.append(
             f"the key it replaced, {replaced}, stays valid until you revoke it: "
-            + _revoke(replaced, account, gcloud.project)
+            + revoke_command(replaced, account, gcloud.project)
         )
     if output == default_key():
         lines.append(
