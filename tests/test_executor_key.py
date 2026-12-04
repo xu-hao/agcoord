@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import subprocess
 import sys
@@ -147,14 +148,25 @@ def test_a_rotated_key_is_activated_before_the_old_one_is_revoked(cloud: Cloud, 
 def test_an_explicit_output_path_is_named_in_the_activation(
     cloud: Cloud, home: Path, tmp_path: Path
 ):
-    output = tmp_path / "keys" / "executor.json"
+    # A space in the path must survive copying the printed command into a shell.
+    output = tmp_path / "my keys" / "executor.json"
 
     completed = _create(cloud, home, f"--output={output}")
 
     assert completed.returncode == 0, completed.stderr
     assert _mode(output) == 0o600
     assert not (home / KEY).exists()
-    assert f"--key-file={output}" in completed.stdout
+    (line,) = [
+        line for line in completed.stdout.splitlines() if "activate-service-account" in line
+    ]
+    command = shlex.split(line[line.index("gcloud auth activate-service-account") :])
+    assert command == [
+        "gcloud",
+        "auth",
+        "activate-service-account",
+        ACCOUNT,
+        f"--key-file={output}",
+    ]
     _assert_private_material_hidden(completed)
 
 

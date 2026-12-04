@@ -261,9 +261,11 @@ run "an_executor_account_gets_what_a_submitter_gets" {{
         "user:alice@example.com roles/batch.jobsEditor",
         "user:alice@example.com roles/logging.viewer",
         "user:alice@example.com roles/run.developer",
+        "user:alice@example.com roles/serviceusage.serviceUsageConsumer",
         "serviceAccount:{EXECUTOR} roles/batch.jobsEditor",
         "serviceAccount:{EXECUTOR} roles/logging.viewer",
         "serviceAccount:{EXECUTOR} roles/run.developer",
+        "serviceAccount:{EXECUTOR} roles/serviceusage.serviceUsageConsumer",
       ])
     )
     error_message = "the project roles of submitters and executors are not exactly the executor's needs"

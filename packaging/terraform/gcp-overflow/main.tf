@@ -30,6 +30,9 @@ locals {
     "roles/batch.jobsEditor",
     "roles/logging.viewer",
     "roles/run.developer",
+    # Holds serviceusage.services.use. Google requires it for every gcloud logging command, and
+    # gcloud bills each of a person's calls to the project, which requires it for every call.
+    "roles/serviceusage.serviceUsageConsumer",
   ])
 
   # Everyone the grants below are for, keyed by a name Terraform knows when it plans: a
