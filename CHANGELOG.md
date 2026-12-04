@@ -5,6 +5,13 @@ versioning; dates use ISO 8601.
 
 ## 0.11.0 — 2026-12-04
 
+- Publish the coupled AGCoord `0.11.0` PyPI distribution and native
+  `x86_64-unknown-linux-musl` host bundle on GitHub Releases. The client and broker line moves to
+  `0.11.x`: a `0.11.0` client refuses a `0.10.x` broker outside host maintenance, so upgrade the
+  client (`pip install agcoord==0.11.0`) and the broker (`agc host upgrade --download`) together.
+  The client now derives the broker line it admits from its own version, so a release that moves
+  to a new minor version can no longer leave the line behind. #460 — release AGCoord 0.11.0 and
+  state which changes take a minor or a patch version.
 - Let Google Cloud overflow pools act as a service account, so a pool keeps running when a
   person's `gcloud` login lapses, for example under an organization's reauthentication policy; a
   lapsed login ends every job placed on its pool without a verdict. A new Terraform module,

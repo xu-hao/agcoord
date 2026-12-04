@@ -187,17 +187,25 @@ def test_explicit_development_selection_rejects_mutable_symlinked_and_wrong_targ
 
 
 def test_selection_admits_this_release_line_and_refuses_the_previous_one(tmp_path: Path):
-    current = _identity_executable(tmp_path / "current", version=__version__)
-    selected = NativeBrokerCommand.select(
-        NativeBrokerConfig(path=str(current), allow_development=True)
-    )
-    assert selected.identity.version == __version__
-
-    previous = _identity_executable(tmp_path / "previous", version="0.9.5")
-    with pytest.raises(NativeClientError, match="version is unsupported"):
-        NativeBrokerCommand.select(
-            NativeBrokerConfig(path=str(previous), allow_development=True)
+    # The client and broker ship at the same version, so the line the client admits is its own
+    # major.minor, whatever that is: a release that moves the version moves the line with it.
+    major, minor = (int(part) for part in __version__.split(".")[:2])
+    for version in (__version__, f"{major}.{minor}.99"):
+        current = _identity_executable(tmp_path / f"current-{version}", version=version)
+        selected = NativeBrokerCommand.select(
+            NativeBrokerConfig(path=str(current), allow_development=True)
         )
+        assert selected.identity.version == version
+
+    other_lines = [f"{major}.{minor + 1}.0", f"{major + 1}.{minor}.0"]
+    if minor > 0:
+        other_lines.append(f"{major}.{minor - 1}.9")
+    for version in other_lines:
+        other = _identity_executable(tmp_path / f"other-{version}", version=version)
+        with pytest.raises(NativeClientError, match="version is unsupported"):
+            NativeBrokerCommand.select(
+                NativeBrokerConfig(path=str(other), allow_development=True)
+            )
 
 
 def test_host_maintenance_selection_admits_the_outgoing_broker_line(tmp_path: Path):

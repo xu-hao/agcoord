@@ -110,6 +110,11 @@ release:
 - A breaking change takes a new major version. While the major version is 0, it takes a new
   minor version instead, and the changelog names the change and what users must do.
 
+The client admits only a broker of its own release line, the same major and minor version, so a
+new minor or major version is also a new client and broker line. Its changelog entry tells users
+to upgrade the client and the host's broker together, as step 10 does. The line follows the
+version set in step 1; there is no separate setting to move.
+
 ## Release checklist
 
 1. Start from one clean release commit. Set the same stable version in

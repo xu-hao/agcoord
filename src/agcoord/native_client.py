@@ -58,12 +58,24 @@ _SOCKET_READONLY_COMMANDS = frozenset(
     }
 )
 _RELEASE_BUILD = re.compile(r"^sha256:[0-9a-f]{64}$")
-_SUPPORTED_NATIVE_VERSION = re.compile(r"^0\.10\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 _MAINTENANCE_NATIVE_VERSION = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 _SUPPORTED_RELEASE_TARGET = "x86_64-unknown-linux-musl"
 _SUPPORTED_DEVELOPMENT_TARGETS = frozenset(
     {_SUPPORTED_RELEASE_TARGET, "x86_64-unknown-linux-gnu"}
 )
+
+
+def _release_line() -> re.Pattern[str]:
+    """Match the broker versions of this client's own release line, its major.minor.
+
+    The client and broker ship at the same version, so the line follows ``__version__``, and a
+    release that moves to a new minor version moves the line with it.  ``__version__`` is read
+    here, not at import, because the package imports this module before it sets the version.
+    """
+    from . import __version__
+
+    major, minor = __version__.split(".")[:2]
+    return re.compile(rf"^{major}\.{minor}\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 
 
 class NativeClientError(RuntimeError):
@@ -555,9 +567,7 @@ def _read_identity(path: Path, *, host_maintenance: bool = False) -> NativeBroke
         )
     ):
         raise NativeClientError("native broker identity is incompatible with this client")
-    admitted = (
-        _MAINTENANCE_NATIVE_VERSION if host_maintenance else _SUPPORTED_NATIVE_VERSION
-    )
+    admitted = _MAINTENANCE_NATIVE_VERSION if host_maintenance else _release_line()
     if not admitted.fullmatch(value["version"]):
         raise NativeClientError(
             f"native broker version is unsupported by this client: {value['version']}"
