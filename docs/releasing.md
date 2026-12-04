@@ -98,6 +98,18 @@ compatibility promise, and a new Textual major requires explicit real-TUI valida
 upper bound moves. Whichever install extras the package declares are also part of the published
 interface and must be smoke-tested from the built wheel.
 
+## Version numbers
+
+A release takes the next version by the most significant change it carries since the last
+release:
+
+- A release with any new feature or other new behavior takes a new minor version, such as
+  1.4.2 to 1.5.0.
+- A release that carries only fixes takes a new patch version, such as 1.4.2 to 1.4.3. A fix
+  makes existing behavior match what the documentation already promises.
+- A breaking change takes a new major version. While the major version is 0, it takes a new
+  minor version instead, and the changelog names the change and what users must do.
+
 ## Release checklist
 
 1. Start from one clean release commit. Set the same stable version in

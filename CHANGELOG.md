@@ -3,7 +3,7 @@
 All notable user-facing changes to AGCoord are recorded here. Versions follow semantic
 versioning; dates use ISO 8601.
 
-## Unreleased
+## 0.11.0 — 2026-12-04
 
 - Let Google Cloud overflow pools act as a service account, so a pool keeps running when a
   person's `gcloud` login lapses, for example under an organization's reauthentication policy; a
