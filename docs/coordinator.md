@@ -1188,8 +1188,8 @@ The Terraform module in `packaging/terraform/gcp-overflow-executor/` creates tha
 existing project `project_id`, usually one of the overflow projects. It manages:
 
 - the IAM API;
-- the service account `agcoord-overflow-executor` (`account_id` renames it), which holds no role
-  in its own project;
+- the service account `agcoord-overflow-executor` (`account_id` renames it), to which the module
+  grants no role;
 - when `exempt_key_creation_org_policy = true` (default `false`), the same project-scoped override
   of `iam.disableServiceAccountKeyCreation` as the [result cache](#gcp-result-cache) module, so its
   key can be created inside an organization that enforces the constraint. Only one configuration
@@ -1206,6 +1206,9 @@ executor makes:
   their tasks;
 - `roles/run.developer` on the project, to create, run, describe, and delete Cloud Run jobs;
 - `roles/logging.viewer` on the project, to read the job's output;
+- `roles/serviceusage.serviceUsageConsumer` on the project, whose `serviceusage.services.use`
+  Google requires for every `gcloud logging` command, and for every call `gcloud` makes for a
+  person, because it bills those calls to the project;
 - `roles/artifactregistry.repoAdmin` on the job image repository alone, to push the job's image
   and delete it afterwards;
 - `roles/iam.serviceAccountUser` on the job service account alone, to start jobs as it.
@@ -1268,12 +1271,18 @@ the same way as the result-cache key: never partially, never over an existing fi
    `gcloud` keeps its own copy of the credential and also makes the account its active account;
    `gcloud config set account YOUR_ACCOUNT` switches back to your own.
 2. Give each Google Cloud pool's `executor` `--account
-   agcoord-overflow-executor@my-overflow-project.iam.gserviceaccount.com`. A pool's executor
-   changes with the broker's configuration.
+   agcoord-overflow-executor@my-overflow-project.iam.gserviceaccount.com`, together with
+   `--service-account` set to that project's `runner_service_account` output. The account may
+   start jobs only as that job service account; without `--service-account`, Google would run the
+   job as the project's Compute Engine default service account, which the account cannot act as,
+   and every job would fail to start. A pool's executor changes with the broker's
+   configuration.
 
-A key does not lapse, which is the point, but it is a long-lived secret: whoever reads it can run
-jobs, push and delete images, and read job output in every project that lists the account, though
-nothing else. Keep it, and the `gcloud` configuration directory that holds its copy, readable only
+A key does not lapse, which is the point, but it is a long-lived secret: whoever reads it holds
+the grants above in every project that lists the account. That lets them run and delete Batch jobs,
+create, change, or delete any Cloud Run resource, push and delete images in the job repository,
+and read the projects' logs. They get nothing outside those projects, and less than a project
+owner's own `gcloud` login holds. Keep it, and the `gcloud` configuration directory that holds its copy, readable only
 by the broker's user. Rotate it with `--replace`, which writes the new key in place of the old
 file, then activate the new key and only then revoke the old one with the `gcloud iam
 service-accounts keys delete` command the output prints: `gcloud` keeps using the old key until

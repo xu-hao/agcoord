@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import shlex
 import sys
 from typing import Sequence
 
@@ -50,8 +51,10 @@ def create_executor_key(
     lines = [
         f"created key {created or '(unknown ID)'} for {account} at {output}, "
         "readable only by you",
-        f"sign gcloud in as the account: gcloud auth activate-service-account {account} "
-        f"--key-file={output}",
+        "sign gcloud in as the account: "
+        + shlex.join(
+            ["gcloud", "auth", "activate-service-account", account, f"--key-file={output}"]
+        ),
         "that also makes it gcloud's active account; switch back to your own with: "
         "gcloud config set account YOUR_ACCOUNT",
         f"then act as it in each Google Cloud pool by giving its executor --account {account}",
