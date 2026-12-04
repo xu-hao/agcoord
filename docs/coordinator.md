@@ -724,6 +724,9 @@ and an identity for the job machines. The Terraform module in
   entries there. It holds no forge credentials;
 - for each member of the optional `submitters` set, the grants to push images, start jobs as the
   job service account, and read job output. A project owner needs none of them;
+- the same grants for each service account in the optional `executors` map, from a label of your
+  choosing to the email of an [executor service account](#gcp-executor-service-account) that
+  pools act as;
 - when `cpu_quota` is set (default `null`), the Cloud Quotas API and a request for that many CPUs
   under both Compute Engine CPU quotas that bound how many job machines run at once: the
   project-wide `CPUS-ALL-REGIONS-per-project` and `CPUS-per-project-region` in `region`.
@@ -978,8 +981,9 @@ The broker places a job in the first pool with room, so it fills the pools in or
 pool keeps its own `budget`. Repositories point their cache at the one `result_cache_url`, and
 workstations hold its one result-cache client key, whichever pool a job lands in. Each pool's
 `gcloud` account must stay signed in: a pool whose account can no longer get a token ends its
-placed jobs without a verdict. `--account` also names a service account that `gcloud auth
-activate-service-account` signed in, which does not need a person to sign in again.
+placed jobs without a verdict. A person's login lapses, so pools that must keep running act as an
+[executor service account](#gcp-executor-service-account) instead, which needs no one to sign in
+again.
 
 ##### Moving a result cache out of the overflow module
 
@@ -1171,6 +1175,127 @@ a repository's cache at it:
 A job that runs locally reads and adds to the same bucket with the workstation's client key,
 which the broker gives it as described above, so local and overflow runs share one cache.
 
+#### GCP executor service account
+
+An executor acts through a `gcloud` login. A person's login lapses: an organization's
+reauthentication policy, such as Google Cloud session control, ends it after a set number of hours,
+and a password change or revoked token ends it at once. From then until someone signs in again,
+every job placed on the pool fails within seconds and ends without a verdict, with
+`failure_reason=overflow-executor-failed`. A pool that acts as a service account signed in from a
+key file does not lapse.
+
+The Terraform module in `packaging/terraform/gcp-overflow-executor/` creates that account in the
+existing project `project_id`, usually one of the overflow projects. It manages:
+
+- the IAM API;
+- the service account `agcoord-overflow-executor` (`account_id` renames it), to which the module
+  grants no role;
+- when `exempt_key_creation_org_policy = true` (default `false`), the same project-scoped override
+  of `iam.disableServiceAccountKeyCreation` as the [result cache](#gcp-result-cache) module, so its
+  key can be created inside an organization that enforces the constraint. Only one configuration
+  may manage a project's override, so leave it `false` when the result-cache module in the same
+  project already sets it.
+
+Its output `email` is the account's email. The account gets its powers only from the overflow
+projects that list it in their `executors` map, each under a label; the labels, not the emails,
+key the grants, because an account created in the same apply has no email until then. In each
+such project it gets exactly what a member of `submitters` gets, which covers every call an
+executor makes:
+
+- `roles/batch.jobsEditor` on the project, to submit, describe, and delete Batch jobs and read
+  their tasks;
+- `roles/run.developer` on the project, to create, run, describe, and delete Cloud Run jobs;
+- `roles/logging.viewer` on the project, to read the job's output;
+- `roles/serviceusage.serviceUsageConsumer` on the project, whose `serviceusage.services.use`
+  Google requires for every `gcloud logging` command, and for every call `gcloud` makes for a
+  person, because it bills those calls to the project;
+- `roles/artifactregistry.repoAdmin` on the job image repository alone, to push the job's image
+  and delete it afterwards;
+- `roles/iam.serviceAccountUser` on the job service account alone, to start jobs as it.
+
+One account can run the jobs of every project, including projects of other Google accounts:
+
+```hcl
+module "executor" {
+  source = "/path/to/agcoord/packaging/terraform/gcp-overflow-executor"
+
+  project_id = module.overflow.project_id
+}
+
+module "overflow" {
+  source = "/path/to/agcoord/packaging/terraform/gcp-overflow"
+
+  project_id      = var.project_id
+  billing_account = var.billing_account
+  executors       = { executor = module.executor.email }
+}
+
+module "overflow_second" {
+  source    = "/path/to/agcoord/packaging/terraform/gcp-overflow"
+  providers = { google = google.second }
+
+  project_id      = var.second_project_id
+  billing_account = var.second_billing_account
+  executors       = { executor = module.executor.email }
+}
+
+output "executor" {
+  value = module.executor
+}
+```
+
+A project owner then creates the account's key on the machine that runs the broker, outside
+Terraform so no private key enters Terraform state:
+
+```bash
+agc overflow-gcp-batch create-executor-key \
+  --project my-overflow-project \
+  --iam-account agcoord-overflow-executor@my-overflow-project.iam.gserviceaccount.com
+```
+
+`--project` takes the project that holds the account and `--iam-account` its `email` output;
+`--account` names the owner's own login when it is not `gcloud`'s active account, and `agc
+overflow-gcp-run create-executor-key` is the same command. The key is written to
+`~/.config/agcoord/overflow-executor.json`, or to `--output PATH`, readable only by the user, in
+the same way as the result-cache key: never partially, never over an existing file without
+`--replace`, and never printed. The command then prints the two steps that put the key to use:
+
+1. Sign `gcloud` in as the account, as the user the broker runs as:
+
+   ```bash
+   gcloud auth activate-service-account \
+     agcoord-overflow-executor@my-overflow-project.iam.gserviceaccount.com \
+     --key-file="$HOME/.config/agcoord/overflow-executor.json"
+   ```
+
+   `gcloud` keeps its own copy of the credential and also makes the account its active account;
+   `gcloud config set account YOUR_ACCOUNT` switches back to your own.
+2. Give each Google Cloud pool's `executor` `--account
+   agcoord-overflow-executor@my-overflow-project.iam.gserviceaccount.com`, together with
+   `--service-account` set to that project's `runner_service_account` output. The account may
+   start jobs only as that job service account; without `--service-account`, Google would run the
+   job as the project's Compute Engine default service account, which the account cannot act as,
+   and every job would fail to start. A pool's executor changes with the broker's
+   configuration.
+
+A key does not lapse, which is the point, but it is a long-lived secret: whoever reads it holds
+the grants above in every project that lists the account. That lets them run and delete Batch jobs,
+create, change, or delete any Cloud Run resource, push and delete images in the job repository,
+and read the projects' logs. They get nothing outside those projects, and less than a project
+owner's own `gcloud` login holds. Keep it, and the `gcloud` configuration directory that holds its copy, readable only
+by the broker's user. Rotate it with `--replace`, which writes the new key in place of the old
+file, then activate the new key and only then revoke the old one with the `gcloud iam
+service-accounts keys delete` command the output prints: `gcloud` keeps using the old key until
+the new one is activated. `gcloud iam service-accounts keys list --iam-account EMAIL` lists the
+account's keys.
+
+Impersonation does not solve the same problem. `gcloud --impersonate-service-account=EMAIL`, or
+the `auth/impersonate_service_account` property, asks for the service account's token with the
+person's own login on every call, so it stops the moment that login lapses. The executor account
+is also distinct from the result-cache client account: a workstation's result-cache key lets jobs
+reach the cache, and the executor key lets the executor reach the projects; neither is ever
+passed to a placed job.
+
 #### GCP Batch executor
 
 `agc overflow-gcp-batch` runs a placed job on a Google Cloud Batch machine that exists only for
@@ -1195,7 +1320,9 @@ that run. Its options are the outputs of the Terraform module above:
 ```
 
 This machine needs Docker or Podman and a `gcloud` that is signed in with permission to push to
-the repository and submit Batch jobs; the executor holds no credentials of its own and asks for
+the repository and submit Batch jobs, as a person or as an
+[executor service account](#gcp-executor-service-account); the executor holds no credentials of
+its own and asks for
 everything through that `gcloud`. It acts as `gcloud`'s active account unless `--account
 ACCOUNT` names another signed-in account, which every `gcloud` call of the executor then uses,
 including the cleanup after the job, so a pool in a project of another Google account keeps

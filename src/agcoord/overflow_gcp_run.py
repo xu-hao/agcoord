@@ -46,6 +46,10 @@ from agcoord.overflow_gcp import (
     publish_job_image,
     resource_name,
 )
+from agcoord.overflow_gcp_executor_key import (
+    CREATE_EXECUTOR_KEY_COMMAND,
+    create_executor_key_main,
+)
 from agcoord.overflow_gcp_key import (
     CREATE_COMMAND,
     CREDENTIALS_ENV,
@@ -325,7 +329,9 @@ def _parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "To create this workstation's result-cache client key, run "
-            f"agc overflow-gcp-run {CREATE_COMMAND} --help."
+            f"agc overflow-gcp-run {CREATE_COMMAND} --help. To create a key for the "
+            "service account a pool acts as, run "
+            f"agc overflow-gcp-run {CREATE_EXECUTOR_KEY_COMMAND} --help."
         ),
     )
     parser.add_argument("--project", required=True, help="Google Cloud project ID")
@@ -379,6 +385,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     selected = list(sys.argv[1:] if arguments is None else arguments)
     if selected[:1] == [CREATE_COMMAND]:
         return create_main("overflow-gcp-run", selected[1:])
+    if selected[:1] == [CREATE_EXECUTOR_KEY_COMMAND]:
+        return create_executor_key_main("overflow-gcp-run", selected[1:])
     args = _parser().parse_args(selected)
     cleanup: list[list[str]] = []
     job: RunJob | None = None

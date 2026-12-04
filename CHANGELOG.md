@@ -3,6 +3,39 @@
 All notable user-facing changes to AGCoord are recorded here. Versions follow semantic
 versioning; dates use ISO 8601.
 
+## 0.11.0 — 2026-12-04
+
+- Publish the coupled AGCoord `0.11.0` PyPI distribution and native
+  `x86_64-unknown-linux-musl` host bundle on GitHub Releases. The client and broker line moves to
+  `0.11.x`: a `0.11.0` client refuses a `0.10.x` broker outside host maintenance, so upgrade the
+  client (`pip install agcoord==0.11.0`) and the broker (`agc host upgrade --download`) together.
+  The client now derives the broker line it admits from its own version, so a release that moves
+  to a new minor version can no longer leave the line behind. #460 — release AGCoord 0.11.0 and
+  state which changes take a minor or a patch version.
+- Let Google Cloud overflow pools act as a service account, so a pool keeps running when a
+  person's `gcloud` login lapses, for example under an organization's reauthentication policy; a
+  lapsed login ends every job placed on its pool without a verdict. A new Terraform module,
+  `packaging/terraform/gcp-overflow-executor/`, creates the account, granting it no role, with the same
+  optional `exempt_key_creation_org_policy` switch as the result-cache module, and outputs its
+  `email`. The GCP overflow module takes a new `executors` map from labels to such emails and
+  grants each exactly what a submitter gets: Batch jobs editor, Cloud Run developer, logs viewer,
+  and service usage consumer on the project, admin of the job image repository, and use of the job
+  service account, which covers every call an executor makes. A pool that acts as the account must
+  pass the project's job service account with `--service-account`. The labels key the grants, so an account created in
+  the same apply can be listed, and existing submitters' grants keep their addresses. `agc
+  overflow-gcp-batch create-executor-key` (and the same command under `overflow-gcp-run`) creates
+  the account's key through the operator's `gcloud` at `~/.config/agcoord/overflow-executor.json`,
+  readable only by the user and never printed, and says how to activate it with `gcloud auth
+  activate-service-account` and name it with `--account` in each pool's executor; `--replace`
+  rotates it. The [coordinator guide](docs/coordinator.md) documents the setup, the trade-off of a
+  long-lived key, and why impersonation does not help. #456 — let GCP overflow pools act as a
+  service account so a lapsed personal gcloud login cannot stop a pool.
+- Grant members of the GCP overflow module's `submitters` the service usage consumer role on the
+  project. Google requires its `serviceusage.services.use` permission for every `gcloud logging`
+  command, and `gcloud` bills each of a person's calls to the project, which requires it for every
+  call, so a submitter who did not own the project could not submit a job. #456 — let GCP
+  overflow pools act as a service account so a lapsed personal gcloud login cannot stop a pool.
+
 ## 0.10.8 — 2026-12-03
 
 - Add an optional `exempt_key_creation_org_policy` boolean input (default `false`) to the GCP
