@@ -440,7 +440,8 @@
       "description": "A property corpus of invalid resource and client values is refused without accepting a row.",
       "tests": {
         "rust_native": [
-          "scheduler::cgroup_fixture_refuses_impossible_and_ambiguous_resource_contracts_stably"
+          "scheduler::cgroup_fixture_refuses_impossible_and_ambiguous_resource_contracts_stably",
+          "scheduler::invalid_cgroup_tmpfs_policy_refuses_at_submission"
         ]
       }
     },

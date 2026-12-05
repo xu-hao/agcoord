@@ -1614,8 +1614,16 @@ agc run --label "tmpfs scratch tests" --resource memory=1073741824 --resource tm
   --resource tmpfs_inodes=65536 -- python -m pytest -q
 ```
 
-The byte and inode requests are an atomic tmpfs policy: omitting either is refused. The hard
-memory binding must be `required` and at least as large as the page-rounded-down tmpfs capacity.
+The client and broker check the bounded tmpfs policy at submission, before the broker creates
+a queue row. The refusal uses the configured binding names and one of these codes.
+
+| Code | What to change |
+| --- | --- |
+| `tmpfs-policy-incomplete` | Claim both tmpfs bytes and tmpfs inodes. |
+| `tmpfs-memory-required` | Claim a hard memory resource whose cgroup binding has mode `required`. |
+| `tmpfs-size-impossible` | Request at least one system page of tmpfs bytes. |
+| `tmpfs-memory-impossible` | Raise hard memory or lower tmpfs. The refusal reports both byte claims. The comparison rounds tmpfs down to a whole number of pages. |
+
 All three names reserve their independently configured admission capacities, while actual tmpfs
 pages are charged by the kernel inside the same run cgroup's `memory.max`; tmpfs therefore cannot
 act as hidden memory. Because a hard-memory run defaults `memory.swap.max` to zero unless it also
@@ -2027,12 +2035,18 @@ ignores the file.
 Validate the file, and print what `agc` will use, without a broker or a state directory:
 
 ```bash
-agc repo-config [--checkout PATH] [--json]
+agc repo-config [--checkout PATH] [--state-dir PATH] [--json]
 ```
 
 `--json` prints `root`, `source` (`null` when the repository declares nothing), and the
 normalized `gate` and `run` sections, with every byte string converted to an integer and every
-scalar default expanded to a rule.
+scalar default expanded to a rule. The command checks the tmpfs policy of the defaults that
+would apply in each section. It treats a required resource without a default as caller-supplied
+and checks its size when a value is available. Offline validation uses the managed host names
+`tmpfs`, `tmpfs_inodes`, and `memory`. Pass `--state-dir` to validate against the bindings in
+an existing operator configuration, including custom resource names. Submission always uses
+the live broker's bindings. When a merged claim violates the tmpfs policy, the CLI identifies
+each contributing repository default with its value, section, and source file.
 
 A file that cannot be used is refused with exit status 2 and the code `repo-config-invalid`
 before anything is queued: malformed TOML, text that is not UTF-8, an unreadable path

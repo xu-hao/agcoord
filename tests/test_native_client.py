@@ -782,7 +782,7 @@ def test_native_publication_preserves_a_virtualenv_python_entry_point(
     monkeypatch.setattr(queue.sys, "executable", str(virtualenv_python))
 
     client = CoordinatorClient(state_dir=tmp_path / "state", autostart=False)
-    owner = {"protocol": NATIVE_PROTOCOL, "capacities": {"jobs": 1}}
+    owner = {"protocol": NATIVE_PROTOCOL, "capacities": {"jobs": 1}, "resource_bindings": {}}
     submitted: list[str] = []
     monkeypatch.setattr(client, "_ensure_broker", lambda **_kwargs: owner)
 

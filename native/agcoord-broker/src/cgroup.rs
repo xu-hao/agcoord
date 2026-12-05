@@ -1,3 +1,4 @@
+use crate::error::AppError;
 use crate::resources::{Binding, Capability, RESOURCE_OPERATIONS, ResourceConfiguration};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +26,12 @@ impl CgroupError {
         Self {
             code: code.to_owned(),
         }
+    }
+}
+
+impl From<AppError> for CgroupError {
+    fn from(error: AppError) -> Self {
+        Self::new(error.code)
     }
 }
 
@@ -2087,35 +2094,78 @@ impl CgroupBackend {
         Ok(settings)
     }
 
+    pub(crate) fn validate_tmpfs_claims(request: &CgroupRequest) -> crate::error::Result<()> {
+        if !request
+            .bindings
+            .values()
+            .any(|binding| matches!(binding.kind.as_str(), "tmpfs" | "inodes"))
+        {
+            return Ok(());
+        }
+        let resources = Self::controller_resources(request)
+            .map_err(|error| AppError::new("broker-submission-invalid", error.code))?;
+        Self::tmpfs_policy(request, &resources)?;
+        Ok(())
+    }
+
     fn tmpfs_policy(
         request: &CgroupRequest,
         resources: &BTreeMap<String, String>,
-    ) -> CgroupResult<Option<TmpfsPolicy>> {
-        let size_name = resources.get("tmpfs.size");
-        let inode_name = resources.get("tmpfs.nr_inodes");
-        if size_name.is_none() && inode_name.is_none() {
-            return Ok(None);
-        }
-        let (Some(size_name), Some(inode_name)) = (size_name, inode_name) else {
-            return Err(CgroupError::new("tmpfs-policy-incomplete"));
+    ) -> crate::error::Result<Option<TmpfsPolicy>> {
+        let (size_name, inode_name) = match (
+            resources.get("tmpfs.size"),
+            resources.get("tmpfs.nr_inodes"),
+        ) {
+            (None, None) => return Ok(None),
+            (Some(size), Some(inodes)) => (size, inodes),
+            (Some(name), None) | (None, Some(name)) => {
+                return Err(AppError::new(
+                    "tmpfs-policy-incomplete",
+                    format!(
+                        "{name}={} requires both tmpfs byte and inode claims",
+                        request.resources[name]
+                    ),
+                ));
+            }
         };
-        let memory_name = resources
-            .get("memory.max")
-            .filter(|name| request.bindings[*name].required())
-            .ok_or_else(|| CgroupError::new("tmpfs-memory-required"))?;
+        let requested = request.resources[size_name];
+        let memory_name = resources.get("memory.max");
+        let Some(memory_name) = memory_name.filter(|name| request.bindings[*name].required())
+        else {
+            let memory = memory_name
+                .map(|name| format!(", {name}={} is best-effort", request.resources[name]))
+                .unwrap_or_default();
+            return Err(AppError::new(
+                "tmpfs-memory-required",
+                format!(
+                    "{size_name}={requested} requires a hard memory claim with mode required{memory}"
+                ),
+            ));
+        };
         // SAFETY: sysconf with _SC_PAGESIZE has no pointer arguments or side effects.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if page_size <= 0 {
-            return Err(CgroupError::new("tmpfs-size-impossible"));
+            return Err(AppError::new(
+                "tmpfs-size-impossible",
+                "cannot determine the tmpfs page size",
+            ));
         }
         let page_size = page_size as u64;
-        let requested = request.resources[size_name];
         let size = requested - requested % page_size;
         if size == 0 {
-            return Err(CgroupError::new("tmpfs-size-impossible"));
+            return Err(AppError::new(
+                "tmpfs-size-impossible",
+                format!("{size_name}={requested} is below one {page_size}-byte page"),
+            ));
         }
-        if size > request.resources[memory_name] {
-            return Err(CgroupError::new("tmpfs-memory-impossible"));
+        let memory = request.resources[memory_name];
+        if size > memory {
+            return Err(AppError::new(
+                "tmpfs-memory-impossible",
+                format!(
+                    "{size_name}={requested} rounds down to {size} bytes and exceeds {memory_name}={memory}"
+                ),
+            ));
         }
         Ok(Some(TmpfsPolicy {
             size_name: size_name.clone(),

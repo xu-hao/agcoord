@@ -3834,6 +3834,11 @@ pub(crate) fn validate_submit(request: &SubmitRequest, owner: &OwnerInfo) -> Res
             ));
         }
     }
+    crate::cgroup::CgroupBackend::validate_tmpfs_claims(&crate::cgroup::CgroupRequest::new(
+        &request.run_id,
+        &request.resources,
+        &owner.resource_bindings,
+    ))?;
     let mut permitted_runtimes = Vec::new();
     if allowed_runtimes
         .as_ref()

@@ -21,7 +21,7 @@ import subprocess
 import tomllib
 from typing import Any, Mapping
 
-from .queue import CoordinatorError, parse_name_selectors
+from .queue import CoordinatorError, TmpfsClaimError, parse_name_selectors, validate_tmpfs_claims
 
 
 REPO_CONFIG_FILENAME = "agcoord.toml"
@@ -110,27 +110,7 @@ class RepoConfig:
         name = "run" if command == "run" else "gate"
         section = self.run if name == "run" else self.gate
         rules = section.resources
-        defaults = {
-            resource: rule.default
-            for resource, rule in rules.items()
-            if rule.default is not None and resource not in claims
-        }
-        # Withdraw conditional defaults that miss a dependency until nothing changes.
-        # Starting from every default keeps defaults that require each other together.
-        while True:
-            unmet = [
-                resource
-                for resource in defaults
-                if not rules[resource].required
-                and any(
-                    needed not in claims and needed not in defaults
-                    for needed in rules[resource].requires
-                )
-            ]
-            if not unmet:
-                break
-            for resource in unmet:
-                del defaults[resource]
+        defaults = _applying_defaults(rules, claims)
         selected = {**defaults, **claims}
 
         def refuse(problem: str) -> CoordinatorError:
@@ -169,6 +149,50 @@ class RepoConfig:
                         f"pass --resource {needed}=UNITS"
                     )
         return dict(sorted(selected.items()))
+
+    def validate_tmpfs_defaults(
+        self, bindings: Mapping[str, Mapping[str, object]] | None = None,
+    ) -> None:
+        if self.source is None:
+            return
+        for section, rules in (("gate", self.gate.resources), ("run", self.run.resources)):
+            # A required resource without a default must come from the caller. Its name
+            # participates in dependencies, but its eventual units cannot be checked here.
+            pending = {
+                name: None for name, rule in rules.items() if rule.required and rule.default is None
+            }
+            selected = {**_applying_defaults(rules, pending), **pending}
+            try:
+                validate_tmpfs_claims(selected, bindings)
+            except TmpfsClaimError as exc:
+                raise _invalid(self.source, f"[{section}.resources] {exc.code}: {exc}") from exc
+
+
+def _applying_defaults(
+    rules: Mapping[str, ResourceRule], claims: Mapping[str, int | None],
+) -> dict[str, int]:
+    defaults = {
+        resource: rule.default
+        for resource, rule in rules.items()
+        if rule.default is not None and resource not in claims
+    }
+    # Withdraw conditional defaults that miss a dependency until nothing changes.
+    # Starting from every default keeps defaults that require each other together.
+    while True:
+        unmet = [
+            resource
+            for resource in defaults
+            if not rules[resource].required
+            and any(
+                needed not in claims and needed not in defaults
+                for needed in rules[resource].requires
+            )
+        ]
+        if not unmet:
+            break
+        for resource in unmet:
+            del defaults[resource]
+    return defaults
 
 
 def _section_dict(section: GateConfig | RunConfig) -> dict[str, Any]:

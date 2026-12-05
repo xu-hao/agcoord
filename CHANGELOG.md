@@ -3,6 +3,13 @@
 All notable user-facing changes to AGCoord are recorded here. Versions follow semantic
 versioning; dates use ISO 8601.
 
+## Unreleased
+
+- Refuse impossible bounded tmpfs claims before queueing a job. The client and broker report
+  both byte claims when page-rounded tmpfs exceeds hard memory. The CLI identifies values
+  supplied by repository defaults, and `agc repo-config` checks those defaults offline.
+  #463 — catch static tmpfs policy errors at submission.
+
 ## 0.11.0 — 2026-12-04
 
 - Publish the coupled AGCoord `0.11.0` PyPI distribution and native
