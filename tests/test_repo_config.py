@@ -13,7 +13,7 @@ import pytest
 from agcoord import cli
 from agcoord.queue import CoordinatorError
 
-from conftest import ROOT, RunningCoordinator, caller_environment
+from conftest import ROOT, RunningCoordinator, caller_environment, write_broker_config
 
 
 POLICY = """\
@@ -707,6 +707,125 @@ def _agc(
         check=False,
         timeout=120,
     )
+
+
+@pytest.mark.parametrize(
+    ("claims", "code"),
+    [
+        ({"tmpfs": MIB}, "tmpfs-policy-incomplete"),
+        ({"tmpfs_inodes": 32}, "tmpfs-policy-incomplete"),
+        ({"tmpfs": MIB, "tmpfs_inodes": 32}, "tmpfs-memory-required"),
+        ({"tmpfs": 1, "tmpfs_inodes": 32, "memory": MIB}, "tmpfs-size-impossible"),
+        ({"tmpfs": 2 * MIB, "tmpfs_inodes": 32, "memory": MIB}, "tmpfs-memory-impossible"),
+    ],
+)
+@pytest.mark.parametrize("section", ["run", "gate"])
+def test_repo_config_refuses_impossible_tmpfs_defaults(tmp_path, capsys, claims, code, section):
+    rules = [f"{name} = {{ default = {units} }}" for name, units in claims.items()]
+    path = tmp_path / "agcoord.toml"
+    path.write_text("\n".join([f"[{section}.resources]", *rules]), encoding="utf-8")
+    state = tmp_path / "absent"
+    refused = _refusal(capsys, ["--state-dir", str(state), "repo-config", "--checkout", str(tmp_path)])
+    assert refused["code"] == "repo-config-invalid"
+    assert code in refused["message"]
+    assert str(path) in refused["message"]
+    if code == "tmpfs-memory-impossible":
+        assert f"tmpfs={2 * MIB}" in refused["message"]
+        assert f"memory={MIB}" in refused["message"]
+    assert not state.exists()
+
+
+@pytest.mark.parametrize(
+    ("verb", "default_name", "explicit_name"),
+    [("land", "scratch", "ram"), ("run", "ram", "scratch")],
+)
+def test_tmpfs_refusal_identifies_the_repository_default(tmp_path, verb, default_name, explicit_name):
+    values = {"scratch": 8 * GIB, "ram": GIB, "files": 128}
+    section = "run" if verb == "run" else "gate"
+    # Both defaults fit together. The explicit override leaves just one of them in effect.
+    configured_units = values[default_name]
+    policy = (
+        f"[{section}.resources]\nfiles = {{ default = 128 }}\n"
+        f"{default_name} = {{ default = {configured_units} }}\n"
+        f"{explicit_name} = {{ default = {configured_units} }}\n"
+    )
+    checkout = _repository(tmp_path / "checkout", {"agcoord.toml": policy})
+    state = tmp_path / "state"
+    bindings = {
+        name: {"backend": "cgroup-v2", "mode": "required", "kind": kind, "unit": unit}
+        for name, kind, unit in (
+            ("scratch", "tmpfs", "bytes"), ("ram", "memory", "bytes"), ("files", "inodes", "inodes")
+        )
+    }
+    write_broker_config(state, bindings=bindings)
+    running = RunningCoordinator(state, capacities={"jobs": 1, **values})
+    try:
+        client = running.start()
+        verb_args = ["land", "7"] if verb == "land" else ["run"]
+        refused = _agc(
+            state, *verb_args, "--label", "tmpfs check",
+            "--resource", f"{explicit_name}={values[explicit_name]}", "--", "true", cwd=checkout,
+        )
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+        error = json.loads(refused.stderr)
+        assert error["code"] == "repo-config-resource-refused"
+        message = error["message"]
+        assert "tmpfs-memory-impossible" in message
+        assert f"{explicit_name}={values[explicit_name]}" in message
+        assert f"{explicit_name}={values[explicit_name]} (repository default" not in message
+        assert f"{default_name}={values[default_name]} (repository default" in message
+        assert str(checkout / "agcoord.toml") in message
+        if verb == "run":
+            with pytest.raises(CoordinatorError) as direct:
+                client.submit(
+                    ["true"], checkout=str(checkout), label="direct tmpfs check",
+                    resources=values, environment=caller_environment(),
+                )
+            assert direct.value.code == "tmpfs-memory-impossible"
+            assert f"scratch={8 * GIB}" in str(direct.value)
+            assert f"ram={GIB}" in str(direct.value)
+        assert client.snapshot()["recent"] == []
+    finally:
+        running.stop()
+
+
+def test_repo_config_checks_page_rounding_and_defers_caller_supplied_memory(tmp_path, capsys):
+    path = tmp_path / "agcoord.toml"
+    policy = "[gate.resources]\ntmpfs = 1048577\ntmpfs_inodes = 128\n"
+    for memory in ("1048576", "{ required = true }"):
+        path.write_text(policy + f"memory = {memory}\n", encoding="utf-8")
+        assert _repo_config(capsys, tmp_path)["source"] == str(path)
+
+
+def test_repo_config_uses_custom_bindings_and_requires_hard_memory(tmp_path, capsys):
+    path = tmp_path / "agcoord.toml"
+    path.write_text("[gate.resources]\nscratch = 1048576\nfiles = 32\nram = 1048576\n")
+    state = tmp_path / "operator"
+    write_broker_config(state, bindings={
+        "scratch": {"backend": "cgroup-v2", "mode": "required", "kind": "tmpfs", "unit": "bytes"},
+        "files": {"backend": "cgroup-v2", "mode": "required", "kind": "inodes", "unit": "inodes"},
+        "ram": {"backend": "cgroup-v2", "mode": "best-effort", "kind": "memory", "unit": "bytes"},
+    })
+    error = _refusal(capsys, ["--state-dir", str(state), "repo-config", "--checkout", str(tmp_path)])
+    assert error["code"] == "repo-config-invalid"
+    assert "tmpfs-memory-required" in error["message"]
+    assert "scratch=1048576" in error["message"] and "ram=1048576" in error["message"]
+    assert not (state / "queue.sqlite3").exists()
+
+
+def test_named_resources_without_cgroup_bindings_remain_admission_only(tmp_path):
+    checkout = _repository(tmp_path / "checkout", {"agcoord.toml": "[gate.resources]\ntmpfs = 1\n"})
+    state = tmp_path / "state"
+    write_broker_config(state, capacities={"jobs": 1, "tmpfs": 1})
+    assert cli.main(["--state-dir", str(state), "repo-config", "--checkout", str(checkout)]) == 0
+    running = RunningCoordinator(state)
+    try:
+        client = running.start()
+        run_id = client.submit(["true"], checkout=str(checkout), label="generic units",
+                               resources={"tmpfs": 1}, environment=caller_environment())
+        assert client.status(run_id)["resources"] == {"jobs": 1, "tmpfs": 1}
+    finally:
+        running.stop()
 
 
 def test_run_with_an_empty_checkout_ignores_the_working_directory_policy(tmp_path):

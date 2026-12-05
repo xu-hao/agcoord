@@ -785,11 +785,85 @@ def _pool_fits_resources(
     )
 
 
+class TmpfsClaimError(CoordinatorError):
+    """A static tmpfs refusal with the contributing claim names for CLI diagnostics."""
+
+    def __init__(self, code: str, problem: str, claims: Mapping[str, int | None]):
+        self.problem = problem
+        self.claims = claims
+        super().__init__(self.describe(), code=code)
+
+    def describe(self, origins: Mapping[str, str] | None = None) -> str:
+        values = []
+        for name, units in self.claims.items():
+            if units is not None:
+                value = f"{name}={units}"
+                if origins and name in origins:
+                    value += f" (repository default from {origins[name]})"
+                values.append(value)
+        return f"{self.problem} ({', '.join(values)})" if values else self.problem
+
+
+def validate_tmpfs_claims(
+    claims: Mapping[str, int | None],
+    bindings: Mapping[str, Mapping[str, object]] | None,
+) -> None:
+    """Check typed claims, using managed host names when linting a repository offline."""
+    if bindings is None:
+        roles = {
+            kind: name
+            for kind, name in (("tmpfs", "tmpfs"), ("inodes", "tmpfs_inodes"), ("memory", "memory"))
+            if name in claims
+        }
+    else:
+        roles = {
+            binding["kind"]: name
+            for name in claims
+            if (binding := bindings.get(name))
+            and binding["backend"] == "cgroup-v2"
+            and binding["kind"] in {"tmpfs", "inodes", "memory"}
+        }
+    size = roles.get("tmpfs")
+    inodes = roles.get("inodes")
+    if size is None and inodes is None:
+        return
+
+    def refuse(code: str, problem: str, *names: str | None) -> TmpfsClaimError:
+        involved = {name: claims[name] for name in names if name is not None}
+        return TmpfsClaimError(code, problem, involved)
+
+    if size is None or inodes is None:
+        raise refuse(
+            "tmpfs-policy-incomplete", "tmpfs requires both byte and inode claims", size, inodes
+        )
+    memory = roles.get("memory")
+    if memory is None or (bindings is not None and bindings[memory]["mode"] != "required"):
+        raise refuse(
+            "tmpfs-memory-required", "tmpfs needs a hard memory claim with mode required", size, memory
+        )
+    requested = claims[size]
+    if requested is None:
+        return
+    page = os.sysconf("SC_PAGESIZE")
+    if page <= 0:
+        raise refuse("tmpfs-size-impossible", "cannot determine the tmpfs page size", size)
+    rounded = requested - requested % page
+    if rounded == 0:
+        raise refuse("tmpfs-size-impossible", f"tmpfs is below one {page}-byte page", size)
+    limit = claims[memory]
+    if limit is not None and rounded > limit:
+        raise refuse(
+            "tmpfs-memory-impossible", f"page-rounded tmpfs size {rounded} exceeds hard memory",
+            size, memory,
+        )
+
+
 def _validate_resources(
     resources: Mapping[str, int] | None,
     capacities: Mapping[str, int],
     overflow_pools: Sequence[Mapping[str, Any]] = (),
     *,
+    bindings: Mapping[str, Mapping[str, object]],
     local_capabilities: Sequence[str] = (),
     require_capabilities: Sequence[str] = (),
     runtimes: Sequence[str] = (),
@@ -802,6 +876,7 @@ def _validate_resources(
     invariant authoritatively.
     """
     selected = _positive_mapping(resources, subject="resource", include_job=True)
+    validate_tmpfs_claims(selected, bindings)
     local_allowed = not runtimes or LOCAL_RUNTIME in runtimes
     allowed_pools = [
         pool
@@ -1654,6 +1729,7 @@ class CoordinatorClient:
                 resources,
                 owner["capacities"],
                 owner.get("overflow_pools", ()) if effective_overflow else (),
+                bindings=owner["resource_bindings"],
                 local_capabilities=owner.get("local_runtime", {}).get("capabilities", ()),
                 require_capabilities=require_capabilities,
                 runtimes=runtimes,
@@ -1812,7 +1888,9 @@ class CoordinatorClient:
             identity=prepared.identity,
             branch=prepared.branch,
             head_sha=prepared.exact_head(),
-            resources=_validate_resources(resources, owner["capacities"]),
+            resources=_validate_resources(
+                resources, owner["capacities"], bindings=owner["resource_bindings"]
+            ),
             agent=_agent_identity(agent),
             caller_pid=prepared.caller_pid,
             environment=prepared.environment,
@@ -1978,6 +2056,7 @@ class CoordinatorClient:
                 resources,
                 owner["capacities"],
                 owner.get("overflow_pools", ()) if effective_overflow else (),
+                bindings=owner["resource_bindings"],
                 local_capabilities=owner.get("local_runtime", {}).get("capabilities", ()),
                 require_capabilities=require_capabilities,
                 runtimes=runtimes,

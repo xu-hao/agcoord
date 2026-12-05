@@ -14,6 +14,7 @@ import time
 from typing import Callable, Iterable, TextIO
 
 from . import __version__
+from .config import config_path
 from .native_host import (
     host_config,
     install_native_host,
@@ -27,6 +28,8 @@ from .queue import (
     CoordinatorError,
     CoordinatorUnreachable,
     EXIT_COORDINATOR_UNREACHABLE,
+    TmpfsClaimError,
+    broker_config,
     follow,
     format_batch_history,
     parse_name_selectors,
@@ -34,8 +37,8 @@ from .queue import (
     queue_paths,
     wait,
 )
-from .repo_config import RepoConfig, load_repo_config
-from .resources import resource_enforcement_summary
+from .repo_config import REFUSED_CODE, RepoConfig, load_repo_config
+from .resources import ResourceContractError, resource_enforcement_summary, validate_resource_bindings
 
 
 #: Overflow executors: subcommand -> (module with ``main``, help text).  The broker starts
@@ -775,6 +778,15 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
 
     if args.command == "repo-config":
         config = load_repo_config(checkout)
+        bindings = None
+        if args.state_dir is not None:
+            state_dir = Path(args.state_dir).expanduser()
+            if config_path(state_dir).exists():
+                try:
+                    bindings = validate_resource_bindings(broker_config(state_dir).bindings)
+                except ResourceContractError as exc:
+                    raise CoordinatorError(str(exc)) from exc
+        config.validate_tmpfs_defaults(bindings)
         if emit:
             emit(config.as_dict())
         else:
@@ -927,7 +939,7 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
 
     if not checkout.is_dir():
         raise CoordinatorError(f"checkout does not exist: {checkout}")
-    claims = _resources(args.resource)
+    explicit_claims = _resources(args.resource)
     selected_capabilities = list(
         parse_name_selectors(args.require_capabilities, subject="capability")
     )
@@ -951,45 +963,54 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
     elif not command:
         hint = "" if args.command == "run" else " (or a [gate] command in agcoord.toml)"
         raise CoordinatorError(f"agc {args.command} needs a command after --{hint}")
-    claims = repository_config.resolve_claims(args.command, claims)
+    claims = repository_config.resolve_claims(args.command, explicit_claims)
     overflow = args.overflow
     if overflow is None and section.no_overflow:
         overflow = False
     selected_capabilities = list(
         dict.fromkeys([*section.require_capabilities, *selected_capabilities])
     )
-    if args.command == "land":
-        run_id = client.submit_land(
-            args.adapter,
-            args.request,
-            command,
-            checkout=str(checkout),
-            label=args.label,
-            resources=claims,
-            agent=args.agent,
-            repository=args.repository,
-            synchronize_target=args.synchronize_target,
-            avoid_commits=args.avoid,
-            reuse_full=args.reuse_full,
-            deductive_bisect=args.deductive_bisect,
-            overflow=overflow,
-            require_capabilities=selected_capabilities,
-            runtimes=selected_runtimes,
-        )
-    else:
-        run_id = client.submit(
-            command,
-            checkout=str(checkout),
-            kind="full" if args.command == "full" else "check",
-            label=args.label,
-            resources=claims,
-            agent=args.agent,
-            repository=args.repository,
-            overflow=overflow,
-            require_capabilities=selected_capabilities,
-            runtimes=selected_runtimes,
-            preempt=getattr(args, "preempt", True),
-        )
+    try:
+        if args.command == "land":
+            run_id = client.submit_land(
+                args.adapter,
+                args.request,
+                command,
+                checkout=str(checkout),
+                label=args.label,
+                resources=claims,
+                agent=args.agent,
+                repository=args.repository,
+                synchronize_target=args.synchronize_target,
+                avoid_commits=args.avoid,
+                reuse_full=args.reuse_full,
+                deductive_bisect=args.deductive_bisect,
+                overflow=overflow,
+                require_capabilities=selected_capabilities,
+                runtimes=selected_runtimes,
+            )
+        else:
+            run_id = client.submit(
+                command,
+                checkout=str(checkout),
+                kind="full" if args.command == "full" else "check",
+                label=args.label,
+                resources=claims,
+                agent=args.agent,
+                repository=args.repository,
+                overflow=overflow,
+                require_capabilities=selected_capabilities,
+                runtimes=selected_runtimes,
+                preempt=getattr(args, "preempt", True),
+            )
+    except TmpfsClaimError as exc:
+        defaults = (claims.keys() - explicit_claims.keys()) & exc.claims.keys()
+        if not defaults:
+            raise
+        section_name = "run" if args.command == "run" else "gate"
+        source = f"[{section_name}.resources] in {repository_config.source}"
+        detail = exc.describe(dict.fromkeys(defaults, source))
+        raise CoordinatorError(f"{exc.code}: {detail}", code=REFUSED_CODE) from exc
 
     if emit:
         try:

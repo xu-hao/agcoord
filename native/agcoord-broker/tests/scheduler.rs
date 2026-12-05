@@ -3863,39 +3863,6 @@ fn cgroup_fixture_refuses_impossible_and_ambiguous_resource_contracts_stably() {
             "memory-limit-impossible",
         ),
         (
-            "tmpfs-incomplete",
-            json!({
-                "ram": {"backend":"cgroup-v2", "kind":"memory", "mode":"required", "unit":"bytes"},
-                "scratch": {"backend":"cgroup-v2", "kind":"tmpfs", "mode":"required", "unit":"bytes"}
-            }),
-            vec![("ram", 16 * 1024 * 1024), ("scratch", 4 * 1024 * 1024)],
-            "tmpfs-policy-incomplete",
-        ),
-        (
-            "tmpfs-subpage",
-            json!({
-                "ram": {"backend":"cgroup-v2", "kind":"memory", "mode":"required", "unit":"bytes"},
-                "scratch": {"backend":"cgroup-v2", "kind":"tmpfs", "mode":"required", "unit":"bytes"},
-                "inodes": {"backend":"cgroup-v2", "kind":"inodes", "mode":"required", "unit":"inodes"}
-            }),
-            vec![("ram", 16 * 1024 * 1024), ("scratch", 1), ("inodes", 8)],
-            "tmpfs-size-impossible",
-        ),
-        (
-            "tmpfs-memory",
-            json!({
-                "ram": {"backend":"cgroup-v2", "kind":"memory", "mode":"required", "unit":"bytes"},
-                "scratch": {"backend":"cgroup-v2", "kind":"tmpfs", "mode":"required", "unit":"bytes"},
-                "inodes": {"backend":"cgroup-v2", "kind":"inodes", "mode":"required", "unit":"inodes"}
-            }),
-            vec![
-                ("ram", 4 * 1024 * 1024),
-                ("scratch", 8 * 1024 * 1024),
-                ("inodes", 8),
-            ],
-            "tmpfs-memory-impossible",
-        ),
-        (
             "io-unconfigured",
             json!({
                 "bandwidth": {"backend":"cgroup-v2", "kind":"io-bandwidth", "mode":"required", "unit":"bytes-per-second"}
@@ -5374,12 +5341,11 @@ fn cgroup_fixture_applies_and_measures_bidirectional_io_units() {
 }
 
 #[test]
-fn invalid_cgroup_tmpfs_policy_refuses_before_user_code() {
-    let temporary = TestDirectory::new("cgroup-tmpfs-policy");
+fn invalid_cgroup_tmpfs_policy_refuses_at_submission() {
+    let temporary = TestDirectory::new("cgroup-tmpfs-admission");
     let state = temporary.path().join("state");
     let root = temporary.path().join("delegated");
     let checkout = temporary.path().join("checkout");
-    let marker = temporary.path().join("must-not-run");
     for path in [&state, &root, &checkout] {
         fs::create_dir(path).unwrap();
     }
@@ -5388,50 +5354,82 @@ fn invalid_cgroup_tmpfs_policy_refuses_before_user_code() {
         serde_json::to_vec(&json!({
             "bindings": {
                 "scratch": {"backend":"cgroup-v2", "kind":"tmpfs", "mode":"required", "unit":"bytes"},
-                "scratch_inodes": {"backend":"cgroup-v2", "kind":"inodes", "mode":"required", "unit":"inodes"}
+                "files": {"backend":"cgroup-v2", "kind":"inodes", "mode":"required", "unit":"inodes"},
+                "ram": {"backend":"cgroup-v2", "kind":"memory", "mode":"required", "unit":"bytes"},
+                "optional_ram": {"backend":"cgroup-v2", "kind":"memory", "mode":"best-effort", "unit":"bytes"}
             },
             "cgroup_root": root,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+        })).unwrap(),
+    ).unwrap();
     let mut broker = RunningBroker::start_with_options(
         &state,
         &[
             ("jobs", 1),
-            ("scratch", 16 * 1024 * 1024),
-            ("scratch_inodes", 128),
+            ("scratch", 1048577),
+            ("files", 128),
+            ("ram", 1048576),
+            ("optional_ram", 1048576),
         ],
         &["--cgroup-fixture", root.to_str().unwrap()],
     );
     let submission = Submission {
-        run_id: "cgroup-tmpfs-policy",
+        run_id: "tmpfs-admission",
         kind: "check",
         repository: "repo-a",
         checkout: &checkout,
-        command: touch_command(&marker),
+        command: vec!["true".to_owned()],
         gate_run_id: None,
     };
-    assert!(
-        submit_with_resources(
-            &state,
-            &submission,
-            &[("scratch", 16 * 1024 * 1024), ("scratch_inodes", 128)],
-        )
-        .status
-        .success()
+    for (claims, code) in [
+        (vec![("scratch", 1048576)], "tmpfs-policy-incomplete"),
+        (vec![("files", 128)], "tmpfs-policy-incomplete"),
+        (
+            vec![("scratch", 1048576), ("files", 128)],
+            "tmpfs-memory-required",
+        ),
+        (
+            vec![
+                ("scratch", 1048576),
+                ("files", 128),
+                ("optional_ram", 1048576),
+            ],
+            "tmpfs-memory-required",
+        ),
+        (
+            vec![("scratch", 1), ("files", 128), ("ram", 1048576)],
+            "tmpfs-size-impossible",
+        ),
+        (
+            vec![("scratch", 1048576), ("files", 128), ("ram", 524288)],
+            "tmpfs-memory-impossible",
+        ),
+    ] {
+        let result = submit_with_resources(&state, &submission, &claims);
+        assert!(!result.status.success(), "broker queued {claims:?}");
+        let error: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(error["code"], code);
+        if code == "tmpfs-memory-impossible" {
+            let message = error["message"].as_str().unwrap();
+            assert!(
+                message.contains("scratch=1048576") && message.contains("ram=524288"),
+                "{message}"
+            );
+        }
+        assert_eq!(snapshot(&state).unwrap()["recent"], json!([]));
+    }
+
+    // One extra byte rounds down to the hard limit. The refused ID is still available.
+    let result = submit_with_resources(
+        &state,
+        &submission,
+        &[("scratch", 1048577), ("files", 128), ("ram", 1048576)],
     );
-    let failed = wait_status(&state, submission.run_id, "failed");
-    assert_eq!(failed["exit_status"], 125);
-    assert_eq!(failed["failure_reason"], "resource-enforcement-failed");
     assert!(
-        failed["resource_receipt"]["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|event| event["code"] == "tmpfs-memory-required")
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
     );
-    assert!(!marker.exists());
+    wait_status(&state, submission.run_id, "passed");
     assert!(broker.terminate().success());
 }
 
