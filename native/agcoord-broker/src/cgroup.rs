@@ -3243,6 +3243,9 @@ impl CgroupBackend {
                 measured.peak.insert(name.clone(), peak);
             }
             let events = self.flat_values(leaf, "memory.events", "memory-events-invalid")?;
+            let oom_count = events.get("oom").copied().unwrap_or(0);
+            let oom_killed = events.get("oom_kill").copied().unwrap_or(0) > 0
+                || events.get("oom_group_kill").copied().unwrap_or(0) > 0;
             if let Some(name) = hard_name {
                 if events.get("max").copied().unwrap_or(0) > 0 {
                     measured.observations.push(Observation {
@@ -3250,14 +3253,29 @@ impl CgroupBackend {
                         code: "memory-max-hit".to_owned(),
                     });
                 }
-                if events.get("oom_kill").copied().unwrap_or(0) > 0
-                    || events.get("oom_group_kill").copied().unwrap_or(0) > 0
-                {
+                if oom_killed {
                     measured.observations.push(Observation {
                         resource: name.clone(),
-                        code: "memory-oom".to_owned(),
+                        code: if oom_count > 0 {
+                            "memory-oom"
+                        } else {
+                            "host-oom"
+                        }
+                        .to_owned(),
                     });
                 }
+            } else if let Some(name) = high_name
+                && oom_killed
+            {
+                measured.observations.push(Observation {
+                    resource: name.clone(),
+                    code: if oom_count > 0 {
+                        "memory-oom"
+                    } else {
+                        "host-oom"
+                    }
+                    .to_owned(),
+                });
             }
             if let Some(name) = high_name {
                 if events.get("high").copied().unwrap_or(0) > 0 {

@@ -71,6 +71,7 @@ These arrive as a failed row. `failure_reason` is stable; the log has the detail
 | `memory-oom` | The job exceeded its declared memory and was ended as one process group. | Raise the `memory` claim or reduce the job's footprint; the receipt's `peak` says how far over it went. |
 | `resource-enforcement-failed` | A `required` binding could not be applied before user code; the launcher exited 125. | Read the receipt's events for the backend's code; fix the host or make the binding `best-effort`. |
 | status `interrupted`, reason `broker-stopped` | The broker was stopped and the job outlived `stop_grace`, or a second stop signal arrived; no verdict is claimed. | Submit again. Publication is never interrupted. |
+| status `interrupted`, reason `host-oom` | The host-wide OOM killer ended the job before it reached its own memory claim; no verdict is claimed. | Submit again once host memory pressure clears; do not raise the job's `memory` claim for this. |
 | status `interrupted`, reason `worker-result-lost` | The worker vanished before it could report; no verdict is claimed. | Read the log; unless it ends with `LANDED`, submit again. |
 | status `cancelled` | `agc cancel` asked for it. | Resubmit when appropriate. Publication is never cancelled. |
 
@@ -159,6 +160,7 @@ controller output.
 | `pids-limit-hit` | The job reached `pids.max`. | Raise the `pids` claim, or find the process leak. |
 | `memory-high-throttled`, `memory-pressure` | Memory reclaim slowed the job; not an OOM. | Raise the claim if the job needs the room. |
 | `memory-max-hit`, `memory-oom` | The hard limit was reached; `memory-oom` ended the group. | Raise `memory`, or shrink the job. |
+| `host-oom` | The host-wide OOM killer ended a process in the cgroup without `memory.events` `oom` firing. | Resubmit after host pressure subsides; the job's `memory` claim was not exceeded. |
 | `memory-limit-impossible` | The claim cannot be honored inside the parent's limits. | Lower the claim or raise the delegated budget. |
 | `swap-limit-hit`, `swap-disabled` | The swap envelope was reached, or the host has no swap. | Informational unless the job depends on swap. |
 | `tmpfs-byte-limit-hit`, `tmpfs-inode-limit-hit` | The job filled its tmpfs scratch. | Raise `tmpfs` or `tmpfs_inodes`; the receipt's `peak` says what was used. |

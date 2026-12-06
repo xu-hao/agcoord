@@ -1939,6 +1939,35 @@ def test_follow_reports_a_broker_stopped_job_as_no_verdict_and_returns_its_exit_
     assert "submit it again" in err
 
 
+def test_run_reports_host_oom_interruption_without_blaming_memory_claim(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+):
+    class HostOomClient:
+        def __init__(self, **_options):
+            pass
+
+        def submit(self, _command, **_metadata):
+            return "check-host-oom"
+
+        def status(self, run_id):
+            row = _row(run_id, "interrupted", "check", "host-oom", failure_reason="host-oom")
+            row["exit_status"] = 137
+            return row
+
+        def log(self, run_id, *, offset=0):
+            return {"run_id": run_id, "offset": offset, "next_offset": offset, "text": "", "eof": True}
+
+    monkeypatch.setattr(cli, "CoordinatorClient", HostOomClient)
+
+    assert cli.run(_args("run", "--label", "host oom check", "--checkout", str(tmp_path), "--", "true"), out=StringIO()) == 137
+    err = capsys.readouterr().err
+    assert "check-host-oom was interrupted (host-oom) and claims no verdict" in err
+    assert "host ran out of memory" in err
+    assert "submit it again" in err
+
+
 def test_json_wait_reports_a_lost_stream_as_a_coded_object_with_the_run_id(
     monkeypatch,
     tmp_path: Path,

@@ -391,3 +391,10 @@ def test_ci_installs_bubblewrap_and_requires_the_exercised_sandbox_widening():
     assert "apparmor jq bubblewrap" in enforcement
     assert "test -x /usr/bin/bwrap" in enforcement
     assert "grep -qx 'bubblewrap sandbox widening verified'" in enforcement
+
+
+def test_native_user_service_protects_broker_from_host_oom():
+    unit = UNIT.read_text(encoding="utf-8")
+    service = unit.split("[Service]\n", 1)[1].split("\n[Install]", 1)[0]
+
+    assert "OOMScoreAdjust=100" in service.splitlines()

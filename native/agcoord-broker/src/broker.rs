@@ -1048,6 +1048,8 @@ impl Broker {
                 ("passed", 0, None)
             } else if Self::has_resource_observation(&run, "memory-oom") {
                 ("failed", observed_exit, Some("memory-oom"))
+            } else if Self::has_resource_observation(&run, "host-oom") {
+                ("interrupted", observed_exit, Some("host-oom"))
             } else {
                 (
                     "failed",
@@ -1109,6 +1111,10 @@ impl Broker {
                 exit_status,
                 publication_failure_reason(&run, exit_status),
             )
+        } else if Self::has_resource_observation(&run, "memory-oom") {
+            ("failed", 137, Some("memory-oom"))
+        } else if Self::has_resource_observation(&run, "host-oom") {
+            ("interrupted", 137, Some("host-oom"))
         } else {
             ("interrupted", 125, Some("worker-result-lost"))
         };

@@ -3069,6 +3069,8 @@ def _report_interruption(row: Mapping[str, Any], err) -> None:
     reason = row.get("failure_reason") or "no reason recorded"
     if reason == "broker-stopped":
         advice = "the broker stopped before the job finished; submit it again"
+    elif reason == "host-oom":
+        advice = "the host ran out of memory and killed the job before it reached its own limit; submit it again"
     else:
         advice = f"read `agc log {run_id}` before submitting it again"
     print(
