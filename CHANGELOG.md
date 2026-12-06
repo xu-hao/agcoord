@@ -5,6 +5,18 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Guard `agc host upgrade` against draining when the running `agc` client is not newer than the
+  active broker, and print the resolved client path and version on the first output line of both
+  `agc host install` and `agc host upgrade`. When the active broker is already at the client's
+  release, `agc host upgrade` reports that and exits `0` without staging or installing a drain
+  guard; when the client is older, it refuses before draining
+  (`native-host-upgrade-downgrade-refused`) naming both versions and pointing to the rollback
+  runbook unless `--allow-downgrade` is passed; when the client is newer, it prints
+  `upgrading <active> -> <client>` before staging and draining. Update the README lifecycle table,
+  installation guide, quickstart, and native-host runbook to instruct operators to use one
+  installer consistently (`pipx`, `uv tool`, or `pip` in one virtual environment) and check
+  `agc --version` and `command -v agc` before upgrading. #455 — Stop agc host upgrade before
+  draining when the client is not newer than the active broker, and document one installer.
 - Never fall back to check-then-rename when `create-result-cache-key` or `create-executor-key`
   installs a key without `--replace` on a filesystem without hard links. On Linux, the key
   commands now attempt atomic `renameat2(..., RENAME_NOREPLACE)` when hard links are unavailable,
