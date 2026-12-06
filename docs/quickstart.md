@@ -8,16 +8,21 @@ AGCoord on x86_64 Linux. The [overview](overview.md) explains what AGCoord is fo
 ## 1. Install the client and its broker
 
 The Python client and the broker executable must be the same version, and the client ships
-the SHA-256 of the broker it was released with. Install the client, then let it fetch, verify,
-and place its own broker:
+the SHA-256 of the broker it was released with. Install the client with **one** installer and
+stick to it (`pipx`, `uv tool`, or `pip` inside one virtual environment — do not mix
+`pip install -U agcoord` after `pipx` or `uv tool`), then let it fetch, verify, and place its
+own broker:
 
 ```bash
-python -m pip install agcoord            # in a virtual environment, or: pipx install agcoord
+pipx install agcoord                     # or: uv tool install agcoord
+                                         # or in one virtualenv: python -m pip install agcoord
+agc --version && command -v agc
 agc host install --user
 ```
 
 ```text
-AGCoord: installed user broker 0.6.4 at /home/you/.local/libexec/agcoord/agcoord-broker; spool /home/you/.local/state/agcoord configured
+AGCoord: using agc 0.11.1 (/home/you/.local/share/pipx/venvs/agcoord/bin/agc)
+AGCoord: installed user broker 0.11.1 at /home/you/.local/libexec/agcoord/agcoord-broker; spool /home/you/.local/state/agcoord configured
 ```
 
 Four things happened. The client downloaded the standalone release broker for its own version
@@ -30,7 +35,9 @@ and `jobs` capacity and `managed_service: false`, so the first client starts the
 demand instead of asking systemd.
 
 No privilege was used and no service was created. The command is safe to repeat: after
-`pip install --upgrade agcoord`, run it again, because a client accepts a user-owned broker
+upgrading `agcoord` with the same installer (`pipx upgrade agcoord`, `uv tool upgrade agcoord`,
+or `python -m pip install --upgrade agcoord` in that virtual environment) and confirming
+`agc --version` and `command -v agc`, run it again, because a client accepts a user-owned broker
 only when the file is the one that client was released with. `AGCOORD_STATE_DIR` or
 `--state-dir` selects a different spool; `native_broker.allow_development` is needed only for
 a broker you built from source.
@@ -117,7 +124,10 @@ reporting success:
 ```bash
 agc drain --reason "moving to the managed host"
 mv ~/.local/state/agcoord ~/.local/state/agcoord-user
-python -m pip install --upgrade agcoord
+# Upgrade with the same installer you used above, then check which agc runs:
+pipx upgrade agcoord                     # or: uv tool upgrade agcoord
+                                         # or in the same virtualenv: python -m pip install --upgrade agcoord
+agc --version && command -v agc
 agc host install --download
 ```
 

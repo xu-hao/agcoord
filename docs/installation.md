@@ -25,28 +25,36 @@ AGCoord supports two deployment models:
 
 ## 1. Install the Python client
 
-Install `agcoord` in a Python 3.11+ virtual environment, or globally with `pipx`:
+Pick **one** installer for `agcoord` (Python 3.11+) and stick to it for future upgrades and
+removal: `pipx`, `uv tool`, or `pip` inside one dedicated virtual environment. Mixing
+`pip install -U agcoord` after installing with `pipx` or `uv tool` puts a second `agc` binary
+into another Python environment on `PATH`, so later commands can invoke the wrong copy.
 
 ```bash
-# In an activated virtual environment:
-python -m pip install agcoord
-
-# Or using pipx for an isolated command:
+# Option 1: pipx (isolated command)
 pipx install agcoord
+
+# Option 2: uv tool (isolated command)
+uv tool install agcoord
+
+# Option 3: pip inside one activated virtual environment
+python -m pip install agcoord
 ```
 
 ### Pytest distributed testing extra
 
-If you plan to run distributed pytest suites coordinated through AGCoord, install the `xdist` extra:
+If you plan to run distributed pytest suites coordinated through AGCoord, install the `xdist` extra
+with your chosen installer (for example, inside that virtual environment):
 
 ```bash
 python -m pip install 'agcoord[xdist]'
 ```
 
-Verify that the CLI is accessible:
+Verify both the version and the exact binary on `PATH`:
 
 ```bash
 agc --version
+command -v agc
 ```
 
 ---
@@ -110,14 +118,26 @@ agc host install /path/to/agcoord-native-host-x86_64-unknown-linux-musl-0.7.5.ta
 ## 3. Upgrading AGCoord
 
 A client commands only a broker from its own exact release line. When upgrading the Python client,
-always upgrade the broker to match.
+always upgrade with the **same installer** you used originally and then upgrade the broker to
+match. Never run `pip install -U agcoord` on a machine where `agc` was installed with `pipx` or
+`uv tool`.
 
 ### Upgrading the Python client
 
 ```bash
-python -m pip install --upgrade agcoord
-# Or if using pipx:
+# Use the same installer that installed agcoord:
 pipx upgrade agcoord
+# Or, if installed with uv tool:
+uv tool upgrade agcoord
+# Or, inside the same virtual environment:
+python -m pip install --upgrade agcoord
+```
+
+Before upgrading the broker, verify that the `agc` first on `PATH` is the new version:
+
+```bash
+agc --version
+command -v agc
 ```
 
 ### Upgrading User mode
@@ -143,13 +163,23 @@ Managed host upgrades are atomic and preserve running work without dropping queu
 agc host upgrade --download
 ```
 
-`agc host upgrade` automatically:
-1. Drains incoming submissions while allowing in-flight work to complete.
-2. Acquires the native host maintenance lock.
-3. Replaces root-owned broker binaries and systemd units via `sudo`.
-4. Reloads the systemd user daemon and restarts `agcoord-broker.service`.
-5. Verifies the newly running broker's identity and runs the enforcement proof.
-6. Resumes the queue with the retained drain ID.
+`agc host upgrade` (and `agc host install`) prints the running client's version and resolved path
+on its first output line, then compares the client's release against the active broker before
+staging or draining:
+
+- **Same release**: prints that the active broker is already at that release, installs no drain
+  guard, does not drain, and exits `0`.
+- **Older release**: refuses before draining, naming both versions and pointing to the
+  [rollback instructions](native_host.md#normal-restart-and-rollback), unless `--allow-downgrade`
+  is explicitly passed.
+- **Newer release**: prints `upgrading <active> -> <client>` and proceeds:
+  1. Stages the verified package via `sudo`.
+  2. Drains incoming submissions while allowing in-flight work to complete.
+  3. Stops `agcoord-broker.service` and activates the staged root-owned binaries, AppArmor profile,
+     and systemd unit against the exact drain ID via `sudo`.
+  4. Reloads the systemd user daemon, resumes the queue with the retained drain ID, and restarts
+     `agcoord-broker.service`.
+  5. Verifies the newly running broker's identity and runs the enforcement proof.
 
 ---
 
@@ -166,10 +196,12 @@ agc drain --reason "uninstalling"
 # 2. Remove the spool and the broker executable
 rm -rf ~/.local/state/agcoord ~/.local/libexec/agcoord
 
-# 3. Uninstall the Python client
-python -m pip uninstall -y agcoord
-# Or if installed via pipx:
+# 3. Uninstall the Python client with the same installer you used to install it
 pipx uninstall agcoord
+# Or if installed via uv tool:
+uv tool uninstall agcoord
+# Or inside the virtual environment:
+python -m pip uninstall -y agcoord
 ```
 
 ### Removing Managed host mode
@@ -195,10 +227,12 @@ sudo rm -rf /usr/libexec/agcoord /usr/share/doc/agcoord /var/lib/agcoord
 # 5. Remove the user spool directory
 rm -rf ~/.local/state/agcoord
 
-# 6. Uninstall the Python package
-python -m pip uninstall -y agcoord
-# Or if installed via pipx:
+# 6. Uninstall the Python package with the same installer you used to install it
 pipx uninstall agcoord
+# Or if installed via uv tool:
+uv tool uninstall agcoord
+# Or inside the virtual environment:
+python -m pip uninstall -y agcoord
 ```
 
 ---

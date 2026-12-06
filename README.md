@@ -48,7 +48,9 @@ the SHA-256 of that executable. One command fetches the release broker, verifies
 that pin, places it under `~/.local/libexec/agcoord`, and configures an unmanaged spool:
 
 ```bash
-python -m pip install agcoord            # in a virtual environment, or: pipx install agcoord
+# Pick one installer and stick to it for future upgrades:
+pipx install agcoord                     # or: uv tool install agcoord
+                                         # or in one virtualenv: python -m pip install agcoord
 agc host install --user
 ```
 
@@ -64,8 +66,10 @@ agc tui
 The first client starts the broker on demand, and closing the terminal does not cancel the
 job. The [quickstart](docs/quickstart.md) continues from here: watching two oversized jobs
 queue behind each other, following logs, moving to the enforced host, and landing a pull
-request. After `pip install --upgrade agcoord`, run `agc host install --user` again; a client
-refuses a user-owned broker that is not the one it was released with.
+request. After upgrading the client with the same installer (`pipx upgrade agcoord`,
+`uv tool upgrade agcoord`, or `python -m pip install --upgrade agcoord` in the same virtual
+environment), check `agc --version` and `command -v agc`, then run `agc host install --user`
+again; a client refuses a user-owned broker that is not the one it was released with.
 
 ## Turn on enforcement
 
@@ -75,7 +79,10 @@ limit before reporting success. It needs an empty default spool: if you ran the 
 this machine, `agc drain` it and move `~/.local/state/agcoord` aside first.
 
 ```bash
-python -m pip install --upgrade agcoord
+# Upgrade with the same installer you installed agcoord with, then confirm which binary runs:
+pipx upgrade agcoord                     # or: uv tool upgrade agcoord
+                                         # or in the same virtualenv: python -m pip install --upgrade agcoord
+agc --version && command -v agc
 agc host install --download
 ```
 
@@ -89,12 +96,18 @@ offline installation from a bundle, upgrades, recovery, and rollback.
 
 ## Installation, upgrades, and removal
 
+Install and upgrade the `agc` client with **one** installer and keep to it — `pipx install` /
+`pipx upgrade`, `uv tool install` / `uv tool upgrade`, or `python -m pip install` /
+`python -m pip install --upgrade` inside one virtual environment. Do not run
+`pip install -U agcoord` after installing with `pipx` or `uv tool`, which leaves a second copy
+of `agc` on `PATH`. Before any host upgrade, check `agc --version` and `command -v agc`.
+
 | Lifecycle | User mode (no root) | Managed host (enforced cgroups & AppArmor) |
 |---|---|---|
-| **Install client** | `pip install agcoord` | `pip install agcoord` |
+| **Install client** *(pick one)* | `pipx install agcoord` / `uv tool install agcoord` / `python -m pip install agcoord` *(in one venv)* | `pipx install agcoord` / `uv tool install agcoord` / `python -m pip install agcoord` *(in one venv)* |
 | **Install broker** | `agc host install --user` | `agc host install --download` *(requires sudo)* |
-| **Upgrade** | `pip install -U agcoord`<br>`agc host install --user` | `pip install -U agcoord`<br>`agc host upgrade --download` |
-| **Uninstall** | `agc drain --reason "uninstalling"`<br>`rm -rf ~/.local/state/agcoord ~/.local/libexec/agcoord`<br>`pip uninstall agcoord` | `agc drain --reason "uninstalling"`<br>`systemctl --user disable --now agcoord-broker`<br>`sudo rm -rf /etc/apparmor.d/usr.libexec.agcoord.agcoord-broker /usr/lib/systemd/user/agcoord-broker.service /usr/libexec/agcoord /var/lib/agcoord`<br>`rm -rf ~/.local/state/agcoord`<br>`pip uninstall agcoord` |
+| **Upgrade** *(same installer)* | `pipx upgrade agcoord` *(or `uv tool upgrade agcoord` / venv `python -m pip install -U agcoord`)*<br>`agc --version && command -v agc`<br>`agc host install --user` | `pipx upgrade agcoord` *(or `uv tool upgrade agcoord` / venv `python -m pip install -U agcoord`)*<br>`agc --version && command -v agc`<br>`agc host upgrade --download` |
+| **Uninstall** *(same installer)* | `agc drain --reason "uninstalling"`<br>`rm -rf ~/.local/state/agcoord ~/.local/libexec/agcoord`<br>`pipx uninstall agcoord` *(or `uv tool uninstall agcoord` / venv `python -m pip uninstall agcoord`)* | `agc drain --reason "uninstalling"`<br>`systemctl --user disable --now agcoord-broker`<br>`sudo rm -rf /etc/apparmor.d/usr.libexec.agcoord.agcoord-broker /usr/lib/systemd/user/agcoord-broker.service /usr/libexec/agcoord /var/lib/agcoord`<br>`rm -rf ~/.local/state/agcoord`<br>`pipx uninstall agcoord` *(or `uv tool uninstall agcoord` / venv `python -m pip uninstall agcoord`)* |
 
 The [installation and upgrade guide](docs/installation.md) covers preflight requirements,
 air-gapped bundle deployments, the `agcoord[xdist]` extra, and complete cleanup.

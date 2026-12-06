@@ -212,6 +212,7 @@ def _install_fakes(
     drain_id: str = "drain-0123456789ab",
     installed_broker: Path | None = None,
     ownership_after: int = 0,
+    active_version: str | None = None,
 ):
     from agcoord import native_host
 
@@ -219,6 +220,7 @@ def _install_fakes(
     clients: list[object] = []
     real_run = subprocess.run
     probes = {"count": 0}
+    state = {"activated": False}
     monkeypatch.delenv(RUN_ID_ENV, raising=False)
     monkeypatch.delenv(STATE_DIR_ENV, raising=False)
 
@@ -230,8 +232,24 @@ def _install_fakes(
         assert options["check"] is False
         assert options["text"] is True
         if command[:2] == [str(native_host.INSTALLED_BROKER), "identity"]:
+            if not state["activated"]:
+                if active_version is not None:
+                    active_identity = {**IDENTITY, "version": active_version}
+                    return subprocess.CompletedProcess(
+                        command, 0, json.dumps(active_identity), ""
+                    )
+                if installed_broker is not None:
+                    return real_run([str(installed_broker), *command[1:]], **options)
+                active_identity = {**IDENTITY, "version": "0.1.0"}
+                return subprocess.CompletedProcess(
+                    command, 0, json.dumps(active_identity), ""
+                )
             return subprocess.CompletedProcess(command, 0, json.dumps(IDENTITY), "")
+        if Path(command[0]).name == native_host.CHECKER_NAME:
+            state["activated"] = False
         if "activate" in command:
+            if activation_status == 0:
+                state["activated"] = True
             return subprocess.CompletedProcess(
                 command,
                 activation_status,
@@ -340,6 +358,10 @@ def test_upgrade_stages_before_drain_and_proves_the_restarted_host(
         ("command", [str(checker), str(package)]),
         (
             "command",
+            [str(native_host.INSTALLED_BROKER), "identity", "--json"],
+        ),
+        (
+            "command",
             [str(native_host.SUDO), str(installer), "stage", str(package)],
         ),
         (
@@ -407,6 +429,7 @@ def test_upgrade_stages_before_drain_and_proves_the_restarted_host(
         "state": "complete",
         "operation": "upgrade",
         "version": __version__,
+        "previous_version": "0.1.0",
         "package": str(package),
         "drain_id": "drain-0123456789ab",
         "drain": {
@@ -921,3 +944,285 @@ def test_install_and_upgrade_outside_git_repository_prepare_real_proof_submissio
         assert repository_name == "agcoord-native-host-proof"
         assert branch_name == "main"
         assert not temporary_checkout.exists()
+
+
+def test_upgrade_exits_without_draining_when_active_broker_matches_client_release(
+    monkeypatch,
+    tmp_path: Path,
+):
+    from agcoord import cli
+
+    native_host, timeline, clients = _install_fakes(
+        monkeypatch,
+        active_version=__version__,
+    )
+    package = _release_bundle(tmp_path)
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=True)
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    output = io.StringIO()
+    exit_code = cli.run(
+        cli.build_parser().parse_args(
+            ["--state-dir", str(state_dir), "host", "upgrade", str(package)]
+        ),
+        out=output,
+    )
+
+    assert exit_code == 0
+    lines = output.getvalue().splitlines()
+    assert len(lines) == 2
+    assert __version__ in lines[0]
+    assert f"already at {__version__}" in lines[1]
+    assert clients == []
+    assert not any(kind == "drain" for kind, _value in timeline)
+    commands = [value for kind, value in timeline if kind == "command"]
+    assert not any("stage" in command for command in commands)
+    assert not any("activate" in command for command in commands)
+
+
+def test_upgrade_refuses_older_client_before_draining_without_allow_downgrade(
+    monkeypatch,
+    tmp_path: Path,
+):
+    native_host, timeline, clients = _install_fakes(
+        monkeypatch,
+        active_version="99.0.0",
+    )
+    package = _release_bundle(tmp_path)
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=True)
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    with pytest.raises(CoordinatorError) as raised:
+        native_host.upgrade_native_host(
+            package,
+            state_dir=state_dir,
+            checkout=checkout,
+        )
+
+    assert raised.value.code == "native-host-upgrade-downgrade-refused"
+    message = str(raised.value)
+    assert "99.0.0" in message
+    assert __version__ in message
+    assert "rollback" in message.lower()
+    assert "--allow-downgrade" in message
+    assert clients == []
+    assert not any(kind == "drain" for kind, _value in timeline)
+    commands = [value for kind, value in timeline if kind == "command"]
+    assert not any("stage" in command for command in commands)
+    assert not any("activate" in command for command in commands)
+
+
+def test_upgrade_allows_older_client_when_allow_downgrade_is_passed(
+    monkeypatch,
+    tmp_path: Path,
+):
+    native_host, timeline, _clients = _install_fakes(
+        monkeypatch,
+        active_version="99.0.0",
+    )
+    package = _release_bundle(tmp_path)
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=True)
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    result = native_host.upgrade_native_host(
+        package,
+        state_dir=state_dir,
+        checkout=checkout,
+        allow_downgrade=True,
+        progress=lambda line: timeline.append(("progress", line)),
+    )
+
+    assert result["state"] == "complete"
+    assert result["version"] == __version__
+    assert result["previous_version"] == "99.0.0"
+    progress_index = timeline.index(
+        ("progress", f"AGCoord: downgrading 99.0.0 -> {__version__}")
+    )
+    stage_index = next(
+        index
+        for index, (kind, value) in enumerate(timeline)
+        if kind == "command" and "stage" in value
+    )
+    drain_index = next(
+        index for index, (kind, _value) in enumerate(timeline) if kind == "drain"
+    )
+    assert progress_index < stage_index < drain_index
+
+
+def test_upgrade_prints_upgrading_transition_before_draining_for_newer_client(
+    monkeypatch,
+    tmp_path: Path,
+):
+    native_host, timeline, _clients = _install_fakes(
+        monkeypatch,
+        active_version="0.1.0",
+    )
+    package = _release_bundle(tmp_path)
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=True)
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    result = native_host.upgrade_native_host(
+        package,
+        state_dir=state_dir,
+        checkout=checkout,
+        progress=lambda line: timeline.append(("progress", line)),
+    )
+
+    assert result["state"] == "complete"
+    assert result["version"] == __version__
+    assert result["previous_version"] == "0.1.0"
+    progress_index = timeline.index(
+        ("progress", f"AGCoord: upgrading 0.1.0 -> {__version__}")
+    )
+    stage_index = next(
+        index
+        for index, (kind, value) in enumerate(timeline)
+        if kind == "command" and "stage" in value
+    )
+    drain_index = next(
+        index for index, (kind, _value) in enumerate(timeline) if kind == "drain"
+    )
+    assert progress_index < stage_index < drain_index
+
+
+def test_upgrade_refuses_unparseable_active_version_before_draining(
+    monkeypatch,
+    tmp_path: Path,
+):
+    native_host, timeline, clients = _install_fakes(
+        monkeypatch,
+        active_version="not-a-version",
+    )
+    package = _release_bundle(tmp_path)
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=True)
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    with pytest.raises(CoordinatorError) as raised:
+        native_host.upgrade_native_host(
+            package,
+            state_dir=state_dir,
+            checkout=checkout,
+            allow_downgrade=True,
+        )
+
+    assert raised.value.code == "native-host-upgrade-version-invalid"
+    assert "not-a-version" in str(raised.value)
+    assert clients == []
+    assert not any(kind == "drain" for kind, _value in timeline)
+    commands = [value for kind, value in timeline if kind == "command"]
+    assert not any("stage" in command for command in commands)
+
+
+def test_version_comparison_covers_pep440_semver_and_rejects_unparseable():
+    from packaging.version import Version
+
+    from agcoord import native_host
+
+    ordered_pep440 = [
+        "0.9.9",
+        "0.10.0",
+        "0.10.9",
+        "0.10.10",
+        "0.11.0.dev0",
+        "0.11.0.dev1",
+        "0.11.0a1.dev0",
+        "0.11.0a1",
+        "0.11.0a1.post1.dev0",
+        "0.11.0a1.post1",
+        "0.11.0b1",
+        "0.11.0rc1",
+        "0.11.0",
+        "0.11.0+abc",
+        "0.11.0+1",
+        "0.11.0.post1.dev0",
+        "0.11.0.post1",
+        "0.11.1",
+        "1.0.0",
+        "1!0.1.0",
+    ]
+    for index, left in enumerate(ordered_pep440):
+        for other_index, right in enumerate(ordered_pep440):
+            expected = (
+                -1
+                if Version(left) < Version(right)
+                else (1 if Version(left) > Version(right) else 0)
+            )
+            assert native_host.compare_versions(left, right) == expected, (
+                f"mismatch for {left} vs {right}"
+            )
+
+    assert native_host.compare_versions("0.11", "0.11.0") == 0
+    assert native_host.compare_versions("0.11.1a1", "0.11.1-alpha.1") == 0
+    assert native_host.compare_versions("0.11.1-alpha", "0.11.1-alpha.1") < 0
+    assert native_host.compare_versions("0.11.1-alpha.1", "0.11.1-alpha.beta") < 0
+    assert native_host.compare_versions("0.11.1-alpha.beta", "0.11.1-beta") < 0
+    assert native_host.compare_versions("0.11.1-nightly.1", "0.11.1") < 0
+    assert native_host.compare_versions("0.11.1-0.3.7", "0.11.1-alpha") < 0
+
+    for invalid in ("", "   ", "not-a-version", "1.2.x", "0.11.1+bad!", "v"):
+        with pytest.raises(ValueError):
+            native_host.compare_versions(invalid, "0.11.1")
+
+
+def test_upgrade_cli_older_client_exits_nonzero_with_client_banner_and_rollback(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+):
+    import sys
+
+    from agcoord import cli
+
+    native_host, timeline, clients = _install_fakes(
+        monkeypatch,
+        active_version="99.0.0",
+    )
+    package = _release_bundle(tmp_path)
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=True)
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+
+    fake_agc = tmp_path / "old-env" / "bin" / "agc"
+    fake_agc.parent.mkdir(parents=True)
+    fake_agc.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [str(fake_agc)])
+
+    exit_code = cli.main(["--state-dir", str(state_dir), "host", "upgrade", str(package)])
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert captured.out.splitlines() == [
+        f"AGCoord: using agc {__version__} ({fake_agc.resolve()})"
+    ]
+    assert "99.0.0" in captured.err
+    assert __version__ in captured.err
+    assert "rollback" in captured.err.lower()
+    assert "--allow-downgrade" in captured.err
+    assert clients == []
+    assert not any(kind == "drain" for kind, _value in timeline)
+
+    json_exit = cli.main(
+        ["--json", "--state-dir", str(state_dir), "host", "upgrade", str(package)]
+    )
+    json_captured = capsys.readouterr()
+    assert json_exit == 2
+    assert json_captured.out == ""
+    err_payload = json.loads(json_captured.err)
+    assert err_payload["code"] == "native-host-upgrade-downgrade-refused"
+    assert "99.0.0" in err_payload["message"]
+    assert __version__ in err_payload["message"]

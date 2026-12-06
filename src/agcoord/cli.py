@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import sys
 import time
 from typing import Callable, Iterable, TextIO
@@ -16,6 +17,7 @@ from typing import Callable, Iterable, TextIO
 from . import __version__
 from .config import config_path
 from .native_host import (
+    compare_versions,
     host_config,
     install_native_host,
     install_user_broker,
@@ -342,6 +344,11 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
     _bundle_source(host_upgrade)
+    host_upgrade.add_argument(
+        "--allow-downgrade",
+        action="store_true",
+        help="allow replacing a newer active broker with this older client's release",
+    )
     host_recover = state(host_commands.add_parser("recover", help="recover a dead managed owner while preserving queued work behind verification"))
     _bundle_source(host_recover)
     host_configuration = state(
@@ -653,26 +660,46 @@ def _repo_config_text(config: RepoConfig) -> str:
     )
 
 
-def _bundle_path(args: argparse.Namespace) -> Path:
-    """Resolve one native-host bundle from an explicit path or a release download."""
+def _client_path(argv0: str | None = None) -> Path:
+    """Resolve the path of the running agc client executable."""
+    raw = sys.argv[0] if argv0 is None else argv0
+    if raw and raw not in {"-", "-c", "-m"}:
+        if os.sep in raw or (os.altsep and os.altsep in raw):
+            return Path(raw).expanduser().resolve()
+        found = shutil.which(raw)
+        if found:
+            return Path(found).resolve()
+    return Path(__file__).resolve()
+
+
+def _emit_client_banner(*, out: TextIO) -> None:
+    print(f"AGCoord: using agc {__version__} ({_client_path()})", file=out, flush=True)
+
+
+def _validate_bundle_source(args: argparse.Namespace) -> None:
     if args.download and args.package is not None:
         raise CoordinatorError(
             "agc host accepts either a bundle path or --download, not both",
             code="native-host-bundle-source-conflict",
         )
-    if not args.download:
-        if args.package is None:
-            raise CoordinatorError(
-                "agc host needs a bundle path or --download to fetch this client's "
-                "matching release bundle",
-                code="native-host-bundle-source-missing",
-            )
-        return args.package.expanduser().resolve()
-    if args.adapter != "github":
+    if not args.download and args.package is None:
+        raise CoordinatorError(
+            "agc host needs a bundle path or --download to fetch this client's "
+            "matching release bundle",
+            code="native-host-bundle-source-missing",
+        )
+    if args.download and args.adapter != "github":
         raise CoordinatorError(
             f"unknown native-host download adapter {args.adapter!r}",
             code="native-host-download-unknown-adapter",
         )
+
+
+def _bundle_path(args: argparse.Namespace) -> Path:
+    """Resolve one native-host bundle from an explicit path or a release download."""
+    _validate_bundle_source(args)
+    if not args.download:
+        return args.package.expanduser().resolve()
     from .github_release import fetch_native_host_bundle
 
     return fetch_native_host_bundle(expected_broker=args.broker_sha256)
@@ -698,6 +725,8 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 f"unknown native-host download adapter {args.adapter!r}",
                 code="native-host-download-unknown-adapter",
             )
+        if emit is None:
+            _emit_client_banner(out=out)
         from .github_release import fetch_native_broker
 
         broker = fetch_native_broker(expected_broker=args.broker_sha256)
@@ -745,23 +774,65 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
         return 0
 
     if args.command == "host" and args.host_command in {"install", "upgrade", "recover"}:
-        operation = {"install":install_native_host,"upgrade":upgrade_native_host,"recover":recover_native_host}[args.host_command]
+        _validate_bundle_source(args)
+        if args.host_command in {"install", "upgrade"} and emit is None:
+            _emit_client_banner(out=out)
         package = _bundle_path(args)
-        result = operation(
-            package,
-            state_dir=args.state_dir,
-            checkout=checkout,
-            require_pin=args.download,
-            broker_sha256=args.broker_sha256,
-        )
+        if args.host_command == "upgrade":
+            result = upgrade_native_host(
+                package,
+                state_dir=args.state_dir,
+                checkout=checkout,
+                require_pin=args.download,
+                broker_sha256=args.broker_sha256,
+                allow_downgrade=args.allow_downgrade,
+                progress=(
+                    None
+                    if emit is not None
+                    else (lambda line: print(line, file=out, flush=True))
+                ),
+            )
+        elif args.host_command == "install":
+            result = install_native_host(
+                package,
+                state_dir=args.state_dir,
+                checkout=checkout,
+                require_pin=args.download,
+                broker_sha256=args.broker_sha256,
+            )
+        else:
+            result = recover_native_host(
+                package,
+                state_dir=args.state_dir,
+                checkout=checkout,
+                require_pin=args.download,
+                broker_sha256=args.broker_sha256,
+            )
         if emit:
             emit(result)
+        elif args.host_command == "upgrade" and result.get("state") == "unchanged":
+            print(
+                f"AGCoord: active broker is already at {result['active_version']}; "
+                "nothing to upgrade",
+                file=out,
+            )
         else:
             if args.host_command == "recover":
-                summary = f"recovered native host to {result['version']}; verified {result['recovery_id']}"
-            elif args.host_command == "upgrade":
                 summary = (
-                    f"upgraded native host to {result['version']}; "
+                    f"recovered native host to {result['version']}; "
+                    f"verified {result['recovery_id']}"
+                )
+            elif args.host_command == "upgrade":
+                previous = result.get("previous_version")
+                action = "upgraded"
+                if isinstance(previous, str):
+                    try:
+                        if compare_versions(result["version"], previous) < 0:
+                            action = "downgraded"
+                    except ValueError:
+                        pass
+                summary = (
+                    f"{action} native host to {result['version']}; "
                     f"resumed {result['drain_id']}"
                 )
             else:

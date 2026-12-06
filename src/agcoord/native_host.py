@@ -16,7 +16,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 from uuid import uuid4
 
 from . import __version__
@@ -94,6 +94,116 @@ _SHA256_LINE = re.compile(r"^([0-9a-f]{64})  ([^\r\n]+)\n?$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _RELEASE_BUILD = re.compile(r"^sha256:[0-9a-f]{64}$")
 _DRAIN_ID = re.compile(r"^drain-[0-9a-f]{12}$")
+_PEP440_VERSION = re.compile(
+    r"^[vV]?"
+    r"(?:(?P<epoch>\d+)!)?"
+    r"(?P<release>\d+(?:\.\d+)*)"
+    r"(?P<pre>[-_.]?(?P<pre_l>alpha|a|beta|b|preview|pre|c|rc)[-_.]?(?P<pre_n>\d+)?)?"
+    r"(?P<post>(?:-(?P<post_n1>\d+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>\d+)?))?"
+    r"(?P<dev>[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>\d+)?)?"
+    r"(?:\+(?P<local>[0-9A-Za-z]+(?:[-_.][0-9A-Za-z]+)*))?$",
+    re.IGNORECASE,
+)
+_SEMVER_VERSION = re.compile(
+    r"^(?P<release>\d+\.\d+\.\d+)"
+    r"(?:-(?P<pre>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+(?P<local>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
+_PRE_LABELS = {
+    "a": "a",
+    "alpha": "a",
+    "b": "b",
+    "beta": "b",
+    "c": "rc",
+    "pre": "rc",
+    "preview": "rc",
+    "rc": "rc",
+}
+
+
+def _parse_local(raw: str | None) -> tuple[tuple[int, int, str], ...]:
+    if not raw:
+        return ()
+    return tuple(
+        (1, int(part), "") if part.isdigit() else (0, 0, part.lower())
+        for part in re.split(r"[-_.]", raw)
+    )
+
+
+def _version_sort_key(raw: str) -> tuple[Any, ...]:
+    """Return a total-ordered comparison key for one PEP 440 or SemVer string."""
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
+        raise ValueError(f"unparseable version {raw!r}")
+    matched = _PEP440_VERSION.fullmatch(raw)
+    if matched is not None:
+        epoch = int(matched.group("epoch") or 0)
+        release_parts = [int(part) for part in matched.group("release").split(".")]
+        while release_parts and release_parts[-1] == 0:
+            release_parts.pop()
+        release = tuple(release_parts)
+
+        pre_label = matched.group("pre_l")
+        post_group = matched.group("post")
+        dev_label = matched.group("dev_l")
+
+        if pre_label is None and post_group is None and dev_label is not None:
+            pre_key: tuple[int, tuple[tuple[int, int, str], ...]] = (-2, ())
+        elif pre_label is None:
+            pre_key = (1, ())
+        else:
+            canonical = _PRE_LABELS[pre_label.lower()]
+            pre_num = int(matched.group("pre_n") or 0)
+            pre_key = (-1, ((1, 0, canonical), (0, pre_num, "")))
+
+        if post_group is None:
+            post_key = (-1, 0)
+        else:
+            post_num = int(matched.group("post_n1") or matched.group("post_n2") or 0)
+            post_key = (0, post_num)
+
+        if dev_label is None:
+            dev_key = (1, 0)
+        else:
+            dev_key = (0, int(matched.group("dev_n") or 0))
+
+        local_key = _parse_local(matched.group("local"))
+        return (epoch, release, pre_key, post_key, dev_key, local_key)
+
+    semver = _SEMVER_VERSION.fullmatch(raw)
+    if semver is not None:
+        release_parts = [int(part) for part in semver.group("release").split(".")]
+        while release_parts and release_parts[-1] == 0:
+            release_parts.pop()
+        release = tuple(release_parts)
+        pre_raw = semver.group("pre")
+        if pre_raw is None:
+            pre_key = (1, ())
+        else:
+            segments: list[tuple[int, int, str]] = []
+            for index, segment in enumerate(pre_raw.split(".")):
+                if segment.isdigit():
+                    segments.append((0, int(segment), ""))
+                else:
+                    lowered = segment.lower()
+                    if index == 0 and lowered in _PRE_LABELS:
+                        lowered = _PRE_LABELS[lowered]
+                    segments.append((1, 0, lowered))
+            pre_key = (-1, tuple(segments))
+        local_key = _parse_local(semver.group("local"))
+        return (0, release, pre_key, (-1, 0), (1, 0), local_key)
+
+    raise ValueError(f"unparseable version {raw!r}")
+
+
+def compare_versions(left: str, right: str) -> int:
+    """Compare two PEP 440 or semantic version strings, returning -1, 0, or 1."""
+    left_key = _version_sort_key(left)
+    right_key = _version_sort_key(right)
+    if left_key < right_key:
+        return -1
+    if left_key > right_key:
+        return 1
+    return 0
 
 
 def _managed_state_dir() -> Path:
@@ -1185,6 +1295,34 @@ def install_native_host(
     }
 
 
+def _active_broker_version() -> str:
+    """Return the version reported by the currently installed managed broker."""
+    completed = _run_checked(
+        [INSTALLED_BROKER, "identity", "--json"],
+        phase="active broker identity check",
+        code="native-host-upgrade-active-identity-failed",
+    )
+    try:
+        identity = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise CoordinatorError(
+            "installed native-host broker returned invalid identity JSON",
+            code="native-host-upgrade-active-identity-invalid",
+        ) from exc
+    version = identity.get("version") if isinstance(identity, dict) else None
+    if (
+        not isinstance(identity, dict)
+        or identity.get("name") != "agcoord-broker"
+        or not isinstance(version, str)
+        or not version.strip()
+    ):
+        raise CoordinatorError(
+            "installed native-host broker returned an invalid identity",
+            code="native-host-upgrade-active-identity-invalid",
+        )
+    return version
+
+
 def upgrade_native_host(
     package: str | os.PathLike[str],
     *,
@@ -1192,6 +1330,8 @@ def upgrade_native_host(
     checkout: str | os.PathLike[str] | None = None,
     require_pin: bool = False,
     broker_sha256: str | None = None,
+    allow_downgrade: bool = False,
+    progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Upgrade one managed native host without reopening an unverified activation."""
     _operator_context()
@@ -1203,6 +1343,34 @@ def upgrade_native_host(
     checkout_path = Path(checkout or ".").expanduser().resolve()
     paths = queue_paths(state_dir=state_dir, checkout=checkout_path)
     _prepare_state(paths.state_dir, operation="upgrade")
+    target_version = expected_identity["version"]
+    active_version = _active_broker_version()
+    try:
+        relation = compare_versions(target_version, active_version)
+    except ValueError as exc:
+        raise CoordinatorError(
+            f"cannot compare active broker version {active_version!r} with client "
+            f"version {target_version!r}: {exc}",
+            code="native-host-upgrade-version-invalid",
+        ) from exc
+    if relation == 0:
+        return {
+            "state": "unchanged",
+            "operation": "upgrade",
+            "version": target_version,
+            "active_version": active_version,
+            "package": str(selected),
+        }
+    if relation < 0 and not allow_downgrade:
+        raise CoordinatorError(
+            f"refusing to downgrade active broker {active_version} to older client "
+            f"{target_version}; pass --allow-downgrade to override, or follow the "
+            "rollback section in docs/native_host.md#normal-restart-and-rollback",
+            code="native-host-upgrade-downgrade-refused",
+        )
+    verb = "downgrading" if relation < 0 else "upgrading"
+    if progress is not None:
+        progress(f"AGCoord: {verb} {active_version} -> {target_version}")
     _run_checked(
         [SUDO, installer, "stage", selected],
         phase="package staging",
@@ -1214,9 +1382,10 @@ def upgrade_native_host(
         autostart=False,
         host_maintenance=True,
     )
+    drain_noun = "downgrade" if relation < 0 else "upgrade"
     drain = _validate_drain(
         drain_client.drain(
-            reason=f"native host upgrade to {expected_identity['version']}",
+            reason=f"native host {drain_noun} to {target_version}",
             wait=True,
         )
     )
@@ -1292,7 +1461,8 @@ def upgrade_native_host(
     return {
         "state": "complete",
         "operation": "upgrade",
-        "version": expected_identity["version"],
+        "version": target_version,
+        "previous_version": active_version,
         "package": str(selected),
         "drain_id": drain_id,
         "drain": drain,
