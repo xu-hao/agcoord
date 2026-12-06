@@ -24,8 +24,10 @@ from typing import Sequence
 
 from agcoord.overflow_image import (
     ContainerLimits,
+    EXIT_NOT_STARTED,
     EXIT_NO_VERDICT,
     ExecutorError,
+    PlacementRefused,
     Stopped,
     build_toolchain,
     command_line,
@@ -223,6 +225,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(arguments)
     name = image = None
     executor = None
+    started = False
     stop_on_signals()
     try:
         command = command_line(args.command)
@@ -244,6 +247,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         name = f"agcoord-{placed.run_id}"
         image = f"agcoord-run:{placed.run_id}"
         executor.build_run_image(root, toolchain, image)
+        started = True
         status = executor.run(
             name=name,
             image=image,
@@ -255,12 +259,20 @@ def main(arguments: Sequence[str] | None = None) -> int:
         ignore_stop_signals()
         if executor is not None and name is not None and image is not None:
             executor.cleanup(name, image, detached=True)
+        if not started:
+            _say("stopped before the remote container started")
+            return EXIT_NOT_STARTED
         return 128 + signal.SIGTERM
-    except ExecutorError as error:
+    except PlacementRefused as error:
         _say(str(error))
         if executor is not None and name is not None and image is not None:
             executor.cleanup(name, image, detached=False)
         return EXIT_NO_VERDICT
+    except ExecutorError as error:
+        _say(str(error))
+        if executor is not None and name is not None and image is not None:
+            executor.cleanup(name, image, detached=False)
+        return EXIT_NO_VERDICT if started else EXIT_NOT_STARTED
     executor.cleanup(name, image, detached=False)
     if status == SSH_FAILED:
         _say("the SSH connection failed before the command returned a verdict")

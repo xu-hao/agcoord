@@ -8,6 +8,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
@@ -27,6 +28,7 @@ from .merge import (
     execute as publish,
     prepare,
 )
+from .overflow_image import EXIT_NO_VERDICT, EXIT_NOT_STARTED
 
 
 PhaseChanged = Callable[[str, int | None], None]
@@ -78,11 +80,18 @@ def _run_gate(
     environment: dict[str, str],
     out: TextIO,
 ) -> int:
+    previous_term = signal.getsignal(signal.SIGTERM)
+    previous_int = signal.getsignal(signal.SIGINT)
     try:
         out.flush()
         try:
             out.fileno()
+            use_pipe = False
         except (AttributeError, OSError):
+            use_pipe = True
+        signal.signal(signal.SIGTERM, lambda _sig, _frame: None)
+        signal.signal(signal.SIGINT, lambda _sig, _frame: None)
+        if use_pipe:
             completed = subprocess.run(
                 command,
                 cwd=checkout,
@@ -107,6 +116,9 @@ def _run_gate(
     except OSError as exc:
         print(f"Land coordinator: could not execute gate: {exc}", file=out, flush=True)
         return 127
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGINT, previous_int)
     return _shell_status(completed.returncode)
 
 
@@ -196,13 +208,18 @@ def execute(
             out=out,
         )
         if gate_status != 0:
-            changed("gating", gate_status)
-            print(
-                f"Land coordinator: gate failed with exit status {gate_status}; "
-                "publication was not attempted",
-                file=err,
-                flush=True,
-            )
+            try:
+                changed("gating", gate_status)
+            except Exception:
+                if gate_status not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+                    raise
+            if gate_status not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+                print(
+                    f"Land coordinator: gate failed with exit status {gate_status}; "
+                    "publication was not attempted",
+                    file=err,
+                    flush=True,
+                )
             return gate_status
 
     if avoided:
@@ -613,6 +630,7 @@ class _BatchRunner:
         self.out = out
         self.err = err
         self.leader_cancelled = False
+        self.batch_aborted = False
         self.leader_outcome: tuple[int, int | None] | None = None
 
     def _poll_cancellations(
@@ -1202,7 +1220,7 @@ class _BatchRunner:
                 flush=True,
             )
             left_clean = self.bisect_and_land(target_branch, left)
-            if self.leader_cancelled:
+            if self.leader_cancelled or self.batch_aborted:
                 return False
             self.bisect_and_land(
                 target_branch,
@@ -1323,6 +1341,27 @@ class _BatchRunner:
                 target_branch, t0_sha, merged, step=step, dropped=dropped
             )
 
+        if gate_status in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+            for member, _tree in merged:
+                if member.is_leader:
+                    try:
+                        self._advance_phase(member, "gating", gate_status)
+                    except Exception:
+                        pass
+            try:
+                self.client.record_batch_step(
+                    self.leader_run_id,
+                    worker_pid=self.worker_pid,
+                    step=step,
+                    gate_exit_status=gate_status,
+                    outcome="interrupted",
+                )
+            except Exception:
+                pass
+            self.leader_outcome = (gate_status, gate_status)
+            self.batch_aborted = True
+            return False
+
         status_payload = self.client.batch_status(
             self.leader_run_id,
             worker_pid=self.worker_pid,
@@ -1441,7 +1480,7 @@ class _BatchRunner:
             flush=True,
         )
         left_clean = self.bisect_and_land(target_branch, left)
-        if self.leader_cancelled:
+        if self.leader_cancelled or self.batch_aborted:
             return False
         next_bad_tree = combined_tree if (left_clean and deductive_allowed) else None
         self.bisect_and_land(
@@ -1823,11 +1862,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         if batch_result is not None:
             if batch_result != 130:
-                client.report_land_result(
-                    args.run_id,
-                    exit_status=batch_result,
-                    worker_pid=os.getpid(),
-                )
+                try:
+                    client.report_land_result(
+                        args.run_id,
+                        exit_status=batch_result,
+                        worker_pid=os.getpid(),
+                    )
+                except CoordinatorError:
+                    if batch_result not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+                        raise
             return batch_result
 
         result = execute(
@@ -1847,11 +1890,15 @@ def main(argv: list[str] | None = None) -> int:
             avoid_commits=avoid_commits,
             reuse_gate=reuse_gate if args.reuse_full else None,
         )
-        client.report_land_result(
-            args.run_id,
-            exit_status=result,
-            worker_pid=os.getpid(),
-        )
+        try:
+            client.report_land_result(
+                args.run_id,
+                exit_status=result,
+                worker_pid=os.getpid(),
+            )
+        except CoordinatorError:
+            if result not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+                raise
         return result
     except CoordinatorError as exc:
         cancelled = "cancel" in str(exc).lower()

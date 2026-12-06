@@ -198,7 +198,8 @@ authority.
 Maintenance stays in the same tool. `agc drain --reason ...` refuses new submissions while
 admitted work finishes, and `agc resume <drain-id>` reopens the queue. `agc avoid <sha>`
 stores a commit that no landing on this machine may publish again after a target rewrite.
-`agc clear` removes terminal history while the queue is idle.
+`agc clear` removes terminal history while the queue is idle, and `agc pool reset <pool>`
+immediately restores an overflow pool marked unavailable after repeated pre-start failures.
 
 State lives in `${XDG_STATE_HOME:-~/.local/state}/agcoord`; `AGCOORD_STATE_DIR` or
 `--state-dir` selects a different spool for an unmanaged coordinator. One `config.json` there

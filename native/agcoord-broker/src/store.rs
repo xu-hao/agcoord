@@ -4089,15 +4089,21 @@ pub fn cancel(paths: &Paths, run_id: &str, crash_after_commit: bool) -> Result<V
             )
             .map_err(map_database_error)?;
     } else {
-        // A preemption may already be stopping this row.  Its caller's cancellation wins:
-        // the row ends cancelled instead of returning to the queue.
+        // A preemption or pre-start overflow timeout may already be stopping this row.
+        // Its caller's cancellation wins: the row ends cancelled instead of returning to
+        // the queue.
         connection
             .execute(
                 "UPDATE runs SET cancel_requested = 1, cancel_requested_at = ?1,
-                     failure_reason = CASE WHEN failure_reason = ?2 THEN NULL
+                     failure_reason = CASE WHEN failure_reason IN (?2, ?3) THEN NULL
                                            ELSE failure_reason END
-                 WHERE run_id = ?3",
-                params![timestamp, crate::preempt::PREEMPTED, run_id],
+                 WHERE run_id = ?4",
+                params![
+                    timestamp,
+                    crate::preempt::PREEMPTED,
+                    crate::overflow::RUNTIME_EXCEEDED,
+                    run_id,
+                ],
             )
             .map_err(map_database_error)?;
         crate::preempt::caller_cancelled(&connection, run_id)?;
@@ -4176,11 +4182,64 @@ pub fn clear(paths: &Paths) -> Result<Value> {
         )
         .map_err(map_database_error)?;
     crate::preempt::forget_cleared(&connection)?;
+    crate::overflow::forget_cleared(&connection)?;
     set_metadata(&connection, "last_activity", &now(&connection)?)?;
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
     Ok(json!({"cleared": terminal.len()}))
+}
+
+pub fn reset_pool(paths: &Paths, pool_name: &str) -> Result<Value> {
+    let selected = pool_name.trim();
+    validate_identifier(selected, "overflow pool name")?;
+    let connection = open_protocol5(paths)?;
+    let maintenance = maintenance_record(&connection)?;
+    let owner = if live_owner_metadata(&paths.state_dir)?.is_some() {
+        Some(owner_info(paths)?)
+    } else {
+        None
+    };
+    if owner.is_none() && maintenance.is_none() {
+        return Err(AppError::new(
+            "broker-not-running",
+            "no native broker owns this state directory",
+        ));
+    }
+    let configured = match &owner {
+        Some(owner) => owner.overflow_pools.clone(),
+        None => crate::overflow::load_pools(&paths.state_dir)?,
+    };
+    if !configured.iter().any(|pool| pool.name == selected) {
+        return Err(AppError::new(
+            "broker-pool-unknown",
+            format!("unknown overflow pool {selected}"),
+        ));
+    }
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(map_database_error)?;
+    let reset = (|| -> Result<bool> {
+        let was_unavailable = crate::overflow::reset_pool_state(&connection, selected)?;
+        set_metadata(&connection, "last_activity", &now(&connection)?)?;
+        Ok(was_unavailable)
+    })();
+    match reset {
+        Ok(was_unavailable) => {
+            connection
+                .execute_batch("COMMIT")
+                .map_err(map_database_error)?;
+            Ok(json!({
+                "pool": selected,
+                "available": true,
+                "reset": was_unavailable,
+            }))
+        }
+        Err(error) => {
+            let _ = connection.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
 }
 
 /// Whether the run declared a tmpfs or project-quota scratch provider, in which case the
@@ -6063,22 +6122,33 @@ pub fn reconcile_batch_on_leader_exit(
         .optional()
         .map_err(map_database_error)?;
     if let Some(batch_id) = active_batch_id {
-        connection
-            .execute(
-                "UPDATE land_batch_entries
-                 SET final_status = ?1, final_failure_reason = ?2
-                 WHERE batch_id = ?3 AND member_run_id = ?4",
-                params![
-                    leader_status,
-                    leader_failure_reason,
-                    batch_id,
-                    leader.run_id
-                ],
-            )
-            .map_err(map_database_error)?;
+        if leader_status == "requeued" {
+            connection
+                .execute(
+                    "UPDATE land_batch_entries
+                     SET requeued = 1, final_status = 'requeued', final_failure_reason = NULL
+                     WHERE batch_id = ?1 AND member_run_id = ?2",
+                    params![batch_id, leader.run_id],
+                )
+                .map_err(map_database_error)?;
+        } else {
+            connection
+                .execute(
+                    "UPDATE land_batch_entries
+                     SET final_status = ?1, final_failure_reason = ?2
+                     WHERE batch_id = ?3 AND member_run_id = ?4",
+                    params![
+                        leader_status,
+                        leader_failure_reason,
+                        batch_id,
+                        leader.run_id
+                    ],
+                )
+                .map_err(map_database_error)?;
+        }
         let aborted_step_outcome = if leader.cancel_requested || leader_status == "cancelled" {
             "cancelled"
-        } else if leader_status == "interrupted" {
+        } else if matches!(leader_status, "interrupted" | "requeued") {
             "interrupted"
         } else {
             leader_failure_reason.unwrap_or("merge-error")
@@ -6127,8 +6197,8 @@ pub fn reconcile_batch_on_leader_exit(
         return Ok(Vec::new());
     }
     let mut finalized_for_log_copy = Vec::new();
-    let leader_requeue =
-        leader.cancel_requested || matches!(leader_status, "cancelled" | "interrupted");
+    let leader_requeue = leader.cancel_requested
+        || matches!(leader_status, "cancelled" | "interrupted" | "requeued");
     for (member_id, orig_checkout, orig_env) in entries {
         if member_id == leader.run_id {
             continue;

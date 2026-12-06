@@ -201,6 +201,9 @@ def _overflow_pools_summary(snapshot: dict) -> str:
             f"{key} {allocations.get(key, 0)}/{capacities[key]}"
             for key in shown_keys
         ]
+        if pool.get("available") is False:
+            since = pool.get("unavailable_since")
+            items.insert(0, f"unavailable since {since}" if since else "unavailable")
         budget = pool.get("budget")
         if (
             isinstance(budget, dict)

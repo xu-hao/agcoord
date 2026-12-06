@@ -273,6 +273,10 @@ LOG_DRAIN_READS = 3
 MAX_LOG_DRAIN_READS = 6
 
 
+class ExecutorLostContact(ExecutorError):
+    """A post-submission failure where the remote command may already have run."""
+
+
 def follow_job(
     *,
     state: Callable[[], str],
@@ -282,6 +286,7 @@ def follow_job(
     say: Callable[[str], None],
     has_pending: Callable[[], bool] = lambda: False,
     flush: Callable[[], bool] = lambda: False,
+    on_state: Callable[[str], None] = lambda _state: None,
 ) -> str:
     """Relay a running job's output until the job ends, and return its final state.
 
@@ -300,11 +305,12 @@ def follow_job(
             except ExecutorError as error:
                 failures += 1
                 if failures >= LOST_CONTACT_CHECKS:
-                    raise ExecutorError(f"lost contact with the job: {error}") from error
+                    raise ExecutorLostContact(f"lost contact with the job: {error}") from error
                 continue
             failures = 0
             if observed != current:
                 current = observed
+                on_state(current)
                 say(f"job is {current}")
             try:
                 relay()

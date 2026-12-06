@@ -157,7 +157,7 @@ def test_a_refused_registry_login_shows_what_the_container_tool_said(cloud: Clou
 
     completed = cloud.run("true")
 
-    assert completed.returncode == 125
+    assert completed.returncode == 123
     assert "cannot log in to us-central1-docker.pkg.dev" in completed.stderr
     assert "login denied for this account" in completed.stderr
     assert not any(record["argv"][0] == "push" for record in cloud.docker())
@@ -198,13 +198,37 @@ def test_batch_reserved_exit_codes_are_never_reported_as_the_command_verdict(
     assert message in completed.stderr
 
 
-def test_a_job_that_cannot_be_submitted_is_no_verdict_and_leaves_no_image(cloud: Cloud):
+def test_a_job_that_cannot_be_submitted_is_not_started_and_leaves_no_image(cloud: Cloud):
     cloud.state.joinpath("gcloud-fails").write_text("submit")
 
     completed = cloud.run("true")
 
-    assert completed.returncode == 125
+    assert completed.returncode == 123
     assert "batch jobs submit failed: ERROR: (gcloud) fake gcloud failure" in completed.stderr
+    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
+
+
+@pytest.mark.parametrize(
+    ("states", "exit_code"),
+    [
+        (["QUEUED", "FAILED"], None),
+        (["QUEUED", "FAILED"], 50001),
+        (["QUEUED", "CANCELLED"], None),
+    ],
+)
+def test_a_batch_job_that_ends_before_running_reports_not_started(
+    cloud: Cloud,
+    states: list[str],
+    exit_code: int | None,
+):
+    cloud.answer("states", states)
+    if exit_code is not None:
+        cloud.state.joinpath("exit-code").write_text(str(exit_code))
+
+    completed = cloud.run("true")
+
+    assert completed.returncode == 123
+    assert cloud.wait_for_gcloud("batch", "jobs", "delete")[3] == JOB
     assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
 
 
@@ -328,6 +352,24 @@ def test_stopping_the_executor_deletes_the_batch_job(cloud: Cloud):
         process.communicate()
 
 
+def test_stopping_the_executor_before_the_batch_job_runs_reports_not_started(cloud: Cloud):
+    cloud.answer("states", ["QUEUED"])
+    process = cloud.start("sleep", "600")
+    try:
+        cloud.wait_for_gcloud("batch", "jobs", "describe")
+        assert process.poll() is None
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 123
+        assert cloud.wait_for_gcloud("batch", "jobs", "delete")[3] == JOB
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+
+
 def test_it_refuses_a_registry_that_is_not_an_artifact_registry_path(cloud: Cloud):
     completed = subprocess.run(
         [
@@ -348,7 +390,7 @@ def test_it_refuses_a_registry_that_is_not_an_artifact_registry_path(cloud: Clou
         timeout=30,
     )
 
-    assert completed.returncode == 125
+    assert completed.returncode == 123
     assert "--registry" in completed.stderr
     assert cloud.gcloud() == []
 

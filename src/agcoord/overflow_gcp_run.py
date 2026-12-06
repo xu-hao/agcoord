@@ -39,6 +39,7 @@ from agcoord.overflow_gcp import (
     ACCOUNT_HELP,
     ACCOUNT_OPTION,
     CloudJobOutput,
+    ExecutorLostContact,
     Gcloud,
     LogRelay,
     Registry,
@@ -59,10 +60,12 @@ from agcoord.overflow_gcp_key import (
     passed_environment,
 )
 from agcoord.overflow_image import (
+    EXIT_NOT_STARTED,
     EXIT_NO_VERDICT,
     EnforcementTarget,
     ExecutorError,
     Placement,
+    PlacementRefused,
     Stopped,
     build_toolchain,
     command_line,
@@ -141,7 +144,7 @@ def run_size(placed: Placement) -> RunSize:
     wanted = f"{cpus} CPUs"
     if claimed is not None or scratch:
         wanted += f" and {((claimed or 0) + scratch) / GIB:.1f} GiB of memory and scratch"
-    raise ExecutorError(
+    raise PlacementRefused(
         f"Cloud Run runs at most {largest_cpus} CPUs and {largest_memory // GIB} GiB of "
         f"memory in one job; this job claims {wanted}"
     )
@@ -280,8 +283,8 @@ class RunJob(CloudJobOutput):
             return "CANCELLED"
         return "RUNNING" if status.get("runningCount") else "PENDING"
 
-    def exit_status(self) -> int:
-        """Return the command's exit status, or report that Cloud Run produced no verdict."""
+    def exit_status(self, *, started: bool = True) -> int:
+        """Return the command's exit status, or report why Cloud Run produced no verdict."""
         tasks = self.gcloud.json(
             "run",
             "jobs",
@@ -302,10 +305,13 @@ class RunJob(CloudJobOutput):
         signal_number = result.get("termSignal")
         if signal_number:
             detail = f"terminated with signal {signal_number}; {detail}"
-        raise ExecutorError(
+        message = (
             "Cloud Run ended the job without an exit status from the command"
             + (f": {detail.strip('; ')}" if detail.strip("; ") else "")
         )
+        if started or code == 0 or bool(signal_number):
+            raise ExecutorLostContact(message)
+        raise ExecutorError(message)
 
     def cancel_command(self) -> list[str]:
         return self.gcloud.command(
@@ -390,12 +396,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(selected)
     cleanup: list[list[str]] = []
     job: RunJob | None = None
+    started = False
     stop_on_signals()
     try:
         command = command_line(args.command)
         placed = placement(os.environ, CLOUD_RUN)
         if args.privileged or placed.privileged:
-            raise ExecutorError("Cloud Run does not support privileged containers")
+            raise PlacementRefused("Cloud Run does not support privileged containers")
         # A job Cloud Run cannot hold is refused before anything is built or pushed.
         size = run_size(placed)
         root = repository_root(Path.cwd())
@@ -435,6 +442,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
             f"with {size.cpus} CPUs and {size.memory_mib} MiB"
         )
 
+        def note_state(observed: str) -> None:
+            nonlocal started
+            if observed in {"RUNNING", "SUCCEEDED"}:
+                started = True
+
         state = follow_job(
             state=job.state,
             relay=job.relay_output,
@@ -443,11 +455,12 @@ def main(arguments: Sequence[str] | None = None) -> int:
             say=_say,
             has_pending=job.has_pending_output,
             flush=job.flush_output,
+            on_state=note_state,
         )
         if state == "SUCCEEDED":
             status = 0
         elif state == "FAILED":
-            status = job.exit_status()
+            status = job.exit_status(started=started)
         else:
             raise ExecutorError(f"the Cloud Run job ended as {state} without a verdict")
     except Stopped:
@@ -455,11 +468,18 @@ def main(arguments: Sequence[str] | None = None) -> int:
         # The execution is cancelled first: that is what stops the container.
         stopping = [job.cancel_command()] if job is not None and job.execution else []
         run_detached([*stopping, *reversed(cleanup)])
+        if not started:
+            _say("stopped before the Cloud Run execution started")
+            return EXIT_NOT_STARTED
         return 128 + signal.SIGTERM
-    except ExecutorError as error:
+    except (PlacementRefused, ExecutorLostContact) as error:
         _say(str(error))
         run_detached(list(reversed(cleanup)))
         return EXIT_NO_VERDICT
+    except ExecutorError as error:
+        _say(str(error))
+        run_detached(list(reversed(cleanup)))
+        return EXIT_NO_VERDICT if started else EXIT_NOT_STARTED
     run_detached(list(reversed(cleanup)))
     return status
 

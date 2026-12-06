@@ -403,6 +403,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="replace an existing configuration when writing",
     )
 
+    pool = commands.add_parser("pool", help="manage configured overflow pools")
+    pool_commands = pool.add_subparsers(dest="pool_command", required=True)
+    pool_reset = state(
+        pool_commands.add_parser(
+            "reset",
+            help="clear pre-start failure state and mark an overflow pool available",
+        )
+    )
+    pool_reset.add_argument("pool", help="configured overflow pool name")
+
     def overflow_options(command: argparse.ArgumentParser) -> None:
         group = command.add_mutually_exclusive_group()
         group.add_argument(
@@ -938,6 +948,16 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                     f"{broker_pid if broker_pid is not None else 'none'}",
                     file=out,
                 )
+            for pool_entry in snapshot.get("overflow_pools", ()):
+                if isinstance(pool_entry, dict) and pool_entry.get("available") is False:
+                    since = pool_entry.get("unavailable_since") or "unknown"
+                    last_error = pool_entry.get("last_error")
+                    detail = f" — {last_error}" if last_error else ""
+                    print(
+                        f"AGCoord: overflow pool {pool_entry['name']} unavailable "
+                        f"since {since}{detail}",
+                        file=out,
+                    )
             color = (
                 getattr(out, "isatty", lambda: False)()
                 and "NO_COLOR" not in os.environ
@@ -973,6 +993,21 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
     if args.command == "clear":
         result = client.clear()
         emit(result) if emit else print(f"AGCoord: cleared {result['cleared']} run(s)", file=out)
+        return 0
+    if args.command == "pool" and args.pool_command == "reset":
+        result = client.reset_pool(args.pool)
+        if emit:
+            emit(result)
+        elif result["reset"]:
+            print(
+                f"AGCoord: reset overflow pool {result['pool']}; pool is available",
+                file=out,
+            )
+        else:
+            print(
+                f"AGCoord: overflow pool {result['pool']} is already available",
+                file=out,
+            )
         return 0
     if args.command == "log":
         if emit:
