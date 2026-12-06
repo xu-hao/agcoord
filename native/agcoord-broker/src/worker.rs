@@ -1632,10 +1632,10 @@ mod tests {
 
     #[test]
     fn target_worker_oom_score_adj_raises_below_floor_and_keeps_higher() {
-        assert_eq!(target_worker_oom_score_adj(Some(0)), Some(200));
-        assert_eq!(target_worker_oom_score_adj(Some(100)), Some(200));
-        assert_eq!(target_worker_oom_score_adj(Some(200)), None);
-        assert_eq!(target_worker_oom_score_adj(Some(350)), None);
-        assert_eq!(target_worker_oom_score_adj(None), Some(200));
+        assert_eq!(super::target_worker_oom_score_adj(Some(0)), Some(200));
+        assert_eq!(super::target_worker_oom_score_adj(Some(100)), Some(200));
+        assert_eq!(super::target_worker_oom_score_adj(Some(200)), None);
+        assert_eq!(super::target_worker_oom_score_adj(Some(350)), None);
+        assert_eq!(super::target_worker_oom_score_adj(None), Some(200));
     }
 }
