@@ -1121,7 +1121,10 @@ create-result-cache-key` is the same command. It asks the operator's
 `077` into a private directory beside that path, and only the complete key is moved into place,
 with mode `0600`, so a failure leaves no partial key behind. The command prints the new key's ID
 but never its private material, and it never writes the key to standard output. It refuses to
-overwrite an existing file. `--replace` puts a new key in its place and prints the replaced key's
+overwrite an existing file, installing the staged key with an atomic create-if-absent operation
+(a hard link, or Linux `renameat2(..., RENAME_NOREPLACE)` where hard links are unavailable); on
+a filesystem that supports neither, it discards the staged key and fails rather than risking an
+overwrite, so pass `--output` on another filesystem. `--replace` puts a new key in its place and prints the replaced key's
 ID together with the `gcloud iam service-accounts keys delete` command that revokes it, because a
 replaced key stays valid until it is revoked. If the organization enforces the
 `iam.disableServiceAccountKeyCreation` constraint, key creation fails until an organization policy

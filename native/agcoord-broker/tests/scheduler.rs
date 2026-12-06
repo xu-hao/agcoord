@@ -13165,11 +13165,114 @@ fn worker_raises_oom_score_adj_above_broker() {
         .trim()
         .parse()
         .expect("worker logged integer oom_score_adj");
+    let parent: i32 = fs::read_to_string("/proc/self/oom_score_adj")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    if parent < 200 {
+        assert!(
+            score > parent,
+            "expected worker oom_score_adj ({score}) > parent ({parent})"
+        );
+    }
     assert!(
         score >= 200,
         "expected worker oom_score_adj >= 200, got {score}"
     );
     assert!(broker.terminate().success());
+}
+
+#[test]
+fn replacement_recovers_host_oom_without_cgroup_oom_as_interrupted() {
+    let temporary = TestDirectory::new("cgroup-host-oom-recovery");
+    let state = temporary.path().join("state");
+    let root = temporary.path().join("delegated");
+    let checkout = temporary.path().join("checkout");
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    for path in [&state, &root, &checkout] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(root.join("cgroup.controllers"), "memory\n").unwrap();
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&json!({
+            "bindings": {
+                "ram": {"backend":"cgroup-v2", "kind":"memory", "mode":"required", "unit":"bytes"},
+            },
+            "cgroup_root": root,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let root_argument = root.to_str().unwrap();
+    let mut crashing = RunningBroker::start_with_options(
+        &state,
+        &[("jobs", 1), ("ram", 4096)],
+        &[
+            "--cgroup-fixture",
+            root_argument,
+            "--crash-after",
+            "worker-release",
+        ],
+    );
+    let submission = Submission {
+        run_id: "cgroup-host-oom-recovery-run",
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!(
+                ": > '{}'; while [ ! -f '{}' ]; do sleep 0.01; done; exit 137",
+                entered.display(),
+                release.display(),
+            ),
+        ],
+        gate_run_id: None,
+    };
+    assert!(
+        submit_with_resources(&state, &submission, &[("ram", 4096)])
+            .status
+            .success()
+    );
+    assert_eq!(crashing.wait().code(), Some(86));
+    wait_for(Duration::from_secs(5), || entered.exists());
+    let owner = fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    let leaf = fs::read_dir(&owner)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    fs::write(leaf.join("memory.current"), "1024\n").unwrap();
+    fs::write(leaf.join("memory.peak"), "2048\n").unwrap();
+    fs::write(
+        leaf.join("memory.events"),
+        "high 0\nmax 0\noom 0\noom_kill 1\noom_group_kill 0\n",
+    )
+    .unwrap();
+    let mut replacement = RunningBroker::start_with_options(
+        &state,
+        &[("jobs", 1), ("ram", 4096)],
+        &["--cgroup-fixture", root_argument],
+    );
+    fs::write(&release, "release").unwrap();
+    let interrupted = wait_status(&state, submission.run_id, "interrupted");
+    assert_eq!(interrupted["failure_reason"], "host-oom");
+    let events = interrupted["resource_receipt"]["events"]
+        .as_array()
+        .unwrap();
+    assert!(events.iter().any(|event| event["code"] == "host-oom"));
+    assert!(!events.iter().any(|event| event["code"] == "memory-oom"));
+    assert!(replacement.terminate().success());
 }
 
 #[test]

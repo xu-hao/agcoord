@@ -12,6 +12,13 @@ versioning; dates use ISO 8601.
   host-wide OOM kills (`oom_kill > 0` with `oom == 0`, recorded as `interrupted` / `host-oom`) so
   external memory pressure is not misreported as an exceeded job memory claim. #458 — keep a
   host-wide OOM from killing the broker, and stop reporting jobs it kills as `memory-oom`.
+- Never fall back to check-then-rename when `create-result-cache-key` or `create-executor-key`
+  installs a key without `--replace` on a filesystem without hard links. On Linux, the key
+  commands now attempt atomic `renameat2(..., RENAME_NOREPLACE)` when hard links are unavailable,
+  and when neither atomic create-if-absent operation is supported they discard the staged key and
+  fail closed with an error suggesting `--output` on another filesystem. #461 — prevent key
+  commands from overwriting an existing key file without `--replace` on filesystems without hard
+  links.
 
 ## 0.11.1 — 2026-12-06
 
