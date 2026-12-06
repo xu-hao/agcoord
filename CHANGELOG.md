@@ -3,6 +3,16 @@
 All notable user-facing changes to AGCoord are recorded here. Versions follow semantic
 versioning; dates use ISO 8601.
 
+## Unreleased
+
+- Never fall back to check-then-rename when `create-result-cache-key` or `create-executor-key`
+  installs a key without `--replace` on a filesystem without hard links. On Linux, the key
+  commands now attempt atomic `renameat2(..., RENAME_NOREPLACE)` when hard links are unavailable,
+  and when neither atomic create-if-absent operation is supported they discard the staged key and
+  fail closed with an error suggesting `--output` on another filesystem. #461 — prevent key
+  commands from overwriting an existing key file without `--replace` on filesystems without hard
+  links.
+
 ## 0.11.1 — 2026-12-06
 
 - Publish the coupled AGCoord `0.11.1` PyPI distribution and native

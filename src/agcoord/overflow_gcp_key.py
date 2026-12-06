@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -42,6 +44,36 @@ DEFAULT_KEY = Path(".config", "agcoord", "result-cache-client.json")
 #: The subcommand of each Google Cloud executor that creates the key.
 CREATE_COMMAND = "create-result-cache-key"
 _KEY_ID = re.compile(r"^[0-9A-Za-z_-]{1,128}$")
+# Linux renameat2(2) constants (from <linux/fcntl.h> and <linux/fs.h>).
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+_NO_HARDLINK_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.EPERM,
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOTSUP", None),
+        errno.ENOSYS,
+        errno.EINVAL,
+        errno.EMLINK,
+    )
+    if code is not None
+)
+_NO_RENAME_NOREPLACE_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.EINVAL,
+        errno.ENOSYS,
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOTSUP", None),
+        errno.EPERM,
+    )
+    if code is not None
+)
+
+
+class _AtomicInstallUnsupported(ExecutorError):
+    """The filesystem supports neither hard links nor atomic no-replace rename."""
 
 
 def _executor_options(executor: Sequence[str]) -> list[str] | None:
@@ -146,6 +178,53 @@ def revoke_command(key_id: str, account: str, project: str) -> str:
     )
 
 
+def _libc_renameat2() -> Callable[[int, bytes, int, bytes, int], int] | None:
+    """Return Linux libc's ``renameat2`` wrapper, or None when unavailable."""
+    if sys.platform != "linux":
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        func = getattr(libc, "renameat2", None)
+    except OSError:
+        return None
+    if func is None:
+        return None
+    func.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    func.restype = ctypes.c_int
+    return func
+
+
+def _rename_noreplace(staged: Path, output: Path) -> None:
+    """Atomically move ``staged`` to ``output`` only when ``output`` does not exist."""
+    renameat2 = _libc_renameat2()
+    if renameat2 is None:
+        raise _AtomicInstallUnsupported("renameat2 is unavailable on this platform")
+    ctypes.set_errno(0)
+    if (
+        renameat2(
+            _AT_FDCWD,
+            os.fsencode(staged),
+            _AT_FDCWD,
+            os.fsencode(output),
+            _RENAME_NOREPLACE,
+        )
+        == 0
+    ):
+        return
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        raise FileExistsError(err, os.strerror(err), str(staged), None, str(output))
+    if err in _NO_RENAME_NOREPLACE_ERRNOS:
+        raise _AtomicInstallUnsupported(os.strerror(err))
+    raise OSError(err, os.strerror(err), str(staged), None, str(output))
+
+
 def _install(staged: Path, output: Path, *, replace: bool) -> None:
     """Move a complete key into place, never over another file unless replacing it."""
     if replace:
@@ -156,11 +235,21 @@ def _install(staged: Path, output: Path, *, replace: bool) -> None:
         os.link(staged, output)
     except FileExistsError:
         raise
-    except OSError:
-        # A filesystem without hard links: the name was free a moment ago.
-        if os.path.lexists(output):
-            raise FileExistsError(output) from None
-        os.rename(staged, output)
+    except OSError as link_error:
+        # Never fall back to check-then-rename: another writer could create output
+        # between the check and rename.  Try Linux renameat2(..., RENAME_NOREPLACE),
+        # and fail closed if the filesystem supports neither atomic operation.
+        try:
+            _rename_noreplace(staged, output)
+        except _AtomicInstallUnsupported as rename_error:
+            if link_error.errno in _NO_HARDLINK_ERRNOS:
+                detail = link_error.strerror or str(link_error)
+                raise _AtomicInstallUnsupported(
+                    f"cannot install {output} without --replace: this filesystem does not "
+                    f"support hard links ({detail}) or atomic no-replace rename "
+                    f"({rename_error}); pass --output on another filesystem"
+                ) from None
+            raise link_error from None
 
 
 def mint_key(
@@ -215,6 +304,14 @@ def mint_key(
                 f"{output} appeared while the key was being created, so the new key "
                 f"was discarded{revoke}"
             ) from None
+        except _AtomicInstallUnsupported as error:
+            revoke = (
+                f"; the new key was discarded — revoke it with: "
+                f"{revoke_command(created, account, gcloud.project)}"
+                if created
+                else "; the new key was discarded"
+            )
+            raise ExecutorError(f"{error}{revoke}") from None
     finally:
         with contextlib.suppress(FileNotFoundError):
             staged.unlink()

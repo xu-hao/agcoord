@@ -8,6 +8,7 @@ or replaced.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -39,7 +40,18 @@ def home(tmp_path: Path) -> Path:
     return home
 
 
-def _create(cloud: Cloud, home: Path, *options: str) -> subprocess.CompletedProcess[str]:
+def _create(
+    cloud: Cloud,
+    home: Path,
+    *options: str,
+    hook: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    pythonpath = [str(Path(agcoord.__file__).resolve().parents[1])]
+    if hook is not None:
+        hook_dir = cloud.state / "hook"
+        hook_dir.mkdir(exist_ok=True)
+        (hook_dir / "sitecustomize.py").write_text(hook, encoding="utf-8")
+        pythonpath.insert(0, str(hook_dir))
     return subprocess.run(
         [
             sys.executable,
@@ -54,7 +66,7 @@ def _create(cloud: Cloud, home: Path, *options: str) -> subprocess.CompletedProc
         env={
             "PATH": f"{cloud.bin}{os.pathsep}{os.environ['PATH']}",
             "HOME": str(home),
-            "PYTHONPATH": str(Path(agcoord.__file__).resolve().parents[1]),
+            "PYTHONPATH": os.pathsep.join(pythonpath),
             "FAKE_STATE": str(cloud.state),
         },
         capture_output=True,
@@ -176,3 +188,48 @@ def test_the_executor_key_is_never_written_to_standard_output(cloud: Cloud, home
     assert completed.returncode == 1
     assert "standard output" in completed.stderr
     assert _keys_created(cloud) == []
+
+
+@pytest.mark.parametrize("link_errno", [errno.EPERM, errno.ENOTSUP])
+@pytest.mark.parametrize("rename_supported", [True, False])
+def test_no_hardlinks_never_overwrites_an_appeared_executor_key(
+    cloud: Cloud, home: Path, link_errno: int, rename_supported: bool
+):
+    if rename_supported and sys.platform != "linux":
+        pytest.skip("renameat2 is Linux-specific")
+    key = home / KEY
+    rename_hook = (
+        ""
+        if rename_supported
+        else (
+            "import ctypes, errno, types\n"
+            "def fake_renameat2(olddirfd, oldpath, newdirfd, newpath, flags):\n"
+            "    ctypes.set_errno(errno.ENOSYS)\n"
+            "    return -1\n"
+            "ctypes.CDLL = lambda *args, **kwargs: types.SimpleNamespace(renameat2=fake_renameat2)\n"
+        )
+    )
+    hook = (
+        "import os\n"
+        "def fail_link(src, dst, *args, **kwargs):\n"
+        f"    with open({str(key)!r}, 'w', encoding='utf-8') as f:\n"
+        "        f.write('existing executor key\\n')\n"
+        f"    raise OSError({link_errno}, os.strerror({link_errno}), src, None, dst)\n"
+        "def forbid_rename(*args, **kwargs):\n"
+        "    raise AssertionError('os.rename must not be used for no-replace install')\n"
+        "os.link = fail_link\n"
+        "os.rename = forbid_rename\n"
+        f"{rename_hook}"
+    )
+
+    completed = _create(cloud, home, hook=hook)
+
+    assert completed.returncode == 1
+    if rename_supported:
+        assert "appeared while the key was being created" in completed.stderr
+    else:
+        assert "--output" in completed.stderr
+        assert "hard link" in completed.stderr.lower()
+    assert key.read_text(encoding="utf-8") == "existing executor key\n"
+    assert sorted(os.listdir(key.parent)) == [KEY.name]
+    _assert_private_material_hidden(completed)
