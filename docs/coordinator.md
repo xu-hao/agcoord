@@ -1569,10 +1569,14 @@ fail a required binding before user code begins. The backend reports the greates
 `memory.current`/`memory.peak` value under each selected memory name and the greatest observed
 `memory.swap.current`/`memory.swap.peak` value under the swap name. It converts final
 `memory.events`, `memory.swap.events`, and pressure counters into deduplicated
-`memory-max-hit`, `memory-oom`, `swap-limit-hit`, and pressure events before removing the leaf.
+`memory-max-hit`, `memory-oom`, `host-oom`, `swap-limit-hit`, and pressure events before removing the leaf.
 
-A group OOM normally makes the command observable as status `failed`, exit status `137`
-(SIGKILL), and `failure_reason=memory-oom`. An explicit user or broker cancellation retains its
+A group OOM whose own cgroup limit triggered (`oom > 0` alongside `oom_kill > 0` or
+`oom_group_kill > 0`) normally makes the command observable as status `failed`, exit status `137`
+(SIGKILL), and `failure_reason=memory-oom`. When `oom_kill > 0` or `oom_group_kill > 0` is recorded
+with `oom == 0` (the host-wide OOM killer ended a process before the job reached its own memory
+claim), the backend records `host-oom` and the broker finishes the run as `interrupted` with
+`failure_reason=host-oom`. An explicit user or broker cancellation retains its
 own `cancelled` status and is never relabeled as OOM, even if final memory evidence is present.
 
 Configure the schedulable hard-memory capacity below the effective ancestor `memory.max`, after

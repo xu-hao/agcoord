@@ -988,6 +988,25 @@ fn child_stdio(log_fd: RawFd) -> bool {
     stdin_result >= 0 && stdout_result >= 0 && stderr_result >= 0
 }
 
+const WORKER_OOM_SCORE_ADJ: i32 = 200;
+
+fn target_worker_oom_score_adj(current: Option<i32>) -> Option<i32> {
+    if current.is_some_and(|score| score >= WORKER_OOM_SCORE_ADJ) {
+        None
+    } else {
+        Some(WORKER_OOM_SCORE_ADJ)
+    }
+}
+
+fn raise_worker_oom_score_adj() {
+    let current = fs::read_to_string("/proc/self/oom_score_adj")
+        .ok()
+        .and_then(|value| value.trim().parse::<i32>().ok());
+    if let Some(target) = target_worker_oom_score_adj(current) {
+        let _ = fs::write("/proc/self/oom_score_adj", format!("{target}\n"));
+    }
+}
+
 fn child_main(
     plan: &ExecPlan,
     control_read: RawFd,
@@ -1001,6 +1020,7 @@ fn child_main(
         unsafe { libc::_exit(125) }
     }
     close_all_except(&[control_read, setup_write]);
+    raise_worker_oom_score_adj();
     if plan.fault == Some(WorkerFault::LauncherDeath) {
         // SAFETY: bounded debug fault exits before any release is observed.
         unsafe { libc::_exit(125) }
@@ -1608,5 +1628,14 @@ mod tests {
             assert!(setup.report.exists(), "{script}: usage report missing");
         }
         fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
+    fn target_worker_oom_score_adj_raises_below_floor_and_keeps_higher() {
+        assert_eq!(super::target_worker_oom_score_adj(Some(0)), Some(200));
+        assert_eq!(super::target_worker_oom_score_adj(Some(100)), Some(200));
+        assert_eq!(super::target_worker_oom_score_adj(Some(200)), None);
+        assert_eq!(super::target_worker_oom_score_adj(Some(350)), None);
+        assert_eq!(super::target_worker_oom_score_adj(None), Some(200));
     }
 }

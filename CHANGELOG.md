@@ -5,6 +5,13 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Protect the managed `agcoord-broker.service` unit from host-wide OOM kills with
+  `OOMScoreAdjust=100` while raising job workers to `oom_score_adj=200` (or keeping a higher
+  inherited adjustment), so host-wide memory pressure kills a job before the broker. Distinguish
+  cgroup-limit OOMs (`memory.events` `oom > 0`, recorded as `failed` / `memory-oom`) from
+  host-wide OOM kills (`oom_kill > 0` with `oom == 0`, recorded as `interrupted` / `host-oom`) so
+  external memory pressure is not misreported as an exceeded job memory claim. #458 — keep a
+  host-wide OOM from killing the broker, and stop reporting jobs it kills as `memory-oom`.
 - Guard `agc host upgrade` against draining when the running `agc` client is not newer than the
   active broker, and print the resolved client path and version on the first output line of both
   `agc host install` and `agc host upgrade`. When the active broker is already at the client's

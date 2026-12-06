@@ -1048,6 +1048,8 @@ impl Broker {
                 ("passed", 0, None)
             } else if Self::has_resource_observation(&run, "memory-oom") {
                 ("failed", observed_exit, Some("memory-oom"))
+            } else if Self::has_resource_observation(&run, "host-oom") {
+                ("interrupted", observed_exit, Some("host-oom"))
             } else {
                 (
                     "failed",
@@ -1103,6 +1105,20 @@ impl Broker {
             Self::requested_stop_outcome(&run)
         } else if run.kind == "land" && run.reported_exit_status == Some(0) {
             ("passed", 0, None)
+        } else if Self::has_resource_observation(&run, "memory-oom") {
+            let exit = if run.kind == "land" {
+                run.reported_exit_status.unwrap_or(137)
+            } else {
+                137
+            };
+            ("failed", exit, Some("memory-oom"))
+        } else if Self::has_resource_observation(&run, "host-oom") {
+            let exit = if run.kind == "land" {
+                run.reported_exit_status.unwrap_or(137)
+            } else {
+                137
+            };
+            ("interrupted", exit, Some("host-oom"))
         } else if let ("land", Some(exit_status)) = (run.kind.as_str(), run.reported_exit_status) {
             (
                 "failed",

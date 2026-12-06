@@ -718,7 +718,13 @@ never reruns their command. A deliberate `systemctl stop` does not restart.
 finish, and exits, so the command returns when the last running job ends or `stop_grace` (600
 seconds unless configured) elapses and the broker interrupts the rest as `broker-stopped`. Queued
 jobs wait for the restarted owner. The unit's `TimeoutStopSec=infinity` keeps systemd from
-killing work during that wait. To interrupt running jobs at once, send the broker alone a second
+killing work during that wait. The unit also sets `OOMScoreAdjust=100` (the user-manager floor
+for unprivileged user services), while the broker raises each job worker's `/proc/self/oom_score_adj`
+to at least `200` before `exec`, so under host-wide memory pressure the kernel kills a job or an
+external memory-heavy process before the broker. When the kernel's global OOM killer ends a job
+without the job's own cgroup `memory.max` triggering (`memory.events` records `oom_kill` with
+`oom` at zero), the broker finishes the job as `interrupted` with `failure_reason=host-oom` rather
+than `failed` / `memory-oom`. To interrupt running jobs at once, send the broker alone a second
 stop signal with `systemctl --user kill --kill-whom=main --signal=SIGTERM agcoord-broker.service`;
 a plain `systemctl kill` signals every process in the unit, including the jobs, and bypasses
 the broker's record of why they ended. If staging is

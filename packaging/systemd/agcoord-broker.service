@@ -16,6 +16,7 @@ StateDirectory=agcoord
 StateDirectoryMode=0700
 Delegate=yes
 DelegateSubgroup=supervisor
+OOMScoreAdjust=100
 
 [Install]
 WantedBy=default.target
