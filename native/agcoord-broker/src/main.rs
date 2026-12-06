@@ -50,7 +50,7 @@ fn print_help() {
             "  {NAME} drain-status --state-dir PATH\n",
             "  {NAME} resume --state-dir PATH --drain-id ID\n",
             "  {NAME} submit --state-dir PATH [OPTIONS] -- COMMAND...\n",
-            "  {NAME} snapshot|status|log|cancel|clear --state-dir PATH [OPTIONS]\n",
+            "  {NAME} snapshot|status|log|cancel|clear|pool-reset --state-dir PATH [OPTIONS]\n",
             "  {NAME} verify|phase|report --state-dir PATH [OPTIONS]\n",
             "  {NAME} lease-request|lease-status|lease-list --state-dir PATH [OPTIONS]\n",
             "  {NAME} lease-release|lease-cancel --state-dir PATH [OPTIONS]\n",
@@ -73,6 +73,7 @@ fn print_help() {
             "  log              Read one bounded run-log page\n",
             "  cancel           Request durable cancellation\n",
             "  clear            Remove terminal history while the queue is idle\n",
+            "  pool-reset       Clear pre-start failure state for a configured overflow pool\n",
             "  verify           Verify an admitted publication worker identity\n",
             "  phase            Commit an identity-verified land phase transition\n",
             "  report           Durably report a land publication result\n",
@@ -342,6 +343,30 @@ fn parse_run_selector(arguments: &[String], allow_crash: bool) -> Result<(Paths,
         Paths::new(&state_dir).configured()?,
         run_id.ok_or_else(|| AppError::usage("--run-id is required"))?,
         crash_after_commit,
+    ))
+}
+
+fn parse_pool_reset(arguments: &[String]) -> Result<(Paths, String)> {
+    let mut state_dir = None;
+    let mut pool = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        let option = arguments[index].clone();
+        let value = match option.as_str() {
+            "--state-dir" | "--pool" => option_value(arguments, &mut index, &option)?,
+            option => return Err(AppError::usage(format!("unknown option: {option}"))),
+        };
+        match option.as_str() {
+            "--state-dir" => state_dir = Some(PathBuf::from(value)),
+            "--pool" => pool = Some(value),
+            _ => unreachable!(),
+        }
+        index += 1;
+    }
+    let state_dir = state_dir.ok_or_else(|| AppError::usage("--state-dir is required"))?;
+    Ok((
+        Paths::new(&state_dir).configured()?,
+        pool.ok_or_else(|| AppError::usage("--pool is required"))?,
     ))
 }
 
@@ -1456,6 +1481,10 @@ pub(crate) fn dispatch_rpc_command(command: &str, rest: &[String]) -> Result<Val
         "clear" => {
             let paths = Paths::new(&parse_state_only(rest)?).configured()?;
             store::clear(&paths)
+        }
+        "pool-reset" => {
+            let (paths, pool) = parse_pool_reset(rest)?;
+            store::reset_pool(&paths, &pool)
         }
         "host-recover-status" => {
             let paths = Paths::new(&parse_state_only(rest)?).configured()?;

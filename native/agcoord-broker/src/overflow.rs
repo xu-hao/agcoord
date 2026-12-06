@@ -7,12 +7,13 @@
 //! cancellation, logs, and the exit status keep their existing contracts.
 
 use crate::error::{AppError, Result};
-use crate::resources::name_valid;
-use crate::store::{RunRecord, map_database_error};
+use crate::resources::{initial_receipt, name_valid};
+use crate::store::{RunRecord, map_database_error, now};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// The reserved submission entry that marks a row as allowed to leave this machine.
@@ -36,6 +37,16 @@ pub const BUDGET_RESOURCE: &str = "cpu";
 pub const RUNTIME_EXCEEDED: &str = "overflow-runtime-exceeded";
 pub const RUNTIME_EXCEEDED_EXIT: i64 = 124;
 pub const DELEGATED_CODE: &str = "overflow-delegated";
+/// The exit status with which an executor reports that nothing started remotely, so the
+/// run can keep its queue position and count toward the pool's pre-start circuit breaker.
+pub const EXECUTOR_NOT_STARTED_EXIT: i64 = 123;
+pub const EXECUTOR_NOT_STARTED: &str = "overflow-not-started";
+/// Default consecutive pre-start failures before a pool becomes unavailable.
+pub const DEFAULT_FAILURE_THRESHOLD: u64 = 3;
+/// Default cooldown in whole seconds before an unavailable pool admits one probe job.
+pub const DEFAULT_PROBE_AFTER: u64 = 300;
+/// Maximum pre-start returns per run before it ends interrupted instead of looping.
+pub const MAX_UNSTARTED_RETURNS: u64 = 3;
 /// The exit status with which an executor reports that it could not obtain a verdict,
 /// such as a lost connection or a preempted machine.
 pub const EXECUTOR_FAILED_EXIT: i64 = 125;
@@ -54,6 +65,21 @@ CREATE INDEX IF NOT EXISTS overflow_placements_budget
     ON overflow_placements(pool, budget_day);
 CREATE INDEX IF NOT EXISTS overflow_placements_live
     ON overflow_placements(settled);
+CREATE TABLE IF NOT EXISTS overflow_attempts (
+    run_id TEXT PRIMARY KEY,
+    returns INTEGER NOT NULL DEFAULT 0 CHECK (returns >= 0),
+    original_checkout TEXT,
+    environment_json TEXT,
+    log_offset INTEGER NOT NULL DEFAULT 0 CHECK (log_offset >= 0)
+);
+CREATE TABLE IF NOT EXISTS overflow_pool_state (
+    pool TEXT PRIMARY KEY,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+    unavailable_since TEXT,
+    last_failure_at TEXT,
+    last_error TEXT,
+    probe_run_id TEXT
+);
 ";
 
 /// How many budget days of settled placements are kept as accounting history.
@@ -116,6 +142,8 @@ pub struct Pool {
     pub cpu_hour_price: Option<f64>,
     pub privileged: bool,
     pub capabilities: BTreeSet<String>,
+    pub failure_threshold: u64,
+    pub probe_after: u64,
 }
 
 fn config_error(message: impl Into<String>) -> AppError {
@@ -488,6 +516,8 @@ impl Pool {
             "cpu_hour_price",
             "privileged",
             "capabilities",
+            "failure_threshold",
+            "probe_after",
         ];
         if let Some(unknown) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
             return Err(config_error(format!(
@@ -653,6 +683,28 @@ impl Pool {
         if privileged {
             capabilities.insert(USERNS_CAPABILITY.to_owned());
         }
+        let failure_threshold = match object.get("failure_threshold") {
+            None => DEFAULT_FAILURE_THRESHOLD,
+            Some(value) => value
+                .as_u64()
+                .filter(|count| *count >= 1 && *count <= u64::from(u32::MAX))
+                .ok_or_else(|| {
+                    config_error(format!(
+                        "overflow pool {name} failure_threshold must be a positive integer"
+                    ))
+                })?,
+        };
+        let probe_after = match object.get("probe_after") {
+            None => DEFAULT_PROBE_AFTER,
+            Some(value) => value
+                .as_u64()
+                .filter(|seconds| *seconds >= 1 && *seconds <= u64::from(u32::MAX))
+                .ok_or_else(|| {
+                    config_error(format!(
+                        "overflow pool {name} probe_after must be positive whole seconds"
+                    ))
+                })?,
+        };
         Ok(Self {
             name,
             capacities,
@@ -664,6 +716,8 @@ impl Pool {
             cpu_hour_price,
             privileged,
             capabilities,
+            failure_threshold,
+            probe_after,
         })
     }
 
@@ -698,6 +752,11 @@ impl Pool {
         value.insert("cpu_hour_price".to_owned(), json!(self.cpu_hour_price));
         value.insert("privileged".to_owned(), json!(self.privileged));
         value.insert("capabilities".to_owned(), json!(self.capabilities));
+        value.insert(
+            "failure_threshold".to_owned(),
+            json!(self.failure_threshold),
+        );
+        value.insert("probe_after".to_owned(), json!(self.probe_after));
         Value::Object(value)
     }
 
@@ -782,6 +841,18 @@ pub fn parse_pools_json(value: &str) -> Result<Vec<Pool>> {
     parse_pools(Some(&value)).map_err(|_| invalid())
 }
 
+/// Whether a placed run's executor reported that nothing started remotely.  A land reports
+/// its gate's status (or exits directly with `EXECUTOR_NOT_STARTED_EXIT` if stopped before
+/// its phase callback could commit); every other kind reports the executor's exit status.
+pub fn executor_not_started(run: &RunRecord, exit_status: i64) -> bool {
+    if run.kind == "land" {
+        run.gate_exit_status == Some(EXECUTOR_NOT_STARTED_EXIT)
+            || (run.gate_exit_status.is_none() && exit_status == EXECUTOR_NOT_STARTED_EXIT)
+    } else {
+        exit_status == EXECUTOR_NOT_STARTED_EXIT
+    }
+}
+
 /// Whether a placed run's executor reported that it could not obtain a verdict.  A land
 /// reports its gate's status; every other kind reports the executor's own exit status.
 pub fn executor_failed(run: &RunRecord, exit_status: i64) -> bool {
@@ -801,16 +872,20 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
     connection.execute_batch(SCHEMA).map_err(map_database_error)
 }
 
-fn schema_present(connection: &Connection) -> Result<bool> {
+fn table_present(connection: &Connection, table: &str) -> Result<bool> {
     connection
         .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'overflow_placements'",
-            [],
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
             |_| Ok(()),
         )
         .optional()
         .map(|found| found.is_some())
         .map_err(map_database_error)
+}
+
+fn schema_present(connection: &Connection) -> Result<bool> {
+    table_present(connection, "overflow_placements")
 }
 
 fn placements(connection: &Connection, live_only: bool) -> Result<BTreeMap<String, String>> {
@@ -987,9 +1062,11 @@ pub fn waited_seconds(connection: &Connection, since: &str) -> Result<u64> {
     Ok(waited(connection, since)? as u64)
 }
 
-/// Record a placement and its worst-case reservation.  The caller holds the admission
+/// Record a placement, its worst-case reservation, and the pre-placement row state needed
+/// if the executor fails before starting the job.  The caller holds the admission
 /// transaction, so the reservation commits with the row's transition to running.
-pub fn place(connection: &Connection, run: &RunRecord, pool: &Pool) -> Result<()> {
+pub fn place(connection: &Connection, run: &RunRecord, pool: &Pool, log_offset: u64) -> Result<()> {
+    ensure_schema(connection)?;
     let day = budget_day(connection, pool.budget.as_ref())?;
     connection
         .execute(
@@ -1010,26 +1087,406 @@ pub fn place(connection: &Connection, run: &RunRecord, pool: &Pool) -> Result<()
             ],
         )
         .map_err(map_database_error)?;
+    let environment_json = serde_json::to_string(&run.environment).map_err(|error| {
+        AppError::new(
+            "broker-row-invalid",
+            format!("cannot retain overflow environment: {error}"),
+        )
+    })?;
+    connection
+        .execute(
+            "INSERT INTO overflow_attempts (run_id, returns, original_checkout, environment_json, log_offset)
+             VALUES (?1, 0, ?2, ?3, ?4)
+             ON CONFLICT(run_id) DO UPDATE SET
+                 original_checkout = excluded.original_checkout,
+                 environment_json = excluded.environment_json,
+                 log_offset = excluded.log_offset",
+            params![
+                run.run_id,
+                run.checkout.to_string_lossy(),
+                environment_json,
+                log_offset.min(i64::MAX as u64) as i64,
+            ],
+        )
+        .map_err(map_database_error)?;
+    connection
+        .execute(
+            "UPDATE overflow_pool_state
+                SET probe_run_id = ?1
+              WHERE pool = ?2 AND unavailable_since IS NOT NULL",
+            params![run.run_id, pool.name],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
+/// Reconcile durable overflow attempt and probe pointers left by an interrupted owner.
+pub fn recover(connection: &Connection) -> Result<()> {
+    if !table_present(connection, "overflow_attempts")?
+        && !table_present(connection, "overflow_pool_state")?
+    {
+        return Ok(());
+    }
+    ensure_schema(connection)?;
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(map_database_error)?;
+    let recovered = connection
+        .execute_batch(
+            "DELETE FROM overflow_attempts WHERE run_id NOT IN (SELECT run_id FROM runs);
+             UPDATE overflow_attempts
+                SET original_checkout = NULL, environment_json = NULL, log_offset = 0
+              WHERE run_id NOT IN (SELECT run_id FROM runs WHERE status = 'running');
+             UPDATE overflow_pool_state
+                SET probe_run_id = NULL
+              WHERE probe_run_id IS NOT NULL
+                AND probe_run_id NOT IN (
+                    SELECT p.run_id
+                      FROM overflow_placements p
+                      JOIN runs r ON r.run_id = p.run_id
+                     WHERE p.settled = 0 AND r.status = 'running'
+                );",
+        )
+        .map_err(map_database_error);
+    match recovered {
+        Ok(()) => connection
+            .execute_batch("COMMIT")
+            .map_err(map_database_error),
+        Err(error) => {
+            let _ = connection.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
+pub fn forget_cleared(connection: &Connection) -> Result<()> {
+    if !table_present(connection, "overflow_attempts")? {
+        return Ok(());
+    }
+    connection
+        .execute(
+            "DELETE FROM overflow_attempts WHERE run_id NOT IN (SELECT run_id FROM runs)",
+            [],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
+/// Whether `pool` may accept a new placement right now: either it is available, or its
+/// cooldown has elapsed and no probe or running placement is already active on it.
+pub fn pool_allows_placement(
+    connection: &Connection,
+    pool: &Pool,
+    pool_used: &BTreeMap<String, u64>,
+) -> Result<bool> {
+    if !table_present(connection, "overflow_pool_state")? {
+        return Ok(true);
+    }
+    let state: Option<(Option<String>, Option<String>, Option<String>)> = connection
+        .query_row(
+            "SELECT unavailable_since, last_failure_at, probe_run_id
+               FROM overflow_pool_state WHERE pool = ?1",
+            params![pool.name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(map_database_error)?;
+    let Some((Some(since), last_failure_at, probe_run_id)) = state else {
+        return Ok(true);
+    };
+    if probe_run_id.is_some() || !pool_used.is_empty() {
+        return Ok(false);
+    }
+    let anchor = last_failure_at.as_deref().unwrap_or(since.as_str());
+    Ok(waited(connection, anchor)? >= pool.probe_after as f64)
+}
+
+/// Extract the last non-empty diagnostic line emitted by a placed attempt's executor.
+pub fn last_executor_error_line(log_path: &Path, log_offset: u64) -> Option<String> {
+    let mut file = File::open(log_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = log_offset.min(len).max(len.saturating_sub(256 * 1024));
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(256 * 1024).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with("Land coordinator:")
+                && !line.starts_with("AGCoord:")
+                && !line.starts_with("Gate queue:")
+        })
+        .map(str::to_owned)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UnstartedOutcome {
+    Requeued { pool: String, returns: u64 },
+    Exhausted { pool: String, returns: u64 },
+}
+
+/// Record a pre-start executor failure against its pool and either return the run to its
+/// original queue position or indicate that the per-run return bound is exhausted.
+pub fn handle_unstarted_exit(
+    connection: &Connection,
+    run: &RunRecord,
+    pools: &[Pool],
+    log_dir: &Path,
+) -> Result<Option<UnstartedOutcome>> {
+    ensure_schema(connection)?;
+    let Some(pool_name) = connection
+        .query_row(
+            "SELECT pool FROM overflow_placements WHERE run_id = ?1 AND settled = 0",
+            params![run.run_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(map_database_error)?
+    else {
+        return Ok(None);
+    };
+    let threshold = pools
+        .iter()
+        .find(|pool| pool.name == pool_name)
+        .map_or(DEFAULT_FAILURE_THRESHOLD, |pool| pool.failure_threshold);
+    let attempt: Option<(i64, Option<String>, Option<String>, i64)> = connection
+        .query_row(
+            "SELECT returns, original_checkout, environment_json, log_offset
+               FROM overflow_attempts WHERE run_id = ?1",
+            params![run.run_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(map_database_error)?;
+    let (returns_raw, original_checkout, environment_json, log_offset_raw) =
+        attempt.unwrap_or((0, None, None, 0));
+    let returns = returns_raw.max(0) as u64;
+    let log_offset = log_offset_raw.max(0) as u64;
+    let error_line =
+        last_executor_error_line(&log_dir.join(format!("{}.log", run.run_id)), log_offset);
+    record_pool_prestart_failure(
+        connection,
+        &pool_name,
+        threshold,
+        &run.run_id,
+        error_line.as_deref(),
+    )?;
+
+    if returns < MAX_UNSTARTED_RETURNS
+        && let (Some(orig_checkout), Some(orig_env)) = (original_checkout, environment_json)
+    {
+        let next_returns = returns + 1;
+        connection
+            .execute(
+                "DELETE FROM overflow_placements WHERE run_id = ?1",
+                params![run.run_id],
+            )
+            .map_err(map_database_error)?;
+        connection
+            .execute(
+                "UPDATE overflow_attempts
+                    SET returns = ?2, original_checkout = NULL, environment_json = NULL,
+                        log_offset = 0
+                  WHERE run_id = ?1",
+                params![run.run_id, next_returns as i64],
+            )
+            .map_err(map_database_error)?;
+        let fresh_receipt = serde_json::to_string(&initial_receipt(&run.resources)).unwrap();
+        connection
+            .execute(
+                "UPDATE runs
+                    SET status = 'queued',
+                        phase = 'queued',
+                        started_at = NULL,
+                        finished_at = NULL,
+                        exit_status = NULL,
+                        reported_exit_status = NULL,
+                        failure_reason = NULL,
+                        gate_exit_status = NULL,
+                        gate_run_id = NULL,
+                        worker_pid = NULL,
+                        worker_start_token = NULL,
+                        cancel_requested = 0,
+                        cancel_requested_at = NULL,
+                        checkout = ?1,
+                        resource_receipt_json = ?2,
+                        resource_state_json = '{}',
+                        environment_json = ?3
+                  WHERE run_id = ?4",
+                params![orig_checkout, fresh_receipt, orig_env, run.run_id],
+            )
+            .map_err(map_database_error)?;
+        return Ok(Some(UnstartedOutcome::Requeued {
+            pool: pool_name,
+            returns: next_returns,
+        }));
+    }
+
+    connection
+        .execute(
+            "UPDATE overflow_placements
+                SET settled = 1, cpu_seconds = 0
+              WHERE run_id = ?1 AND settled = 0",
+            params![run.run_id],
+        )
+        .map_err(map_database_error)?;
+    connection
+        .execute(
+            "DELETE FROM overflow_attempts WHERE run_id = ?1",
+            params![run.run_id],
+        )
+        .map_err(map_database_error)?;
+    Ok(Some(UnstartedOutcome::Exhausted {
+        pool: pool_name,
+        returns,
+    }))
+}
+
+fn record_pool_prestart_failure(
+    connection: &Connection,
+    pool_name: &str,
+    threshold: u64,
+    run_id: &str,
+    error_line: Option<&str>,
+) -> Result<()> {
+    let timestamp = now(connection)?;
+    let existing: Option<(i64, Option<String>, Option<String>, Option<String>)> = connection
+        .query_row(
+            "SELECT consecutive_failures, unavailable_since, last_error, probe_run_id
+               FROM overflow_pool_state WHERE pool = ?1",
+            params![pool_name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(map_database_error)?;
+    let (prev_failures, prev_since, prev_error, probe_run_id) =
+        existing.unwrap_or((0, None, None, None));
+    let next_failures = (prev_failures.max(0) as u64).saturating_add(1);
+    let was_probe = probe_run_id.as_deref() == Some(run_id);
+    let unavailable_since = match prev_since {
+        Some(_) if was_probe => Some(timestamp.clone()),
+        Some(since) => Some(since),
+        None if next_failures >= threshold => Some(timestamp.clone()),
+        None => None,
+    };
+    let selected_error = error_line.map(str::to_owned).or(prev_error);
+    let next_probe = if was_probe || unavailable_since.is_some() {
+        probe_run_id.filter(|active_probe| active_probe != run_id)
+    } else {
+        None
+    };
+    connection
+        .execute(
+            "INSERT INTO overflow_pool_state (
+                 pool, consecutive_failures, unavailable_since, last_failure_at, last_error, probe_run_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(pool) DO UPDATE SET
+                 consecutive_failures = excluded.consecutive_failures,
+                 unavailable_since = excluded.unavailable_since,
+                 last_failure_at = excluded.last_failure_at,
+                 last_error = excluded.last_error,
+                 probe_run_id = excluded.probe_run_id",
+            params![
+                pool_name,
+                next_failures.min(i64::MAX as u64) as i64,
+                unavailable_since,
+                timestamp,
+                selected_error,
+                next_probe,
+            ],
+        )
+        .map_err(map_database_error)?;
     Ok(())
 }
 
 /// Release a finished run's pool capacity and return the unused part of its reservation:
 /// the charge becomes the claimed CPUs times the seconds the run actually held them.
-pub fn settle(connection: &Connection, run: &RunRecord) -> Result<()> {
+/// Also updates pool health: a placed run that started clears consecutive pre-start
+/// failures (and restores an unavailable pool on a successful probe); an aborted run clears
+/// any probe lock without altering pool availability.
+pub fn settle(connection: &Connection, run: &RunRecord, started_remotely: bool) -> Result<()> {
+    let placed_pool: Option<String> = if schema_present(connection)? {
+        connection
+            .query_row(
+                "SELECT pool FROM overflow_placements WHERE run_id = ?1 AND settled = 0",
+                params![run.run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_database_error)?
+    } else {
+        None
+    };
     let cpus = run.resources.get(BUDGET_RESOURCE).copied().unwrap_or(0);
+    if schema_present(connection)? {
+        connection
+            .execute(
+                "UPDATE overflow_placements
+                 SET settled = 1,
+                     cpu_seconds = MIN(
+                         cpu_seconds,
+                         ?2 * (CAST((julianday('now') - julianday(placed_at)) * 86400.0 AS INTEGER) + 1)
+                     )
+                 WHERE run_id = ?1 AND settled = 0",
+                params![run.run_id, cpus.min(i64::MAX as u64) as i64],
+            )
+            .map_err(map_database_error)?;
+    }
+    if table_present(connection, "overflow_attempts")? {
+        connection
+            .execute(
+                "DELETE FROM overflow_attempts WHERE run_id = ?1",
+                params![run.run_id],
+            )
+            .map_err(map_database_error)?;
+    }
+    if let Some(pool_name) = placed_pool
+        && table_present(connection, "overflow_pool_state")?
+    {
+        if started_remotely {
+            connection
+                .execute(
+                    "DELETE FROM overflow_pool_state WHERE pool = ?1",
+                    params![pool_name],
+                )
+                .map_err(map_database_error)?;
+        } else {
+            connection
+                .execute(
+                    "UPDATE overflow_pool_state SET probe_run_id = NULL
+                      WHERE pool = ?1 AND probe_run_id = ?2",
+                    params![pool_name, run.run_id],
+                )
+                .map_err(map_database_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Clear pre-start failure state for a configured pool and return whether it was unavailable.
+pub fn reset_pool_state(connection: &Connection, pool_name: &str) -> Result<bool> {
+    if !table_present(connection, "overflow_pool_state")? {
+        return Ok(false);
+    }
+    let was_unavailable: bool = connection
+        .query_row(
+            "SELECT unavailable_since IS NOT NULL FROM overflow_pool_state WHERE pool = ?1",
+            params![pool_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_database_error)?
+        .unwrap_or(false);
     connection
         .execute(
-            "UPDATE overflow_placements
-             SET settled = 1,
-                 cpu_seconds = MIN(
-                     cpu_seconds,
-                     ?2 * (CAST((julianday('now') - julianday(placed_at)) * 86400.0 AS INTEGER) + 1)
-                 )
-             WHERE run_id = ?1 AND settled = 0",
-            params![run.run_id, cpus.min(i64::MAX as u64) as i64],
+            "DELETE FROM overflow_pool_state WHERE pool = ?1",
+            params![pool_name],
         )
         .map_err(map_database_error)?;
-    Ok(())
+    Ok(was_unavailable)
 }
 
 /// Whether a placed run has held its pool capacity longer than the pool allows.
@@ -1046,14 +1503,15 @@ pub fn runtime_exceeded(connection: &Connection, run_id: &str, pool: &Pool) -> R
     Ok(elapsed.is_some_and(|elapsed| elapsed >= pool.max_runtime as f64))
 }
 
-/// The public record of each pool: its configuration, what its running rows hold, and
-/// the state of its budget day.
+/// The public record of each pool: its configuration, what its running rows hold,
+/// its availability state, and the state of its budget day.
 pub fn public_pools(
     connection: &Connection,
     pools: &[Pool],
     active: &[RunRecord],
     placed: &BTreeMap<String, String>,
 ) -> Result<Value> {
+    let has_state_table = table_present(connection, "overflow_pool_state")?;
     let mut selected = Vec::new();
     for pool in pools {
         let used = pool_allocations(active, placed, &pool.name);
@@ -1062,9 +1520,36 @@ pub fn public_pools(
             .keys()
             .map(|name| (name.clone(), used.get(name).copied().unwrap_or(0)))
             .collect();
+        let state_row: Option<(i64, Option<String>, Option<String>)> = if has_state_table {
+            connection
+                .query_row(
+                    "SELECT consecutive_failures, unavailable_since, last_error
+                       FROM overflow_pool_state WHERE pool = ?1",
+                    params![pool.name],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(map_database_error)?
+        } else {
+            None
+        };
+        let (consecutive_failures, unavailable_since, last_error) = match state_row {
+            Some((failures, Some(since), last_error)) => {
+                (failures.max(0) as u64, Some(since), last_error)
+            }
+            Some((failures, None, _)) => (failures.max(0) as u64, None, None),
+            None => (0_u64, None, None),
+        };
         let mut value = pool.to_value();
         let object = value.as_object_mut().unwrap();
         object.insert("allocations".to_owned(), json!(allocations));
+        object.insert("available".to_owned(), json!(unavailable_since.is_none()));
+        object.insert("unavailable_since".to_owned(), json!(unavailable_since));
+        object.insert("last_error".to_owned(), json!(last_error));
+        object.insert(
+            "consecutive_prestart_failures".to_owned(),
+            json!(consecutive_failures),
+        );
         if let Some(budget) = &pool.budget {
             let used_seconds = budget_used(connection, pool)?;
             let section = object

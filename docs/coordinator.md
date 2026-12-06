@@ -529,7 +529,10 @@ capability names following the resource-name rules (as is top-level `"capabiliti
 `local`). `budget` is optional: `cpu_hours_per_day` is a positive number and `rollover_utc` is
 the `HH:MM` UTC time at which a new budget day begins, default `00:00`. `cpu_hour_price` is an
 optional non-negative number that clients may use to display an estimated cost; the broker never
-enforces anything with it. Both `local` runtime metadata and pool metadata are published in the
+enforces anything with it. `failure_threshold` is an optional positive integer (default `3`)
+giving how many consecutive pre-start executor failures mark the pool unavailable, and
+`probe_after` is optional positive whole seconds (default `300`) giving the cooldown before an
+unavailable pool admits one automatic recovery probe job. Both `local` runtime metadata and pool metadata are published in the
 broker's ownership handshake. An invalid capability list or pool is `broker-config-invalid`. To add
 or update `overflow_pools` on an already-running managed host without disrupting active work or
 overwriting existing pools with `agc host config --write --force`, follow
@@ -583,11 +586,41 @@ machine, such as the workstation key described under [GCP result cache](#gcp-res
 added only to a job admitted locally and never reach a placed job's executor. The executor runs
 the command on the pool's machine, relays its output, and exits with its status; that exit
 status, the log, and cancellation are those of any other worker, so stopping the job signals the
-executor's process group and the executor must stop the remote run. An executor that cannot
-obtain a verdict at all, for example because the connection was lost or the remote machine was
-preempted, exits with status 125. The job then ends `interrupted` with
-`failure_reason=overflow-executor-failed` rather than `failed`, and for a `land` nothing is
-published and no gate verdict is claimed. A `land` keeps its local worker for preflight
+executor's process group and the executor must stop the remote run.
+
+Executors separate pre-start failures from post-start losses:
+
+- **Exit status `123` (`EXIT_NOT_STARTED`):** nothing started remotely—for example, image build
+  or push failed, registry or cloud authentication failed, job submission failed, the remote job
+  ended before ever entering a running state, or `max_runtime` stopped the executor while still
+  queued for a machine. Because user code never ran, the broker returns the job to `queued` at
+  its original `sequence` (preserving queue position), releases the pool placement and budget
+  reservation with zero CPU-seconds charged, and records one pre-start return on the job. Up to
+  `3` pre-start returns per job are allowed; a fourth pre-start failure ends the job `interrupted`
+  with exit status `125` and `failure_reason=overflow-not-started` so no job can loop forever.
+- **Exit status `125` (`EXIT_NO_VERDICT`):** either a static job-specific refusal (such as a
+  required claim the target cannot enforce) or a failure after the remote job may already have
+  started (such as a lost connection or preempted machine). The job ends `interrupted` with
+  `failure_reason=overflow-executor-failed` rather than `failed`, and for a `land` nothing is
+  published and no gate verdict is claimed.
+
+The broker also tracks consecutive `123` pre-start failures per pool. Any job that starts
+remotely on a pool resets that pool's consecutive counter to `0`. After `failure_threshold`
+(default `3`) consecutive pre-start failures, the broker marks the pool unavailable, records
+`unavailable_since` (UTC timestamp) and `last_error` (the executor's last diagnostic line), and
+stops placing jobs on that pool so waiting jobs run locally or on another available pool. Each
+entry in `snapshot["overflow_pools"]` (`agc list --json`) exposes `available`,
+`unavailable_since`, `last_error`, and `consecutive_prestart_failures`; `agc list` prints an
+`AGCoord: overflow pool <name> unavailable since <timestamp> — <last_error>` banner line for each
+unavailable pool; and `agc tui` marks unavailable pools in its status bar. An unavailable pool
+recovers in two ways: immediately when an operator runs `agc pool reset <pool>`
+(`CoordinatorClient.reset_pool(pool)`, which refuses unknown pool names as `broker-pool-unknown`),
+or automatically after `probe_after` seconds (default `300`), when the broker allows at most one
+eligible job onto the pool as a probe. If that probe starts remotely, the pool returns to
+available and clears `unavailable_since` and `last_error`; if it fails before start again, the
+pool stays unavailable and updates `unavailable_since`, `last_error`, and the cooldown timer.
+
+A `land` keeps its local worker for preflight
 and publication, and only its gate command goes through the executor. The claim is held by the
 pool, not by this machine: it does not appear in `allocations`, and no local enforcement is
 applied. Enforcing the claim becomes the executor's duty: it must run the command in an
@@ -597,8 +630,10 @@ limits, and must exit 125 instead of running a claim it cannot enforce. Each enf
 `recorded` and code `overflow-delegated`, and `agc list` shows such a job's enforcement as
 `delegated`.
 
-A placed job that has held its pool capacity for `max_runtime` is stopped like a cancelled job
-and ends `failed` with exit status 124 and `failure_reason=overflow-runtime-exceeded`. The limit
+A placed job that has held its pool capacity for `max_runtime` after starting is stopped like a
+cancelled job and ends `failed` with exit status 124 and `failure_reason=overflow-runtime-exceeded`;
+if `max_runtime` expires before the executor has started the remote command and the executor exits
+`123`, the job is treated as not started and requeued instead. The limit
 is what bounds a budget reservation, and it stops a forgotten remote machine from running on.
 An executor for a paid pool must also set the same limit on the remote resource itself, so that
 a lost broker cannot leave it billing.
@@ -705,7 +740,9 @@ container named `agcoord-RUN_ID` with the limits above. The destination itself s
 container after the pool's `max_runtime`, so a lost connection or broker cannot leave it
 running. When the job ends or is stopped, the container and the job's image are removed; the
 toolchain image stays on both machines as a cache. The executor exits with the command's
-status, or 125 when SSH or the container tool failed before the command produced a verdict.
+status, 123 when SSH or image preparation failed or was stopped before the remote container
+started, or 125 when the connection was lost after the container started or a static claim was
+refused.
 
 #### GCP project for overflow executors
 
@@ -1363,9 +1400,12 @@ out-of-order chunks until earlier sequences arrive, drains several polls after t
 terminal state before deleting it, and flushes any remaining lines in sequence order on finish
 (reporting on standard error if a sequence gap remained). `agc overflow-ssh` also merges standard
 error into standard output inside the container before streaming. The executor
-exits with the command's status. A job stopped by Batch at the runtime limit exits 124. Any other
-failure that is Batch's rather than the command's, such as a preempted Spot machine, a job that
-could not be submitted, or an image that could not be pushed, exits 125, so the run ends without
+exits with the command's status. Operational failures or stops before the Batch job enters
+`RUNNING` (such as registry login, image push, `gcloud` submission, pre-start Batch failure or
+cancellation, or `max_runtime` while still `QUEUED`) exit 123 so the job is requeued and counts
+toward the pool's pre-start circuit breaker. After the job starts running, a task stopped by
+Batch at the runtime limit exits 124, and any other failure that is Batch's rather than the
+command's, such as a preempted Spot machine or lost contact, exits 125 so the run ends without
 a verdict. When the job ends or is stopped, the Batch job, the pushed job image, and the local
 job image are deleted; deleting the Batch job is what stops its machine.
 
@@ -1436,9 +1476,12 @@ give it the count to use, for example `pytest -n 2` rather than `pytest -n auto`
 
 Output is relayed from Cloud Logging: the command's standard output and standard error as the
 job's output, and what Cloud Run itself reports about the job on standard error. A line the
-command printed as JSON is relayed as JSON. The executor exits with the command's status. When
-Cloud Run ends the job without an exit status from the command, for example at a memory limit,
-the executor exits 125 and the run ends without a verdict. When the job ends, the Cloud Run job
+command printed as JSON is relayed as JSON. The executor exits with the command's status. Pre-start failures or stops before the Cloud Run
+execution enters `RUNNING` (such as registry login, image push, job creation, `maxRetries`
+refusal, or `PENDING` failure/cancellation/stop) exit 123 so the job is requeued and counts
+toward the pool's pre-start circuit breaker. Once the execution has started, when Cloud Run ends
+the job without an exit status from the command, for example at a memory limit, the executor
+exits 125 and the run ends without a verdict. When the job ends, the Cloud Run job
 and both copies of the job's image are deleted; when it is stopped, its execution is cancelled
 first.
 

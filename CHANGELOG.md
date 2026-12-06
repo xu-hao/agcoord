@@ -5,6 +5,21 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Stop placing jobs on an overflow pool whose executor keeps failing before a job starts, and
+  requeue those unstarted jobs at their original queue position. Overflow executors now exit with
+  status `123` (`EXIT_NOT_STARTED`) when nothing started remotely—including registry, `gcloud`,
+  or SSH failures before launch, Batch or Cloud Run executions that fail or cancel before
+  entering `RUNNING`, and `max_runtime` stops while still queued—reserving `125` for static claim
+  refusals and post-start losses and `124` for post-start runtime limits. Unstarted placements
+  return to `queued` at their existing `sequence` with zero CPU-seconds charged, bounded to `3`
+  returns per job before ending `interrupted` (`overflow-not-started`). After `failure_threshold`
+  (default `3`) consecutive pre-start failures on a pool, the broker marks the pool unavailable,
+  stops placing jobs on it so work routes to another pool or `local`, and exposes `available`,
+  `unavailable_since`, and `last_error` in `snapshot["overflow_pools"]`, `agc list` (text and
+  `--json`), and `agc tui`. Pools recover immediately via `agc pool reset <pool>` or
+  automatically via a single-job cooldown probe after `probe_after` seconds (default `300`).
+  #457 — stop placing jobs on an overflow pool whose executor keeps failing before a job starts,
+  and requeue those jobs.
 - Protect the managed `agcoord-broker.service` unit from host-wide OOM kills with
   `OOMScoreAdjust=100` while raising job workers to `oom_score_adj=200` (or keeping a higher
   inherited adjustment), so host-wide memory pressure kills a job before the broker. Distinguish

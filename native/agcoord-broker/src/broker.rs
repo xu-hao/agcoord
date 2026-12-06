@@ -341,6 +341,7 @@ impl Broker {
             .execute_batch("COMMIT")
             .map_err(map_database_error)?;
         preempt::recover(&connection)?;
+        overflow::recover(&connection)?;
         validate_child_cpu_leases(&connection)?;
         maintain_child_cpu_leases(&connection)?;
         if cgroup_backend.is_none()
@@ -914,7 +915,8 @@ impl Broker {
                 }
                 let pool_used =
                     overflow::pool_allocations(&state.active, &state.placed, &pool.name);
-                if pool.fits(&run.resources, &pool_used)
+                if overflow::pool_allows_placement(connection, pool, &pool_used)?
+                    && pool.fits(&run.resources, &pool_used)
                     && overflow::budget_allows(connection, pool, &run.resources)?
                 {
                     return Ok(Some((run.clone(), pool.clone())));
@@ -1034,9 +1036,19 @@ impl Broker {
             } else {
                 exit_status
             };
-            let executor_failed = overflow::live_placements(connection)?.contains_key(&run.run_id)
-                && overflow::executor_failed(&run, exit_status);
-            let (status, selected_exit, failure_reason) = if run.cancel_requested {
+            let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
+            let executor_not_started = placed
+                && overflow::executor_not_started(&run, exit_status)
+                && (!run.cancel_requested
+                    || run.failure_reason.as_deref() == Some(overflow::RUNTIME_EXCEEDED));
+            let executor_failed = placed && overflow::executor_failed(&run, exit_status);
+            let (status, selected_exit, failure_reason) = if executor_not_started {
+                (
+                    "not-started",
+                    overflow::EXECUTOR_FAILED_EXIT,
+                    Some(overflow::EXECUTOR_NOT_STARTED),
+                )
+            } else if run.cancel_requested {
                 Self::requested_stop_outcome(&run)
             } else if executor_failed {
                 (
@@ -1101,8 +1113,25 @@ impl Broker {
             self.finish_and_cleanup_resources(connection, &refreshed)?;
         }
         let run = load_run(connection, &run.run_id)?;
-        let (status, exit_status, failure_reason) = if run.cancel_requested {
+        let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
+        let (status, exit_status, failure_reason) = if placed
+            && overflow::executor_not_started(&run, -1)
+            && (!run.cancel_requested
+                || run.failure_reason.as_deref() == Some(overflow::RUNTIME_EXCEEDED))
+        {
+            (
+                "not-started",
+                overflow::EXECUTOR_FAILED_EXIT,
+                Some(overflow::EXECUTOR_NOT_STARTED),
+            )
+        } else if run.cancel_requested {
             Self::requested_stop_outcome(&run)
+        } else if placed && overflow::executor_failed(&run, -1) {
+            (
+                "interrupted",
+                overflow::EXECUTOR_FAILED_EXIT,
+                Some(overflow::EXECUTOR_FAILED),
+            )
         } else if run.kind == "land" && run.reported_exit_status == Some(0) {
             ("passed", 0, None)
         } else if Self::has_resource_observation(&run, "memory-oom") {
@@ -1295,6 +1324,87 @@ impl Broker {
             );
             return Ok(());
         }
+        if !unreclaimed
+            && status == "not-started"
+            && (!current.cancel_requested
+                || current.failure_reason.as_deref() == Some(overflow::RUNTIME_EXCEEDED))
+            && let Some(outcome) = overflow::handle_unstarted_exit(
+                connection,
+                &current,
+                &self.overflow_pools,
+                &self.paths.logs,
+            )?
+        {
+            match outcome {
+                overflow::UnstartedOutcome::Requeued { pool, returns } => {
+                    preempt::release(connection, &run.run_id)?;
+                    if current.kind == "land" {
+                        let _ = reconcile_batch_on_leader_exit(
+                            &self.paths,
+                            connection,
+                            &current,
+                            "requeued",
+                            overflow::EXECUTOR_FAILED_EXIT,
+                            None,
+                        )?;
+                    }
+                    connection
+                        .execute_batch("COMMIT")
+                        .map_err(map_database_error)?;
+                    self.append_run_log(
+                        &run.run_id,
+                        &format!(
+                            "AGCoord: overflow pool {pool} did not start {}; requeued at its \
+                             original position (return {returns}/{})",
+                            run.run_id,
+                            overflow::MAX_UNSTARTED_RETURNS,
+                        ),
+                    );
+                    return Ok(());
+                }
+                overflow::UnstartedOutcome::Exhausted { pool, returns } => {
+                    connection
+                        .execute(
+                            "UPDATE runs SET status = 'interrupted', phase = 'complete',
+                             finished_at = ?1, exit_status = ?2, failure_reason = ?3,
+                             environment_json = '{}'
+                             WHERE run_id = ?4",
+                            params![
+                                now(connection)?,
+                                overflow::EXECUTOR_FAILED_EXIT,
+                                overflow::EXECUTOR_NOT_STARTED,
+                                run.run_id,
+                            ],
+                        )
+                        .map_err(map_database_error)?;
+                    preempt::release(connection, &run.run_id)?;
+                    let finalized_followers = reconcile_batch_on_leader_exit(
+                        &self.paths,
+                        connection,
+                        &current,
+                        "interrupted",
+                        overflow::EXECUTOR_FAILED_EXIT,
+                        Some(overflow::EXECUTOR_NOT_STARTED),
+                    )?;
+                    connection
+                        .execute_batch("COMMIT")
+                        .map_err(map_database_error)?;
+                    self.append_run_log(
+                        &run.run_id,
+                        &format!(
+                            "AGCoord: overflow pool {pool} did not start {} after {returns} \
+                             requeues; ending interrupted ({})",
+                            run.run_id,
+                            overflow::EXECUTOR_NOT_STARTED,
+                        ),
+                    );
+                    for member_id in finalized_followers {
+                        copy_leader_log_to_member(&self.paths, &run.run_id, &member_id);
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let (status, exit_status, failure_reason) = if unreclaimed {
             ("interrupted", 125, Some(preempt::RECLAIM_FAILED))
         } else if current.cancel_requested {
@@ -1302,6 +1412,15 @@ impl Broker {
         } else {
             (status, exit_status, failure_reason)
         };
+        let started_remotely = status == "passed"
+            || (status == "failed"
+                && !matches!(
+                    failure_reason,
+                    Some("worker-start-failed" | "resource-enforcement-failed")
+                )
+                && !failure_reason.is_some_and(|reason| {
+                    reason.starts_with("gate-tree-") || reason.starts_with("worker-")
+                }));
         connection
             .execute(
                 "UPDATE runs SET status = ?1, phase = 'complete', finished_at = ?2,
@@ -1317,7 +1436,7 @@ impl Broker {
             )
             .map_err(map_database_error)?;
         preempt::release(connection, &run.run_id)?;
-        overflow::settle(connection, &current)?;
+        overflow::settle(connection, &current, started_remotely)?;
         let finalized_followers = reconcile_batch_on_leader_exit(
             &self.paths,
             connection,
@@ -2494,7 +2613,10 @@ impl Broker {
             .map_err(map_database_error)?;
         if let Some(pool) = pool {
             // The placement and its budget reservation commit with the admission.
-            overflow::place(&connection, &current, pool)?;
+            let log_offset =
+                std::fs::metadata(self.paths.logs.join(format!("{}.log", current.run_id)))
+                    .map_or(0, |meta| meta.len());
+            overflow::place(&connection, &current, pool, log_offset)?;
         } else {
             // A local check that may still be preempted keeps its submitted environment,
             // which the row itself drops once its worker exists, so it can be requeued.
@@ -2688,6 +2810,24 @@ impl Broker {
             Ok(worker) => worker,
             Err(error) => {
                 let start_failure = error.code == "broker-worker-start-failed";
+                if start_failure && pool.is_some() {
+                    use std::io::Write;
+                    let mut log_handle = output;
+                    let _ = writeln!(log_handle, "{}", error.message);
+                    let refreshed = load_run(&connection, &current.run_id)?;
+                    if !refreshed.resource_state.is_empty() {
+                        self.finish_and_cleanup_resources(&connection, &refreshed)?;
+                    }
+                    let refreshed = load_run(&connection, &current.run_id)?;
+                    self.finish_run(
+                        &connection,
+                        &refreshed,
+                        "not-started",
+                        overflow::EXECUTOR_FAILED_EXIT,
+                        Some(overflow::EXECUTOR_NOT_STARTED),
+                    )?;
+                    return Ok(());
+                }
                 let exit_status = if start_failure { 127 } else { 125 };
                 let failure_reason = if start_failure {
                     "worker-start-failed"

@@ -24,6 +24,9 @@ from typing import IO, Mapping, Sequence
 
 REPOSITORY_CONFIG = ".agcoord/overflow.json"
 WORKSPACE = "/workspace"
+#: The exit status with which an executor reports that nothing started remotely,
+#: so the job can keep its queue position and the pool can count a pre-start failure.
+EXIT_NOT_STARTED = 123
 #: The exit status with which an executor reports that it could not obtain a verdict.
 EXIT_NO_VERDICT = 125
 
@@ -34,6 +37,10 @@ EXIT_RUNTIME_EXCEEDED = 124
 
 class ExecutorError(RuntimeError):
     """A failure that prevents the executor from obtaining the command's verdict."""
+
+
+class PlacementRefused(ExecutorError):
+    """A static refusal of one job's placement or claims rather than a broken pool."""
 
 
 class Stopped(Exception):
@@ -138,7 +145,7 @@ def container_command(
     """
     items = list(command)
     if not items:
-        raise ExecutorError("an overflow executor needs a command after --")
+        raise PlacementRefused("an overflow executor needs a command after --")
     if log_token is None:
         return [
             "/bin/sh",
@@ -202,7 +209,7 @@ def repository_root(checkout: str | os.PathLike[str]) -> Path:
         text=True,
     )
     if completed.returncode != 0:
-        raise ExecutorError(f"{checkout} is not inside a Git working tree")
+        raise PlacementRefused(f"{checkout} is not inside a Git working tree")
     return Path(completed.stdout.strip())
 
 
@@ -220,32 +227,32 @@ def load_repository_config(root: Path) -> RepositoryOverflow:
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
-        raise ExecutorError(
+        raise PlacementRefused(
             f"{REPOSITORY_CONFIG} is missing; the repository has not opted in to overflow"
         ) from exc
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise ExecutorError(f"cannot read {REPOSITORY_CONFIG}: {exc}") from exc
+        raise PlacementRefused(f"cannot read {REPOSITORY_CONFIG}: {exc}") from exc
     if not isinstance(document, dict) or set(document) - {"dockerfile", "context", "image"}:
-        raise ExecutorError(
+        raise PlacementRefused(
             f"{REPOSITORY_CONFIG} must be an object with only dockerfile, context, or image"
         )
     dockerfile = document.get("dockerfile")
     image = document.get("image")
     if (dockerfile is None) == (image is None):
-        raise ExecutorError(f"{REPOSITORY_CONFIG} must name exactly one of dockerfile or image")
+        raise PlacementRefused(f"{REPOSITORY_CONFIG} must name exactly one of dockerfile or image")
     if dockerfile is not None:
         if (
             not isinstance(dockerfile, str)
             or not dockerfile.strip()
             or Path(dockerfile).is_absolute()
         ):
-            raise ExecutorError(
+            raise PlacementRefused(
                 f"{REPOSITORY_CONFIG} dockerfile must be a relative path in the repository"
             )
         resolved_root = root.resolve()
         selected = (root / dockerfile).resolve()
         if resolved_root not in selected.parents or not selected.is_file():
-            raise ExecutorError(
+            raise PlacementRefused(
                 f"{REPOSITORY_CONFIG} dockerfile must be an existing file in the repository"
             )
         if "context" in document:
@@ -255,7 +262,7 @@ def load_repository_config(root: Path) -> RepositoryOverflow:
                 or not raw_context.strip()
                 or Path(raw_context).is_absolute()
             ):
-                raise ExecutorError(
+                raise PlacementRefused(
                     f"{REPOSITORY_CONFIG} context must be a relative directory in the repository"
                 )
             selected_context = (root / raw_context).resolve()
@@ -266,16 +273,16 @@ def load_repository_config(root: Path) -> RepositoryOverflow:
                 )
                 or not selected_context.is_dir()
             ):
-                raise ExecutorError(
+                raise PlacementRefused(
                     f"{REPOSITORY_CONFIG} context must be an existing directory in the repository"
                 )
         else:
             selected_context = selected.parent
         return RepositoryOverflow(dockerfile=selected, image=None, context=selected_context)
     if "context" in document:
-        raise ExecutorError(f"{REPOSITORY_CONFIG} context is allowed only with dockerfile")
+        raise PlacementRefused(f"{REPOSITORY_CONFIG} context is allowed only with dockerfile")
     if not isinstance(image, str) or not image.strip() or any(c.isspace() for c in image):
-        raise ExecutorError(f"{REPOSITORY_CONFIG} image must be one image reference")
+        raise PlacementRefused(f"{REPOSITORY_CONFIG} image must be one image reference")
     return RepositoryOverflow(dockerfile=None, image=image, context=None)
 
 
@@ -387,7 +394,7 @@ def container_limits(
         }.get(kind)
         if field is None or kind not in target.kinds:
             if mode == "required":
-                raise ExecutorError(
+                raise PlacementRefused(
                     f"required claim {name} of kind {kind} cannot be enforced in "
                     f"{target.description}"
                 )
@@ -396,7 +403,7 @@ def container_limits(
             executable = binding.get("exec", False) is True
             if executable and not target.executable_tmpfs:
                 if mode == "required":
-                    raise ExecutorError(
+                    raise PlacementRefused(
                         f"required claim {name} needs executable scratch, which cannot "
                         f"be guaranteed in {target.description}"
                     )
@@ -406,7 +413,7 @@ def container_limits(
     limits = ContainerLimits(**selected, tmpfs_exec=tmpfs_exec)
     for dependent, base, subject in target.dependencies:
         if getattr(limits, dependent) is not None and getattr(limits, base) is None:
-            raise ExecutorError(f"{subject} to be enforced in {target.description}")
+            raise PlacementRefused(f"{subject} to be enforced in {target.description}")
     return limits
 
 
@@ -448,7 +455,7 @@ def placement(
         resources = json.loads(environment["AGCOORD_OVERFLOW_RESOURCES"])
         contract = json.loads(environment["AGCOORD_OVERFLOW_CONTRACT"])
     except (KeyError, ValueError) as exc:
-        raise ExecutorError(
+        raise PlacementRefused(
             "this command is an overflow executor and must be started by the broker "
             "for a job placed in an overflow pool"
         ) from exc
@@ -459,7 +466,7 @@ def placement(
         or not isinstance(contract, dict)
         or raw_privileged not in {"", "0", "1"}
     ):
-        raise ExecutorError("the broker's overflow placement is invalid")
+        raise PlacementRefused("the broker's overflow placement is invalid")
     return Placement(
         run_id=run_id,
         max_runtime=max_runtime,
@@ -529,5 +536,5 @@ def command_line(arguments: Sequence[str]) -> list[str]:
     """
     command = list(arguments[1:] if arguments[:1] == ["--"] else arguments)
     if not command:
-        raise ExecutorError("an overflow executor needs a command after --")
+        raise PlacementRefused("an overflow executor needs a command after --")
     return command

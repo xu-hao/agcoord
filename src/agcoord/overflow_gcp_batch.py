@@ -33,6 +33,7 @@ from agcoord.overflow_gcp import (
     ACCOUNT_HELP,
     ACCOUNT_OPTION,
     CloudJobOutput,
+    ExecutorLostContact,
     Gcloud,
     LogRelay,
     Registry,
@@ -53,10 +54,12 @@ from agcoord.overflow_gcp_key import (
     passed_environment,
 )
 from agcoord.overflow_image import (
+    EXIT_NOT_STARTED,
     EXIT_NO_VERDICT,
     EXIT_RUNTIME_EXCEEDED,
     ExecutorError,
     Placement,
+    PlacementRefused,
     Stopped,
     build_toolchain,
     command_line,
@@ -196,8 +199,8 @@ class BatchJob(CloudJobOutput):
             raise ExecutorError("Batch returned an invalid job")
         return str((job.get("status") or {}).get("state") or "STATE_UNSPECIFIED")
 
-    def exit_status(self) -> int:
-        """Return the command's exit status, or report that Batch produced no verdict."""
+    def exit_status(self, *, started: bool = True) -> int:
+        """Return the command's exit status, or report why Batch produced no verdict."""
         task = self.gcloud.json(
             "batch", "tasks", "describe", f"{self.path}/taskGroups/group0/tasks/0"
         )
@@ -212,6 +215,9 @@ class BatchJob(CloudJobOutput):
             raise ExecutorError("the Batch job failed without running the command")
         code = codes[-1]
         if code == BATCH_RUNTIME_EXCEEDED:
+            if not started:
+                _say("the job reached the pool's runtime limit before starting")
+                return EXIT_NOT_STARTED
             _say("the job was stopped at the pool's runtime limit")
             return EXIT_RUNTIME_EXCEEDED
         if code >= BATCH_RESERVED:
@@ -220,7 +226,7 @@ class BatchJob(CloudJobOutput):
                 "for example because its machine was preempted"
             )
         if code == 0:
-            raise ExecutorError("the Batch job failed although its command succeeded")
+            raise ExecutorLostContact("the Batch job failed although its command succeeded")
         return code
 
     def delete_command(self) -> list[str]:
@@ -310,6 +316,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         return create_executor_key_main("overflow-gcp-batch", selected[1:])
     args = _parser().parse_args(selected)
     cleanup: list[list[str]] = []
+    started = False
     stop_on_signals()
     try:
         command = command_line(args.command)
@@ -348,6 +355,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
         )
         _say(f"submitted Batch job {job.name}; waiting for a machine")
 
+        def note_state(observed: str) -> None:
+            nonlocal started
+            if observed in {"RUNNING", "SUCCEEDED"}:
+                started = True
+
         state = follow_job(
             state=job.state,
             relay=job.relay_output,
@@ -356,22 +368,30 @@ def main(arguments: Sequence[str] | None = None) -> int:
             say=_say,
             has_pending=job.has_pending_output,
             flush=job.flush_output,
+            on_state=note_state,
         )
         if state == "SUCCEEDED":
             status = 0
         elif state == "FAILED":
-            status = job.exit_status()
+            status = job.exit_status(started=started)
         else:
             raise ExecutorError(f"the Batch job ended as {state} without a verdict")
     except Stopped:
         ignore_stop_signals()
         # The job is deleted first: that is what stops the machine.
         run_detached(list(reversed(cleanup)))
+        if not started:
+            _say("stopped before the Batch job started")
+            return EXIT_NOT_STARTED
         return 128 + signal.SIGTERM
-    except ExecutorError as error:
+    except (PlacementRefused, ExecutorLostContact) as error:
         _say(str(error))
         run_detached(list(reversed(cleanup)))
         return EXIT_NO_VERDICT
+    except ExecutorError as error:
+        _say(str(error))
+        run_detached(list(reversed(cleanup)))
+        return EXIT_NO_VERDICT if started else EXIT_NOT_STARTED
     run_detached(list(reversed(cleanup)))
     return status
 

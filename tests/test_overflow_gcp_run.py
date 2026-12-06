@@ -354,7 +354,7 @@ def test_a_job_cloud_run_would_retry_is_never_executed(cloud: Cloud):
 
     completed = cloud.run("true")
 
-    assert completed.returncode == 125
+    assert completed.returncode == 123
     assert "Cloud Run would retry the job 3 times" in completed.stderr
     assert cloud.called("run", "jobs", "execute") == []
     assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == JOB
@@ -418,14 +418,28 @@ def test_the_workstation_credentials_variable_never_reaches_the_job(cloud: Cloud
     assert "GOOGLE_APPLICATION_CREDENTIALS is not passed" in completed.stderr
 
 
-def test_a_job_that_cannot_be_created_is_no_verdict_and_leaves_no_image(cloud: Cloud):
+def test_a_job_that_cannot_be_created_is_not_started_and_leaves_no_image(cloud: Cloud):
     cloud.state.joinpath("gcloud-fails").write_text("replace")
 
     completed = cloud.run("true")
 
-    assert completed.returncode == 125
+    assert completed.returncode == 123
     assert "run jobs replace failed: ERROR: (gcloud) fake gcloud failure" in completed.stderr
     assert cloud.called("run", "jobs", "execute") == []
+    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == JOB_IMAGE
+
+
+@pytest.mark.parametrize("terminal_state", ["FAILED", "CANCELLED"])
+def test_a_cloud_run_execution_that_ends_before_running_reports_not_started(
+    cloud: Cloud,
+    terminal_state: str,
+):
+    cloud.answer("states", ["PENDING", terminal_state])
+
+    completed = cloud.run("true")
+
+    assert completed.returncode == 123
+    assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == JOB
     assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == JOB_IMAGE
 
 
@@ -447,6 +461,25 @@ def test_stopping_the_executor_cancels_the_execution_and_deletes_the_job(cloud: 
         cancel = calls.index(cloud.called("run", "jobs", "executions", "cancel")[0])
         delete = calls.index(cloud.called("run", "jobs", "delete")[0])
         assert cancel < delete
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+
+
+def test_stopping_the_executor_before_cloud_run_starts_reports_not_started(cloud: Cloud):
+    cloud.answer("states", ["PENDING"])
+    process = cloud.start("sleep", "600")
+    try:
+        cloud.wait_for_gcloud("run", "jobs", "executions", "describe")
+        assert process.poll() is None
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 123
+        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == EXECUTION
+        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == JOB
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == JOB_IMAGE
     finally:
         if process.poll() is None:
             process.kill()

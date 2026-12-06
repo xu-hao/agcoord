@@ -11058,6 +11058,148 @@ fn an_executor_that_cannot_obtain_a_verdict_ends_the_run_without_one() {
 }
 
 #[test]
+fn an_unstarted_overflow_executor_requeues_preserving_order_and_trips_the_pool() {
+    let temporary = TestDirectory::new("overflow-not-started");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let broken = temporary.path().join("agcoord-test-unstarted-executor");
+    fs::write(
+        &broken,
+        "#!/bin/sh\necho 'registry login denied' >&2\nexit 123\n",
+    )
+    .unwrap();
+    fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+    let backup = write_overflow_executor(temporary.path());
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&json!({"overflow_pools": [
+            {
+                "name": "broken",
+                "capacities": {"jobs": 1, "cpu": 4},
+                "executor": [broken.to_str().unwrap()],
+                "max_runtime": 60,
+                "probe_after": 3600,
+            },
+            {
+                "name": "backup",
+                "capacities": {"jobs": 1, "cpu": 4},
+                "executor": [backup.to_str().unwrap()],
+                "max_runtime": 60,
+            },
+        ]}))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut broker = RunningBroker::start(&state, &[("jobs", 2), ("cpu", 1)]);
+    let backup_entered = temporary.path().join("backup-entered");
+    let backup_release = temporary.path().join("backup-release");
+    let order = temporary.path().join("order.log");
+    let _releases = ReleaseFiles(vec![backup_release.clone()]);
+
+    // Hold backup with one job restricted to backup while broken fails before start.
+    assert!(
+        submit_in_worktree(
+            &state,
+            &Submission {
+                run_id: "hold-backup",
+                kind: "check",
+                repository: "repo-hold",
+                checkout: &checkout,
+                command: blocking_command(&backup_entered, &backup_release, None),
+                gate_run_id: None,
+            },
+            &[("cpu", 2)],
+            &[
+                ("_AGCOORD_OVERFLOW", "1"),
+                ("_AGCOORD_RUNTIMES", "[\"backup\"]"),
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+    wait_for(Duration::from_secs(5), || backup_entered.exists());
+
+    // Submit check-earlier then check-later. check-earlier hits 3 consecutive pre-start
+    // failures on broken, trips broken to unavailable, and stays ahead of check-later.
+    for (run_id, repo) in [("check-earlier", "repo-a"), ("check-later", "repo-b")] {
+        submit_overflow_ok(
+            &state,
+            &Submission {
+                run_id,
+                kind: "check",
+                repository: repo,
+                checkout: &checkout,
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("echo {run_id} >> '{}'", order.display()),
+                ],
+                gate_run_id: None,
+            },
+            &[("cpu", 2)],
+        );
+    }
+
+    wait_for(Duration::from_secs(5), || {
+        snapshot(&state).unwrap()["overflow_pools"][0]["available"] == json!(false)
+    });
+    let snap = snapshot(&state).unwrap();
+    assert_eq!(
+        snap["overflow_pools"][0]["last_error"],
+        "registry login denied"
+    );
+    assert!(snap["overflow_pools"][0]["unavailable_since"].is_string());
+    let queued_ids: Vec<_> = snap["queued"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(queued_ids, vec!["check-earlier", "check-later"]);
+
+    // Release backup: check-earlier runs on backup BEFORE check-later, and neither interrupts.
+    fs::write(&backup_release, "go").unwrap();
+    wait_status(&state, "hold-backup", "passed");
+    assert_eq!(
+        wait_status(&state, "check-earlier", "passed")["pool"],
+        "backup"
+    );
+    assert_eq!(
+        wait_status(&state, "check-later", "passed")["pool"],
+        "backup"
+    );
+    let lines: Vec<_> = fs::read_to_string(&order)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines, vec!["check-earlier", "check-later"]);
+
+    // Operator pool-reset immediately restores broken to available.
+    let reset = run(&[
+        "pool-reset",
+        "--state-dir",
+        state_argument(&state),
+        "--pool",
+        "broken",
+    ]);
+    assert!(reset.status.success());
+    let reset_receipt: Value = serde_json::from_slice(&reset.stdout).unwrap();
+    assert_eq!(
+        reset_receipt,
+        json!({"pool": "broken", "available": true, "reset": true})
+    );
+    assert_eq!(
+        snapshot(&state).unwrap()["overflow_pools"][0]["available"],
+        json!(true)
+    );
+    assert!(broker.terminate().success());
+}
+
+#[test]
 fn gate_trees_isolate_exact_heads_and_serialize_one_branch() {
     let temporary = TestDirectory::new("gate-isolation");
     let state = temporary.path().join("state");

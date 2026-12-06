@@ -265,14 +265,28 @@ def test_the_command_exit_status_is_the_executor_exit_status(destination: Destin
     assert destination.run("false").returncode == 3
 
 
-def test_a_lost_connection_is_reported_as_no_verdict(destination: Destination):
+def test_an_unreachable_destination_before_start_is_reported_as_not_started(
+    destination: Destination,
+):
     destination.state.joinpath("ssh-fails").touch()
 
     completed = destination.run("true")
 
-    assert completed.returncode == 125
+    assert completed.returncode == 123
     assert "SSH" in completed.stderr
     assert not any(call[0] == "run" for call in destination.calls(remote=True))
+
+
+def test_a_lost_connection_after_the_container_starts_is_no_verdict(
+    destination: Destination,
+):
+    destination.state.joinpath("run-status").write_text("255")
+
+    completed = destination.run("true")
+
+    assert completed.returncode == 125
+    assert "SSH connection failed" in completed.stderr
+    assert any(call[0] == "run" for call in destination.calls(remote=True))
 
 
 def test_a_required_claim_a_container_cannot_enforce_is_refused_before_anything_runs(

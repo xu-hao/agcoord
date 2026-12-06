@@ -2173,6 +2173,23 @@ class CoordinatorClient:
             raise CoordinatorError("native broker returned an invalid clear receipt")
         return result
 
+    def reset_pool(self, pool: str) -> dict[str, Any]:
+        """Clear pre-start failure state for a configured overflow pool and mark it available."""
+        if not isinstance(pool, str) or not pool.strip():
+            raise CoordinatorError("overflow pool name must be a non-empty string")
+        selected = pool.strip()
+        self._ensure_readable_spool()
+        result = self._native_invoke("pool-reset", ("--pool", selected))
+        if (
+            not isinstance(result, dict)
+            or set(result) != {"pool", "available", "reset"}
+            or result["pool"] != selected
+            or not isinstance(result["available"], bool)
+            or not isinstance(result["reset"], bool)
+        ):
+            raise CoordinatorError("native broker returned an invalid pool reset receipt")
+        return result
+
 
     def drain(
         self,

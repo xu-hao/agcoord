@@ -180,8 +180,10 @@ elif verb == ["batch", "jobs", "describe"]:
     state_name = next_of("states", ["QUEUED", "RUNNING", "SUCCEEDED"])
     print(json.dumps({{"status": {{"state": state_name}}}}))
 elif verb == ["batch", "tasks", "describe"]:
-    code = int((state / "exit-code").read_text())
-    events = [{{"type": "STATUS_CHANGED"}}, {{"taskExecution": {{"exitCode": code}}}}]
+    events = [{{"type": "STATUS_CHANGED"}}]
+    if (state / "exit-code").exists():
+        code = int((state / "exit-code").read_text())
+        events.append({{"taskExecution": {{"exitCode": code}}}})
     print(json.dumps({{"status": {{"statusEvents": events}}}}))
 
 # --- Cloud Run jobs
@@ -237,7 +239,11 @@ elif argv[:4] == ["run", "jobs", "executions", "describe"]:
     }}[name]
     print(json.dumps({{"metadata": {{"name": argv[4]}}, "status": status}}))
 elif argv[:5] == ["run", "jobs", "executions", "tasks", "list"]:
-    result = json.loads((state / "task-result.json").read_text())
+    result = (
+        json.loads((state / "task-result.json").read_text())
+        if (state / "task-result.json").exists()
+        else {{}}
+    )
     print(json.dumps([{{"status": {{"lastAttemptResult": result}}}}]))
 """
 
