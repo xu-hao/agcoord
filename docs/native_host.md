@@ -256,10 +256,16 @@ permissions:
 
 ## First install
 
-Install the exact matching Python client first, then let the client fetch its own bundle:
+Install the exact matching Python client with **one** installer and stick to it for future
+upgrades (`pipx install` / `pipx upgrade`, `uv tool install` / `uv tool upgrade`, or
+`python -m pip install` / `python -m pip install --upgrade` inside one virtual environment —
+never mix `pip install -U agcoord` after `pipx` or `uv tool`). Confirm which `agc` binary is
+first on `PATH`, then let the client fetch its own bundle:
 
 ```bash
-python -m pip install --upgrade agcoord   # pin agcoord==<version> to install an exact release
+pipx install agcoord                     # or: uv tool install agcoord
+                                         # or in one virtualenv: python -m pip install agcoord
+agc --version && command -v agc
 agc host install --download
 ```
 
@@ -277,7 +283,8 @@ package, all four `.sha256` sidecars, and the three helpers into one owner-only 
 passes that path instead:
 
 ```bash
-python -m pip install --upgrade agcoord   # the same version as the bundle you downloaded
+# Install the matching client version with your chosen installer, then confirm:
+agc --version && command -v agc
 chmod 0700 /path/to/native-host-bundle
 agc host install /path/to/native-host-bundle/agcoord-native-host-x86_64-linux.tar.gz
 ```
@@ -285,9 +292,10 @@ agc host install /path/to/native-host-bundle/agcoord-native-host-x86_64-linux.ta
 The two forms are mutually exclusive: passing both a path and `--download`, or neither, is a
 refusal rather than a guess.
 
-The command refuses an ambient `AGCOORD_STATE_DIR`, any nondefault spool, an admitted AGCoord
-job, an existing queue, a mismatched client/package version, or an unsafe or incomplete bundle
-before activation. It verifies every sidecar, restores the helpers' executable modes, runs the
+The command prints the running client's version and resolved path on its first output line so an
+unexpected `agc` on `PATH` is immediately visible. It refuses an ambient `AGCOORD_STATE_DIR`,
+any nondefault spool, an admitted AGCoord job, an existing queue, a mismatched client/package
+version, or an unsafe or incomplete bundle before activation. It verifies every sidecar, restores the helpers' executable modes, runs the
 package checker, creates or validates the owner-only state and configuration, stages and
 activates the package, reloads and enables the user service, checks its exact installed identity,
 waits for the started broker to own the spool, and submits the shipped one-CPU enforcement
@@ -455,7 +463,7 @@ client will, and writes an unmanaged `config.json` into the spool when none exis
 The spool is the default state directory unless `AGCOORD_STATE_DIR` or `--state-dir` selects
 another; the user install accepts any spool because an unmanaged broker does. A configuration
 that already selects that path is left alone, so the command is idempotent and is the upgrade
-path after `pip install --upgrade agcoord`: a client accepts a user-owned broker only when the
+path after upgrading the client with the same installer: a client accepts a user-owned broker only when the
 file's digest equals its own pin, and refuses one from another release with the instruction to
 rerun the command. A configuration that selects a different broker, or a managed service, is
 refused as `native-host-user-config-conflict` rather than rewritten, and a spool whose broker
@@ -558,11 +566,16 @@ verification/phase/result reporting; it does not turn `agc` into a nested submis
 
 ## Upgrade, recovery, and rollback
 
-For a protocol-5 upgrade, install the exact matching Python client first and invoke one public
-operation:
+For a protocol-5 upgrade, upgrade the Python client with the **same installer** you used to
+install it (`pipx upgrade agcoord`, `uv tool upgrade agcoord`, or
+`python -m pip install --upgrade agcoord` inside the same virtual environment — never run
+`pip install -U agcoord` after installing with `pipx` or `uv tool`, which leaves a second copy
+of `agc` on `PATH`). Check `agc --version` and `command -v agc` before running the host upgrade:
 
 ```bash
-python -m pip install --upgrade agcoord   # pin agcoord==<version> to move to an exact release
+pipx upgrade agcoord                     # or: uv tool upgrade agcoord
+                                         # or in the same virtualenv: python -m pip install --upgrade agcoord
+agc --version && command -v agc
 agc host upgrade --download
 ```
 
@@ -573,7 +586,22 @@ chmod 0700 /path/to/native-host-bundle
 agc host upgrade /path/to/native-host-bundle/agcoord-native-host-x86_64-linux.tar.gz
 ```
 
-The command verifies and stages the package while the current service remains available, drains
+On its first output line, `agc host upgrade` prints the version and resolved path of the `agc`
+client running it (`AGCoord: using agc <version> (<path>)`). Before staging or installing a drain
+guard, it queries the active installed broker's identity and compares its version with the
+running client's release:
+
+- **Same release**: prints that the active broker is already at that release, installs no drain
+  guard, does not drain, and exits `0`.
+- **Older release**: refuses before draining (`native-host-upgrade-downgrade-refused`), naming
+  both the active broker and client versions and pointing to
+  [Normal restart and rollback](#normal-restart-and-rollback), unless `--allow-downgrade` is
+  explicitly passed.
+- **Newer release**: prints `AGCoord: upgrading <active> -> <client>` and proceeds with staging,
+  draining, and activation.
+
+When the client is newer (or `--allow-downgrade` is explicitly passed for an older release), the
+command verifies and stages the package while the current service remains available, drains
 accepted work to zero through the installed outgoing broker's own identity, retains the exact ID,
 refreshes `sudo` authorization, stops the service, activates only against that drain, reloads,
 resumes the same ID, restarts, verifies the installed identity, waits for the restarted broker to
@@ -704,8 +732,10 @@ interrupted, no live file changed; repeat it. If activation is interrupted, leav
 stopped and repeat activation for the same selected package, which revalidates every final
 file before start. Never delete or replace the state directory as host-package recovery.
 
-To roll back between protocol-compatible native packages, stage the previously retained bundle
-and use the identical drain, stop, activate, reload, resume, and start sequence. Host activation
+To roll back between protocol-compatible native packages, either install the matching older client
+and run `agc host upgrade --allow-downgrade` (with `--download` or the retained bundle path), or
+stage the previously retained bundle and use the identical drain, stop, activate, reload, resume,
+and start sequence. Host activation
 never rewrites the spool. To roll a spool back to its retained protocol-4 baseline, first drain
 and stop the native service, run `/usr/libexec/agcoord/agcoord-broker rollback --state-dir PATH`
 while the current binary is still installed, then `agc resume ID`. That rollback restores the

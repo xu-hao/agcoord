@@ -1348,7 +1348,16 @@ def test_native_host_upgrade_is_one_public_cli_operation(monkeypatch, tmp_path: 
         "proof_run_id": "check-native-host-proof",
     }
 
-    def fake_upgrade(package_path, *, state_dir, checkout, require_pin, broker_sha256):
+    def fake_upgrade(
+        package_path,
+        *,
+        state_dir,
+        checkout,
+        require_pin,
+        broker_sha256,
+        allow_downgrade,
+        progress,
+    ):
         observed.append(
             {
                 "package": package_path,
@@ -1356,6 +1365,8 @@ def test_native_host_upgrade_is_one_public_cli_operation(monkeypatch, tmp_path: 
                 "checkout": checkout,
                 "require_pin": require_pin,
                 "broker_sha256": broker_sha256,
+                "allow_downgrade": allow_downgrade,
+                "progress": progress,
             }
         )
         return result
@@ -1382,6 +1393,8 @@ def test_native_host_upgrade_is_one_public_cli_operation(monkeypatch, tmp_path: 
             "checkout": Path.cwd(),
             "require_pin": False,
             "broker_sha256": None,
+            "allow_downgrade": False,
+            "progress": None,
         }
     ]
 
@@ -1532,12 +1545,17 @@ def test_native_host_install_user_fetches_then_installs_without_privileges(
         )
         == 0
     )
+    from agcoord import __version__
+
     assert observed == [
         ("fetch", None),
         ("install", downloaded, str(state_dir), None),
     ]
-    assert output.getvalue() == (
-        f"AGCoord: installed user broker 0.6.2 at {placed}; spool {state_dir} configured\n"
+    lines = output.getvalue().splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith(f"AGCoord: using agc {__version__} (")
+    assert lines[1] == (
+        f"AGCoord: installed user broker 0.6.2 at {placed}; spool {state_dir} configured"
     )
 
     output = StringIO()
@@ -2081,3 +2099,147 @@ def test_cli_log_drains_multipage_output_without_per_page_status_or_sleep(monkey
     assert followed.getvalue() == full_text
     # Sleeps once at the live EOF boundary rather than after each of the first three pages.
     assert len(sleeps) == 1
+
+
+def test_host_install_and_upgrade_print_resolved_client_path_and_version_first(
+    monkeypatch,
+    tmp_path: Path,
+):
+    from agcoord import __version__
+
+    real_dir = tmp_path / "venv" / "bin"
+    real_dir.mkdir(parents=True)
+    real_agc = real_dir / "agc"
+    real_agc.write_text("#!/bin/sh\n", encoding="utf-8")
+    link_dir = tmp_path / "local" / "bin"
+    link_dir.mkdir(parents=True)
+    symlink_agc = link_dir / "agc"
+    symlink_agc.symlink_to(real_agc)
+    monkeypatch.setattr(sys, "argv", [str(symlink_agc)])
+
+    package = tmp_path / "agcoord-native-host-x86_64-linux.tar.gz"
+    package.write_bytes(b"verified release package")
+
+    def fake_install(package_path, *, state_dir, checkout, require_pin, broker_sha256):
+        return {
+            "state": "complete",
+            "operation": "install",
+            "version": __version__,
+            "service": "active",
+            "proof_run_id": "check-native-host-proof",
+        }
+
+    upgrade_calls: list[dict[str, object]] = []
+
+    def fake_upgrade(
+        package_path,
+        *,
+        state_dir,
+        checkout,
+        require_pin,
+        broker_sha256,
+        allow_downgrade=False,
+        progress=None,
+    ):
+        upgrade_calls.append({"allow_downgrade": allow_downgrade})
+        if allow_downgrade:
+            if progress is not None:
+                progress(f"AGCoord: downgrading 99.0.0 -> {__version__}")
+            return {
+                "state": "complete",
+                "operation": "upgrade",
+                "version": __version__,
+                "previous_version": "99.0.0",
+                "drain_id": "drain-0123456789ab",
+                "service": "active",
+                "proof_run_id": "check-native-host-proof",
+            }
+        if progress is not None:
+            progress(f"AGCoord: upgrading 0.1.0 -> {__version__}")
+        return {
+            "state": "complete",
+            "operation": "upgrade",
+            "version": __version__,
+            "previous_version": "0.1.0",
+            "drain_id": "drain-0123456789ab",
+            "service": "active",
+            "proof_run_id": "check-native-host-proof",
+        }
+
+    monkeypatch.setattr(cli, "install_native_host", fake_install)
+    monkeypatch.setattr(cli, "upgrade_native_host", fake_upgrade)
+
+    expected_first = f"AGCoord: using agc {__version__} ({real_agc.resolve()})"
+
+    install_out = StringIO()
+    assert cli.run(_args("host", "install", str(package)), out=install_out) == 0
+    install_lines = install_out.getvalue().splitlines()
+    assert install_lines[0] == expected_first
+    assert f"installed native host {__version__}" in install_lines[1]
+
+    upgrade_out = StringIO()
+    assert cli.run(_args("host", "upgrade", str(package)), out=upgrade_out) == 0
+    upgrade_lines = upgrade_out.getvalue().splitlines()
+    assert upgrade_lines[0] == expected_first
+    assert upgrade_lines[1] == f"AGCoord: upgrading 0.1.0 -> {__version__}"
+    assert f"upgraded native host to {__version__}" in upgrade_lines[2]
+    assert upgrade_calls[-1] == {"allow_downgrade": False}
+
+    downgrade_out = StringIO()
+    assert (
+        cli.run(
+            _args("host", "upgrade", str(package), "--allow-downgrade"),
+            out=downgrade_out,
+        )
+        == 0
+    )
+    downgrade_lines = downgrade_out.getvalue().splitlines()
+    assert downgrade_lines[0] == expected_first
+    assert downgrade_lines[1] == f"AGCoord: downgrading 99.0.0 -> {__version__}"
+    assert f"downgraded native host to {__version__}" in downgrade_lines[2]
+    assert upgrade_calls[-1] == {"allow_downgrade": True}
+
+    json_out = StringIO()
+    assert cli.run(_args("--json", "host", "upgrade", str(package)), out=json_out) == 0
+    parsed = json.loads(json_out.getvalue())
+    assert parsed["state"] == "complete"
+    assert parsed["previous_version"] == "0.1.0"
+
+
+def test_host_cli_subprocess_prints_resolved_symlink_path_and_version_first(
+    tmp_path: Path,
+):
+    from agcoord import __version__
+
+    src_root = Path(__file__).resolve().parent.parent / "src"
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    agc_bin = venv_bin / "agc"
+    agc_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"sys.path.insert(0, {str(src_root)!r})\n"
+        "from agcoord.cli import main\n"
+        "raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    agc_bin.chmod(0o755)
+    link_dir = tmp_path / "path-bin"
+    link_dir.mkdir()
+    symlink_agc = link_dir / "agc"
+    symlink_agc.symlink_to(agc_bin)
+
+    missing_package = tmp_path / "missing-agcoord-native-host-x86_64-linux.tar.gz"
+    for subcommand in ("install", "upgrade"):
+        completed = subprocess.run(
+            [str(symlink_agc), "host", subcommand, str(missing_package)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            env=caller_environment(),
+        )
+        assert completed.returncode == 2
+        lines = completed.stdout.splitlines()
+        assert lines == [f"AGCoord: using agc {__version__} ({agc_bin.resolve()})"]
+        assert "error:" in completed.stderr
