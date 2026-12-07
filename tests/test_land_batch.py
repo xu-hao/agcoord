@@ -1604,3 +1604,69 @@ if bad:
         "published",
     ]
     assert row_a1["failure_reason"] == "gate-failed"
+
+
+def test_land_batch_ignores_merge_error_failures_in_adaptive_window(
+    coordinator,
+    tmp_path: Path,
+):
+    """Pre-gate merge-error failures must not collapse adaptive land batching to B = 1."""
+    _broker, client = coordinator
+    repo_dir = tmp_path / "merge-error-window"
+    remote, state_file, checkouts, _ = _setup_remote_and_worktrees(
+        repo_dir,
+        [
+            {"pr": 1, "base": "main", "branch": "feat/ok-1", "files": {"shared.txt": "main-v1\n", "ok1.txt": "1\n"}},
+            {"pr": 2, "base": "main", "branch": "feat/ok-2", "files": {"ok2.txt": "2\n"}},
+            {"pr": 3, "base": "main", "branch": "feat/ok-3", "files": {"ok3.txt": "3\n"}},
+            {"pr": 4, "base": "main", "branch": "feat/ok-4", "files": {"ok4.txt": "4\n"}},
+            # Conflicting PRs all touch shared.txt against initial base before PR #1 lands -> merge-error.
+            {"pr": 5, "base": "main", "branch": "feat/conflict-5", "files": {"shared.txt": "conflict-5\n"}},
+            {"pr": 6, "base": "main", "branch": "feat/conflict-6", "files": {"shared.txt": "conflict-6\n"}},
+            {"pr": 7, "base": "main", "branch": "feat/conflict-7", "files": {"shared.txt": "conflict-7\n"}},
+            {"pr": 8, "base": "main", "branch": "feat/conflict-8", "files": {"shared.txt": "conflict-8\n"}},
+            # Clean PRs queued after the 4 merge-errors should still batch together (p_hat = 0 / 4 -> B = 8).
+            {"pr": 9, "base": "main", "branch": "feat/batch-9", "files": {"ok9.txt": "9\n"}},
+            {"pr": 10, "base": "main", "branch": "feat/batch-10", "files": {"ok10.txt": "10\n"}},
+        ],
+    )
+    bin_dir = _install_stateful_gh(repo_dir / "bin", remote, state_file, repo_dir / "gh.jsonl")
+    env = _env_with_gh(bin_dir)
+    gate = _python("import sys; sys.exit(0)")
+
+    for pr in (1, 2, 3, 4):
+        rid = client.submit_land(
+            "github", pr, gate, checkout=str(checkouts[pr]),
+            label=f"land #{pr} passing baseline",
+            resources={"jobs": 1}, caller_pid=os.getpid(), environment=env,
+        )
+        _wait_terminal(client, rid, "passed")
+
+    for pr in (5, 6, 7, 8):
+        rid = client.submit_land(
+            "github", pr, gate, checkout=str(checkouts[pr]),
+            label=f"land #{pr} pre-gate conflict",
+            resources={"jobs": 1}, caller_pid=os.getpid(), environment=env,
+        )
+        row = _wait_terminal(client, rid, "failed")
+        assert row["failure_reason"] == "merge-error"
+
+    hold, release = _submit_hold(client, repo_dir, checkouts[9], "after-merge-errors")
+    r9 = client.submit_land(
+        "github", 9, gate, checkout=str(checkouts[9]),
+        label="land #9 post-conflict batch",
+        resources={"jobs": 1}, caller_pid=os.getpid(), environment=env,
+    )
+    r10 = client.submit_land(
+        "github", 10, gate, checkout=str(checkouts[10]),
+        label="land #10 post-conflict batch",
+        resources={"jobs": 1}, caller_pid=os.getpid(), environment=env,
+    )
+    release.touch()
+    _wait_terminal(client, hold, "passed")
+    row9 = _wait_terminal(client, r9, "passed")
+    row10 = _wait_terminal(client, r10, "passed")
+    assert row9["batch"] is not None
+    assert row10["batch"] is not None
+    assert len(row9["batch"]["members"]) == 2
+    assert row9["batch"]["max_batch_size"] == 8

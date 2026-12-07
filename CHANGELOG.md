@@ -5,6 +5,13 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Exclude pre-gate merge/preflight refusals (`merge-error`, `stale-main`, `head-changed`,
+  `pr-not-ready`, `avoided-commit`), post-gate `publish-failed` errors, and infrastructure/host
+  failures (`resource-enforcement-failed`, `gate-tree-setup-failed`, `gate-tree-checkout-missing`,
+  `batch-leader-failed`, `interrupted` rows) from the 16-run adaptive land batch-size history
+  window so only genuine gate outcomes (`passed`, `gate-failed`, `memory-oom`,
+  `overflow-runtime-exceeded`) influence adaptive batch sizing. #471 — Exclude pre-gate
+  merge/preflight and infrastructure failures from adaptive land batch-size history.
 - Stop placing jobs on an overflow pool whose executor keeps failing before a job starts, and
   requeue those unstarted jobs at their original queue position. Overflow executors now exit with
   status `123` (`EXIT_NOT_STARTED`) when nothing started remotely—including registry, `gcloud`,

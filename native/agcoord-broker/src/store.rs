@@ -1130,12 +1130,25 @@ pub fn compute_adaptive_land_batch_size(
     if cap_b <= 1 {
         return Ok(1);
     }
+    // Count only genuine gate outcomes so pre-gate merge/preflight refusals,
+    // post-gate publication failures, and infrastructure/host failures do not
+    // distort the group-testing failure rate or displace real gate runs.
     let mut statement = connection
         .prepare(
             "SELECT status FROM runs
              WHERE kind = 'land'
                AND repository_id = ?1
-               AND status IN ('passed', 'failed')
+               AND (
+                   status = 'passed'
+                   OR (
+                       status = 'failed'
+                       AND failure_reason IN (
+                           'gate-failed',
+                           'memory-oom',
+                           'overflow-runtime-exceeded'
+                       )
+                   )
+               )
              ORDER BY sequence DESC
              LIMIT ?2",
         )
@@ -6841,6 +6854,151 @@ mod tests {
         assert_eq!(
             configured_preempt_after(&paths).unwrap(),
             Duration::from_secs(45)
+        );
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    fn insert_land_outcome(
+        connection: &Connection,
+        repo_id: &str,
+        run_id: &str,
+        status: &str,
+        failure_reason: Option<&str>,
+    ) {
+        connection
+            .execute(
+                "INSERT INTO runs (
+                    run_id, status, kind, phase, label, agent, repository_id, repository,
+                    worktree_id, checkout, branch, head_sha, barrier, resources_json,
+                    resource_contract_json, resource_receipt_json, resource_state_json,
+                    failure_reason, caller_pid, command_json, environment_json,
+                    created_at, finished_at
+                 ) VALUES (
+                    ?1, ?2, 'land', 'complete', 'test-land', 'test', ?3, 'repo',
+                    'wt', '/tmp/wt', 'feat/test', '0000000000000000000000000000000000000000',
+                    1, '{\"jobs\":1}', '{}', '{}', '{}',
+                    ?4, 1, '[\"true\"]', '{}',
+                    '2026-12-07T00:00:00.000Z', '2026-12-07T00:00:01.000Z'
+                 )",
+                params![run_id, status, repo_id, failure_reason],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn adaptive_land_batch_size_excludes_pre_gate_publication_and_infra_failures() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state_dir = std::env::temp_dir().join(format!(
+            "agcoord-store-adaptive-batch-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&state_dir).unwrap();
+        let paths = Paths::new(&state_dir);
+        let connection =
+            initialize_native(&paths, &BTreeMap::from([("jobs".to_owned(), 4)])).unwrap();
+
+        // 1. Cold-start (< 4 gate outcomes) stays at B = 4 even with many pre-gate/infra failures.
+        let repo_cold = "repo-cold-start";
+        insert_land_outcome(&connection, repo_cold, "cold-p1", "passed", None);
+        insert_land_outcome(&connection, repo_cold, "cold-p2", "passed", None);
+        for idx in 0..10 {
+            insert_land_outcome(
+                &connection,
+                repo_cold,
+                &format!("cold-merge-{idx}"),
+                "failed",
+                Some("merge-error"),
+            );
+        }
+        assert_eq!(
+            compute_adaptive_land_batch_size(&paths, &connection, repo_cold).unwrap(),
+            4
+        );
+
+        // 2. Non-gate failures (pre-gate refusals, publish-failed, infra failures) neither count
+        // as gate failures nor displace older passed runs out of the 16-run sliding window.
+        let repo_clean = "repo-non-gate-excluded";
+        for idx in 0..4 {
+            insert_land_outcome(
+                &connection,
+                repo_clean,
+                &format!("clean-p{idx}"),
+                "passed",
+                None,
+            );
+        }
+        let non_gate_failures = [
+            ("failed", Some("merge-error")),
+            ("failed", Some("merge-error")),
+            ("failed", Some("stale-main")),
+            ("failed", Some("head-changed")),
+            ("failed", Some("pr-not-ready")),
+            ("failed", Some("avoided-commit")),
+            ("failed", Some("publish-failed")),
+            ("failed", Some("resource-enforcement-failed")),
+            ("failed", Some("gate-tree-setup-failed")),
+            ("failed", Some("gate-tree-checkout-missing")),
+            ("failed", Some("batch-leader-failed")),
+            ("interrupted", Some("host-oom")),
+            ("interrupted", Some("worker-result-lost")),
+            ("interrupted", Some("overflow-not-started")),
+            ("cancelled", None),
+        ];
+        for (idx, (status, reason)) in non_gate_failures.iter().enumerate() {
+            insert_land_outcome(
+                &connection,
+                repo_clean,
+                &format!("clean-ng-{idx}"),
+                status,
+                *reason,
+            );
+        }
+        // All 4 real gate runs passed (p_hat = 0.0 < 0.11) => B = 8.
+        assert_eq!(
+            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
+            8
+        );
+
+        // 3. Real gate failures (gate-failed, memory-oom, overflow-runtime-exceeded) still step down B.
+        insert_land_outcome(
+            &connection,
+            repo_clean,
+            "clean-gf-1",
+            "failed",
+            Some("gate-failed"),
+        );
+        // 1 / 5 = 0.20 (< 0.21) => B = 4
+        assert_eq!(
+            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
+            4
+        );
+        insert_land_outcome(
+            &connection,
+            repo_clean,
+            "clean-oom-1",
+            "failed",
+            Some("memory-oom"),
+        );
+        // 2 / 6 = 0.333 (< 0.38) => B = 2
+        assert_eq!(
+            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
+            2
+        );
+        insert_land_outcome(
+            &connection,
+            repo_clean,
+            "clean-rt-1",
+            "failed",
+            Some("overflow-runtime-exceeded"),
+        );
+        // 3 / 7 = 0.429 (>= 0.38) => B = 1
+        assert_eq!(
+            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
+            1
         );
 
         let _ = fs::remove_dir_all(&state_dir);
