@@ -337,7 +337,7 @@ def test_stopping_the_executor_deletes_the_batch_job(cloud: Cloud):
     cloud.answer("states", ["RUNNING"])
     process = cloud.start("sleep", "600")
     try:
-        cloud.wait_for_gcloud("batch", "jobs", "describe")
+        cloud.wait_for_gcloud("logging", "read")
         assert process.poll() is None
 
         process.send_signal(signal.SIGTERM)
@@ -356,12 +356,56 @@ def test_stopping_the_executor_before_the_batch_job_runs_reports_not_started(clo
     cloud.answer("states", ["QUEUED"])
     process = cloud.start("sleep", "600")
     try:
-        cloud.wait_for_gcloud("batch", "jobs", "describe")
+        cloud.wait_for_gcloud("logging", "read")
         assert process.poll() is None
 
         process.send_signal(signal.SIGTERM)
 
         assert process.wait(timeout=10) == 123
+        assert cloud.wait_for_gcloud("batch", "jobs", "delete")[3] == JOB
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+
+
+def _wait_for_stderr(process: subprocess.Popen[str], marker: str) -> None:
+    assert process.stderr is not None
+    for line in process.stderr:
+        if marker in line:
+            return
+    pytest.fail(f"executor exited before printing {marker!r}")
+
+
+def test_stopping_during_poll_sleep_checks_remote_state_before_reporting_not_started(cloud: Cloud):
+    cloud.answer("states", ["RUNNING"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",))
+    try:
+        _wait_for_stderr(process, "submitted Batch job")
+        assert process.poll() is None
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 128 + signal.SIGTERM
+        assert cloud.wait_for_gcloud("batch", "jobs", "delete")[3] == JOB
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+
+
+def test_stopping_fails_closed_when_final_prestart_state_check_fails(cloud: Cloud):
+    cloud.fail_times("describe", 5)
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",))
+    try:
+        _wait_for_stderr(process, "submitted Batch job")
+        assert process.poll() is None
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 128 + signal.SIGTERM
         assert cloud.wait_for_gcloud("batch", "jobs", "delete")[3] == JOB
         assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
     finally:

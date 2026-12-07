@@ -43,6 +43,7 @@ from agcoord.overflow_gcp import (
     Gcloud,
     LogRelay,
     Registry,
+    STOP_STATE_CHECK_TIMEOUT_SECONDS,
     follow_job,
     publish_job_image,
     resource_name,
@@ -261,9 +262,15 @@ class RunJob(CloudJobOutput):
             log_token=self.log_token,
         )
 
-    def state(self) -> str:
+    def state(self, *, timeout: float | None = None) -> str:
         execution = self.gcloud.json(
-            "run", "jobs", "executions", "describe", self.execution, f"--region={self.region}"
+            "run",
+            "jobs",
+            "executions",
+            "describe",
+            self.execution,
+            f"--region={self.region}",
+            timeout=timeout,
         )
         status = execution.get("status") if isinstance(execution, dict) else None
         if not isinstance(status, dict):
@@ -465,10 +472,18 @@ def main(arguments: Sequence[str] | None = None) -> int:
             raise ExecutorError(f"the Cloud Run job ended as {state} without a verdict")
     except Stopped:
         ignore_stop_signals()
+        confirmed_not_started = not started
+        if confirmed_not_started and job is not None and job.execution:
+            try:
+                confirmed_not_started = (
+                    job.state(timeout=STOP_STATE_CHECK_TIMEOUT_SECONDS) == "PENDING"
+                )
+            except ExecutorError:
+                confirmed_not_started = False
         # The execution is cancelled first: that is what stops the container.
         stopping = [job.cancel_command()] if job is not None and job.execution else []
         run_detached([*stopping, *reversed(cleanup)])
-        if not started:
+        if confirmed_not_started:
             _say("stopped before the Cloud Run execution started")
             return EXIT_NOT_STARTED
         return 128 + signal.SIGTERM
