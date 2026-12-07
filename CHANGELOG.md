@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+## 0.12.0 — 2026-12-07
+
+- Publish the coupled AGCoord `0.12.0` PyPI distribution and native
+  `x86_64-unknown-linux-musl` host bundle on GitHub Releases. The client and broker line moves to
+  `0.12.x`: a `0.12.0` client refuses a `0.11.x` broker outside host maintenance, so upgrade the
+  client with your installer (for example `pipx upgrade agcoord`, `uv tool upgrade agcoord`, or
+  `pip install agcoord==0.12.0` in its virtual environment) and the broker
+  (`agc host upgrade --download`) together. #475 — release AGCoord 0.12.0.
 - Confirm remote pre-start state in `agc overflow-gcp-batch` and `agc overflow-gcp-run` before
   exiting `123` (`EXIT_NOT_STARTED`) on `SIGTERM` after job submission, failing closed to
   `128 + SIGTERM` if the remote job has already entered `RUNNING` or if the bounded state check
