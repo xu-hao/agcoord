@@ -2443,7 +2443,14 @@ waits for publishing and records its authoritative result.
 When an admitted `land` row starts while other queued `land` rows target the same repository,
 target branch, normalized gate command, and compatible resource envelope, the coordinator bounds the
 batch to an adaptive power-of-two size $B = 2^k$ (clamped by `land_max_batch_size`, default `8`)
-from the sliding window of the last 16 `passed`/`failed` `land` runs on that `repository_id`:
+from the sliding window of the last 16 gate-bearing `land` outcomes on that `repository_id`
+(`status = 'passed'`, plus `status = 'failed'` rows whose `failure_reason` is a genuine gate or
+claim-limit failure: `gate-failed`, `memory-oom`, or `overflow-runtime-exceeded`; pre-gate
+merge/preflight refusals such as `merge-error`, `stale-main`, `head-changed`, `pr-not-ready`, and
+`avoided-commit`, post-gate `publish-failed` errors, and infrastructure/host failures such as
+`resource-enforcement-failed`, `gate-tree-setup-failed`, `gate-tree-checkout-missing`,
+`batch-leader-failed`, or `interrupted` rows are excluded so they neither inflate $\hat{p}$ nor
+displace real gate runs):
 cold-start (`< 4` runs) uses $B = 4$; failure rate $\hat{p} < 0.11 \rightarrow B = 8$ (or the
 configured power-of-two ceiling); $0.11 \le \hat{p} < 0.21 \rightarrow B = 4$;
 $0.21 \le \hat{p} < 0.38 \rightarrow B = 2$; and $\hat{p} \ge 0.38 \rightarrow B = 1$ (falling back
