@@ -57,6 +57,10 @@ ACCOUNT_HELP = (
 )
 
 
+#: Maximum seconds to spend re-checking remote state after SIGTERM before cleanup.
+STOP_STATE_CHECK_TIMEOUT_SECONDS = 5.0
+
+
 class Gcloud:
     """Run ``gcloud`` commands against one project, as one account when it is named."""
 
@@ -73,6 +77,7 @@ class Gcloud:
         *arguments: str,
         stdin: str | None = None,
         umask: int | None = None,
+        timeout: float | None = None,
     ) -> str:
         """Run one command and return its output, or fail without a verdict.
 
@@ -91,9 +96,14 @@ class Gcloud:
                 stderr=subprocess.PIPE,
                 text=True,
                 umask=-1 if umask is None else umask,
+                timeout=timeout,
             )
         except FileNotFoundError as exc:
             raise ExecutorError("gcloud is not installed on this machine") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ExecutorError(
+                f"gcloud {' '.join(arguments[:3])} timed out after {timeout}s"
+            ) from exc
         if completed.returncode != 0:
             detail = " ".join(completed.stderr.split())
             raise ExecutorError(
@@ -101,8 +111,13 @@ class Gcloud:
             )
         return completed.stdout
 
-    def json(self, *arguments: str, stdin: str | None = None) -> object:
-        output = self.run(*arguments, "--format=json", stdin=stdin)
+    def json(
+        self,
+        *arguments: str,
+        stdin: str | None = None,
+        timeout: float | None = None,
+    ) -> object:
+        output = self.run(*arguments, "--format=json", stdin=stdin, timeout=timeout)
         try:
             return json.loads(output or "null")
         except json.JSONDecodeError as exc:

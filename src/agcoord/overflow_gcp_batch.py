@@ -37,6 +37,7 @@ from agcoord.overflow_gcp import (
     Gcloud,
     LogRelay,
     Registry,
+    STOP_STATE_CHECK_TIMEOUT_SECONDS,
     follow_job,
     publish_job_image,
     resource_name,
@@ -193,8 +194,8 @@ class BatchJob(CloudJobOutput):
             log_token=self.log_token,
         )
 
-    def state(self) -> str:
-        job = self.gcloud.json("batch", "jobs", "describe", self.path)
+    def state(self, *, timeout: float | None = None) -> str:
+        job = self.gcloud.json("batch", "jobs", "describe", self.path, timeout=timeout)
         if not isinstance(job, dict):
             raise ExecutorError("Batch returned an invalid job")
         return str((job.get("status") or {}).get("state") or "STATE_UNSPECIFIED")
@@ -316,6 +317,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
         return create_executor_key_main("overflow-gcp-batch", selected[1:])
     args = _parser().parse_args(selected)
     cleanup: list[list[str]] = []
+    job: BatchJob | None = None
+    submitted = False
     started = False
     stop_on_signals()
     try:
@@ -353,6 +356,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 log_token=job.log_token,
             )
         )
+        submitted = True
         _say(f"submitted Batch job {job.name}; waiting for a machine")
 
         def note_state(observed: str) -> None:
@@ -378,9 +382,18 @@ def main(arguments: Sequence[str] | None = None) -> int:
             raise ExecutorError(f"the Batch job ended as {state} without a verdict")
     except Stopped:
         ignore_stop_signals()
+        confirmed_not_started = not started
+        if confirmed_not_started and submitted and job is not None:
+            try:
+                confirmed_not_started = (
+                    job.state(timeout=STOP_STATE_CHECK_TIMEOUT_SECONDS)
+                    in {"STATE_UNSPECIFIED", "QUEUED", "SCHEDULED"}
+                )
+            except ExecutorError:
+                confirmed_not_started = False
         # The job is deleted first: that is what stops the machine.
         run_detached(list(reversed(cleanup)))
-        if not started:
+        if confirmed_not_started:
             _say("stopped before the Batch job started")
             return EXIT_NOT_STARTED
         return 128 + signal.SIGTERM

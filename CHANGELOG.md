@@ -5,6 +5,11 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Confirm remote pre-start state in `agc overflow-gcp-batch` and `agc overflow-gcp-run` before
+  exiting `123` (`EXIT_NOT_STARTED`) on `SIGTERM` after job submission, failing closed to
+  `128 + SIGTERM` if the remote job has already entered `RUNNING` or if the bounded state check
+  fails. #473 — Confirm pre-start state before returning EXIT_NOT_STARTED on SIGTERM in GCP
+  overflow executors.
 - Exclude pre-gate merge/preflight refusals (`merge-error`, `stale-main`, `head-changed`,
   `pr-not-ready`, `avoided-commit`), post-gate `publish-failed` errors, and infrastructure/host
   failures (`resource-enforcement-failed`, `gate-tree-setup-failed`, `gate-tree-checkout-missing`,
