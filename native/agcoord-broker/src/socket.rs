@@ -294,8 +294,8 @@ pub fn authorize_peer_uid(actual_uid: libc::uid_t, expected_uid: libc::uid_t) ->
 
 fn set_socket_timeout(fd: RawFd, optname: libc::c_int, timeout: Duration) {
     let tv = libc::timeval {
-        tv_sec: timeout.as_secs() as libc::time_t,
-        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+        tv_sec: timeout.as_secs().try_into().unwrap_or(i64::MAX),
+        tv_usec: timeout.subsec_micros().into(),
     };
     // SAFETY: `tv` matches `timeval` expected by `SO_RCVTIMEO`/`SO_SNDTIMEO`.
     unsafe {
