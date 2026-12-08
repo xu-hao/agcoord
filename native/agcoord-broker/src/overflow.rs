@@ -1345,6 +1345,14 @@ pub fn handle_unstarted_exit(
     }))
 }
 
+#[derive(Default)]
+struct PoolFailureRow {
+    consecutive_failures: i64,
+    unavailable_since: Option<String>,
+    last_error: Option<String>,
+    probe_run_id: Option<String>,
+}
+
 fn record_pool_prestart_failure(
     connection: &Connection,
     pool_name: &str,
@@ -1353,17 +1361,27 @@ fn record_pool_prestart_failure(
     error_line: Option<&str>,
 ) -> Result<()> {
     let timestamp = now(connection)?;
-    let existing: Option<(i64, Option<String>, Option<String>, Option<String>)> = connection
+    let existing = connection
         .query_row(
             "SELECT consecutive_failures, unavailable_since, last_error, probe_run_id
                FROM overflow_pool_state WHERE pool = ?1",
             params![pool_name],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok(PoolFailureRow {
+                    consecutive_failures: row.get(0)?,
+                    unavailable_since: row.get(1)?,
+                    last_error: row.get(2)?,
+                    probe_run_id: row.get(3)?,
+                })
+            },
         )
         .optional()
-        .map_err(map_database_error)?;
-    let (prev_failures, prev_since, prev_error, probe_run_id) =
-        existing.unwrap_or((0, None, None, None));
+        .map_err(map_database_error)?
+        .unwrap_or_default();
+    let prev_failures = existing.consecutive_failures;
+    let prev_since = existing.unavailable_since;
+    let prev_error = existing.last_error;
+    let probe_run_id = existing.probe_run_id;
     let next_failures = (prev_failures.max(0) as u64).saturating_add(1);
     let was_probe = probe_run_id.as_deref() == Some(run_id);
     let unavailable_since = match prev_since {

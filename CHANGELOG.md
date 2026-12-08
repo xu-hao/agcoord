@@ -5,7 +5,7 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
-## 0.12.0 — 2026-12-07
+## 0.12.0 — 2026-12-08
 
 - Publish the coupled AGCoord `0.12.0` PyPI distribution and native
   `x86_64-unknown-linux-musl` host bundle on GitHub Releases. The client and broker line moves to
