@@ -615,26 +615,41 @@ def test_a_follower_reads_a_job_printing_with_no_broker_at_most_every_quarter_se
     """With no broker to hold the wait, a follower paces its own reads of a job that prints.
 
     The blocker stands in for a job that keeps printing after its broker died during a drain:
-    it prints while the client pauses, so a client that read before pausing finds nothing new.
+    it prints while the client pauses for a quarter second, so a client that read before
+    pausing finds nothing new.
     """
     client = waiting.waiting_client()
     assert client.drain(reason="maintenance", wait=False)["state"] == "draining"
     waiting.running.kill()
     seen = client.status(waiting.blocker)
     log = waiting.state / "logs" / f"{waiting.blocker}.log"
+    test_thread = threading.get_ident()
     pauses: list[float] = []
 
-    def printing_pause(seconds: float) -> None:
-        pauses.append(seconds)
-        with log.open("a", encoding="utf-8") as output:
-            output.write("printed\n")
+    class PrintingClock:
+        """The clock as the client module sees it, on this test's thread only.
+
+        Every other pause, and every other thread, keeps the real clock, so nothing else that
+        runs in this process can print for the job.
+        """
+
+        def __getattr__(self, name: str):
+            return getattr(time, name)
+
+        def sleep(self, seconds: float) -> None:
+            if threading.get_ident() != test_thread or seconds != 0.25:
+                time.sleep(seconds)
+                return
+            pauses.append(seconds)
+            with log.open("a", encoding="utf-8") as output:
+                output.write("printed\n")
 
     before = len(waiting.counted())
-    monkeypatch.setattr(queue_module.time, "sleep", printing_pause)
+    monkeypatch.setattr(queue_module, "time", PrintingClock())
     for _ in range(3):
         row = client.wait_for_change(waiting.blocker, seen, log_offset=seen["log_bytes"])
         assert row["status"] == "running"
-        assert row["log_bytes"] == seen["log_bytes"] + len("printed\n")
+        assert row["log_bytes"] == seen["log_bytes"] + len("printed\n"), pauses
         seen = row
     monkeypatch.undo()
 
