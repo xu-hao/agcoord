@@ -36,6 +36,22 @@ pub const USERNS_CAPABILITY: &str = "userns";
 pub const BUDGET_RESOURCE: &str = "cpu";
 pub const RUNTIME_EXCEEDED: &str = "overflow-runtime-exceeded";
 pub const RUNTIME_EXCEEDED_EXIT: i64 = 124;
+/// The stop reason of a placed run whose command was not reported running within the pool's
+/// start wait.  An executor that then confirms nothing started requeues the run; any other
+/// exit ends it without a verdict under this reason.
+pub const START_WAIT_EXCEEDED: &str = "overflow-start-wait-exceeded";
+/// The stages an executor may report, in order, with the placement column each one fills.
+/// `running` is the one the broker acts on: the runtime bound counts from it.
+pub const STAGES: [(&str, &str); 4] = [
+    ("image-pushed", "image_pushed_at"),
+    ("submitted", "submitted_at"),
+    ("scheduled", "scheduled_at"),
+    ("running", "running_at"),
+];
+/// A debug build reads an offset in whole seconds from this file in the state directory and
+/// adds it to every instant overflow timing measures, so tests control the clock of the
+/// start wait, the runtime bound, and budget charges without waiting.
+const TEST_CLOCK_FILE: &str = "test-clock-offset";
 pub const DELEGATED_CODE: &str = "overflow-delegated";
 /// The exit status with which an executor reports that nothing started remotely, so the
 /// run can keep its queue position and count toward the pool's pre-start circuit breaker.
@@ -43,6 +59,10 @@ pub const EXECUTOR_NOT_STARTED_EXIT: i64 = 123;
 pub const EXECUTOR_NOT_STARTED: &str = "overflow-not-started";
 /// Default consecutive pre-start failures before a pool becomes unavailable.
 pub const DEFAULT_FAILURE_THRESHOLD: u64 = 3;
+/// The longest default start wait, in whole seconds.  Several times what a spot machine
+/// takes to be provisioned and to pull a job image (three to five minutes measured on
+/// Google Cloud Batch), and a run that exceeds it is requeued rather than failed.
+pub const DEFAULT_START_ALLOWANCE: u64 = 900;
 /// Default cooldown in whole seconds before an unavailable pool admits one probe job.
 pub const DEFAULT_PROBE_AFTER: u64 = 300;
 /// Maximum pre-start returns per run before it ends interrupted instead of looping.
@@ -59,7 +79,11 @@ CREATE TABLE IF NOT EXISTS overflow_placements (
     budget_day TEXT NOT NULL,
     cpu_seconds INTEGER NOT NULL CHECK (cpu_seconds >= 0),
     settled INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0, 1)),
-    placed_at TEXT NOT NULL
+    placed_at TEXT NOT NULL,
+    image_pushed_at TEXT,
+    submitted_at TEXT,
+    scheduled_at TEXT,
+    running_at TEXT
 );
 CREATE INDEX IF NOT EXISTS overflow_placements_budget
     ON overflow_placements(pool, budget_day);
@@ -137,6 +161,9 @@ pub struct Pool {
     pub max_claim: BTreeMap<String, u64>,
     pub executor: Vec<String>,
     pub wait_threshold: u64,
+    /// Whole seconds from placement until the command must be reported running.
+    pub max_start_wait: u64,
+    /// Whole seconds the command may run once it is reported running.
     pub max_runtime: u64,
     pub budget: Option<Budget>,
     pub cpu_hour_price: Option<f64>,
@@ -511,6 +538,7 @@ impl Pool {
             "max_claim",
             "executor",
             "wait_threshold",
+            "max_start_wait",
             "max_runtime",
             "budget",
             "cpu_hour_price",
@@ -620,6 +648,17 @@ impl Pool {
                     "overflow pool {name} requires max_runtime in positive whole seconds"
                 ))
             })?;
+        let max_start_wait = match object.get("max_start_wait") {
+            None => max_runtime.min(DEFAULT_START_ALLOWANCE),
+            Some(value) => value
+                .as_u64()
+                .filter(|seconds| *seconds > 0 && *seconds <= u64::from(u32::MAX))
+                .ok_or_else(|| {
+                    config_error(format!(
+                        "overflow pool {name} max_start_wait must be positive whole seconds"
+                    ))
+                })?,
+        };
         let budget = match object.get("budget") {
             None | Some(Value::Null) => None,
             Some(value) => {
@@ -711,6 +750,7 @@ impl Pool {
             max_claim,
             executor,
             wait_threshold,
+            max_start_wait,
             max_runtime,
             budget,
             cpu_hour_price,
@@ -739,6 +779,7 @@ impl Pool {
         value.insert("max_claim".to_owned(), json!(self.max_claim));
         value.insert("executor".to_owned(), json!(self.executor));
         value.insert("wait_threshold".to_owned(), json!(self.wait_threshold));
+        value.insert("max_start_wait".to_owned(), json!(self.max_start_wait));
         value.insert("max_runtime".to_owned(), json!(self.max_runtime));
         value.insert(
             "budget".to_owned(),
@@ -779,13 +820,14 @@ impl Pool {
             })
     }
 
-    /// The worst-case CPU-seconds a placed row can consume before its runtime limit.
+    /// The worst-case CPU-seconds a placed row can be charged: its claimed CPUs from
+    /// placement through the whole start wait and the whole runtime.
     pub fn reservation(&self, resources: &BTreeMap<String, u64>) -> u64 {
         resources
             .get(BUDGET_RESOURCE)
             .copied()
             .unwrap_or(0)
-            .saturating_mul(self.max_runtime)
+            .saturating_mul(self.max_start_wait.saturating_add(self.max_runtime))
     }
 }
 
@@ -868,8 +910,86 @@ pub fn requested(environment: &BTreeMap<String, String>) -> bool {
     environment.get(ELIGIBLE).is_some_and(|value| value == "1")
 }
 
+/// Create the overflow tables, and add the stage columns to a placements table written
+/// before they existed.  Its placements keep a null time for every stage.
 pub fn ensure_schema(connection: &Connection) -> Result<()> {
-    connection.execute_batch(SCHEMA).map_err(map_database_error)
+    connection
+        .execute_batch(SCHEMA)
+        .map_err(map_database_error)?;
+    ensure_stage_columns(connection)
+}
+
+/// Add the stage columns to a placements table written before they existed, so that any
+/// reader of a spool, not only a serving owner, can read stage times.  A spool without
+/// overflow tables is left as it is.
+pub fn ensure_stage_columns(connection: &Connection) -> Result<()> {
+    if !schema_present(connection)? || missing_stage_columns(connection)?.is_empty() {
+        return Ok(());
+    }
+    add_missing_stage_columns(connection)
+}
+
+fn missing_stage_columns(connection: &Connection) -> Result<Vec<&'static str>> {
+    let mut missing = Vec::new();
+    for (_stage, column) in STAGES {
+        let present: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('overflow_placements') WHERE name = ?1",
+                params![column],
+                |row| row.get(0),
+            )
+            .map_err(map_database_error)?;
+        if present == 0 {
+            missing.push(column);
+        }
+    }
+    Ok(missing)
+}
+
+/// Add whatever stage columns are still missing.  Two first readers of an old spool may
+/// both have seen them missing, so the columns are checked again under the write lock,
+/// which a caller's own transaction already holds when there is one.
+fn add_missing_stage_columns(connection: &Connection) -> Result<()> {
+    let own_transaction = connection.is_autocommit();
+    if own_transaction {
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(map_database_error)?;
+    }
+    let added = (|| {
+        for column in missing_stage_columns(connection)? {
+            connection
+                .execute_batch(&format!(
+                    "ALTER TABLE overflow_placements ADD COLUMN {column} TEXT;"
+                ))
+                .map_err(map_database_error)?;
+        }
+        Ok(())
+    })();
+    if own_transaction {
+        let end = if added.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        connection.execute_batch(end).map_err(map_database_error)?;
+    }
+    added
+}
+
+/// The instant overflow timing measures against, as a stored UTC timestamp.
+pub fn clock(connection: &Connection, state_dir: &Path) -> Result<String> {
+    let offset = if cfg!(debug_assertions) {
+        fs::read_to_string(state_dir.join(TEST_CLOCK_FILE))
+            .ok()
+            .and_then(|text| text.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    connection
+        .query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
+            params![format!("{offset:+} seconds")],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)
 }
 
 fn table_present(connection: &Connection, table: &str) -> Result<bool> {
@@ -1065,7 +1185,13 @@ pub fn waited_seconds(connection: &Connection, since: &str) -> Result<u64> {
 /// Record a placement, its worst-case reservation, and the pre-placement row state needed
 /// if the executor fails before starting the job.  The caller holds the admission
 /// transaction, so the reservation commits with the row's transition to running.
-pub fn place(connection: &Connection, run: &RunRecord, pool: &Pool, log_offset: u64) -> Result<()> {
+pub fn place(
+    connection: &Connection,
+    run: &RunRecord,
+    pool: &Pool,
+    log_offset: u64,
+    now: &str,
+) -> Result<()> {
     ensure_schema(connection)?;
     let day = budget_day(connection, pool.budget.as_ref())?;
     connection
@@ -1078,12 +1204,13 @@ pub fn place(connection: &Connection, run: &RunRecord, pool: &Pool, log_offset: 
     connection
         .execute(
             "INSERT INTO overflow_placements (run_id, pool, budget_day, cpu_seconds, placed_at)
-             VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 run.run_id,
                 pool.name,
                 day,
                 pool.reservation(&run.resources).min(i64::MAX as u64) as i64,
+                now,
             ],
         )
         .map_err(map_database_error)?;
@@ -1425,7 +1552,12 @@ fn record_pool_prestart_failure(
 /// Also updates pool health: a placed run that started clears consecutive pre-start
 /// failures (and restores an unavailable pool on a successful probe); an aborted run clears
 /// any probe lock without altering pool availability.
-pub fn settle(connection: &Connection, run: &RunRecord, started_remotely: bool) -> Result<()> {
+pub fn settle(
+    connection: &Connection,
+    run: &RunRecord,
+    started_remotely: bool,
+    now: &str,
+) -> Result<()> {
     let placed_pool: Option<String> = if schema_present(connection)? {
         connection
             .query_row(
@@ -1446,10 +1578,10 @@ pub fn settle(connection: &Connection, run: &RunRecord, started_remotely: bool) 
                  SET settled = 1,
                      cpu_seconds = MIN(
                          cpu_seconds,
-                         ?2 * (CAST((julianday('now') - julianday(placed_at)) * 86400.0 AS INTEGER) + 1)
+                         ?2 * (CAST((julianday(?3) - julianday(placed_at)) * 86400.0 AS INTEGER) + 1)
                      )
                  WHERE run_id = ?1 AND settled = 0",
-                params![run.run_id, cpus.min(i64::MAX as u64) as i64],
+                params![run.run_id, cpus.min(i64::MAX as u64) as i64, now],
             )
             .map_err(map_database_error)?;
     }
@@ -1507,18 +1639,164 @@ pub fn reset_pool_state(connection: &Connection, pool_name: &str) -> Result<bool
     Ok(was_unavailable)
 }
 
-/// Whether a placed run has held its pool capacity longer than the pool allows.
-pub fn runtime_exceeded(connection: &Connection, run_id: &str, pool: &Pool) -> Result<bool> {
-    let elapsed: Option<f64> = connection
+/// Whether a stop was requested because a placed run ran past one of its pool's bounds,
+/// so that an executor which then confirms nothing started may still requeue the run.
+pub fn stopped_at_bound(failure_reason: Option<&str>) -> bool {
+    matches!(failure_reason, Some(RUNTIME_EXCEEDED | START_WAIT_EXCEEDED))
+}
+
+/// The bound a placed run has run past at `now`, as its stop reason: the runtime once its
+/// command was reported running, counted from that report, and otherwise the start wait,
+/// counted from placement.
+pub fn bound_exceeded(
+    connection: &Connection,
+    run_id: &str,
+    pool: &Pool,
+    now: &str,
+) -> Result<Option<&'static str>> {
+    // Whole milliseconds, so a bound is reached exactly at its second.
+    let placement: Option<(i64, Option<i64>)> = connection
         .query_row(
-            "SELECT (julianday('now') - julianday(placed_at)) * 86400.0
+            "SELECT CAST(round((julianday(?2) - julianday(placed_at)) * 86400000.0) AS INTEGER),
+                    CAST(round((julianday(?2) - julianday(running_at)) * 86400000.0) AS INTEGER)
              FROM overflow_placements WHERE run_id = ?1 AND settled = 0",
-            params![run_id],
-            |row| row.get(0),
+            params![run_id, now],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(map_database_error)?;
-    Ok(elapsed.is_some_and(|elapsed| elapsed >= pool.max_runtime as f64))
+    let reached = |elapsed: i64, bound: u64| elapsed >= (bound as i64).saturating_mul(1000);
+    Ok(match placement {
+        Some((_, Some(running))) if reached(running, pool.max_runtime) => Some(RUNTIME_EXCEEDED),
+        Some((placed, None)) if reached(placed, pool.max_start_wait) => Some(START_WAIT_EXCEEDED),
+        _ => None,
+    })
+}
+
+/// Ask a placed run to stop at the bound it ran past, and say whether it was asked.  The
+/// start wait applies only while no `running` report is recorded, checked in the same
+/// statement, so a report committed after the bound was read keeps the run going.
+pub fn request_bound_stop(
+    connection: &Connection,
+    run_id: &str,
+    reason: &str,
+    requested_at: &str,
+) -> Result<bool> {
+    let changed = connection
+        .execute(
+            "UPDATE runs SET cancel_requested = 1, cancel_requested_at = ?1,
+                 failure_reason = ?2
+             WHERE run_id = ?3
+               AND status = 'running'
+               AND cancel_requested = 0
+               AND NOT (kind = 'land' AND phase = 'publishing')
+               AND (?2 != ?4 OR NOT EXISTS (
+                   SELECT 1 FROM overflow_placements
+                    WHERE run_id = ?3 AND settled = 0 AND running_at IS NOT NULL
+               ))",
+            params![requested_at, reason, run_id, START_WAIT_EXCEEDED],
+        )
+        .map_err(map_database_error)?;
+    Ok(changed > 0)
+}
+
+/// Record that a placed run's executor reached `stage`, at `now` unless an earlier report
+/// of that stage was recorded, and return the recorded time.  The caller has proven that
+/// the report comes from the run's admitted worker tree while the run is running.
+///
+/// A report that arrives after the bound then in force (the start wait before `running`,
+/// the runtime after it) is refused, so a late report never extends a run.  Recording
+/// `running` also lowers the run's budget reservation to what it can still use: its
+/// claimed CPUs from placement to the report plus the whole runtime.
+pub fn record_stage(
+    connection: &Connection,
+    run: &RunRecord,
+    pool: &Pool,
+    stage: &str,
+    now: &str,
+) -> Result<Option<String>> {
+    let Some((_, column)) = STAGES.iter().find(|(name, _)| *name == stage) else {
+        return Err(AppError::new(
+            "broker-overflow-stage-invalid",
+            format!(
+                "overflow stage must be one of {}",
+                STAGES.map(|(name, _)| name).join(", ")
+            ),
+        ));
+    };
+    if let Some(bound) = bound_exceeded(connection, &run.run_id, pool, now)? {
+        return Err(AppError::new(
+            "broker-overflow-stage-late",
+            format!(
+                "overflow stage {stage} of {} arrived after its bound ({bound})",
+                run.run_id
+            ),
+        ));
+    }
+    connection
+        .execute(
+            &format!(
+                "UPDATE overflow_placements SET {column} = COALESCE({column}, ?2)
+                 WHERE run_id = ?1 AND settled = 0"
+            ),
+            params![run.run_id, now],
+        )
+        .map_err(map_database_error)?;
+    if stage == "running" {
+        let cpus = run.resources.get(BUDGET_RESOURCE).copied().unwrap_or(0);
+        connection
+            .execute(
+                "UPDATE overflow_placements
+                 SET cpu_seconds = MIN(
+                     cpu_seconds,
+                     ?2 * (CAST((julianday(running_at) - julianday(placed_at)) * 86400.0
+                                AS INTEGER) + 1 + ?3)
+                 )
+                 WHERE run_id = ?1 AND settled = 0 AND running_at IS NOT NULL",
+                params![
+                    run.run_id,
+                    cpus.min(i64::MAX as u64) as i64,
+                    pool.max_runtime.min(i64::MAX as u64) as i64,
+                ],
+            )
+            .map_err(map_database_error)?;
+    }
+    connection
+        .query_row(
+            &format!("SELECT {column} FROM overflow_placements WHERE run_id = ?1 AND settled = 0"),
+            params![run.run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(Option::flatten)
+        .map_err(map_database_error)
+}
+
+/// The stage times of a run's current or latest placement, or null when it was never
+/// placed.  `finished` is the run's own end; a stage no one observed is null.
+pub fn stages_of(connection: &Connection, run: &RunRecord) -> Result<Value> {
+    if !schema_present(connection)? {
+        return Ok(Value::Null);
+    }
+    let stages = connection
+        .query_row(
+            "SELECT placed_at, image_pushed_at, submitted_at, scheduled_at, running_at
+             FROM overflow_placements WHERE run_id = ?1",
+            params![run.run_id],
+            |row| {
+                Ok(json!({
+                    "placed": row.get::<_, String>(0)?,
+                    "image_pushed": row.get::<_, Option<String>>(1)?,
+                    "submitted": row.get::<_, Option<String>>(2)?,
+                    "scheduled": row.get::<_, Option<String>>(3)?,
+                    "running": row.get::<_, Option<String>>(4)?,
+                    "finished": run.finished_at,
+                }))
+            },
+        )
+        .optional()
+        .map_err(map_database_error)?;
+    Ok(stages.unwrap_or(Value::Null))
 }
 
 /// The public record of each pool: its configuration, what its running rows hold,
@@ -1616,12 +1894,372 @@ mod tests {
         .unwrap();
         assert_eq!(parse_pools_json(&pools_json(&pools)).unwrap(), pools);
         assert_eq!(pools[0].budget.as_ref().unwrap().cpu_seconds, 360_000);
+        // Sixteen CPUs through the default 900-second start wait and the hour of runtime.
         assert_eq!(
             pools[0].reservation(&BTreeMap::from([("cpu".to_owned(), 16)])),
-            57_600
+            72_000
         );
         assert!(!pools[0].privileged);
         assert!(pools[0].capabilities.is_empty());
+    }
+
+    #[test]
+    fn the_start_wait_defaults_to_the_start_allowance_and_accepts_only_positive_whole_seconds() {
+        let pool = |extra: Value| {
+            let mut value = json!({
+                "name": "cloud",
+                "capacities": {"jobs": 1, "cpu": 4},
+                "executor": ["run-elsewhere"],
+                "max_runtime": 3600,
+            });
+            for (key, item) in extra.as_object().unwrap() {
+                value[key] = item.clone();
+            }
+            parse_pools(Some(&json!([value])))
+        };
+        // Without the key, the start wait is the start allowance, or the runtime when that
+        // is shorter.
+        assert_eq!(pool(json!({})).unwrap()[0].max_start_wait, 900);
+        assert_eq!(
+            pool(json!({"max_runtime": 600})).unwrap()[0].max_start_wait,
+            600
+        );
+        let explicit = pool(json!({"max_start_wait": 900})).unwrap();
+        assert_eq!(explicit[0].max_start_wait, 900);
+        assert_eq!(parse_pools_json(&pools_json(&explicit)).unwrap(), explicit);
+        // The reservation covers the claimed CPUs through the start wait and the runtime.
+        assert_eq!(
+            explicit[0].reservation(&BTreeMap::from([("cpu".to_owned(), 2)])),
+            2 * (900 + 3600)
+        );
+        for invalid in [json!(0), json!(-1), json!(1.5), json!("900"), json!(null)] {
+            assert_eq!(
+                pool(json!({"max_start_wait": invalid})).unwrap_err().code,
+                "broker-config-invalid",
+                "{invalid}"
+            );
+        }
+        assert_eq!(
+            pool(json!({"max_start_wait": u64::from(u32::MAX) + 1}))
+                .unwrap_err()
+                .code,
+            "broker-config-invalid"
+        );
+    }
+
+    fn placed_run(run_id: &str, cpus: u64) -> RunRecord {
+        let resources = BTreeMap::from([("cpu".to_owned(), cpus)]);
+        RunRecord {
+            sequence: 1,
+            run_id: run_id.to_owned(),
+            status: "running".to_owned(),
+            kind: "check".to_owned(),
+            phase: "running".to_owned(),
+            label: run_id.to_owned(),
+            agent: "unnamed".to_owned(),
+            repository_id: "repository".to_owned(),
+            repository: "repository".to_owned(),
+            worktree_id: "worktree".to_owned(),
+            checkout: std::path::PathBuf::from("/"),
+            branch: "branch".to_owned(),
+            head_sha: None,
+            barrier: false,
+            resource_contract: json!({}),
+            resource_receipt: initial_receipt(&resources),
+            resource_state: BTreeMap::new(),
+            resources,
+            gate_run_id: None,
+            publication_adapter: None,
+            publication_request: None,
+            failure_reason: None,
+            gate_exit_status: None,
+            reported_exit_status: None,
+            caller_pid: 1,
+            command: vec!["true".to_owned()],
+            environment: BTreeMap::new(),
+            created_at: "2026-12-01T09:59:00.000Z".to_owned(),
+            started_at: Some("2026-12-01T10:00:00.000Z".to_owned()),
+            finished_at: None,
+            exit_status: None,
+            worker_pid: Some(1),
+            worker_start_token: Some("token".to_owned()),
+            cancel_requested: false,
+        }
+    }
+
+    fn cloud_pool(extra: Value) -> Pool {
+        let mut value = json!({
+            "name": "cloud",
+            "capacities": {"jobs": 1, "cpu": 16},
+            "executor": ["run-elsewhere"],
+            "max_runtime": 3600,
+        });
+        for (key, item) in extra.as_object().unwrap() {
+            value[key] = item.clone();
+        }
+        parse_pools(Some(&json!([value]))).unwrap().remove(0)
+    }
+
+    /// A placements table as a broker before the stage columns wrote it, holding one
+    /// placement made at 10:00 with the given reservation.
+    fn pre_stage_store(reservation: i64) -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE overflow_placements (
+                     run_id TEXT PRIMARY KEY,
+                     pool TEXT NOT NULL,
+                     budget_day TEXT NOT NULL,
+                     cpu_seconds INTEGER NOT NULL CHECK (cpu_seconds >= 0),
+                     settled INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0, 1)),
+                     placed_at TEXT NOT NULL
+                 );
+                 INSERT INTO overflow_placements (run_id, pool, budget_day, cpu_seconds, placed_at)
+                 VALUES ('check-old', 'cloud', '2026-12-01', {reservation},
+                         '2026-12-01T10:00:00.000Z');"
+            ))
+            .unwrap();
+        connection
+    }
+
+    fn reserved(connection: &Connection) -> i64 {
+        connection
+            .query_row(
+                "SELECT cpu_seconds FROM overflow_placements WHERE run_id = 'check-old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_placement_from_before_the_stage_columns_counts_its_start_wait_from_placement() {
+        let connection = pre_stage_store(2 * 3600);
+        ensure_stage_columns(&connection).unwrap();
+        ensure_schema(&connection).unwrap();
+        let pool = cloud_pool(json!({"max_start_wait": 3600}));
+        let run = placed_run("check-old", 2);
+        let at = |instant: &str| bound_exceeded(&connection, "check-old", &pool, instant).unwrap();
+        assert_eq!(at("2026-12-01T10:59:59.000Z"), None);
+        assert_eq!(at("2026-12-01T11:00:00.000Z"), Some(START_WAIT_EXCEEDED));
+        let report = |instant: &str| record_stage(&connection, &run, &pool, "running", instant);
+        assert_eq!(
+            report("2026-12-01T10:30:00.000Z").unwrap(),
+            Some("2026-12-01T10:30:00.000Z".to_owned())
+        );
+        // A repeated report keeps the first time.
+        assert_eq!(
+            report("2026-12-01T10:40:00.000Z").unwrap(),
+            Some("2026-12-01T10:30:00.000Z".to_owned())
+        );
+        assert_eq!(at("2026-12-01T11:29:59.000Z"), None);
+        assert_eq!(at("2026-12-01T11:30:00.000Z"), Some(RUNTIME_EXCEEDED));
+        assert_eq!(
+            record_stage(
+                &connection,
+                &run,
+                &pool,
+                "landed",
+                "2026-12-01T10:30:00.000Z"
+            )
+            .unwrap_err()
+            .code,
+            "broker-overflow-stage-invalid"
+        );
+    }
+
+    #[test]
+    fn a_report_after_its_bound_is_refused_and_never_extends_the_run() {
+        let connection = pre_stage_store(16 * (900 + 3600));
+        ensure_schema(&connection).unwrap();
+        let pool = cloud_pool(json!({"max_start_wait": 900}));
+        let run = placed_run("check-old", 16);
+        // The start wait ran out at 10:15; the broker has not stopped the run yet.
+        let late = record_stage(
+            &connection,
+            &run,
+            &pool,
+            "running",
+            "2026-12-01T10:15:00.000Z",
+        )
+        .unwrap_err();
+        assert_eq!(late.code, "broker-overflow-stage-late");
+        assert_eq!(
+            bound_exceeded(&connection, "check-old", &pool, "2026-12-01T10:15:00.000Z").unwrap(),
+            Some(START_WAIT_EXCEEDED)
+        );
+        // Any stage, not only running, is refused once the bound has passed.
+        assert_eq!(
+            record_stage(
+                &connection,
+                &run,
+                &pool,
+                "scheduled",
+                "2026-12-01T10:20:00.000Z"
+            )
+            .unwrap_err()
+            .code,
+            "broker-overflow-stage-late"
+        );
+        record_stage(
+            &connection,
+            &run,
+            &pool,
+            "running",
+            "2026-12-01T10:14:59.000Z",
+        )
+        .unwrap();
+        assert_eq!(
+            record_stage(
+                &connection,
+                &run,
+                &pool,
+                "scheduled",
+                "2026-12-01T11:14:58.000Z"
+            )
+            .unwrap(),
+            Some("2026-12-01T11:14:58.000Z".to_owned())
+        );
+        assert_eq!(
+            record_stage(
+                &connection,
+                &run,
+                &pool,
+                "submitted",
+                "2026-12-01T11:14:59.000Z"
+            )
+            .unwrap_err()
+            .code,
+            "broker-overflow-stage-late"
+        );
+    }
+
+    #[test]
+    fn the_running_report_lowers_the_reservation_to_what_the_run_can_still_use() {
+        let pool = cloud_pool(json!({}));
+        let run = placed_run("check-old", 16);
+        let placed = pool.reservation(&run.resources) as i64;
+        assert_eq!(placed, 16 * (900 + 3600));
+        let connection = pre_stage_store(placed);
+        ensure_schema(&connection).unwrap();
+        // Two minutes from placement to running: 16 CPUs for those seconds, converted to
+        // whole seconds exactly as a settlement converts them (cut to the second, plus one),
+        // plus the runtime.
+        record_stage(
+            &connection,
+            &run,
+            &pool,
+            "running",
+            "2026-12-01T10:02:00.000Z",
+        )
+        .unwrap();
+        let held: i64 = connection
+            .query_row(
+                "SELECT CAST((julianday('2026-12-01T10:02:00.000Z')
+                              - julianday('2026-12-01T10:00:00.000Z')) * 86400 AS INTEGER) + 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(held == 120 || held == 121);
+        assert_eq!(reserved(&connection), 16 * (held + 3600));
+        // Other stages, and a repeated running report, leave it alone.
+        record_stage(
+            &connection,
+            &run,
+            &pool,
+            "scheduled",
+            "2026-12-01T10:03:00.000Z",
+        )
+        .unwrap();
+        record_stage(
+            &connection,
+            &run,
+            &pool,
+            "running",
+            "2026-12-01T10:04:00.000Z",
+        )
+        .unwrap();
+        assert_eq!(reserved(&connection), 16 * (held + 3600));
+    }
+
+    #[test]
+    fn a_running_report_committed_after_the_start_wait_was_read_keeps_the_run_going() {
+        let connection = pre_stage_store(16 * (900 + 3600));
+        ensure_schema(&connection).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE runs (
+                     run_id TEXT PRIMARY KEY, status TEXT, kind TEXT, phase TEXT,
+                     cancel_requested INTEGER, cancel_requested_at TEXT, failure_reason TEXT
+                 );
+                 INSERT INTO runs VALUES
+                     ('check-old', 'running', 'check', 'running', 0, NULL, NULL);",
+            )
+            .unwrap();
+        let pool = cloud_pool(json!({"max_start_wait": 900}));
+        let run = placed_run("check-old", 16);
+        // The broker reads the start wait as passed ...
+        let reason = bound_exceeded(&connection, "check-old", &pool, "2026-12-01T10:15:00.500Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reason, START_WAIT_EXCEEDED);
+        // ... a running report made before the bound commits before the stop is written ...
+        record_stage(
+            &connection,
+            &run,
+            &pool,
+            "running",
+            "2026-12-01T10:14:59.000Z",
+        )
+        .unwrap();
+        // ... so the stop is not written and the run keeps running.
+        assert!(
+            !request_bound_stop(&connection, "check-old", reason, "2026-12-01T10:15:00.600Z")
+                .unwrap()
+        );
+        let cancel: i64 = connection
+            .query_row("SELECT cancel_requested FROM runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cancel, 0);
+        // Its runtime bound still stops it.
+        assert!(
+            request_bound_stop(
+                &connection,
+                "check-old",
+                RUNTIME_EXCEEDED,
+                "2026-12-01T11:14:59.000Z"
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn two_first_readers_of_an_old_spool_both_add_the_stage_columns_without_conflict() {
+        let directory = std::env::temp_dir().join(format!(
+            "agcoord-stage-columns-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let database = directory.join("queue.sqlite3");
+        pre_stage_store(0)
+            .execute("VACUUM INTO ?1", params![database.to_str().unwrap()])
+            .unwrap();
+        let first = Connection::open(&database).unwrap();
+        let second = Connection::open(&database).unwrap();
+        // Both openers see the columns missing before either adds them ...
+        assert_eq!(missing_stage_columns(&first).unwrap().len(), STAGES.len());
+        assert_eq!(missing_stage_columns(&second).unwrap().len(), STAGES.len());
+        // ... the second adds them, and the first, checking again under the lock, adds none.
+        ensure_stage_columns(&second).unwrap();
+        add_missing_stage_columns(&first).unwrap();
+        assert!(missing_stage_columns(&first).unwrap().is_empty());
+        drop((first, second));
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

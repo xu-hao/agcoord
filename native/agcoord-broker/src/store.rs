@@ -649,6 +649,15 @@ pub struct ChildLeaseRequest {
     pub owner_start_token: String,
 }
 
+/// An overflow executor's report that the placed run it carries reached one stage.
+#[derive(Clone, Debug)]
+pub struct OverflowStageRequest {
+    pub run_id: String,
+    pub stage: String,
+    pub owner_pid: u32,
+    pub owner_start_token: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct ChildLeaseOwnerRequest {
     pub lease_id: String,
@@ -1890,6 +1899,7 @@ pub fn open_protocol5(paths: &Paths) -> Result<Connection> {
     validate_schema(&connection)?;
     ensure_land_batch_schema(&connection)?;
     crate::preempt::ensure_schema(&connection)?;
+    crate::overflow::ensure_stage_columns(&connection)?;
     maintenance_record(&connection)?;
     Ok(connection)
 }
@@ -3047,6 +3057,7 @@ pub fn status(paths: &Paths, run_id: &str) -> Result<Value> {
         Some(&attempts),
     );
     result["batch_slice"] = batch_slice(&connection, &run.run_id)?;
+    result["overflow_stages"] = crate::overflow::stages_of(&connection, &run)?;
     Ok(result)
 }
 
@@ -3313,6 +3324,58 @@ pub fn validate_child_cpu_leases(connection: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Record an overflow executor's stage report for the placed run it carries.
+///
+/// Only a live descendant of the run's admitted worker may report, and only while the run
+/// is running, placed, and not being stopped: a report then cannot outlive the attempt it
+/// describes.  The first report of each stage wins.
+pub fn report_overflow_stage(paths: &Paths, request: &OverflowStageRequest) -> Result<Value> {
+    let owner = owner_info(paths)?;
+    let connection = open_protocol5(paths)?;
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(map_database_error)?;
+    let run = load_run(&connection, &request.run_id)?;
+    let pool = crate::overflow::live_placements(&connection)?
+        .get(&run.run_id)
+        .and_then(|name| owner.overflow_pools.iter().find(|pool| pool.name == *name))
+        .cloned();
+    let admitted = run.status == "running"
+        && !run.cancel_requested
+        && pool.is_some()
+        && run.worker_pid.is_some()
+        && run.worker_start_token.is_some()
+        && same_worker_process(run.worker_pid, run.worker_start_token.as_deref())
+        && same_process(request.owner_pid, &request.owner_start_token)
+        && is_descendant_process(
+            request.owner_pid,
+            &request.owner_start_token,
+            run.worker_pid.unwrap(),
+            run.worker_start_token.as_deref().unwrap(),
+        );
+    if !admitted {
+        return Err(AppError::new(
+            "broker-overflow-stage-refused",
+            format!(
+                "caller is not a live descendant of placed run {} while it runs",
+                request.run_id
+            ),
+        ));
+    }
+    let now = crate::overflow::clock(&connection, &paths.state_dir)?;
+    let at = crate::overflow::record_stage(
+        &connection,
+        &run,
+        pool.as_ref().unwrap(),
+        &request.stage,
+        &now,
+    )?;
+    connection
+        .execute_batch("COMMIT")
+        .map_err(map_database_error)?;
+    Ok(json!({"run_id": run.run_id, "stage": request.stage, "at": at}))
 }
 
 pub fn request_child_cpu_lease(paths: &Paths, request: &ChildLeaseRequest) -> Result<Value> {
@@ -4108,13 +4171,14 @@ pub fn cancel(paths: &Paths, run_id: &str, crash_after_commit: bool) -> Result<V
         connection
             .execute(
                 "UPDATE runs SET cancel_requested = 1, cancel_requested_at = ?1,
-                     failure_reason = CASE WHEN failure_reason IN (?2, ?3) THEN NULL
+                     failure_reason = CASE WHEN failure_reason IN (?2, ?3, ?4) THEN NULL
                                            ELSE failure_reason END
-                 WHERE run_id = ?4",
+                 WHERE run_id = ?5",
                 params![
                     timestamp,
                     crate::preempt::PREEMPTED,
                     crate::overflow::RUNTIME_EXCEEDED,
+                    crate::overflow::START_WAIT_EXCEEDED,
                     run_id,
                 ],
             )

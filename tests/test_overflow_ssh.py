@@ -112,12 +112,19 @@ class Destination:
         environment = {
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "HOME": os.environ.get("HOME", "/"),
-            # The executor subprocess must import the package under test.
-            "PYTHONPATH": str(Path(agcoord.__file__).resolve().parents[1]),
+            # The executor subprocess must import the package under test, and reports its
+            # stages to a stand-in that accepts them.
+            "PYTHONPATH": os.pathsep.join(
+                [
+                    str(Path(__file__).resolve().parent / "stage_stand_in"),
+                    str(Path(agcoord.__file__).resolve().parents[1]),
+                ]
+            ),
             "FAKE_STATE": str(self.state),
             "AGCOORD_RUN_ID": "check-0123456789ab",
             "AGCOORD_OVERFLOW_POOL": "workstation",
             "AGCOORD_OVERFLOW_MAX_RUNTIME": "60",
+            "AGCOORD_OVERFLOW_MAX_START_WAIT": "60",
             "AGCOORD_OVERFLOW_RESOURCES": json.dumps(RESOURCES),
             "AGCOORD_OVERFLOW_CONTRACT": json.dumps(CONTRACT),
         }
@@ -401,3 +408,63 @@ def test_privileged_placement_or_flag_adds_privileged_to_remote_container_run(
         assert run_flags.count("--privileged") == 1
     else:
         assert "--privileged" not in run_flags
+
+
+def _run_in_process(
+    destination: Destination, monkeypatch: pytest.MonkeyPatch, refuse_running: int
+) -> tuple[int, list[str]]:
+    """Run the executor's ``main`` here with a stand-in for the broker's stage callback."""
+    from agcoord import overflow_ssh
+
+    reports: list[str] = []
+    refusals = [refuse_running]
+
+    def recorder(stage: str, say) -> bool:
+        reports.append(stage)
+        if stage == "running" and refusals[0] > 0:
+            refusals[0] -= 1
+            return False
+        return True
+
+    monkeypatch.setattr(overflow_ssh, "report_stage", recorder)
+    monkeypatch.setattr(overflow_ssh, "RUNNING_REPORT_PAUSE_SECONDS", 0.0)
+    monkeypatch.delenv("AGCOORD_STATE_DIR", raising=False)
+    for name, value in destination.environment().items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.chdir(destination.repository)
+    handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        status = overflow_ssh.main(
+            ["--ssh-option", "Port=2222", "builder@workstation", "--", "true"]
+        )
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+    return status, reports
+
+
+def test_a_running_report_is_retried_before_the_container_starts(
+    destination: Destination, monkeypatch: pytest.MonkeyPatch
+):
+    status, reports = _run_in_process(destination, monkeypatch, refuse_running=1)
+
+    assert status == 0
+    assert reports == ["image-pushed", "running", "running"]
+    assert any(call[0] == "run" for call in destination.calls(remote=True))
+
+
+def test_a_running_report_never_accepted_ends_as_not_started_without_running_anything(
+    destination: Destination,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    from agcoord.overflow_ssh import RUNNING_REPORT_ATTEMPTS
+
+    status, reports = _run_in_process(
+        destination, monkeypatch, refuse_running=RUNNING_REPORT_ATTEMPTS
+    )
+
+    assert status == 123
+    assert reports.count("running") == RUNNING_REPORT_ATTEMPTS
+    assert "the broker did not accept that the job is running" in capsys.readouterr().err
+    assert not any(call[0] == "run" for call in destination.calls(remote=True))

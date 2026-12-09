@@ -19,7 +19,7 @@ import shutil
 import signal
 import subprocess
 import tarfile
-from typing import IO, Mapping, Sequence
+from typing import IO, Callable, Mapping, Sequence
 
 
 REPOSITORY_CONFIG = ".agcoord/overflow.json"
@@ -33,6 +33,27 @@ EXIT_NO_VERDICT = 125
 
 #: The exit status of a job stopped at its runtime limit, as ``timeout`` reports it.
 EXIT_RUNTIME_EXCEEDED = 124
+
+
+def report_stage(stage: str, say: Callable[[str], None]) -> bool:
+    """Tell the broker that the placed job reached ``stage``, and say whether it accepted.
+
+    The broker counts the pool's runtime bound from ``running`` and shows every stage's
+    time in ``agc show``.  A report that cannot be delivered is written to the job's log
+    and returns False; the caller decides whether to report again.
+    """
+    from agcoord.queue import STATE_DIR_ENV, CoordinatorClient, CoordinatorError
+
+    state_dir = os.environ.get(STATE_DIR_ENV)
+    if not state_dir:
+        say(f"cannot report stage {stage} to the broker: {STATE_DIR_ENV} is not set")
+        return False
+    try:
+        CoordinatorClient(state_dir=state_dir, autostart=False).report_overflow_stage(stage)
+    except (CoordinatorError, OSError) as error:
+        say(f"cannot report stage {stage} to the broker: {error}")
+        return False
+    return True
 
 
 class ExecutorError(RuntimeError):
@@ -426,6 +447,7 @@ class Placement:
 
     run_id: str
     max_runtime: int
+    max_start_wait: int
     resources: Mapping[str, int]
     limits: ContainerLimits
     privileged: bool = False
@@ -448,10 +470,11 @@ def placement(
     environment: Mapping[str, str],
     target: EnforcementTarget = CONTAINER,
 ) -> Placement:
-    """Read the run ID, runtime limit, and claims the broker gave a placed job's executor."""
+    """Read the run ID, start wait, runtime limit, and claims the broker gave a placed job's executor."""
     try:
         run_id = environment["AGCOORD_RUN_ID"]
         max_runtime = int(environment["AGCOORD_OVERFLOW_MAX_RUNTIME"])
+        max_start_wait = int(environment["AGCOORD_OVERFLOW_MAX_START_WAIT"])
         resources = json.loads(environment["AGCOORD_OVERFLOW_RESOURCES"])
         contract = json.loads(environment["AGCOORD_OVERFLOW_CONTRACT"])
     except (KeyError, ValueError) as exc:
@@ -462,6 +485,7 @@ def placement(
     raw_privileged = environment.get(OVERFLOW_PRIVILEGED_ENV, "0")
     if (
         max_runtime <= 0
+        or max_start_wait <= 0
         or not isinstance(resources, dict)
         or not isinstance(contract, dict)
         or raw_privileged not in {"", "0", "1"}
@@ -470,6 +494,7 @@ def placement(
     return Placement(
         run_id=run_id,
         max_runtime=max_runtime,
+        max_start_wait=max_start_wait,
         resources=resources,
         limits=container_limits(resources, contract, target),
         privileged=raw_privileged == "1",

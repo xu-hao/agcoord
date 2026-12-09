@@ -84,9 +84,11 @@ def test_the_command_runs_once_as_one_cloud_run_job_sized_to_the_claim(cloud: Cl
     assert token_match is not None
     expected_wrapped = container_command(["python", "-m", "pytest", "-q"], log_token=token_match.group(1))
     assert spec == {
-        # Cloud Run never runs the command a second time, and stops it at the pool's limit.
+        # Cloud Run never runs the command a second time.  It stops the command only after
+        # the pool's 600-second start wait, its 900-second runtime, and a minute, so the
+        # broker always ends it first.
         "maxRetries": 0,
-        "timeoutSeconds": 900,
+        "timeoutSeconds": 1560,
         "serviceAccountName": RUNNER,
         "containers": [
             {
@@ -179,6 +181,7 @@ def _placed(cpus: int | None, memory: int | None, tmpfs: int | None) -> Placemen
     return Placement(
         run_id=RUN_ID,
         max_runtime=900,
+        max_start_wait=600,
         resources=resources,
         limits=ContainerLimits(cpus=cpus, memory=memory, tmpfs=tmpfs),
     )
@@ -634,3 +637,27 @@ def test_chunked_interleaved_output_matches_local_row_emission_order(
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == expected
+
+
+def test_cloud_run_reports_each_stage_once_and_running_until_accepted(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+):
+    from agcoord import overflow_gcp_run
+
+    cloud.answer("states", ["PENDING", "RUNNING", "RUNNING", "RUNNING", "SUCCEEDED"])
+    reports: list[str] = []
+    refusals = [1]
+
+    def recorder(stage: str, say) -> bool:
+        reports.append(stage)
+        if stage == "running" and refusals[0] > 0:
+            refusals[0] -= 1
+            return False
+        return True
+
+    monkeypatch.setattr(overflow_gcp_run, "report_stage", recorder)
+
+    assert cloud.run_in_process(monkeypatch, overflow_gcp_run, "true") == 0
+
+    # Cloud Run has no scheduling stage to observe.
+    assert reports == ["image-pushed", "submitted", "running", "running"]

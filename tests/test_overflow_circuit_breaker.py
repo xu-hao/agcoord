@@ -399,6 +399,7 @@ if [ "$mode" = "prestart-hang" ]; then
   trap 'echo "stopped before the job started" >&2; exit 123' TERM INT
   while :; do sleep 0.05; done
 fi
+'{sys.executable}' -c 'import sys; from agcoord.overflow_image import report_stage; report_stage("running", sys.exit)'
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--" ]; then
     shift

@@ -8346,7 +8346,7 @@ fn write_overflow_executor(directory: &Path) -> PathBuf {
     let executor = directory.join("agcoord-test-executor");
     fs::write(
         &executor,
-        "#!/bin/sh\nprintf '%s\\n' \"$AGCOORD_OVERFLOW_POOL\" \"$AGCOORD_OVERFLOW_MAX_RUNTIME\" \"$AGCOORD_OVERFLOW_RESOURCES\" \"$@\" >\"$0.seen\"\nprintf '%s\\n' \"$AGCOORD_OVERFLOW_CONTRACT\" >\"$0.contract\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$AGCOORD_OVERFLOW_POOL\" \"$AGCOORD_OVERFLOW_MAX_RUNTIME\" \"$AGCOORD_OVERFLOW_MAX_START_WAIT\" \"$AGCOORD_OVERFLOW_RESOURCES\" \"$@\" >\"$0.seen\"\nprintf '%s\\n' \"$AGCOORD_OVERFLOW_CONTRACT\" >\"$0.contract\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
     )
     .unwrap();
     fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
@@ -10645,11 +10645,19 @@ fn an_eligible_row_overflows_to_a_pool_after_its_wait_threshold() {
     assert_eq!(placed["pool"], "elsewhere");
     let seen = fs::read_to_string(executor.with_extension("seen")).unwrap();
     let seen: Vec<_> = seen.lines().collect();
+    // The pool's runtime, and its start wait, by default the runtime when that is shorter.
     assert_eq!(
-        &seen[..5],
-        ["elsewhere", "60", "{\"cpu\":2,\"jobs\":1}", "--flag", "--"]
+        &seen[..6],
+        [
+            "elsewhere",
+            "60",
+            "60",
+            "{\"cpu\":2,\"jobs\":1}",
+            "--flag",
+            "--"
+        ]
     );
-    assert_eq!(seen[5], "/bin/sh");
+    assert_eq!(seen[6], "/bin/sh");
 
     // The pool holds the placed claim; this machine's allocations and the row that did
     // not allow overflow are unaffected.
@@ -10697,9 +10705,10 @@ fn an_eligible_row_overflows_to_a_pool_after_its_wait_threshold() {
     assert_eq!(pool["allocations"], json!({"cpu": 2, "jobs": 1}));
     assert_eq!(pool["budget"]["rollover_utc"], "06:00");
     assert_eq!(pool["cpu_hour_price"], 0.5);
-    // Two CPUs for the 60-second limit are reserved while the run is live.
+    // Two CPUs for the 60-second start wait plus the 60-second runtime are reserved while
+    // the run is live.
     let reserved = pool["budget"]["used_cpu_hours"].as_f64().unwrap();
-    assert!((reserved - 120.0 / 3600.0).abs() < 1e-9, "{reserved}");
+    assert!((reserved - 240.0 / 3600.0).abs() < 1e-9, "{reserved}");
     let local_row = status(&state, "check-local");
     assert_eq!(local_row["status"], "queued");
     assert_eq!(local_row["blocked_by"], json!(["resource:cpu"]));
@@ -10735,13 +10744,15 @@ fn an_overflow_budget_bounds_concurrent_reservations() {
     let checkout = temporary.path().join("checkout");
     fs::create_dir(&checkout).unwrap();
     let executor = write_overflow_executor(temporary.path());
-    // Each two-CPU row reserves one CPU-hour, so the budget covers one live reservation.
+    // Each two-CPU row reserves 4/3 CPU-hours for its 600-second start wait and 1800-second
+    // runtime, so the budget covers one live reservation.
     write_overflow_config(
         &state,
         json!({
             "name": "paid",
             "capacities": {"jobs": 4, "cpu": 8},
             "executor": [executor.to_str().unwrap()],
+            "max_start_wait": 600,
             "max_runtime": 1800,
             "budget": {"cpu_hours_per_day": 1.5},
         }),
@@ -10791,22 +10802,95 @@ fn an_overflow_budget_bounds_concurrent_reservations() {
     assert!(broker.terminate().success());
 }
 
+/// Move the clock that overflow timing in a debug broker measures to `offset` seconds
+/// after the real time, for this state directory's broker and its callbacks.
+fn set_overflow_clock(state: &Path, offset: i64) {
+    fs::write(state.join("test-clock-offset"), offset.to_string()).unwrap();
+}
+
+/// Write a test-owned executor that waits for `go` before it reports the carried command
+/// running through the broker's stage callback, then runs it.  Stopped before `go`, it
+/// exits 123: nothing started.  Each start appends a line to `attempts`.
+fn write_reporting_executor(directory: &Path, go: &Path, attempts: &Path) -> PathBuf {
+    let executor = directory.join("agcoord-reporting-executor");
+    let report = directory.join("report.json");
+    fs::write(
+        &executor,
+        format!(
+            "#!/bin/sh\n\
+             echo \"$AGCOORD_RUN_ID\" >>'{attempts}'\n\
+             trap 'exit 123' TERM\n\
+             while [ ! -e '{go}' ]; do sleep 0.02; done\n\
+             token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)\n\
+             '{broker}' overflow-stage --state-dir \"$AGCOORD_STATE_DIR\" \
+             --run-id \"$AGCOORD_RUN_ID\" --stage running --owner-pid $$ \
+             --owner-start-token \"$token\" >'{report}' || exit 125\n\
+             trap - TERM\n\
+             while [ \"$1\" != -- ]; do shift; done\n\
+             shift\n\
+             exec \"$@\"\n",
+            attempts = attempts.display(),
+            go = go.display(),
+            broker = BROKER,
+            report = report.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    executor
+}
+
+/// Wait until the broker has completed a whole scheduling pass begun after this call: two
+/// local checks, the second submitted after the first passed, both pass.  Each pass checks
+/// every placed run's bounds before it admits or observes anything, so a bound the clock
+/// had already reached would have stopped its run by then.
+fn complete_a_broker_pass(state: &Path, checkout: &Path, name: &str) {
+    for step in ["first", "second"] {
+        let run_id = format!("check-pass-{name}-{step}");
+        let repository = format!("repo-pass-{name}-{step}");
+        let marker = checkout.join(format!("{run_id}.done"));
+        submit_ok_in_worktree(
+            state,
+            &Submission {
+                run_id: &run_id,
+                kind: "check",
+                repository: &repository,
+                checkout,
+                command: touch_command(&marker),
+                gate_run_id: None,
+            },
+            &[("cpu", 1)],
+            None,
+        );
+        wait_status(state, &run_id, "passed");
+    }
+}
+
+fn line_count(path: &Path) -> usize {
+    fs::read_to_string(path).map_or(0, |text| text.lines().count())
+}
+
 #[test]
-fn a_placed_run_is_stopped_at_the_pool_runtime_limit() {
+fn a_slow_start_keeps_the_whole_runtime_counted_from_the_running_report() {
     let temporary = TestDirectory::new("overflow-runtime");
     let state = temporary.path().join("state");
     let checkout = temporary.path().join("checkout");
     fs::create_dir(&checkout).unwrap();
-    let executor = write_overflow_executor(temporary.path());
+    let go = temporary.path().join("go");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_reporting_executor(temporary.path(), &go, &attempts);
     write_overflow_config(
         &state,
         json!({
             "name": "bounded",
             "capacities": {"jobs": 1, "cpu": 2},
             "executor": [executor.to_str().unwrap()],
-            "max_runtime": 1,
+            "max_start_wait": 7200,
+            "max_runtime": 3600,
+            "budget": {"cpu_hours_per_day": 100},
         }),
     );
+    set_overflow_clock(&state, 0);
     let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
     let entered = temporary.path().join("entered");
     let never_released = temporary.path().join("never-released");
@@ -10823,15 +10907,291 @@ fn a_placed_run_is_stopped_at_the_pool_runtime_limit() {
         },
         &[("cpu", 2)],
     );
+    wait_for(Duration::from_secs(5), || line_count(&attempts) == 1);
+    let placed = status(&state, "check-long");
+    assert_eq!(placed["overflow_stages"]["running"], Value::Null);
+
+    // The machine took fifty minutes to start the command.
+    set_overflow_clock(&state, 3000);
+    fs::write(&go, "go").unwrap();
     wait_for(Duration::from_secs(5), || entered.exists());
+    let report: Value =
+        serde_json::from_slice(&fs::read(temporary.path().join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["stage"], "running");
+
+    // Reaching running lowered the reservation from the start wait and runtime to the 3000
+    // seconds it took plus the runtime.
+    let used = snapshot(&state).unwrap()["overflow_pools"][0]["budget"]["used_cpu_hours"]
+        .as_f64()
+        .unwrap()
+        * 3600.0;
+    assert!(
+        (2.0 * (3000.0 + 1.0 + 3600.0)..=2.0 * (3002.0 + 3600.0)).contains(&used),
+        "{used}"
+    );
+
+    // An hour after placement, the command has run for less than the pool's runtime.
+    set_overflow_clock(&state, 3000 + 3599);
+    complete_a_broker_pass(&state, &checkout, "runtime");
+    let running = status(&state, "check-long");
+    assert_eq!(running["status"], "running");
+    assert_eq!(running["cancel_requested"], false);
+    let stages = &running["overflow_stages"];
+    assert_eq!(stages["running"], report["at"]);
+    assert!(stages["placed"].as_str().unwrap() < stages["running"].as_str().unwrap());
+    for unobserved in ["image_pushed", "submitted", "scheduled", "finished"] {
+        assert_eq!(stages[unobserved], Value::Null, "{unobserved}");
+    }
+
+    // Past the runtime counted from the running report, the run is ended as before.
+    set_overflow_clock(&state, 3000 + 3601);
     let stopped = wait_status(&state, "check-long", "failed");
     assert_eq!(stopped["pool"], "bounded");
     assert_eq!(stopped["failure_reason"], "overflow-runtime-exceeded");
     assert_eq!(stopped["exit_status"], 124);
+    assert!(stopped["overflow_stages"]["finished"].is_string());
     assert_eq!(
         snapshot(&state).unwrap()["overflow_pools"][0]["allocations"],
         json!({"cpu": 0, "jobs": 0})
     );
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_started() {
+    let temporary = TestDirectory::new("overflow-start-wait");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let never = temporary.path().join("never");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_reporting_executor(temporary.path(), &never, &attempts);
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "slow",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_start_wait": 600,
+            "max_runtime": 3600,
+            "failure_threshold": 10,
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    let ran = temporary.path().join("ran");
+
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-unstarted",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: touch_command(&ran),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+    let mut offset = 0;
+    for attempt in 1..=4 {
+        wait_for(Duration::from_secs(5), || line_count(&attempts) == attempt);
+        // Just short of the start wait, the placement holds.
+        set_overflow_clock(&state, offset + 599);
+        complete_a_broker_pass(&state, &checkout, &format!("start-wait-{attempt}"));
+        assert_eq!(status(&state, "check-unstarted")["status"], "running");
+        assert_eq!(line_count(&attempts), attempt);
+        offset += 601;
+        set_overflow_clock(&state, offset);
+    }
+    let ended = wait_status(&state, "check-unstarted", "interrupted");
+    assert_eq!(ended["failure_reason"], "overflow-not-started");
+    assert_eq!(ended["exit_status"], 125);
+    assert_eq!(line_count(&attempts), 4);
+    assert!(!ran.exists());
+    let log = run_log(&state, "check-unstarted");
+    assert!(
+        log.contains("requeued at its original position (return 1/3)"),
+        "{log}"
+    );
+    assert!(
+        log.contains("did not start check-unstarted after 3 requeues"),
+        "{log}"
+    );
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn an_executor_stopped_at_the_start_wait_without_confirming_ends_without_a_verdict() {
+    let temporary = TestDirectory::new("overflow-start-wait-unconfirmed");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    // This executor never reports a stage, so only the start wait bounds it.
+    let executor = write_overflow_executor(temporary.path());
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "silent",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_runtime": 3600,
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    let entered = temporary.path().join("entered");
+    let never_released = temporary.path().join("never-released");
+
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-silent",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: blocking_command(&entered, &never_released, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+    wait_for(Duration::from_secs(5), || entered.exists());
+    // Without max_start_wait, the start wait is the 900-second start allowance, shorter
+    // than this pool's runtime, counted from placement.
+    set_overflow_clock(&state, 899);
+    complete_a_broker_pass(&state, &checkout, "silent");
+    assert_eq!(status(&state, "check-silent")["status"], "running");
+    set_overflow_clock(&state, 900);
+    let stopped = wait_status(&state, "check-silent", "interrupted");
+    assert_eq!(stopped["failure_reason"], "overflow-start-wait-exceeded");
+    assert_eq!(stopped["exit_status"], 125);
+    assert_eq!(stopped["overflow_stages"]["running"], Value::Null);
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_spool_whose_placements_predate_stage_times_is_readable_before_an_owner_upgrades_it() {
+    let temporary = TestDirectory::new("overflow-stage-read-path");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let executor = write_overflow_executor(temporary.path());
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "elsewhere",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_runtime": 3600,
+        }),
+    );
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    let done = temporary.path().join("done");
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-before",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: touch_command(&done),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+    wait_status(&state, "check-before", "passed");
+    assert!(broker.terminate().success());
+    // Return the placements table to the shape an earlier broker wrote.
+    let connection = Connection::open(state.join("queue.sqlite3")).unwrap();
+    for column in [
+        "image_pushed_at",
+        "submitted_at",
+        "scheduled_at",
+        "running_at",
+    ] {
+        connection
+            .execute_batch(&format!(
+                "ALTER TABLE overflow_placements DROP COLUMN {column};"
+            ))
+            .unwrap();
+    }
+    drop(connection);
+
+    // No owner runs: status reads the spool directly.
+    let shown = status(&state, "check-before");
+    assert_eq!(shown["pool"], "elsewhere");
+    let stages = &shown["overflow_stages"];
+    assert!(stages["placed"].is_string());
+    assert!(stages["finished"].is_string());
+    for unobserved in ["image_pushed", "submitted", "scheduled", "running"] {
+        assert_eq!(stages[unobserved], Value::Null, "{unobserved}");
+    }
+}
+
+#[test]
+fn only_the_placed_runs_worker_tree_may_report_its_stages() {
+    let temporary = TestDirectory::new("overflow-stage-identity");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let executor = write_overflow_executor(temporary.path());
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "elsewhere",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_runtime": 3600,
+        }),
+    );
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-placed",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: blocking_command(&entered, &release, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+    wait_for(Duration::from_secs(5), || entered.exists());
+    let own_pid = std::process::id().to_string();
+    let stat = fs::read_to_string("/proc/self/stat").unwrap();
+    let own_token = stat[stat.rfind(')').unwrap() + 2..]
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .to_owned();
+    let refused = run(&[
+        "overflow-stage",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "check-placed",
+        "--stage",
+        "running",
+        "--owner-pid",
+        &own_pid,
+        "--owner-start-token",
+        &own_token,
+    ]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("broker-overflow-stage-refused"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(
+        status(&state, "check-placed")["overflow_stages"]["running"],
+        Value::Null
+    );
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, "check-placed", "passed");
     assert!(broker.terminate().success());
 }
 

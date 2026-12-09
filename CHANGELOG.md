@@ -5,6 +5,46 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Count an overflow pool's `max_runtime` from the moment the job's command is running instead of
+  from placement, so building and pushing the image, the provider's queue, and machine start no
+  longer use up the time the command may run. A new optional pool key, `max_start_wait` (positive
+  whole seconds, default `900`, or `max_runtime` when that is shorter), bounds the wait from
+  placement until the command is running; 900 seconds is several times the three to five minutes
+  a spot machine was measured to take, and a job that exceeds it is requeued, not failed. The
+  built-in executors report each stage to the broker through a new admitted callback
+  (`CoordinatorClient.report_overflow_stage`), retry the `running` report until it is accepted
+  (bounded, ending without a verdict or as not started), and `agc show --json` shows a placed
+  job's `overflow_stages`: `placed`, `image_pushed`, `submitted`, `scheduled`, `running`, and
+  `finished`, with `null` for a stage nobody observed. The broker refuses a stage report that
+  arrives after its bound. A job whose start wait runs out is stopped; if its executor confirms
+  nothing started it is requeued as before (at most three times, then
+  `interrupted`/`overflow-not-started`), and otherwise it ends `interrupted` with exit status
+  125 and `failure_reason=overflow-start-wait-exceeded`. Batch's `maxRunDuration` and Cloud
+  Run's task timeout become `max_start_wait` plus `max_runtime` plus 60 seconds, so the broker,
+  not the provider, ends a job at its runtime however late the `running` report is accepted;
+  executors receive the start wait as `AGCOORD_OVERFLOW_MAX_START_WAIT`. #482 — Start an overflow pool's runtime bound
+  when the job's command starts, and bound the wait for a machine separately.
+
+  Budget reservations change. A placement used to reserve the claimed CPUs for `max_runtime`
+  (C x R). It now reserves C x (S + R), where S is the pool's start wait, and lowers that to
+  C x (time to `running` + R) when the executor reports `running`; the charge when the job ends
+  is unchanged, from placement to its end. A claim that fitted a fresh budget day of B CPU-hours
+  before (C x R <= B) and satisfies C x (S + R) > B is no longer placed. For example, with
+  `budget.cpu_hours_per_day` 24, `max_runtime` 3600 and the default start wait of 900 seconds, a
+  16-CPU claim reserved 16 CPU-hours and now reserves 20 at placement, about 16.5 once its command
+  runs after two minutes, and still fits; a 20-CPU claim reserved 20 and now needs 25, so it is
+  never placed on that pool. Lower `max_start_wait` or raise the budget to keep such claims.
+
+  Operators who upgrade without changing their configuration see: a start wait of at most 900
+  seconds on every pool; built-in executors given the full `max_runtime` for the command; larger
+  reservations at placement, as above; and a custom executor that never reports `running` stopped
+  when its start wait runs out, ending `interrupted`/`overflow-start-wait-exceeded` instead of
+  running for `max_runtime`. A job waiting for a machine, for example beyond the provider's CPU
+  quota, used to wait until its `max_runtime` ran out; it is now stopped and requeued when its
+  start wait runs out, each such timeout counts as a pre-start failure toward the pool's
+  `failure_threshold`, and at the default of 3 the pool becomes unavailable after three jobs in a
+  row wait out their start wait.
+
 ## 0.12.0 — 2026-12-08
 
 - Publish the coupled AGCoord `0.12.0` PyPI distribution and native
