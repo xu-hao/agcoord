@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Callable, Sequence, TypeVar
@@ -34,8 +35,13 @@ NATIVE_BROKER_ENV = "AGCOORD_TEST_NATIVE_BROKER"
 ADMITTED_RUN_VARIABLES = ("AGCOORD_RUN_ID", "AGCOORD_RUN_KIND", "AGCOORD_STATE_DIR")
 #: The home this session started with, before each test was given its own.
 SESSION_HOME = Path.home()
-#: Fails any test that reaches a state directory this session started with.
-STATE_DIRECTORY_GUARD = StateDirectoryGuard(os.environ)
+#: Fails any test that reaches a state directory this session started with. The suite's own
+#: checkout, working directory, and temporary directory stay usable even inside one, as when
+#: the suite runs as a gate from a checkout in its coordinator's state directory.
+STATE_DIRECTORY_GUARD = StateDirectoryGuard(
+    os.environ,
+    owned=(ROOT, Path.cwd(), tempfile.gettempdir()),
+)
 sys.addaudithook(STATE_DIRECTORY_GUARD.audit)
 _native_broker_scratch: Path | None = None
 _native_broker: Path | None = None

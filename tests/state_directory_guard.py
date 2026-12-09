@@ -10,17 +10,18 @@ While a test phase runs, a Python audit hook watches the test process. A file,
 directory, or socket operation on a path inside one of those directories, or a child
 process whose command line or environment names one, or whose environment would resolve
 the default state directory there, is refused before it happens and fails the test. The
-hook reads only the paths the operation names, never the directories themselves. A child
+hook reads only the paths the operation names, never the directories themselves. What the
+session itself was given is its own even inside such a directory: an admitted run's
+checkout and temporary directory can lie in its coordinator's state directory. A child
 started with an environment that names no home at all is not checked.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 import os
 import string
-import tempfile
 import threading
 from typing import Any
 
@@ -59,7 +60,12 @@ def _inside(path: str, root: str) -> bool:
 class StateDirectoryGuard:
     """The session's state directories and the audit hook that keeps tests out of them."""
 
-    def __init__(self, environment: Mapping[str, str]) -> None:
+    def __init__(
+        self,
+        environment: Mapping[str, str],
+        *,
+        owned: Iterable[str | os.PathLike[str]],
+    ) -> None:
         default = {
             name: value for name, value in environment.items() if name != "AGCOORD_STATE_DIR"
         }
@@ -76,14 +82,13 @@ class StateDirectoryGuard:
             parent, name = os.path.split(lexical)
             roots.add(os.path.join(os.path.realpath(parent), name))
         self.roots = tuple(sorted(roots))
-        # An admitted run's own scratch directory may lie inside its coordinator's state
-        # directory; the run owns it, and so do the tests it runs.
-        scratch = tempfile.gettempdir()
+        # A directory the session owns stays its own inside a root, but never a whole root.
         self.exempt = tuple(
             sorted(
                 path
-                for path in {os.path.abspath(scratch), os.path.realpath(scratch)}
-                if any(_inside(path, root) for root in self.roots)
+                for directory in owned
+                for path in {os.path.abspath(directory), os.path.realpath(directory)}
+                if any(_inside(path, root) and path != root for root in self.roots)
             )
         )
         self._armed = False
@@ -119,12 +124,15 @@ class StateDirectoryGuard:
         if not self._armed:
             return
         if event == "open":
-            touch = self._named(arguments[0], event)
+            touch = self._named(arguments[0], event, path=True)
         elif event in _CHILD_EVENTS:
             touch = self._child(event, arguments)
         elif event.startswith(_PATH_EVENT_PREFIXES) and event not in _UNWATCHED:
             touch = next(
-                filter(None, (self._named(value, event) for value in _strings(arguments))),
+                filter(
+                    None,
+                    (self._named(value, event, path=True) for value in _strings(arguments)),
+                ),
                 None,
             )
         else:
@@ -140,11 +148,11 @@ class StateDirectoryGuard:
         # A child started without an environment of its own inherits this process's.
         environment = os.environ if explicit is None else explicit
         for value in _strings(arguments if explicit is None else arguments[:-1]):
-            touch = self._named(value, f"{event} command line")
+            touch = self._named(value, f"{event} command line", path=False)
             if touch is not None:
                 return touch
         for name, value in environment.items():
-            touch = self._named(value, f"{event} environment {name}")
+            touch = self._named(value, f"{event} environment {name}", path=False)
             if touch is not None:
                 return touch
         resolved = default_state_directory(environment)
@@ -158,16 +166,23 @@ class StateDirectoryGuard:
                 )
         return None
 
-    def _named(self, value: Any, what: str) -> str | None:
+    def _named(self, value: Any, what: str, *, path: bool) -> str | None:
+        """Name the protected directory ``value`` reaches, if any.
+
+        With ``path``, ``value`` is a path the operation itself resolves from this process's
+        working directory. Otherwise it is a word of a command line or an environment value,
+        and only an absolute path inside it counts.
+        """
         if isinstance(value, os.PathLike):
             value = os.fspath(value)
         if isinstance(value, bytes):
             value = os.fsdecode(value)
         if not isinstance(value, str) or not value or "\0" in value:
             return None
-        root = self._reached(os.path.abspath(value))
-        if root is not None:
-            return self._refusal(f"{what} names {value}", root)
+        if path:
+            root = self._reached(os.path.abspath(value))
+            if root is not None:
+                return self._refusal(f"{what} names {value}", root)
         for root in self.roots:
             start = value.find(root)
             while start >= 0:

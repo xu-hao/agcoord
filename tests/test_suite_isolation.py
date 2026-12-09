@@ -24,13 +24,16 @@ def _inner_session(
     tmp_path: Path,
     source: str,
     environment: dict[str, str],
+    *,
+    session: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str | None]]:
     """Run ``source`` as the only test module of a pytest session with this suite's conftest.
 
-    Returns the completed session and, per test, its failure message or ``None``.
+    The session runs in ``session`` (a fresh directory by default). Returns the completed
+    session and, per test, its failure message or ``None``.
     """
-    session = tmp_path / "inner"
-    session.mkdir()
+    session = session or tmp_path / "inner"
+    session.mkdir(parents=True)
     (session / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     (session / "test_inner.py").write_text(source, encoding="utf-8")
     report = tmp_path / "inner-report.xml"
@@ -125,6 +128,12 @@ def test_an_in_process_client(tmp_path):
     checkout = _checkout(tmp_path / "checkout")
     with pytest.raises(CoordinatorError, match=re.escape(os.environ["HOME"])):
         CoordinatorClient(checkout=checkout).snapshot()
+
+
+def test_its_own_checkout_and_tools():
+    with open("test_inner.py", encoding="utf-8") as source:
+        assert "def test_its_own_checkout_and_tools" in source.read()
+    subprocess.run(["git", "--version"], check=True, capture_output=True)
 '''
 
 
@@ -138,15 +147,20 @@ def test_a_client_given_no_state_directory_fails_in_its_test_instead_of_reaching
     live = RunningCoordinator(state_home / "agcoord", capacities={"jobs": 1, "cpu": 1})
     client = live.start()
     environment = {"XDG_STATE_HOME": str(state_home)}
+    session = None
     if found_by == "admitted run":
-        # The suite itself runs as an admitted job of that coordinator.
+        # The suite itself runs as an admitted job of that coordinator, from a checkout
+        # inside the coordinator's state directory, as `agc full` runs a gate.
         environment.update(
             AGCOORD_STATE_DIR=str(live.paths.state_dir),
-            AGCOORD_RUN_ID="check-0123456789ab",
-            AGCOORD_RUN_KIND="check",
+            AGCOORD_RUN_ID="full-0123456789ab",
+            AGCOORD_RUN_KIND="full",
         )
+        session = live.paths.state_dir / "gate-trees" / "0123456789abcdef" / "checkout"
     try:
-        inner, outcomes = _inner_session(tmp_path, FORGOTTEN_STATE_DIRECTORY, environment)
+        inner, outcomes = _inner_session(
+            tmp_path, FORGOTTEN_STATE_DIRECTORY, environment, session=session
+        )
         snapshot = client.snapshot()
     finally:
         live.stop()
@@ -154,7 +168,11 @@ def test_a_client_given_no_state_directory_fails_in_its_test_instead_of_reaching
     reached = [row["label"] for group in ("active", "queued", "recent") for row in snapshot[group]]
     assert (reached, outcomes) == (
         [],
-        {"test_a_child_client": None, "test_an_in_process_client": None},
+        {
+            "test_a_child_client": None,
+            "test_an_in_process_client": None,
+            "test_its_own_checkout_and_tools": None,
+        },
     ), inner.stdout + inner.stderr
 
 
