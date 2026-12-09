@@ -1,15 +1,16 @@
-"""The suite keeps every test away from the state home its own session started with.
+"""The suite keeps every test away from the AGCoord directories its own session started with.
 
 A client given no state directory resolves the user's default one, where a live
 coordinator may be serving. Each test here runs an inner pytest session that loads this
-suite's ``conftest.py`` with a test-owned stand-in for that state home, and checks what a
-test inside it can reach.
+suite's ``conftest.py`` with test-owned stand-ins for the session's home and state home, and
+checks what a test inside it can reach.
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+import pwd
 import stat
 import subprocess
 import sys
@@ -186,6 +187,9 @@ from agcoord.queue import CoordinatorClient
 from conftest import caller_environment
 
 SESSION_STATE = {session_state!r}
+SHORTCUT = {shortcut!r}
+# Resolved when this module is imported, before any test has a home of its own.
+IMPORTED_BROKER_DIRECTORY = os.path.join(os.path.expanduser("~"), ".local", "libexec", "agcoord")
 
 
 def test_reads_it_in_process():
@@ -227,6 +231,33 @@ def test_gives_a_child_the_state_home_that_resolves_it():
     )
 
 
+def test_reaches_it_through_a_symbolic_link():
+    try:
+        open(os.path.join(SHORTCUT, "config.json"), encoding="utf-8").close()
+    except OSError:
+        pass
+
+
+def test_names_a_symbolic_link_to_it_to_a_child():
+    subprocess.run(
+        [sys.executable, "-m", "agcoord", "--state-dir", SHORTCUT, "list"],
+        env=caller_environment(),
+        capture_output=True,
+    )
+
+
+def test_starts_a_child_with_no_home():
+    # With no HOME, the child's home is the password database's, as for `env -i` or sudo.
+    subprocess.run([sys.executable, "-c", "pass"], env={{"PATH": os.environ["PATH"]}})
+
+
+def test_writes_the_broker_where_the_session_home_put_it():
+    try:
+        open(os.path.join(IMPORTED_BROKER_DIRECTORY, "agcoord-broker"), "wb").close()
+    except OSError:
+        pass
+
+
 def test_stays_in_its_own_home(tmp_path):
     (tmp_path / "state").mkdir()
     subprocess.run(
@@ -240,15 +271,18 @@ def test_stays_in_its_own_home(tmp_path):
 def test_the_suite_fails_each_test_that_touches_the_state_home_its_session_started_with(
     tmp_path: Path,
 ):
+    tmp_path = tmp_path.resolve()
     # The stand-in is unreadable: the check must name it without ever opening it.
     state_home = tmp_path / "state-home"
     session_state = state_home / "agcoord"
     session_state.mkdir(parents=True)
+    shortcut = tmp_path / "shortcut"
+    shortcut.symlink_to(session_state)
     session_state.chmod(0)
     try:
         inner, outcomes = _inner_session(
             tmp_path,
-            TOUCHES.format(session_state=str(session_state)),
+            TOUCHES.format(session_state=str(session_state), shortcut=str(shortcut)),
             {"XDG_STATE_HOME": str(state_home)},
         )
         mode = stat.S_IMODE(session_state.stat().st_mode)
@@ -257,15 +291,94 @@ def test_the_suite_fails_each_test_that_touches_the_state_home_its_session_start
 
     assert mode == 0
     assert list(session_state.iterdir()) == []
-    refusal = f"{session_state} is a state directory this test session started with"
-    assert {
-        name: message is not None and refusal in message for name, message in outcomes.items()
-    } == {
-        "test_reads_it_in_process": True,
-        "test_connects_to_its_socket": True,
-        "test_names_it_to_a_child": True,
-        "test_names_it_in_a_child_environment": True,
-        "test_gives_a_child_the_state_home_that_resolves_it": True,
-        "test_stays_in_its_own_home": False,
+    assert not (tmp_path / "inner-home" / ".local").exists()
+    state = f"{session_state} is a state directory this test session started with"
+    no_home = (
+        "starts a child whose environment resolves "
+        f"{os.path.join(pwd.getpwuid(os.getuid()).pw_dir, '.local', 'state', 'agcoord')}: "
+    )
+    broker = (
+        f"{tmp_path / 'inner-home' / '.local' / 'libexec' / 'agcoord'} is the user broker "
+        "directory this test session started with"
+    )
+    refused = {
+        name: [
+            reason
+            for reason, refusal in (("state", state), ("no home", no_home), ("broker", broker))
+            if message is not None and refusal in message
+        ]
+        for name, message in outcomes.items()
+    }
+    assert refused == {
+        "test_reads_it_in_process": ["state"],
+        "test_connects_to_its_socket": ["state"],
+        "test_names_it_to_a_child": ["state"],
+        "test_names_it_in_a_child_environment": ["state"],
+        "test_gives_a_child_the_state_home_that_resolves_it": ["state"],
+        "test_reaches_it_through_a_symbolic_link": ["state"],
+        "test_names_a_symbolic_link_to_it_to_a_child": ["state"],
+        "test_starts_a_child_with_no_home": ["no home"],
+        "test_writes_the_broker_where_the_session_home_put_it": ["broker"],
+        "test_stays_in_its_own_home": [],
     }, inner.stdout + inner.stderr
     assert inner.returncode == 1, inner.stdout + inner.stderr
+
+
+CLIMBS_OUT = '''
+import os
+import subprocess
+import sys
+
+from conftest import caller_environment
+
+CLIMBED = os.path.join(os.getcwd(), "..", "..", "..")
+
+
+def test_names_it_to_a_child_by_climbing_out_of_its_checkout():
+    subprocess.run(
+        [sys.executable, "-m", "agcoord", "--state-dir", CLIMBED, "list"],
+        env=caller_environment(),
+        capture_output=True,
+        timeout=60,
+    )
+
+
+def test_names_it_in_a_child_environment_by_climbing_out_of_its_checkout():
+    subprocess.run(
+        [sys.executable, "-m", "agcoord", "list"],
+        env={**caller_environment(), "AGCOORD_STATE_DIR": CLIMBED},
+        capture_output=True,
+        timeout=60,
+    )
+'''
+
+
+def test_a_path_that_climbs_out_of_the_sessions_own_checkout_still_fails_its_test(
+    tmp_path: Path,
+):
+    # The suite runs as an admitted job, from a gate checkout inside its coordinator's state
+    # directory; that checkout is the session's own, but a path out of it is not.
+    tmp_path = tmp_path.resolve()
+    live = RunningCoordinator(tmp_path / "state-home" / "agcoord", capacities={"jobs": 1, "cpu": 1})
+    live.start()
+    state_dir = live.paths.state_dir
+    try:
+        inner, outcomes = _inner_session(
+            tmp_path,
+            CLIMBS_OUT,
+            {
+                "XDG_STATE_HOME": str(state_dir.parent),
+                "AGCOORD_STATE_DIR": str(state_dir),
+                "AGCOORD_RUN_ID": "full-0123456789ab",
+                "AGCOORD_RUN_KIND": "full",
+            },
+            session=state_dir / "gate-trees" / "0123456789abcdef" / "checkout",
+        )
+    finally:
+        live.stop()
+
+    refusal = f"{state_dir} is a state directory this test session started with"
+    assert {name: message is not None and refusal in message for name, message in outcomes.items()} == {
+        "test_names_it_to_a_child_by_climbing_out_of_its_checkout": True,
+        "test_names_it_in_a_child_environment_by_climbing_out_of_its_checkout": True,
+    }, inner.stdout + inner.stderr

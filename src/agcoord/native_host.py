@@ -51,7 +51,6 @@ MIB = 1024**2
 MEMORY_RESERVE_FLOOR = 4 * 1024**3
 MEMORY_RESERVE_DIVISOR = 8
 TMPFS_BYTES_PER_INODE = 8192
-USER_BROKER_PATH = Path.home() / ".local" / "libexec" / "agcoord" / "agcoord-broker"
 
 SUDO = Path("/usr/bin/sudo")
 SYSTEMCTL = Path("/usr/bin/systemctl")
@@ -84,7 +83,6 @@ MANIFEST_NAME = "./usr/share/doc/agcoord/native-host-manifest.json"
 BROKER_NAME = "./usr/libexec/agcoord/agcoord-broker"
 BROKER_ASSET_NAME = "agcoord-broker-x86_64-unknown-linux-musl"
 USER_BROKER_NAME = "agcoord-broker"
-USER_BROKER_DIR = (Path.home() / ".local/libexec/agcoord").resolve()
 PIN_NAME = "native_host_pin.json"
 PIN_PATH = Path(__file__).with_name(PIN_NAME)
 MAX_MANIFEST_BYTES = 1024 * 1024
@@ -204,6 +202,11 @@ def compare_versions(left: str, right: str) -> int:
     if left_key > right_key:
         return 1
     return 0
+
+
+def user_broker_dir() -> Path:
+    """Return where ``agc host install --user`` places the broker: the caller's home now."""
+    return Path.home() / ".local" / "libexec" / "agcoord"
 
 
 def _managed_state_dir() -> Path:
@@ -598,7 +601,7 @@ def derive_host_config(
         document["bindings"] = dict(sorted(bindings.items()))
     if managed:
         document["cgroup_root"] = root
-    default_broker = INSTALLED_BROKER if managed else USER_BROKER_PATH
+    default_broker = INSTALLED_BROKER if managed else user_broker_dir() / USER_BROKER_NAME
     document["native_broker"] = {
         "path": str(default_broker if broker_path is None else broker_path),
         "allow_development": False,
@@ -814,7 +817,7 @@ def install_user_broker(
     spool = paths.state_dir
     _validate_state_directory(spool, create=True, subject="state directory")
     _refuse_live_broker(paths)
-    destination = Path(destination_dir or USER_BROKER_DIR).expanduser().resolve()
+    destination = Path(destination_dir or user_broker_dir()).expanduser().resolve()
     target = destination / USER_BROKER_NAME
     write_config = _user_config_plan(spool, target)
     try:

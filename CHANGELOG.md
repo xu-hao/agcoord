@@ -104,9 +104,11 @@ versioning; dates use ISO 8601.
   followed its `AGCOORD_STATE_DIR` to that job's coordinator. Each test now runs with a `HOME`
   and XDG base directories of its own and without the admitted-run variables, and the default
   state directory there is a regular file, so such a client fails inside the test, naming it.
-  The suite also fails any test that touches, or hands a child process, a state directory the
-  session started with. #503 — Tests reach the user's live coordinator when they forget an
-  explicit state directory.
+  The suite also fails any test that touches, or hands a child process, a state directory or
+  the user broker directory the session started with. `agc host install --user` and
+  `agc host config --user` now find `~/.local/libexec/agcoord` in the caller's home when they
+  run, instead of the home the client was imported with. #503 — Tests reach the user's live
+  coordinator when they forget an explicit state directory.
 
 - Make every stop of a Google Cloud overflow executor hand off its cleanup within the broker's
   two-second grace, however slowly the provider answers. The Batch and Cloud Run executors used
