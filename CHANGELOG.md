@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Say when an overflow pool's daily budget keeps a job from being placed. A queued job that a pool
+  would place now but for the pool's remaining budget reports `budget:<pool>` in `blocked_by`
+  (`agc show`, `agc list --json`, the TUI). A submission whose worst-case reservation exceeds a
+  pool's whole daily budget no longer counts that pool as a runtime that can hold it, so a claim
+  that nothing else can hold is refused at once, naming the pool, the reservation and the budget,
+  instead of waiting in the queue for good. #486 — Tell users when an overflow pool's budget keeps
+  a job from being placed.
+
 - Count an overflow pool's `max_runtime` from the moment the job's command is running instead of
   from placement, so building and pushing the image, the provider's queue, and machine start no
   longer use up the time the command may run. A new optional pool key, `max_start_wait` (positive
