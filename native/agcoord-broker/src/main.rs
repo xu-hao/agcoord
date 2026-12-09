@@ -431,7 +431,8 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
     let mut cgroup_fixture = None;
     let mut project_quota_fixture = None;
     let mut local_userns = None;
-    let mut cleanup_grace = broker::CLEANUP_GRACE;
+    let mut cleanup_grace = None;
+    let mut cleanup_cgroup = None;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -549,7 +550,17 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
                     .ok_or_else(|| {
                         AppError::usage("--cleanup-grace must be a non-negative number")
                     })?;
-                cleanup_grace = Duration::from_secs_f64(seconds);
+                cleanup_grace = Some(Duration::from_secs_f64(seconds));
+            }
+            "--cleanup-cgroup" => {
+                if !cfg!(debug_assertions) {
+                    return Err(AppError::usage("unknown option: --cleanup-cgroup"));
+                }
+                cleanup_cgroup = Some(PathBuf::from(option_value(
+                    arguments,
+                    &mut index,
+                    "--cleanup-cgroup",
+                )?));
             }
             "--local-userns" => {
                 if !cfg!(debug_assertions) {
@@ -609,6 +620,7 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
         project_quota_fixture,
         local_userns,
         cleanup_grace,
+        cleanup_cgroup,
     })
 }
 

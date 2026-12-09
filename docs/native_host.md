@@ -720,13 +720,18 @@ seconds unless configured) elapses and the broker interrupts the rest as `broker
 jobs wait for the restarted owner. The unit's `TimeoutStopSec=infinity` keeps systemd from
 killing work during that wait. A job placed in an overflow pool is interrupted the same way: its
 executor hands the deletion of its remote job, and of the job's image, to a detached cleanup
-process. The unit's `KillMode=mixed` makes systemd kill every process left in the unit as soon as
-the broker exits, so before it exits the broker waits up to 60 seconds more for the processes its
-jobs left, that cleanup included, and logs which ones it waits for. A cleanup that is still
-running after those 60 seconds is reported in the journal with an `AGCoord: incident:` line, and
-systemd kills it with the unit; that remote job then runs until its provider's own limit ends it
-(see the [stop budget](coordinator.md#stop-budget)). The unit also sets `OOMScoreAdjust=100`
-(the user-manager floor for unprivileged user services), while the broker raises each job worker's `/proc/self/oom_score_adj`
+process in the broker's cgroup. The unit's `KillMode=mixed` makes systemd kill every process left
+in the unit as soon as the broker exits, so before it exits the broker waits up to 60 seconds
+more for the processes still in its cgroup, and logs each one's command, since each may be such a
+cleanup. One still running after those 60 seconds is named in the journal on an
+`AGCoord: incident:` line, and systemd kills it with the unit; a remote job it was deleting then
+runs until its provider's own limit ends it. No such line is written when the broker crashes or
+is killed with `SIGKILL`, or when a shorter stop timeout ends the unit first: a finite
+`TimeoutStopSec` in a drop-in, or a reboot or logout, where the user manager's own stop timeout
+applies (as short as 5 seconds on some distributions). After any of these, look for remote jobs
+left running as the [stop budget](coordinator.md#stop-budget) describes. The unit also sets
+`OOMScoreAdjust=100` (the user-manager floor for unprivileged user services), while the broker
+raises each job worker's `/proc/self/oom_score_adj`
 to at least `200` before `exec`, so under host-wide memory pressure the kernel kills a job or an
 external memory-heavy process before the broker. When the kernel's global OOM killer ends a job
 without the job's own cgroup `memory.max` triggering (`memory.events` records `oom_kill` with

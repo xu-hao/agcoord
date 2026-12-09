@@ -2,7 +2,7 @@ use crate::error::{AppError, Result};
 use crate::host;
 use crate::overflow::Pool;
 use crate::platform::{
-    OwnerLock, SessionMember, process_group_exists, same_worker_process, session_members,
+    GroupMember, OwnerLock, group_members, process_group_exists, same_worker_process,
     signal_process_group, worker_identity_conflicts,
 };
 use crate::store::{
@@ -34,10 +34,10 @@ const IDENTITY_COMMIT_RETRY_BOUND: Duration = Duration::from_millis(1500);
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// Failure reason of a job a stopping broker ended after its stop grace.
 const BROKER_STOPPED: &str = "broker-stopped";
-/// How long a broker that leads its session waits, before it exits after a stop or a drain,
-/// for the processes its jobs left running in that session, such as the cleanup a stopped
-/// overflow executor handed off to delete its remote job.
-pub const CLEANUP_GRACE: Duration = Duration::from_secs(60);
+/// How long the managed service's broker waits, before it exits after a stop or a drain, for
+/// the processes still in its own cgroup, such as the cleanup a stopped overflow executor
+/// handed off to delete its remote job.
+const CLEANUP_GRACE: Duration = Duration::from_secs(60);
 /// How often that wait looks for the processes again.
 const CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -53,7 +53,11 @@ pub struct ServeOptions {
     pub cgroup_fixture: Option<PathBuf>,
     pub project_quota_fixture: Option<PathBuf>,
     pub local_userns: Option<bool>,
-    pub cleanup_grace: Duration,
+    /// A wait before exit that replaces the managed service's, in any broker (tests only).
+    pub cleanup_grace: Option<Duration>,
+    /// A cgroup directory whose processes the wait counts instead of the broker's own
+    /// (tests only).
+    pub cleanup_cgroup: Option<PathBuf>,
 }
 
 pub struct Broker {
@@ -86,7 +90,12 @@ pub struct Broker {
     stopped: Arc<AtomicBool>,
     stop_signals: usize,
     stop_grace: Duration,
-    cleanup_grace: Duration,
+    /// How long to wait before exit for the processes still in the broker's cgroup; `None`
+    /// exits at once.
+    cleanup_grace: Option<Duration>,
+    /// The directory of that cgroup: the managed service's verified supervisor subgroup, a
+    /// test's stand-in, or `None` for the one `/proc/self/cgroup` names.
+    cleanup_cgroup: Option<PathBuf>,
     /// How long the oldest starving row waits, from when it last entered the queue, before
     /// it may preempt later checks.
     preempt_after: Duration,
@@ -212,8 +221,12 @@ impl Broker {
     }
     pub fn start(options: ServeOptions) -> Result<Self> {
         let managed_host = options.host_preflight.is_some();
+        let mut cleanup_cgroup = options.cleanup_cgroup.clone();
         if let Some(preflight) = &options.host_preflight {
             host::preflight(preflight)?;
+            if cleanup_cgroup.is_none() {
+                cleanup_cgroup = Some(host::service_group(preflight)?);
+            }
         }
         let paths = Paths::new(&options.state_dir);
         paths.prepare()?;
@@ -507,7 +520,8 @@ impl Broker {
             stopped,
             stop_signals: 0,
             stop_grace,
-            cleanup_grace: options.cleanup_grace,
+            cleanup_grace: cleanup_grace(managed_host, options.cleanup_grace),
+            cleanup_cgroup,
             preempt_after,
             idle_since: None,
         })
@@ -3120,36 +3134,43 @@ impl Broker {
     }
 
     /// Before the owner exits after a stop or a drain, waits up to `cleanup_grace` for the
-    /// processes its jobs left running in the session it leads, still serving clients.
+    /// processes still in its own cgroup, still serving clients.
     ///
-    /// A stopped overflow executor hands the deletion of its remote job to a process in a
-    /// new process group, so that the kill of the executor's group cannot stop it, and the
-    /// process stays in this session.  A service manager that stops the broker's service
-    /// ends every process still in the service once the broker has exited, so exiting first
-    /// would leave the remote job running.  Further stop signals do not shorten the wait.  A
-    /// process still running at its end is reported and left as it is.
+    /// A stopped overflow executor runs in the broker's cgroup and hands the deletion of its
+    /// remote job to a process that outlives the kill of the executor's process group, in the
+    /// same cgroup.  The managed service's `KillMode=mixed` ends every process left in the
+    /// service once the broker has exited, so exiting first would leave the remote job
+    /// running.  A local job with a claim bound to the cgroup-v2 backend runs in a cgroup of
+    /// its own and is not waited for.  Further stop signals do not shorten the wait.  A process
+    /// still running at its end is reported and left as it is.
     fn wait_for_left_processes(&mut self) {
-        let Some(mut left) = Self::left_processes() else {
+        let Some(grace) = self.cleanup_grace else {
+            return;
+        };
+        let Some(group) = self.cleanup_group() else {
+            return;
+        };
+        let Some(mut left) = Self::left_processes(&group) else {
             return;
         };
         if left.is_empty() {
             return;
         }
         eprintln!(
-            "AGCoord: waiting up to {seconds} seconds for {count} left by its jobs before the \
-             broker exits: {left}",
-            seconds = self.cleanup_grace.as_secs_f64(),
+            "AGCoord: waiting up to {seconds} seconds before the broker exits for {count} still \
+             in its cgroup; each may be a remote job's cleanup: {left}",
+            seconds = grace.as_secs_f64(),
             count = process_count(left.len()),
             left = describe_processes(&left),
         );
-        let deadline = Instant::now() + self.cleanup_grace;
+        let deadline = Instant::now() + grace;
         let mut next_look = Instant::now() + CLEANUP_POLL_INTERVAL;
         loop {
             self.stop_signalled();
             self.socket.serve_pending(&self.paths.state_dir, 64);
             let now = Instant::now();
             if now >= next_look {
-                let Some(current) = Self::left_processes() else {
+                let Some(current) = Self::left_processes(&group) else {
                     return;
                 };
                 left = current;
@@ -3166,27 +3187,50 @@ impl Broker {
                 .poll_or_sleep(next_look.saturating_duration_since(Instant::now()));
         }
         eprintln!(
-            "AGCoord: incident: the broker exits with {count} left by its jobs still running \
-             after waiting {seconds} seconds; a service manager that stops the broker's \
-             service ends what is left, so a remote job being deleted runs on until its \
-             provider's own limit ends it: {left}",
-            seconds = self.cleanup_grace.as_secs_f64(),
+            "AGCoord: incident: the broker exits after waiting {seconds} seconds with {count} \
+             still in its cgroup, which the service manager ends with the service; each may be \
+             a remote job's cleanup, whose remote job then runs until its provider's own limit \
+             ends it: {left}",
+            seconds = grace.as_secs_f64(),
             count = process_count(left.len()),
             left = describe_processes(&left),
         );
     }
 
-    /// The processes the owner's jobs left in its session, or `None`, after reporting it,
-    /// when they cannot be listed.
-    fn left_processes() -> Option<Vec<SessionMember>> {
-        match session_members() {
+    /// The directory of the cgroup whose processes the wait counts, or `None`, after
+    /// reporting it, when it cannot be found.
+    fn cleanup_group(&self) -> Option<PathBuf> {
+        if let Some(group) = &self.cleanup_cgroup {
+            return Some(group.clone());
+        }
+        match cgroup::current_group_directory() {
+            Ok(group) => Some(group),
+            Err(error) => {
+                eprintln!(
+                    "AGCoord: incident: the broker cannot find its own cgroup ({code}), so it \
+                     exits without waiting for the processes still in it; the service manager \
+                     ends them with the service, and any that is a remote job's cleanup leaves \
+                     that remote job to run until its provider's own limit ends it",
+                    code = error.code,
+                );
+                None
+            }
+        }
+    }
+
+    /// The processes other than the broker in `group`, or `None`, after reporting it, when
+    /// they cannot be listed.
+    fn left_processes(group: &Path) -> Option<Vec<GroupMember>> {
+        match group_members(group) {
             Ok(members) => Some(members),
             Err(error) => {
                 eprintln!(
-                    "AGCoord: incident: the broker cannot list the processes its jobs left in \
-                     its session ({error}), so it exits without waiting for them; a service \
-                     manager that stops the broker's service ends them, so a remote job being \
-                     deleted runs on until its provider's own limit ends it"
+                    "AGCoord: incident: the broker cannot list the processes still in its \
+                     cgroup {group} ({error}), so it exits without waiting for them; the \
+                     service manager ends them with the service, and any that is a remote \
+                     job's cleanup leaves that remote job to run until its provider's own limit \
+                     ends it",
+                    group = group.display(),
                 );
                 None
             }
@@ -3294,6 +3338,15 @@ fn retry_bounded_database_commit(
     }
 }
 
+/// How long a broker waits before it exits for the processes still in its cgroup, if at all.
+///
+/// Only the managed service waits by default: its service manager ends what is left in the
+/// service once the broker exits.  A broker a client started leaves them running, so it exits
+/// at once and releases the state directory for a host install that follows a drain.
+fn cleanup_grace(managed_host: bool, requested: Option<Duration>) -> Option<Duration> {
+    requested.or(managed_host.then_some(CLEANUP_GRACE))
+}
+
 /// "1 process" or "N processes".
 fn process_count(count: usize) -> String {
     if count == 1 {
@@ -3304,7 +3357,7 @@ fn process_count(count: usize) -> String {
 }
 
 /// Each process as its PID and, in parentheses, its command line.
-fn describe_processes(processes: &[SessionMember]) -> String {
+fn describe_processes(processes: &[GroupMember]) -> String {
     processes
         .iter()
         .map(|process| format!("{} ({})", process.pid, process.command))
@@ -3314,7 +3367,7 @@ fn describe_processes(processes: &[SessionMember]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::retry_bounded_database_commit;
+    use super::{CLEANUP_GRACE, cleanup_grace, retry_bounded_database_commit};
     use crate::error::AppError;
     use std::cell::Cell;
     use std::time::Duration;
@@ -3375,5 +3428,14 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(error.code, "broker-stop-requested");
         assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
+    fn only_the_managed_service_waits_for_its_cgroup_before_exit_by_default() {
+        assert_eq!(cleanup_grace(true, None), Some(CLEANUP_GRACE));
+        assert_eq!(cleanup_grace(false, None), None);
+        let requested = Some(Duration::from_millis(500));
+        assert_eq!(cleanup_grace(true, requested), requested);
+        assert_eq!(cleanup_grace(false, requested), requested);
     }
 }

@@ -1,10 +1,14 @@
 """Behavioral tests for what a broker's exit does to the cleanup an overflow executor handed off.
 
 A stopped overflow executor hands the deletion of its remote job to a process that outlives
-the broker's kill of the executor's process group.  A service manager that stops the broker's
-service ends every process still in the service as soon as the broker has exited, so a broker
-that leads its session, as the managed service and a broker that ``agc`` starts do, waits for
-the processes its jobs left in that session before it exits.
+the broker's kill of the executor's process group and stays in the broker's cgroup.  The
+managed service's ``KillMode=mixed`` ends every process still in the service as soon as the
+broker has exited, so the managed broker waits for the processes still in its own cgroup
+before it exits.  A broker that a client started leaves them running and exits at once.
+
+The development broker's ``--cleanup-grace`` makes any broker wait as the managed one does,
+and ``--cleanup-cgroup`` names a directory whose ``cgroup.procs`` stands for the broker's own
+cgroup, which the fake executor fills with what it leaves behind, as the kernel would.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import time
 import uuid
 
 import pytest
@@ -30,10 +35,10 @@ from conftest import (
 )
 
 
-#: The start of the line a broker writes when it waits for processes its jobs left.
+#: The start of the line a broker writes when it waits for the processes still in its cgroup.
 WAITING = "AGCoord: waiting up to "
 #: The start of the line a broker writes when one of them outlasts its wait.
-LEFT_BEHIND = "AGCoord: incident: the broker exits with "
+LEFT_BEHIND = "AGCoord: incident: the broker exits after waiting "
 
 # The handed-off cleanup records its process, then waits until the test releases it, standing
 # in for a provider call that is still in flight, and only then records that it finished.
@@ -42,10 +47,12 @@ CLEANUP = (
     'read -r _ < "$1/release"; touch "$1/cleaned"'
 )
 
-# A placed job's executor that waits until it is stopped and then hands off its cleanup
-# through the same call a built-in executor uses: ``google-cloud`` hands it off as the Batch and
-# Cloud Run executors do, and ``ssh`` as the SSH executor does, through a fake ``ssh`` whose
-# destination is this machine and whose container tool removes the container slowly.
+# A placed job's executor that hands off its cleanup through the same call a built-in executor
+# uses: ``google-cloud`` hands it off as the Batch and Cloud Run executors do, and ``ssh`` as the
+# SSH executor does, through a fake ``ssh`` whose destination is this machine and whose
+# container tool removes the container slowly.  A ``stopped`` executor runs until it is stopped
+# and then cleans up; a ``finished`` one cleans up and ends at once.  Either then lists the
+# processes it leaves behind in the stand-in for the broker's cgroup.
 EXECUTOR = """#!{python}
 import os
 import sys
@@ -65,16 +72,7 @@ def say(message):
     print(message, file=sys.stderr, flush=True)
 
 
-work = Path(sys.argv[1])
-handoff = sys.argv[2]
-stops = stop_on_signals()
-try:
-    report_stage("running", say)
-    (work / "placed").touch()
-    while True:
-        stops.sleep(60)
-except Stopped:
-    ignore_stop_signals()
+def clean_up():
     if handoff == "ssh":
         os.environ["PATH"] = str(work / "bin") + os.pathsep + os.environ["PATH"]
         SshExecutor(
@@ -86,6 +84,35 @@ except Stopped:
         ).cleanup("agcoord-job", "agcoord-image", detached=True)
     else:
         run_detached([["sh", "-c", {cleanup!r}, "cleanup", str(work)]])
+    own = str(os.getpid())
+    left = []
+    for entry in os.listdir("/proc"):
+        try:
+            stat = Path("/proc", entry, "stat").read_text()
+        except OSError:
+            continue
+        if stat.rsplit(")", 1)[1].split()[1] == own:
+            left.append(entry)
+    listed = work / "cgroup" / "cgroup.procs.tmp"
+    listed.write_text("".join(pid + "\\n" for pid in left))
+    listed.replace(work / "cgroup" / "cgroup.procs")
+
+
+work = Path(sys.argv[1])
+handoff = sys.argv[2]
+ending = sys.argv[3]
+stops = stop_on_signals()
+try:
+    report_stage("running", say)
+    (work / "placed").touch()
+    if ending == "finished":
+        clean_up()
+        sys.exit(0)
+    while True:
+        stops.sleep(60)
+except Stopped:
+    ignore_stop_signals()
+    clean_up()
     sys.exit(143)
 """
 
@@ -144,10 +171,14 @@ def _work(root: Path) -> Path:
         path.write_text(body, encoding="utf-8")
         path.chmod(0o755)
     os.mkfifo(work / "release")
+    (work / "cgroup").mkdir()
+    (work / "cgroup" / "cgroup.procs").write_text("", encoding="utf-8")
     return work
 
 
-def _state_dir(root: Path, work: Path, handoff: str = "google-cloud") -> Path:
+def _state_dir(
+    root: Path, work: Path, handoff: str = "google-cloud", ending: str = "stopped"
+) -> Path:
     executor = root / "executor"
     executor.write_text(
         EXECUTOR.format(python=sys.executable, cleanup=CLEANUP), encoding="utf-8"
@@ -158,13 +189,19 @@ def _state_dir(root: Path, work: Path, handoff: str = "google-cloud") -> Path:
     (state_dir / "config.json").write_text(
         json.dumps(
             {
+                # Too small for a placed job, which therefore overflows.
+                "capacities": {"jobs": 1, "cpu": 1},
+                "native_broker": {
+                    "path": str(native_broker_executable()),
+                    "allow_development": True,
+                },
                 # A stop interrupts running jobs at once.
                 "stop_grace": 0,
                 "overflow_pools": [
                     {
                         "name": "elsewhere",
                         "capacities": {"jobs": 1, "cpu": 4},
-                        "executor": [str(executor), str(work), handoff],
+                        "executor": [str(executor), str(work), handoff, ending],
                         "max_runtime": 600,
                     }
                 ],
@@ -173,6 +210,11 @@ def _state_dir(root: Path, work: Path, handoff: str = "google-cloud") -> Path:
         encoding="utf-8",
     )
     return state_dir
+
+
+def _waiting(work: Path, grace: float = 60) -> list[str]:
+    """Options that make a development broker wait as the managed one does."""
+    return ["--cleanup-grace", str(grace), "--cleanup-cgroup", str(work / "cgroup")]
 
 
 def _place(client: CoordinatorClient, checkout: Path, work: Path) -> str:
@@ -187,19 +229,6 @@ def _place(client: CoordinatorClient, checkout: Path, work: Path) -> str:
     )
     wait_for(lambda: (work / "placed").exists(), f"{run_id} was never placed")
     return run_id
-
-
-def _show(state_dir: Path, run_id: str) -> dict[str, object]:
-    shown = subprocess.run(
-        [sys.executable, "-m", "agcoord", "--json", "show", run_id, "--state-dir", str(state_dir)],
-        env=caller_environment(),
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    assert shown.returncode == 0, shown.stderr
-    return json.loads(shown.stdout)
 
 
 def _release(work: Path) -> None:
@@ -236,14 +265,61 @@ def _end_cleanup(work: Path) -> None:
         pass
 
 
+def _alive(pid: int) -> bool:
+    """Whether a process exists and has not yet ended."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] not in {"Z", "X"}
+
+
+def _client_started(state_dir: Path, monkeypatch: pytest.MonkeyPatch) -> CoordinatorClient:
+    """A client that starts the state directory's broker the way ``agc`` does."""
+    for variable in ("AGCOORD_RUN_ID", "AGCOORD_RUN_KIND", "AGCOORD_STATE_DIR"):
+        monkeypatch.delenv(variable, raising=False)
+    return CoordinatorClient(state_dir=state_dir, autostart=True)
+
+
+def _stop_client_started(state_dir: Path) -> None:
+    """Stop the broker a client started for ``state_dir`` if it is still running."""
+    try:
+        owner = (state_dir / "broker.lock").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    for line in owner.splitlines():
+        if not line.startswith("pid="):
+            continue
+        broker = int(line.removeprefix("pid="))
+        try:
+            command = Path(f"/proc/{broker}/cmdline").read_bytes()
+        except FileNotFoundError:
+            continue
+        if os.fsencode(state_dir) not in command:
+            continue
+        for stop in (signal.SIGTERM, signal.SIGTERM, signal.SIGKILL):
+            if not _alive(broker):
+                break
+            try:
+                os.kill(broker, stop)
+            except ProcessLookupError:
+                break
+            deadline = time.monotonic() + 5
+            while _alive(broker) and time.monotonic() < deadline:
+                time.sleep(0.01)
+        assert not _alive(broker), f"the broker {broker} a client started did not stop"
+
+
 @pytest.mark.parametrize("handoff", ["google-cloud", "ssh"])
-def test_a_stopped_broker_exits_only_after_the_cleanup_its_executor_handed_off(
+def test_a_waiting_broker_exits_only_after_the_cleanup_its_executor_handed_off(
     tmp_path: Path, handoff: str
 ):
     checkout = _checkout(tmp_path)
     work = _work(tmp_path)
     state_dir = _state_dir(tmp_path, work, handoff)
-    running = RunningCoordinator(state_dir, capacities={"jobs": 1, "cpu": 1}, new_session=True)
+    running = RunningCoordinator(
+        state_dir, capacities={"jobs": 1, "cpu": 1}, options=_waiting(work)
+    )
     client = running.start()
     try:
         run_id = _place(client, checkout, work)
@@ -256,8 +332,8 @@ def test_a_stopped_broker_exits_only_after_the_cleanup_its_executor_handed_off(
             lambda: not running.is_running() or WAITING in running.stderr_text(),
             "the broker neither exited nor waited for the handed-off cleanup",
         )
-        # A service manager ends whatever is left in the broker's service once the broker
-        # has exited, so exiting now would kill the deletion of the remote job.
+        # The managed service's manager ends whatever is left in the broker's service once
+        # the broker has exited, so exiting now would kill the deletion of the remote job.
         assert running.is_running(), (
             "the broker exited while the cleanup its stopped executor handed off was still "
             f"running: {running.stderr_text()}"
@@ -265,29 +341,27 @@ def test_a_stopped_broker_exits_only_after_the_cleanup_its_executor_handed_off(
         stderr = running.stderr_text()
         waiting = [line for line in stderr.splitlines() if line.startswith(WAITING)]
         assert len(waiting) == 1 and str(work) in waiting[0], stderr
+        # The waiting broker still answers its clients.
+        status = client.status(run_id)
+        assert (status["status"], status["failure_reason"]) == ("interrupted", "broker-stopped")
+
         _release(work)
         assert running.wait(timeout=10) == 0, running.stderr_text()
         assert (work / "cleaned").exists()
         assert LEFT_BEHIND not in running.stderr_text()
-
-        shown = _show(state_dir, run_id)
-        assert (shown["status"], shown["failure_reason"]) == ("interrupted", "broker-stopped")
     finally:
         _end_cleanup(work)
         running.stop()
 
 
-def test_a_stopped_broker_reports_and_leaves_a_cleanup_that_outlasts_its_wait(
+def test_a_waiting_broker_reports_and_leaves_a_cleanup_that_outlasts_its_wait(
     tmp_path: Path,
 ):
     checkout = _checkout(tmp_path)
     work = _work(tmp_path)
     state_dir = _state_dir(tmp_path, work)
     running = RunningCoordinator(
-        state_dir,
-        capacities={"jobs": 1, "cpu": 1},
-        options=["--cleanup-grace", "0.5"],
-        new_session=True,
+        state_dir, capacities={"jobs": 1, "cpu": 1}, options=_waiting(work, grace=0.5)
     )
     client = running.start()
     try:
@@ -305,6 +379,87 @@ def test_a_stopped_broker_reports_and_leaves_a_cleanup_that_outlasts_its_wait(
     finally:
         _end_cleanup(work)
         running.stop()
+
+
+def test_a_broker_a_client_started_exits_at_once_after_a_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """No service manager ends what such a broker leaves, so it does not wait for it."""
+    checkout = _checkout(tmp_path)
+    work = _work(tmp_path)
+    state_dir = _state_dir(tmp_path, work)
+    client = _client_started(state_dir, monkeypatch)
+    try:
+        _place(client, checkout, work)
+        broker = client.snapshot()["broker_pid"]
+        os.kill(broker, signal.SIGTERM)
+        wait_for(
+            lambda: (work / "cleanup").exists(),
+            "the stopped executor never handed off its cleanup",
+        )
+        wait_for(
+            lambda: not _alive(broker),
+            "the broker a client started waited for the cleanup its stopped executor handed "
+            "off instead of exiting",
+        )
+        assert not (work / "cleaned").exists()
+        assert WAITING not in (state_dir / "broker.log").read_text(encoding="utf-8")
+        _release(work)
+        wait_for(lambda: (work / "cleaned").exists(), "the left cleanup never finished")
+    finally:
+        _end_cleanup(work)
+        _stop_client_started(state_dir)
+
+
+def test_a_drained_broker_a_client_started_releases_its_state_directory_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """``agc drain`` followed by a host install: the install's check for a live broker passes
+    while a cleanup that a finished job's executor handed off still runs."""
+    checkout = _checkout(tmp_path)
+    work = _work(tmp_path)
+    state_dir = _state_dir(tmp_path, work, ending="finished")
+    client = _client_started(state_dir, monkeypatch)
+    try:
+        run_id = _place(client, checkout, work)
+        wait_for(
+            lambda: (work / "cleanup").exists(),
+            "the finished executor never handed off its cleanup",
+        )
+        wait_for(
+            lambda: client.status(run_id)["status"] not in {"queued", "running"},
+            f"{run_id} never finished",
+        )
+        drained = client.drain(reason="host install")
+        assert drained["state"] == "drained"
+        # The install's check runs once the drained broker has had a moment to exit.
+        deadline = time.monotonic() + 10
+        while True:
+            check = subprocess.run(
+                [
+                    str(native_broker_executable()),
+                    "host-drain-check",
+                    "--state-dir",
+                    str(state_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            if check.returncode == 0:
+                break
+            assert time.monotonic() < deadline, (
+                "the drained broker kept the state directory while the handed-off cleanup ran: "
+                f"{check.stderr}"
+            )
+            time.sleep(0.05)
+        assert not (work / "cleaned").exists()
+        _release(work)
+        wait_for(lambda: (work / "cleaned").exists(), "the left cleanup never finished")
+    finally:
+        _end_cleanup(work)
+        _stop_client_started(state_dir)
 
 
 def _systemd_user_available() -> bool:
@@ -338,16 +493,14 @@ def _unit_active(unit: str) -> bool:
 )
 def test_stopping_a_kill_mode_mixed_service_keeps_the_handed_off_cleanup(tmp_path: Path):
     """The broker is the main process of a test-owned transient user service with the
-    installed unit's ``KillMode=mixed``, which ends every process left in the service once its
-    main process has exited."""
+    installed unit's ``KillMode=mixed`` and delegation, which ends every process left in the
+    service once its main process has exited.  ``--cleanup-grace`` makes the development
+    broker wait as the managed one does, for the processes in its real cgroup."""
     if not _systemd_user_available():
         pytest.fail("AGCOORD_TEST_SYSTEMD_USER is set but no user service manager is running")
     checkout = _checkout(tmp_path)
     work = _work(tmp_path)
     state_dir = _state_dir(tmp_path, work)
-    config = json.loads((state_dir / "config.json").read_text(encoding="utf-8"))
-    config["native_broker"] = {"path": str(native_broker_executable()), "allow_development": True}
-    (state_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
     stderr_path = tmp_path / "broker-stderr"
     unit = f"agcoord-test-{uuid.uuid4().hex}.service"
     subprocess.run(
@@ -359,6 +512,8 @@ def test_stopping_a_kill_mode_mixed_service_keeps_the_handed_off_cleanup(tmp_pat
             f"--unit={unit}",
             "--property=KillMode=mixed",
             "--property=TimeoutStopSec=infinity",
+            "--property=Delegate=yes",
+            "--property=DelegateSubgroup=supervisor",
             "--property=StandardOutput=null",
             f"--property=StandardError=append:{stderr_path}",
             "--",
@@ -372,6 +527,8 @@ def test_stopping_a_kill_mode_mixed_service_keeps_the_handed_off_cleanup(tmp_pat
             "cpu=1",
             "--idle-timeout",
             "600",
+            "--cleanup-grace",
+            "60",
         ],
         check=True,
         timeout=30,
@@ -401,6 +558,9 @@ def test_stopping_a_kill_mode_mixed_service_keeps_the_handed_off_cleanup(tmp_pat
             "stopping the broker's service killed the cleanup its stopped executor had handed "
             f"off: {stderr()}"
         )
+        waiting = [line for line in stderr().splitlines() if line.startswith(WAITING)]
+        assert len(waiting) == 1 and str(work) in waiting[0], stderr()
+        assert LEFT_BEHIND not in stderr()
     finally:
         _end_cleanup(work)
         if _unit_active(unit):

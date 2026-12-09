@@ -100,11 +100,13 @@ unmounts only its test-owned filesystem.
 
 With a running systemd user manager, set `AGCOORD_TEST_SYSTEMD_USER=1` and run
 `tests/test_broker_stop_cleanup.py` to stop a broker the way the managed service is stopped.
-The test runs a test-owned broker as the main process of a transient user service that uses the
-installed unit's `KillMode=mixed`, stops that service, and checks that the cleanup a stopped
-overflow executor handed off still finishes. It names its service uniquely, stops it, and never
-touches the installed `agcoord-broker.service`. Run this one file directly rather than through
-`agc run`, because the transient service is started outside the admitted job.
+The test runs a test-owned development broker as the main process of a transient user service
+with the installed unit's `KillMode=mixed` and delegation, makes it wait for its cgroup as the
+managed broker does with the development-only `--cleanup-grace` option, stops that service, and
+checks that the cleanup a stopped overflow executor handed off still finishes. It names its
+service uniquely, stops it, and never touches the installed `agcoord-broker.service`. Run this
+one file directly rather than through `agc run`, because the transient service is started
+outside the admitted job.
 
 The Terraform module below `packaging/terraform/` has opt-in static checks. With `terraform`
 installed, set `AGCOORD_TEST_TERRAFORM=1` and run `tests/test_terraform_gcp_overflow.py` to check

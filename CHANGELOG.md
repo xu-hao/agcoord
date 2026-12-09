@@ -96,16 +96,19 @@ versioning; dates use ISO 8601.
   `KillMode=mixed`, though, kills every process left in the unit as soon as the broker exits. A
   `systemctl --user stop` or `restart` while a job was placed could therefore kill that process
   and leave the remote job running, and billing, until its provider's own limit ended it. Now,
-  before it exits after a stop or a completed drain, a broker that leads its session (the managed
-  service, or a broker that a client starts) waits up to 60 seconds for the processes its jobs
-  left in that session. It logs which ones it waits for, and writes an `AGCoord: incident:` line
-  that names any still running when the wait ends. The built-in executors hand their cleanup to a
-  new process group in the broker's session instead of a new session, so the broker can find it;
-  a custom executor that hands off its cleanup should do the same. For example, a test-owned
-  service with the installed unit's `KillMode=mixed` that was stopped while its job's cleanup
-  waited on a provider call used to stop at once and kill the cleanup; it now stops once the
-  cleanup has finished. A stop can therefore take up to 60 seconds longer, but only while such a
-  process is still running. #504 — stopping the broker service can kill an overflow job's remote
+  before it exits after a stop or a completed drain, the managed service's broker waits up to 60
+  seconds for the other processes still in its own cgroup, where overflow executors and their
+  cleanup run; a local job with a `cgroup-v2` claim runs in a cgroup of its own and is not waited
+  for. The broker logs each process it waits for with its command, since each may be a remote
+  job's cleanup, and writes an `AGCoord: incident:` line that names any still running when the
+  wait ends. A broker that a client started does not wait, so `agc drain` followed by a host
+  install is unaffected. For example, a test-owned service with the installed unit's
+  `KillMode=mixed` that was stopped while its job's cleanup waited on a provider call used to
+  stop at once and kill the cleanup; it now stops once the cleanup has finished. A stop can
+  therefore take up to 60 seconds longer, but only while such a process is still running. A
+  crash, a `SIGKILL`, or a shorter stop timeout (a finite `TimeoutStopSec`, a reboot or a
+  logout) still ends the cleanup without that line; the coordinator guide says how to find a
+  remote job left running. #504 — stopping the broker service can kill an overflow job's remote
   cleanup and leave the job running.
 
 ## 0.12.0 — 2026-12-08

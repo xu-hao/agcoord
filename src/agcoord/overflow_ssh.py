@@ -171,15 +171,14 @@ class SshExecutor:
 
         A stopping broker kills this executor's process group shortly after signalling it,
         which may be sooner than an SSH round trip.  The stop path therefore cleans up from
-        a detached process that leads a process group of its own, so it outlives the group,
-        and stays in the broker's session, where a broker that is about to exit waits for it.
+        a detached process that outlives the group.
         """
         process = subprocess.Popen(
             self.cleanup_command(name, image),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            process_group=0 if detached else None,
+            start_new_session=detached,
         )
         if not detached:
             process.wait()

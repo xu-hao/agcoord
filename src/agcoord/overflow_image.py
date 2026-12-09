@@ -164,10 +164,10 @@ class Handoff:
 
     The process runs the commands in order once :meth:`release` is called or this executor
     ends, whichever comes first, however it ends: the executor's end closes the pipe the
-    process waits on.  The process leads a process group of its own, so a kill of the
-    executor's process group cannot keep the cleanup from running.  It stays in the broker's
-    session, where a broker that is about to exit waits for it: a service manager that stops
-    the broker's service ends every process still in the service once the broker has exited.
+    process waits on.  A kill of the executor's process group therefore cannot keep the cleanup
+    from running.  The process stays in the broker's cgroup, so a managed broker that is
+    stopping waits up to a fixed time for it before it exits and the service manager ends what
+    is left in the broker's service.
     """
 
     def __init__(self, commands: Sequence[Sequence[str]]) -> None:
@@ -177,7 +177,7 @@ class Handoff:
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            process_group=0,
+            start_new_session=True,
         )
 
     def release(self) -> None:
@@ -187,7 +187,7 @@ class Handoff:
 
 
 def hand_off(commands: Sequence[Sequence[str]]) -> Handoff:
-    """Hand cleanup commands to a process in its own process group, held until released.
+    """Hand cleanup commands to a process in its own session, held until released.
 
     A stopping broker kills the executor's whole process group a fixed time after its first
     signal (:data:`BROKER_STOP_GRACE_SECONDS`), which can be sooner than one round trip to

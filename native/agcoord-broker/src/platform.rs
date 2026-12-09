@@ -192,57 +192,45 @@ fn process_identity(pid: u32) -> Option<(String, u32, u32, String)> {
     ))
 }
 
-/// A live process, other than the caller, in the session the caller leads.
+/// A live process, other than the caller, that a cgroup holds.
 #[derive(Debug, PartialEq, Eq)]
-pub struct SessionMember {
+pub struct GroupMember {
     pub pid: u32,
     /// Its arguments joined by spaces, empty when they cannot be read.
     pub command: String,
 }
 
-/// The live processes other than this one in the session this process leads, in PID order.
+/// The live processes other than this one that the cgroup whose directory is `group` holds,
+/// in PID order.
 ///
-/// A process that does not lead its session has none: only the leader of a session started
-/// every member of it, itself or through its descendants.  A zombie has already ended.
-pub fn session_members() -> std::io::Result<Vec<SessionMember>> {
+/// A zombie has already ended, and a process that ended since the list was read is skipped.
+pub fn group_members(group: &Path) -> std::io::Result<Vec<GroupMember>> {
     let own = std::process::id();
-    // SAFETY: getsid(0) only reads the calling process's session ID.
-    let session = unsafe { libc::getsid(0) };
-    if u32::try_from(session).ok() != Some(own) {
-        return Ok(Vec::new());
-    }
+    let listed = fs::read_to_string(group.join("cgroup.procs"))?;
     let mut members = Vec::new();
-    for entry in fs::read_dir("/proc")? {
-        let Some(pid) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
-            continue;
-        };
+    for value in listed.split_whitespace() {
+        let pid = value.parse::<u32>().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("cgroup.procs lists {value:?}, which is not a process ID"),
+            )
+        })?;
         if pid == own {
             continue;
         }
-        // A process that ended since the directory was read has no stat to read.
-        let Some((state, member_session)) = process_session(pid) else {
+        let Some((state, ..)) = process_identity(pid) else {
             continue;
         };
-        if member_session == own && !matches!(state.as_str(), "Z" | "X") {
-            members.push(SessionMember {
+        if !matches!(state.as_str(), "Z" | "X") {
+            members.push(GroupMember {
                 pid,
                 command: process_command(pid),
             });
         }
     }
     members.sort_by_key(|member| member.pid);
+    members.dedup_by_key(|member| member.pid);
     Ok(members)
-}
-
-fn process_session(pid: u32) -> Option<(String, u32)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let closing = stat.rfind(')')?;
-    let fields: Vec<_> = stat.get(closing + 2..)?.split_whitespace().collect();
-    Some((fields.first()?.to_string(), fields.get(3)?.parse().ok()?))
 }
 
 fn process_command(pid: u32) -> String {
@@ -377,4 +365,68 @@ pub fn sync_file(path: &Path) -> Result<()> {
                 format!("cannot sync migration backup: {error}"),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GroupMember, group_members};
+    use std::fs;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn group_members_are_the_live_listed_processes_other_than_the_caller() {
+        let group = std::env::temp_dir().join(format!(
+            "agcoord-group-members-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&group).unwrap();
+        let mut running = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        // An exited child that is not yet reaped is a zombie: it has already ended.
+        let mut ended = Command::new("true").spawn().unwrap();
+        let ended_pid = ended.id();
+        while fs::read_to_string(format!("/proc/{ended_pid}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut reaped = Command::new("true").spawn().unwrap();
+        let reaped_pid = reaped.id();
+        reaped.wait().unwrap();
+        fs::write(
+            group.join("cgroup.procs"),
+            format!(
+                "{reaped_pid}\n{}\n{ended_pid}\n{}\n{}\n",
+                running.id(),
+                std::process::id(),
+                running.id()
+            ),
+        )
+        .unwrap();
+        let members = group_members(&group);
+        running.kill().unwrap();
+        running.wait().unwrap();
+        ended.wait().unwrap();
+        assert_eq!(
+            members.unwrap(),
+            vec![GroupMember {
+                pid: running.id(),
+                command: "sleep 30".to_owned(),
+            }]
+        );
+
+        fs::write(group.join("cgroup.procs"), "12 x\n").unwrap();
+        assert_eq!(
+            group_members(&group).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        fs::remove_dir_all(&group).unwrap();
+    }
 }
