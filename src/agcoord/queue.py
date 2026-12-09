@@ -10,6 +10,9 @@ module opens no network listener and has no dependency on a product repository.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
+import codecs
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -3032,6 +3035,7 @@ class CoordinatorClient:
             raise CoordinatorError("gate log max_bytes must be a positive integer")
         self._ensure_readable_spool()
         current_offset = offset
+        text = LogText()
         pages: list[str] = []
         eof = False
         truncated = False
@@ -3046,7 +3050,7 @@ class CoordinatorClient:
                 offset=current_offset,
                 limit=page_limit,
             )
-            pages.append(page["text"])
+            pages.append(text.decode(page))
             next_offset = page["next_offset"]
             eof = bool(page["eof"])
             if eof:
@@ -3057,6 +3061,13 @@ class CoordinatorClient:
             current_offset = next_offset
         else:
             truncated = True
+        if eof:
+            # Stopping at the log's end decodes all it holds.
+            pages.append(text.finish())
+        else:
+            # A read cut short by ``max_bytes`` leaves out a character it ends inside, and
+            # ``next_offset`` is that character's first byte, so a read resuming there prints it.
+            current_offset -= text.pending()
         return {
             "run_id": run_id,
             "offset": offset,
@@ -3244,6 +3255,53 @@ def _following_call(operation, run_id: str, state: dict[str, float | None]):
         return result
 
 
+class LogText:
+    """Decode a run's log pages as one UTF-8 stream, however the pages split its characters.
+
+    A page holds a fixed number of bytes, and a follower reads up to whatever the job has
+    written, so a page can end inside a multi-byte character. Each page's exact bytes, its
+    ``data``, are decoded together with the incomplete character the previous page ended in;
+    the bytes of that character are printed with the page that completes it. A byte sequence
+    that is not UTF-8 decodes as U+FFFD, so any log prints. ``finish`` decodes what is left
+    when the reader stops at the log's end; a follower stops only once its run has ended.
+    """
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def decode(self, page: Mapping[str, Any]) -> str:
+        """Return the text that ``page`` completes, keeping an incomplete trailing character."""
+        return self._decoder.decode(_log_page_bytes(page))
+
+    def pending(self) -> int:
+        """Return how many bytes of an incomplete character the last page ended with."""
+        return len(self._decoder.getstate()[0])
+
+    def finish(self) -> str:
+        """Return what is left of an incomplete character at the end of the log, replaced."""
+        return self._decoder.decode(b"", final=True)
+
+
+def _log_page_bytes(page: Mapping[str, Any]) -> bytes:
+    """Return the exact bytes one broker log page carries, refusing a malformed page."""
+    data = page.get("data")
+    offset = page.get("offset")
+    next_offset = page.get("next_offset")
+    if (
+        not isinstance(data, str)
+        or not isinstance(offset, int)
+        or not isinstance(next_offset, int)
+    ):
+        raise CoordinatorError("native broker returned an invalid log page")
+    try:
+        content = base64.b64decode(data, validate=True)
+    except binascii.Error:
+        raise CoordinatorError("native broker returned an invalid log page") from None
+    if len(content) != next_offset - offset:
+        raise CoordinatorError("native broker returned an invalid log page")
+    return content
+
+
 def _run_changed(row: Mapping[str, Any], seen: Mapping[str, Any]) -> bool:
     return row["status"] != seen["status"] or row["attempts"] != seen["attempts"]
 
@@ -3274,18 +3332,27 @@ def _report_interruption(row: Mapping[str, Any], err) -> None:
     )
 
 
+def _print_text(text: str, out) -> None:
+    if text:
+        print(text, end="", file=out, flush=True)
+
+
 def _print_log(
     client: CoordinatorClient,
     run_id: str,
     offset: int,
+    text: LogText,
     retry: dict[str, float | None],
     out,
 ) -> int:
-    """Print the run's log from ``offset`` to its current end and return the end's offset."""
+    """Print the run's log from ``offset`` to its current end and return the end's offset.
+
+    ``text`` decodes the run's whole log as one stream, so a character the end falls inside
+    is printed by a later call, with the bytes that complete it.
+    """
     while True:
         page = _following_call(lambda: client.log(run_id, offset=offset), run_id, retry)
-        if page["text"]:
-            print(page["text"], end="", file=out, flush=True)
+        _print_text(text.decode(page), out)
         next_offset = page["next_offset"]
         if page["eof"] or next_offset <= offset:
             return next_offset
@@ -3343,6 +3410,7 @@ def follow(
     out = sys.stdout if out is None else out
     err = sys.stderr if err is None else err
     offset = 0
+    text = LogText()
     previous_status = ""
     retry: dict[str, float | None] = {"deadline": None}
     try:
@@ -3354,7 +3422,7 @@ def follow(
                     # A preempted job returns to the queue. The rest of its stopped
                     # attempt's output and the preemption notice are printed before the
                     # caller is told that it waits again.
-                    offset = _print_log(client, run_id, offset, retry, out)
+                    offset = _print_log(client, run_id, offset, text, retry, out)
                 if status == "queued":
                     print(
                         f"Gate queue: {run_id} waiting at position {row['position']} "
@@ -3378,8 +3446,9 @@ def follow(
                     lambda: client.wait_for_change(run_id, seen), run_id, retry
                 )
                 continue
-            offset = _print_log(client, run_id, offset, retry, out)
+            offset = _print_log(client, run_id, offset, text, retry, out)
             if status in TERMINAL_STATUSES:
+                _print_text(text.finish(), out)
                 if status == "interrupted":
                     _report_interruption(row, err)
                 return int(row["exit_status"] if row["exit_status"] is not None else 70)
@@ -3409,10 +3478,12 @@ def follow_log(client: CoordinatorClient, run_id: str, *, out=None) -> None:
     out = sys.stdout if out is None else out
     retry: dict[str, float | None] = {"deadline": None}
     offset = 0
+    text = LogText()
     row = client.status(run_id)
     while True:
-        offset = _print_log(client, run_id, offset, retry, out)
+        offset = _print_log(client, run_id, offset, text, retry, out)
         if row["status"] in TERMINAL_STATUSES:
+            _print_text(text.finish(), out)
             return
         seen = row
         row = _following_call(

@@ -30,6 +30,7 @@ from .queue import (
     CoordinatorUnreachable,
     EXIT_COORDINATOR_UNREACHABLE,
     EXIT_INTERRUPTED,
+    LogText,
     TmpfsClaimError,
     _report_interruption,
     broker_config,
@@ -1036,22 +1037,18 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 print(f"\nGate queue: {lost}", file=sys.stderr, flush=True)
                 return EXIT_COORDINATOR_UNREACHABLE
             return 0
-        if hasattr(client, "iter_log_pages"):
-            for page in client.iter_log_pages(args.run_id, offset=0):
-                if page["text"]:
-                    print(page["text"], end="", file=out)
-            return 0
-        offset = 0
-        while True:
-            page = client.log(args.run_id, offset=offset)
-            if page["text"]:
-                print(page["text"], end="", file=out)
-            next_offset = page["next_offset"]
-            if page["eof"]:
-                return 0
-            if next_offset <= offset:
-                raise CoordinatorError("gate log cursor did not advance")
-            offset = next_offset
+        # The pages' bytes are decoded as one stream, so a character a page ends inside prints
+        # whole with the page that completes it; an incomplete character where the log ends,
+        # for a running job where its output stands now, prints as U+FFFD.
+        text = LogText()
+        for page in client.iter_log_pages(args.run_id, offset=0):
+            decoded = text.decode(page)
+            if decoded:
+                print(decoded, end="", file=out)
+        remainder = text.finish()
+        if remainder:
+            print(remainder, end="", file=out)
+        return 0
 
     if not checkout.is_dir():
         raise CoordinatorError(f"checkout does not exist: {checkout}")

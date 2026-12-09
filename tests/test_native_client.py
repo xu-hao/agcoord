@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -1264,6 +1265,7 @@ def test_client_reads_inspect_once_per_operation_and_once_across_multipage_read_
                             "run_id": "check-1",
                             "offset": offset,
                             "next_offset": next_off,
+                            "data": base64.b64encode(piece.encode()).decode(),
                             "text": piece,
                             "eof": next_off >= len(full_log),
                         }
