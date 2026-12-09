@@ -3296,13 +3296,38 @@ pub fn log(paths: &Paths, run_id: &str, offset: u64, limit: usize) -> Result<Val
             })?;
     }
     let next_offset = offset + data.len() as u64;
+    // A page can end inside a multi-byte character, so `data` carries the page's exact bytes for
+    // a reader that joins pages; `text` is this page decoded on its own.
     Ok(json!({
         "run_id": run_id,
         "offset": offset,
         "next_offset": next_offset,
+        "data": base64(&data),
         "text": String::from_utf8_lossy(&data),
         "eof": next_offset >= size,
     }))
+}
+
+/// Standard base64 with padding (RFC 4648, section 4).
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |group, (index, byte)| {
+                group | (u32::from(*byte) << (16 - 8 * index))
+            });
+        for index in 0..4 {
+            encoded.push(if index <= chunk.len() {
+                char::from(ALPHABET[((group >> (18 - 6 * index)) & 0x3f) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    encoded
 }
 
 fn child_lease_from_row(row: &Row<'_>) -> Result<ChildLeaseRecord> {
