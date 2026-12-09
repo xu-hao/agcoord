@@ -2050,7 +2050,14 @@ def test_an_interrupted_json_submission_reports_a_refused_cancellation_as_a_code
 
     monkeypatch.setattr(cli, "CoordinatorClient", FinishingClient)
 
-    assert cli.main(["--json", "run", "--label", "finishing", "--checkout", str(tmp_path), "--", "true"]) == 130
+    try:
+        exit_status = cli.main(
+            ["--json", "run", "--label", "finishing", "--checkout", str(tmp_path), "--", "true"]
+        )
+    except KeyboardInterrupt:
+        # Raised here, the interrupt would stop the whole test session, not just this test.
+        pytest.fail("the interrupt escaped the --json client as a traceback")
+    assert exit_status == 130
     captured = capsys.readouterr()
     assert captured.out == ""
     payload = json.loads(captured.err)
