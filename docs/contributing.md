@@ -47,8 +47,11 @@ lists, creates, removes, or connects to a path inside a state directory the sess
 with (the default one, and an admitted run's own), or names one to a child process on its
 command line or in its environment, or starts a child whose environment would resolve the
 default state directory there. The check refuses the operation before it happens and never
-reads those directories; an admitted run's own temporary directory is exempt, and a child
-started with an environment that names no home at all is not checked. Building the
+reads those directories. The suite's own checkout, working directory, and temporary directory
+stay usable even inside one, because `agc full` runs a gate from a checkout in its
+coordinator's state directory; only absolute paths count on a child's command line or in its
+environment, and a child started with an environment that names no home at all is not
+checked. Building the
 development broker keeps the session's Rust toolchain through `CARGO_HOME` and `RUSTUP_HOME`.
 
 ## Coordinate validation
