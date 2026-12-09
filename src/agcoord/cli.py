@@ -11,7 +11,6 @@ import re
 import shlex
 import shutil
 import sys
-import time
 from typing import Callable, Iterable, TextIO
 
 from . import __version__
@@ -35,6 +34,7 @@ from .queue import (
     _report_interruption,
     broker_config,
     follow,
+    follow_log,
     format_batch_history,
     parse_name_selectors,
     parse_resource_claims,
@@ -1028,46 +1028,25 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
         if emit:
             emit(client.log(args.run_id, offset=0))
             return 0
+        if args.follow:
+            try:
+                follow_log(client, args.run_id, out=out)
+            except CoordinatorUnreachable as lost:
+                print(f"\nGate queue: {lost}", file=sys.stderr, flush=True)
+                return EXIT_COORDINATOR_UNREACHABLE
+            return 0
         # The pages' bytes are decoded as one stream, so a character a page ends inside prints
-        # whole with the page that completes it; what is incomplete where printing stops, at a
-        # finished run's end or at a running one's current end without --follow, prints as U+FFFD.
+        # whole with the page that completes it; an incomplete character where the log ends,
+        # for a running job where its output stands now, prints as U+FFFD.
         text = LogText()
-
-        def show(page: dict) -> None:
+        for page in client.iter_log_pages(args.run_id, offset=0):
             decoded = text.decode(page)
             if decoded:
-                print(decoded, end="", file=out, flush=args.follow)
-
-        def finish() -> int:
-            remainder = text.finish()
-            if remainder:
-                print(remainder, end="", file=out, flush=args.follow)
-            return 0
-
-        if not args.follow:
-            for page in client.iter_log_pages(args.run_id, offset=0):
-                show(page)
-            return finish()
-        offset = 0
-        while True:
-            page = client.log(args.run_id, offset=offset)
-            show(page)
-            next_offset = page["next_offset"]
-            if not page["eof"]:
-                if next_offset <= offset:
-                    raise CoordinatorError("gate log cursor did not advance")
-                offset = next_offset
-                continue
-            offset = next_offset
-            row = client.status(args.run_id)
-            if row["status"] not in {"queued", "running"}:
-                trailing = client.log(args.run_id, offset=offset)
-                show(trailing)
-                if trailing["eof"] or trailing["next_offset"] <= offset:
-                    return finish()
-                offset = trailing["next_offset"]
-                continue
-            time.sleep(0.1)
+                print(decoded, end="", file=out)
+        remainder = text.finish()
+        if remainder:
+            print(remainder, end="", file=out)
+        return 0
 
     if not checkout.is_dir():
         raise CoordinatorError(f"checkout does not exist: {checkout}")

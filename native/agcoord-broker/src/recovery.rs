@@ -362,20 +362,21 @@ pub fn status(paths: &Paths) -> Result<Value> {
         .ok_or_else(|| refused("no guarded recovery is active"))
 }
 
-/// Ordinary jobs never become eligible while any recovery record is active.
-pub fn filter_queued(connection: &Connection, queued: &mut Vec<store::RunRecord>) -> Result<()> {
+/// Ordinary jobs never become eligible while any recovery record is active.  Says whether
+/// one is: while it is, which row may start also depends on the proof helper on disk.
+pub fn filter_queued(connection: &Connection, queued: &mut Vec<store::RunRecord>) -> Result<bool> {
     let Some(value) = record(connection)? else {
-        return Ok(());
+        return Ok(false);
     };
     if value["phase"] != "verifying" {
         queued.clear();
-        return Ok(());
+        return Ok(true);
     }
     if probe_digest(Path::new(value["probe"].as_str().unwrap()))? != value["probe_sha256"] {
         return Err(refused("proof helper changed before admission"));
     }
     queued.retain(|run| value["proof_run_id"] == run.run_id);
-    Ok(())
+    Ok(true)
 }
 
 pub fn submit_proof(paths: &Paths, recovery_id: &str, request: &SubmitRequest) -> Result<Value> {

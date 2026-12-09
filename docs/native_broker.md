@@ -91,25 +91,35 @@ A client waiting for one run uses neither the socket nor a polling loop of short
 starts one process:
 
 ```text
-agcoord-broker wait --state-dir PATH --run-id ID --status STATUS --attempts N
+agcoord-broker wait --state-dir PATH --run-id ID --status STATUS --attempts N [--log-offset BYTES]
 ```
 
 `STATUS` and `N` are the `status` and `attempts` of the run's last `status` object the client
-saw. The command opens the spool once and repeatedly reads only that run's status, attempt
-count, and queue position, in one statement that counts no further than position 65, and probes
-the owner lock: every quarter of a second while the run is running or among the first eight
+saw. A client streaming the run's output passes `BYTES`, how much of the run's log it has read,
+and the wait then also ends once the log is larger, so the client waits for new output instead of
+polling for it. The command opens the spool once and repeatedly reads only that run's status, attempt
+count, and queue position, in one statement that counts no further than position 65, probes
+the owner lock, and, given `BYTES`, reads the size of the run's log: every quarter of a second
+while the run is running or among the first eight
 queued, and for a run further back every quarter of a second times its position divided by
 eight, at most every two seconds. Readers are not free: each holds a SQLite connection whose
 file locks every other reader's lock call scans, so reading the many runs far back less often
 keeps the waiters' total cost close to proportional to their number. It prints the run's
-ordinary `status` object and exits 0 as soon as the status or attempt count differs, or when no broker owns the
+ordinary `status` object and exits 0 as soon as the status or attempt count differs, as soon as
+the log is larger than `BYTES` when given, or when no broker owns the
 spool, so its caller can reconnect; an unknown run is `broker-run-unknown`, and a missing or
-malformed argument is `broker-wait-invalid`, never the generic `broker-command-invalid`. It holds no read
+malformed argument is `broker-wait-invalid`, never the generic `broker-command-invalid`. The log
+size is compared from the second read on, so a wait that ends for new output has lasted at least
+one read interval, and a client following a run that prints continuously starts at most one wait
+per interval rather than one per line. The printed object says which ended the wait: one whose
+status and attempt count are those the caller passed, and whose `log_bytes` is not larger than
+`BYTES`, means no broker owns the spool. It holds no read
 transaction between reads, so it never delays a checkpoint. The caller keeps the command's
 standard input open for as long as it wants the wait: when that input reaches end of file,
 because the caller exited or closed it, the command exits with `broker-wait-abandoned`, so a
 killed client never leaves a waiter behind. A wait costs one process for as long as the run
-does not change, however long that is, and its reads are indexed lookups. Because it blocks, `wait` is a
+does not change and, given `BYTES`, prints nothing, however long that is, and its reads are
+indexed lookups and one file size. Because it blocks, `wait` is a
 command-line command only and is never dispatched over the socket, where it would stall the
 broker's single serving thread.
 
