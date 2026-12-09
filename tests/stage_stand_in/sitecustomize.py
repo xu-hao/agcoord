@@ -8,6 +8,9 @@ under a broker that accepts its reports.
 When ``$FAKE_STATE/stop-signal-off-main-thread`` exists, the ``submitted`` report also hands
 the executor's SIGTERM to another thread before it is recorded; see
 :func:`_handle_sigterm_off_the_main_thread`.
+
+When ``$FAKE_STATE/repeat-stop-before-ignoring`` exists, the executor's step that ignores stop
+signals first receives another SIGTERM; see :func:`_repeat_the_stop_before_it_is_ignored`.
 """
 
 import os
@@ -48,3 +51,18 @@ def _accept(stage, say):
 
 
 agcoord.overflow_image.report_stage = _accept
+
+
+def _repeat_the_stop_before_it_is_ignored():
+    """Send the executor a second stop signal just before it would ignore stop signals."""
+    ignore = agcoord.overflow_image.ignore_stop_signals
+
+    def repeat_then_ignore():
+        signal.raise_signal(signal.SIGTERM)
+        ignore()
+
+    agcoord.overflow_image.ignore_stop_signals = repeat_then_ignore
+
+
+if os.path.exists(os.path.join(os.environ.get("FAKE_STATE", ""), "repeat-stop-before-ignoring")):
+    _repeat_the_stop_before_it_is_ignored()

@@ -307,6 +307,20 @@ exclusion from this machine, and `resource:<name>` for each claimed resource tha
 These blockers appear in `agc list --json`, `agc show`, and the TUI's selection and detail
 views.
 
+The broker observes running jobs on every tick, but walks the queue again only when that could
+start, place, or preempt something: after any committed change to the spool from any process (a
+submission, a cancellation, a job ending or being requeued, a child CPU lease, a pool's state, a
+recovery), after the broker delivers a preemption stop, and when a time threshold that the
+last pass found pending comes due (`preempt_after`, an overflow pool's `wait_threshold` or
+`probe_after` cooldown, its budget day rollover, or a preemption's stop bound). Those thresholds
+are measured on the wall clock, so the broker also walks the queue at least once a minute: a
+threshold that came due while the machine was suspended acts within a minute of its resuming.
+A pass that started nothing is otherwise not repeated, so an idle broker costs the same however
+many jobs wait. The exception is a guarded recovery: while one is active the broker walks the
+queue on every tick, because the proof helper on disk also decides admission, and an idle
+broker's cost then grows with the queue. Each pass applies the rules here unchanged, so this
+changes when the queue is walked, not which job starts.
+
 First fit keeps the machine busy, but by itself it lets one job wait indefinitely: a job that
 needs a large share of one resource stays short while later, smaller jobs keep fitting.
 Preemption shortens that wait when the later work is checks, which can be stopped and run
@@ -637,6 +651,35 @@ limits, and must exit 125 instead of running a claim it cannot enforce. Each enf
 `required` or best-effort, is recorded in the receipt as a `prepare` event with status
 `recorded` and code `overflow-delegated`, and `agc list` shows such a job's enforcement as
 `delegated`.
+
+#### Stop budget
+
+The broker sends the stop signal to the executor's process group on every pass of its loop
+(every 25 milliseconds) and kills the group two seconds after the first signal. An executor's
+whole stop has to fit in those two seconds, so the built-in executors accept the first signal
+and ignore the repeats, and the two Google Cloud executors spend the time in this order:
+
+1. At once, before any call to the provider, they hand their cleanup to a detached process in its
+   own session: for Batch, deleting the job; for Cloud Run, cancelling the execution and deleting
+   the job; for both, deleting the pushed image. The process holds the cleanup until the executor
+   releases it, or until the executor ends, however the executor ends while the broker keeps
+   running.
+2. If they never saw the job start, they ask the provider once for its state, for at most 1.75
+   seconds (the grace less a quarter second to exit), because it may have started since the last
+   check. The job is read before the cleanup can delete it.
+3. They release the cleanup and exit, `123` if the provider answered that nothing had started,
+   and `128` plus the signal number otherwise. A check that fails or does not answer within the
+   1.75 seconds does not confirm that nothing started, so that run is not requeued.
+
+A kill by the broker's group stop that still arrives before the executor releases the cleanup, for
+example from a machine too loaded to finish in time, therefore cannot leave the remote job or
+image behind: the cleanup runs when the executor's end releases it. Only the executor's verdict is
+lost, so the run ends as for any exit other than `123`. This does not hold when the broker service
+itself stops: the service manager then ends every process left in the broker's unit, the detached
+process included, so a run stopped as `broker-stopped` can still leave its remote job and image to
+the provider's own limits. A provider that answers the state check slower than 1.75 seconds is
+treated as not answering. A custom executor that touches a remote resource should likewise hand
+off its cleanup in the first moments of a stop, before any call that can be slow.
 
 #### Start wait and runtime
 
@@ -2763,18 +2806,28 @@ so the client starts no process per poll and sends the broker no request. A job 
 the first eight in the queue is read every quarter of a second, so its client learns within
 about a second that it started, finished, or was cancelled; a job further back is read less
 often, at an interval that grows with its position up to two seconds and shrinks again as it
-moves forward, so a deep queue's many waiters together cost the host little. The
-client then streams the admitted job's log every tenth of a second. A `--json` client and
-`agc wait`, which stream nothing, hold the same blocking wait for the job's whole life.
+moves forward, so a deep queue's many waiters together cost the host little. A `--json` client
+and `agc wait`, which stream nothing, hold the same blocking wait for the job's whole life.
+
+Following a running job costs as little. The client prints the job's log to its end and then
+holds the same wait, which also returns once the log grows past what was printed, so a job that
+prints nothing for an hour costs its client one held process and the broker no request. The wait
+compares the log from its second read on, so new output appears within about a quarter of a
+second, and a client following a job that prints continuously starts at most one wait per quarter
+second and reads only what was added. `agc log <run-id> --follow` follows any job the same way;
+like `agc wait`, it exits 75 without cancelling the job when the coordinator stays unreachable.
 
 The wait also returns when no broker owns the spool. The client then reconnects exactly as any
 command does — an unmanaged client starts its broker again, a managed one asks systemd — and
 keeps waiting, so a broker restart is invisible to it. A spool with no broker is unreachable
 even when it is readable: a drain or host recovery that left no broker running admits nothing,
-so the client does not start a wait against it. A broker that stays unreachable through the
+so the client does not start a wait against it. A follower whose job still prints on such a
+spool reads the job's row and log itself, no more often than every quarter of a second, and
+prints what was added. A broker that stays unreachable through the
 five-second retry window ends the wait with exit 75 as described above; the job keeps its place
 in the queue and is not cancelled. A client whose installed broker predates the `wait` command polls
-the job's row instead, at an interval that doubles from a tenth of a second to one second.
+the job's row instead, and reads a running job's log after each poll, at an interval that doubles
+from a tenth of a second to one second while neither the job nor its log changes.
 
 `SIGINT` on a submitting client (`agc run`, `full`, or `land`, with or without `--json`) requests
 cancellation of the job it submitted and exits 130, whether or not the broker accepts the
