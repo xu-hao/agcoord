@@ -114,11 +114,19 @@ class CoordinatorUnreachable(CoordinatorError):
     def __init__(self, run_id: str, cause: BaseException):
         super().__init__(
             f"lost contact with the coordinator while following {run_id}: {cause}; the job "
-            f"continues on the broker; follow it with `agc log {run_id} --follow` and read "
-            f"its verdict with `agc show {run_id}`",
+            f"was not cancelled and is still queued or running; wait for its result with "
+            f"`agc wait {run_id}` and read its output with `agc log {run_id}`",
             code="coordinator-unreachable",
         )
         self.run_id = run_id
+
+
+class BrokerLost(CoordinatorError):
+    """No broker owns the spool while a client waits; ``waited`` is how long the wait held."""
+
+    def __init__(self, state_dir: Path, *, waited: float = 0.0):
+        super().__init__(f"no gate broker owns {state_dir}", code="broker-not-running")
+        self.waited = waited
 
 
 def _agent_identity(agent: object) -> str:
@@ -1448,8 +1456,11 @@ class CoordinatorClient:
             return refreshed
         return maintenance
 
-    def _ensure_readable_spool(self) -> None:
-        """Verify a live owner or readable maintenance spool in a single inspect call."""
+    def _ensure_readable_spool(self) -> bool:
+        """Verify a live owner or readable maintenance spool in a single inspect call.
+
+        Returns whether a broker owns the spool afterwards.
+        """
         deadline = time.monotonic() + self.connect_timeout
         last_metadata_error: CoordinatorError | None = None
         owner: dict[str, Any] | None = None
@@ -1478,10 +1489,9 @@ class CoordinatorClient:
             break
         if owner is not None:
             self._validate_native_owner(owner)
-            return
+            return True
         if maintenance is not None:
-            self._recover_native_drain(maintenance)
-            return
+            return self._recover_native_drain(maintenance)["broker_pid"] is not None
         if not self.autostart:
             if last_metadata_error is not None:
                 raise CoordinatorError(str(last_metadata_error))
@@ -1490,6 +1500,7 @@ class CoordinatorClient:
             )
         self._start_broker()
         self.ping()
+        return True
 
     def _ensure_broker(
         self,
@@ -2159,13 +2170,17 @@ class CoordinatorClient:
 
         One broker ``wait`` process holds the wait, reading only this run's row, so waiting
         starts no process per poll and sends the broker no request however long it lasts.
-        The row comes back unchanged when no broker owns the spool; calling again reconnects
-        as every command does, starting an unmanaged broker or asking systemd for a managed
-        one, and raises if that fails. Against a broker without ``wait`` this polls
+        Each call first reconnects as every command does, starting an unmanaged broker or
+        asking systemd for a managed one. When no broker owns the spool, before or during the
+        wait, it raises ``BrokerLost``, which a follower retries within its bounded window
+        like any other unreachable coordinator. Against a broker without ``wait`` this polls
         ``status`` once, after a delay that doubles up to ``WAIT_POLL_MAX_SECONDS``.
         """
         if self._broker_waits:
-            self._ensure_readable_spool()
+            if not self._ensure_readable_spool():
+                # A durable drain or recovery is readable, but nothing will admit the run.
+                raise BrokerLost(self.paths.state_dir)
+            started = time.monotonic()
             try:
                 result = self._native_command().invoke_blocking(
                     "wait",
@@ -2180,6 +2195,9 @@ class CoordinatorClient:
                     ),
                 )
             except NativeClientError as exc:
+                # Only an older broker, which has no `wait` command, answers with the generic
+                # command refusal; a broker that has it refuses bad arguments as
+                # `broker-wait-invalid`.
                 if exc.code != "broker-command-invalid":
                     raise CoordinatorError(str(exc), code=exc.code) from exc
                 self._broker_waits = False
@@ -2187,8 +2205,10 @@ class CoordinatorClient:
                 if not isinstance(result, dict) or result.get("run_id") != run_id:
                     raise CoordinatorError("native broker returned an invalid run status")
                 if not _run_changed(result, seen):
-                    # No broker owns the spool. Pause before the caller reconnects.
-                    time.sleep(FOLLOW_POLL_SECONDS)
+                    # The wait returns an unchanged row only when no broker owns the spool.
+                    raise BrokerLost(
+                        self.paths.state_dir, waited=time.monotonic() - started
+                    )
                 return result
         interval = self._poll_intervals.get(run_id, FOLLOW_POLL_SECONDS)
         time.sleep(interval)
@@ -3118,6 +3138,10 @@ def _following_call(operation, run_id: str, state: dict[str, float | None]):
         except CoordinatorError as exc:
             now = time.monotonic()
             deadline = state.get("deadline")
+            if isinstance(exc, BrokerLost) and exc.waited >= FOLLOW_RETRY_SECONDS:
+                # The broker was reachable for a whole retry window before it went away, so
+                # this is a new loss, not the continuation of an earlier one.
+                deadline = None
             if deadline is None:
                 deadline = now + FOLLOW_RETRY_SECONDS
                 state["deadline"] = deadline

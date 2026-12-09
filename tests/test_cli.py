@@ -1792,9 +1792,9 @@ def test_follow_reports_a_lost_stream_and_exits_75_without_claiming_a_verdict(
     assert output.getvalue() == "AGCoord: accepted full-locked\n"
     assert "lost contact with the coordinator while following full-locked" in captured.err
     assert "database is locked" in captured.err
-    assert "the job continues" in captured.err
-    assert "agc log full-locked --follow" in captured.err
-    assert "agc show full-locked" in captured.err
+    assert "was not cancelled and is still queued or running" in captured.err
+    assert "`agc wait full-locked`" in captured.err
+    assert "--follow" not in captured.err
 
 
 def test_follow_blocks_while_queued_and_streams_promptly_once_admitted(

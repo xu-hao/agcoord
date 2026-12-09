@@ -3050,15 +3050,33 @@ pub fn status(paths: &Paths, run_id: &str) -> Result<Value> {
     Ok(result)
 }
 
-/// How often a blocking `wait` reads its run's row and probes the owner lock.
+/// How often a blocking `wait` reads its run's row and probes the owner lock while the run is
+/// near the front of the queue or running.
 const WAIT_READ_INTERVAL: Duration = Duration::from_millis(250);
+/// Queue positions that keep the shortest interval.
+const WAIT_FRONT_POSITIONS: u32 = 8;
+/// The longest interval, for a run far back in the queue.
+const WAIT_READ_INTERVAL_MAX: Duration = Duration::from_secs(2);
+
+/// The interval between reads for a run at `position` in the queue (`None` once it is not
+/// queued). It grows with the position, so the many runs far back read rarely, and shrinks
+/// again as a run moves forward.
+fn wait_read_interval(position: Option<u32>) -> Duration {
+    match position {
+        Some(position) if position > WAIT_FRONT_POSITIONS => {
+            (WAIT_READ_INTERVAL * position / WAIT_FRONT_POSITIONS).min(WAIT_READ_INTERVAL_MAX)
+        }
+        _ => WAIT_READ_INTERVAL,
+    }
+}
 
 /// Block until the run's status or attempt count differs from what the caller last saw, or
 /// until no broker owns the spool, then return the run's ordinary `status` object.
 ///
-/// Each read is one indexed row lookup outside any held transaction, so a waiting caller
-/// costs the same however long the queue is. The wait ends early, as `broker-wait-abandoned`,
-/// when its standard input reaches end of file: the caller that holds it open has gone.
+/// Each read is a few indexed lookups outside any held transaction, and a run far back in the
+/// queue reads less often, so the waiters together cost little however long the queue is.
+/// The wait ends early, as `broker-wait-abandoned`, when its standard input reaches end of
+/// file: the caller that holds it open has gone.
 pub fn wait(paths: &Paths, run_id: &str, seen_status: &str, seen_attempts: u64) -> Result<Value> {
     let connection = open_protocol5(paths)?;
     loop {
@@ -3081,7 +3099,20 @@ pub fn wait(paths: &Paths, run_id: &str, seen_status: &str, seen_attempts: u64) 
             drop(connection);
             return status(paths, run_id);
         }
-        if caller_closed_input(WAIT_READ_INTERVAL)? {
+        let position = if seen_status == "queued" {
+            let ahead: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM runs WHERE status = 'queued'
+                     AND sequence <= (SELECT sequence FROM runs WHERE run_id = ?1)",
+                    params![run_id],
+                    |row| row.get(0),
+                )
+                .map_err(map_database_error)?;
+            Some(u32::try_from(ahead).unwrap_or(u32::MAX))
+        } else {
+            None
+        };
+        if caller_closed_input(wait_read_interval(position))? {
             return Err(AppError::new(
                 "broker-wait-abandoned",
                 "the waiting caller closed standard input",
@@ -6874,6 +6905,18 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn a_wait_reads_less_often_the_further_back_its_run_is_queued() {
+        let ms = |position| wait_read_interval(position).as_millis();
+        assert_eq!(ms(None), 250);
+        assert_eq!(ms(Some(1)), 250);
+        assert_eq!(ms(Some(8)), 250);
+        assert_eq!(ms(Some(16)), 500);
+        assert_eq!(ms(Some(32)), 1000);
+        assert_eq!(ms(Some(64)), 2000);
+        assert_eq!(ms(Some(1000)), 2000);
+    }
 
     #[test]
     fn configured_preempt_after_defaults_to_300_independent_of_overflow_wait_threshold() {

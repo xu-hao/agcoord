@@ -13651,6 +13651,25 @@ fn a_blocking_wait_returns_on_a_change_or_owner_loss_and_ends_when_its_input_clo
         "broker-run-unknown"
     );
 
+    // A broker that has `wait` refuses bad arguments with a code of their own, which a client
+    // cannot mistake for the generic refusal of a broker without the command.
+    let invalid = run(&[
+        "wait",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "check-waiting",
+        "--status",
+        "queued",
+        "--attempts",
+        "0",
+    ]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&invalid.stderr).unwrap()["code"],
+        "broker-wait-invalid"
+    );
+
     // Nothing changes, so the wait holds until its caller closes its input.
     let mut abandoned = spawn_wait(&state, "check-waiting", "queued");
     thread::sleep(Duration::from_millis(600));

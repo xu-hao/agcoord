@@ -1431,7 +1431,22 @@ fn parse_child_lease_list(arguments: &[String]) -> Result<(Paths, Option<String>
     ))
 }
 
+/// Parse `wait` arguments. A broker that has `wait` refuses bad ones as `broker-wait-invalid`,
+/// so a client never mistakes them for the `broker-command-invalid` of a broker without it.
 fn parse_wait(arguments: &[String]) -> Result<(Paths, String, String, u64)> {
+    parse_wait_arguments(arguments).map_err(|error| {
+        if error.code == "broker-command-invalid" {
+            AppError {
+                code: "broker-wait-invalid",
+                ..error
+            }
+        } else {
+            error
+        }
+    })
+}
+
+fn parse_wait_arguments(arguments: &[String]) -> Result<(Paths, String, String, u64)> {
     let mut state_dir = None;
     let mut run_id = None;
     let mut status = None;

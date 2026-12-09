@@ -19,7 +19,7 @@ import pytest
 
 from agcoord import queue as queue_module
 from agcoord.config import config_path
-from agcoord.queue import CoordinatorClient, CoordinatorUnreachable, wait
+from agcoord.queue import CoordinatorClient, CoordinatorError, CoordinatorUnreachable, wait
 
 from conftest import RunningCoordinator, caller_environment, native_broker_executable, wait_for
 
@@ -80,6 +80,7 @@ class Waiting:
             checkout=str(self.checkout),
             label="blocker",
             resources={"jobs": 1},
+            environment=caller_environment(),
         )
         wait_for(
             lambda: self.client.status(self.blocker)["status"] == "running",
@@ -246,7 +247,8 @@ def test_a_waiting_client_reports_start_completion_and_cancellation_as_before(
 def test_a_waiting_client_survives_a_broker_restart(waiting: Waiting):
     client = waiting.waiting_client()
     run_id = client.submit(
-        ["true"], checkout=str(waiting.checkout), label="survivor", resources={"jobs": 1}
+        ["true"], checkout=str(waiting.checkout), label="survivor", resources={"jobs": 1},
+            environment=caller_environment()
     )
     result: dict[str, object] = {}
     def waiter_body() -> None:
@@ -280,7 +282,8 @@ def test_an_unreachable_broker_ends_the_wait_without_cancelling_the_run(
     monkeypatch.setattr(queue_module, "FOLLOW_RETRY_SECONDS", 1.0)
     client = waiting.waiting_client()
     run_id = client.submit(
-        ["true"], checkout=str(waiting.checkout), label="stranded", resources={"jobs": 1}
+        ["true"], checkout=str(waiting.checkout), label="stranded", resources={"jobs": 1},
+            environment=caller_environment()
     )
     outcome: dict[str, BaseException] = {}
 
@@ -356,7 +359,8 @@ def test_a_client_polls_a_broker_released_before_the_blocking_wait(tmp_path: Pat
     try:
         client = waiting.waiting_client()
         run_id = client.submit(
-            ["true"], checkout=str(waiting.checkout), label="older", resources={"jobs": 1}
+            ["true"], checkout=str(waiting.checkout), label="older", resources={"jobs": 1},
+            environment=caller_environment()
         )
         waiting.release.touch()
         row = wait(client, run_id)
@@ -393,3 +397,98 @@ def test_signals_on_a_waiting_client_keep_their_meaning(waiting: Waiting):
     kept = waiting.client.status(runs["terminated"])
     assert kept["status"] == "queued"
     assert kept["cancel_requested"] is False
+
+
+def test_a_drain_with_no_broker_ends_the_wait_at_the_bound_without_cancelling(
+    waiting: Waiting,
+    monkeypatch,
+):
+    """A readable spool that no broker owns admits nothing, so the wait ends with exit 75."""
+    monkeypatch.setattr(queue_module, "FOLLOW_RETRY_SECONDS", 1.0)
+    client = waiting.waiting_client()
+    run_id = client.submit(
+        ["true"], checkout=str(waiting.checkout), label="drained", resources={"jobs": 1},
+        environment=caller_environment(),
+    )
+    assert client.drain(reason="maintenance", wait=False)["state"] == "draining"
+    waiting.running.kill()
+    before = len(waiting.counted())
+
+    started = time.monotonic()
+    with pytest.raises(CoordinatorUnreachable) as lost:
+        wait(client, run_id)
+    elapsed = time.monotonic() - started
+
+    assert lost.value.run_id == run_id
+    assert elapsed < 5
+    started_processes = waiting.counted()[before:]
+    assert "wait" not in started_processes
+    assert len(started_processes) <= 20
+    stored = subprocess.run(
+        [str(native_broker_executable()), "status", "--state-dir", str(waiting.state),
+         "--run-id", run_id],
+        capture_output=True, text=True, check=True,
+    )
+    row = json.loads(stored.stdout)
+    assert row["status"] == "queued"
+    assert row["cancel_requested"] is False
+
+
+def test_the_polling_fallback_doubles_its_delay_to_one_second(tmp_path: Path, monkeypatch):
+    waiting = Waiting(tmp_path, refuse_wait=True)
+    try:
+        client = waiting.waiting_client()
+        run_id = client.submit(
+            ["true"], checkout=str(waiting.checkout), label="older", resources={"jobs": 1},
+            environment=caller_environment(),
+        )
+        sleeps: list[float] = []
+        monkeypatch.setattr(queue_module.time, "sleep", sleeps.append)
+        seen = client.status(run_id)
+        for _ in range(6):
+            assert client.wait_for_change(run_id, seen)["status"] == "queued"
+        monkeypatch.undo()
+        waiting.release.touch()
+        wait_for(
+            lambda: client.status(run_id)["status"] != "queued", "the run never started"
+        )
+        monkeypatch.setattr(queue_module.time, "sleep", sleeps.append)
+        changed = client.wait_for_change(run_id, seen)
+        client.wait_for_change(run_id, changed)
+        monkeypatch.undo()
+    finally:
+        waiting.close()
+
+    assert sleeps == pytest.approx([0.1, 0.2, 0.4, 0.8, 1.0, 1.0, 1.0, 0.1])
+    assert waiting.counted().count("wait") == 1
+
+
+def test_a_refused_wait_argument_is_reported_not_read_as_an_older_broker(waiting: Waiting):
+    client = waiting.waiting_client()
+    run_id = client.submit(
+        ["true"], checkout=str(waiting.checkout), label="strict", resources={"jobs": 1},
+        environment=caller_environment(),
+    )
+    seen = client.status(run_id)
+
+    with pytest.raises(CoordinatorError) as refused:
+        client.wait_for_change(run_id, {**seen, "attempts": 0})
+    assert refused.value.code == "broker-wait-invalid"
+
+    waiting.release.touch()
+    assert client.wait_for_change(run_id, seen)["status"] != "queued"
+    assert waiting.counted().count("wait") == 2
+
+
+def test_sigint_on_a_json_submission_ends_it_without_cancelling(waiting: Waiting):
+    """The documented exception: a `--json` client handles no interrupt, as before."""
+    client_process = waiting.start_agc("--json", "run", "--label", "json", "--", "true")
+    wait_for(lambda: waiting.queued() == 1, "the run was not queued", timeout=60)
+    run_id = waiting.client.snapshot()["queued"][0]["run_id"]
+    wait_for(lambda: _broker_waits_for(run_id), "the client never waited", timeout=30)
+    client_process.send_signal(signal.SIGINT)
+    client_process.wait(timeout=10)
+
+    row = waiting.client.status(run_id)
+    assert row["status"] == "queued"
+    assert row["cancel_requested"] is False
