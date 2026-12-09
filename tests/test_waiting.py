@@ -124,6 +124,20 @@ class Waiting:
         self.clients.append(process)
         return process
 
+    def start_queued(self, label: str, *command: str) -> subprocess.Popen[str]:
+        """Start an ``agc run`` client and return once the broker reports its run queued.
+
+        Admission follows submission order, and clients started together reach the broker in
+        either order, so a test that needs one run queued before another submits them this way.
+        """
+        process = self.start_agc("run", "--label", label, "--", *command)
+        wait_for(
+            lambda: any(row["label"] == label for row in self.client.snapshot()["queued"]),
+            f"the {label} client was not queued",
+            timeout=60,
+        )
+        return process
+
     def queued(self) -> int:
         return len(self.client.snapshot()["queued"])
 
@@ -239,11 +253,12 @@ def test_a_waiting_client_reports_start_completion_and_cancellation_as_before(
     tmp_path: Path,
 ):
     holds = {name: tmp_path / f"hold-{name}" for name in ("passing", "failing")}
-    passing = waiting.start_agc("run", "--label", "passing", "--", *_held(holds["passing"], 0))
-    failing = waiting.start_agc("run", "--label", "failing", "--", *_held(holds["failing"], 3))
-    cancelled = waiting.start_agc("run", "--label", "cancelled", "--", "true")
+    # Queued in this order, the one slot goes to `passing` and then to `failing`; each keeps it
+    # until the test has seen its client report the run and removed its hold.
+    passing = waiting.start_queued("passing", *_held(holds["passing"], 0))
+    failing = waiting.start_queued("failing", *_held(holds["failing"], 3))
+    cancelled = waiting.start_queued("cancelled", "true")
     output = {process.pid: _collect(process) for process in (passing, failing, cancelled)}
-    wait_for(lambda: waiting.queued() == 3, "the clients were not queued", timeout=60)
     wait_for(
         lambda: len(_children_waiting({passing.pid, failing.pid, cancelled.pid})) == 3,
         "the queued clients never held a blocking broker wait",
