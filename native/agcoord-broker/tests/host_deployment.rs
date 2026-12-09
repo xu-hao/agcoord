@@ -449,17 +449,29 @@ fn managed_service_uses_configured_capacity_and_has_no_idle_shutdown() {
     );
 }
 
+/// A child process that is killed and reaped when the test ends, however it ends.
+struct KilledOnDrop(std::process::Child);
+
+impl Drop for KilledOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn managed_service_waits_for_what_is_left_in_its_supervisor_subgroup_after_a_drain() {
     let fixture = HostFixture::new();
-    let mut left = Command::new("sleep")
-        .arg("30")
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut left = KilledOnDrop(
+        Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     write(
         &fixture.service_root.join("supervisor/cgroup.procs"),
-        &format!("{}\n", left.id()),
+        &format!("{}\n", left.0.id()),
     );
     let mut arguments = packaged_service_arguments(&fixture.state);
     arguments.extend([
@@ -469,12 +481,15 @@ fn managed_service_waits_for_what_is_left_in_its_supervisor_subgroup_after_a_dra
         fixture.executable.to_string_lossy().into_owned(),
     ]);
     let stderr = fixture.root.with_file_name("broker-stderr");
-    let mut broker = Command::new(BROKER)
-        .args(arguments)
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(&stderr).unwrap())
-        .spawn()
-        .unwrap();
+    // A managed broker never exits when idle: a failing test must still end it.
+    let mut broker = KilledOnDrop(
+        Command::new(BROKER)
+            .args(arguments)
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
     let wait_until = |done: &mut dyn FnMut() -> bool, failure: &str| {
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while !done() {
@@ -507,7 +522,7 @@ fn managed_service_waits_for_what_is_left_in_its_supervisor_subgroup_after_a_dra
         "the drained managed broker did not wait for what is left in its subgroup",
     );
     assert!(
-        broker.try_wait().unwrap().is_none(),
+        broker.0.try_wait().unwrap().is_none(),
         "the drained managed broker exited while a process was left in its subgroup"
     );
     let waiting = fs::read_to_string(&stderr).unwrap();
@@ -515,17 +530,17 @@ fn managed_service_waits_for_what_is_left_in_its_supervisor_subgroup_after_a_dra
         waiting.contains(&format!(
             "AGCoord: waiting up to 60 seconds before the broker exits for 1 process still in \
              its cgroup; each may be a remote job's cleanup: {} (sleep 30)",
-            left.id()
+            left.0.id()
         )),
         "{waiting}"
     );
 
-    left.kill().unwrap();
-    left.wait().unwrap();
+    left.0.kill().unwrap();
+    left.0.wait().unwrap();
     let mut status = None;
     wait_until(
         &mut || {
-            status = broker.try_wait().unwrap();
+            status = broker.0.try_wait().unwrap();
             status.is_some()
         },
         "the managed broker did not exit once nothing was left in its subgroup",
