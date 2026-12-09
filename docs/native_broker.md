@@ -130,6 +130,37 @@ receives that refusal, and only that one, stops asking that broker and polls `st
 with the back-off the [coordinator guide](coordinator.md#observation-and-cancellation)
 describes. Any other refusal of `wait` is reported, not read as an older broker.
 
+### Reading a run's log
+
+```text
+agcoord-broker log --state-dir PATH --run-id ID --offset BYTES --limit BYTES
+```
+
+returns one page of the run's combined log: at most `--limit` bytes, from 1 to 65536, starting
+at byte `--offset`, which must not be past the log's end (`broker-log-range-invalid`):
+
+```json
+{
+  "run_id": "check-0123456789ab",
+  "offset": 0,
+  "next_offset": 12,
+  "data": "aGVsbG8gd29ybGQK",
+  "text": "hello world\n",
+  "eof": true
+}
+```
+
+`data` holds the page's exact bytes in standard padded base64, `next_offset` is `offset` plus
+their number and is where the next page starts, and `eof` says that the page reached the end of
+the log as it stood. A page ends where its byte count does, which can be inside a multi-byte
+UTF-8 character, and a job may print bytes that are not UTF-8 at all. `text` is the page decoded
+on its own, with U+FFFD for each invalid or incomplete sequence, so it is right only for a
+reader of that one page. A reader that joins pages decodes their `data` as one stream: it keeps
+the bytes of a character that a page ends inside and decodes them with the page that completes
+it. It decodes what is still incomplete, as U+FFFD, only when it stops reading at the log's end;
+a reader following a running job stops only once the job has ended and its log can grow no
+further. Offsets therefore count the bytes a reader has received, not the characters it printed.
+
 ## Trust model
 
 The implementation trusts:
