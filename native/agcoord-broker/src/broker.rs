@@ -8,10 +8,11 @@ use crate::platform::{
 use crate::store::{
     LiveSchedulerState, Paths, RunRecord, configured_preempt_after, configured_stop_grace, connect,
     copy_leader_log_to_member, initialize_native, load_live_runs, load_live_scheduler_state,
-    load_run, load_runs, local_allocations, local_blockers, maintain_child_cpu_leases,
-    maintenance_record, map_database_error, mark_maintenance_drained, now, overflow_candidate,
-    parse_land_options, publication_failure_reason, reconcile_batch_on_leader_exit,
-    select_land_batch_candidates, starving_row, validate_child_cpu_leases,
+    load_run, load_running_state, load_runs, local_allocations, local_blockers,
+    maintain_child_cpu_leases, maintenance_record, map_database_error, mark_maintenance_drained,
+    now, overflow_candidate, parse_land_options, publication_failure_reason,
+    reconcile_batch_on_leader_exit, select_land_batch_candidates, starving_row,
+    validate_child_cpu_leases,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
 use crate::{cgroup, overflow, preempt, project_quota, resources, socket};
@@ -67,8 +68,12 @@ pub struct Broker {
     /// Held for the owner's lifetime so its per-tick connections are never the spool's last.
     /// Closing the last connection to a WAL database checkpoints and deletes the WAL under an
     /// exclusive lock that every opening reader waits behind, which a slow disk stretches past
-    /// a short `database_timeout`.
-    _spool_anchor: Connection,
+    /// a short `database_timeout`.  Its `data_version` also tells the scheduler whether any
+    /// other connection, in this process or another, committed since the last admission pass.
+    spool_anchor: Connection,
+    /// What the last admission pass that found nothing more to start depended on; `None`
+    /// until one completes, and after any pass that failed part way.
+    settled: Option<Settled>,
     /// Overflow pools in the configured order of preference.
     overflow_pools: Vec<Pool>,
     children: HashMap<String, NativeWorker>,
@@ -83,6 +88,45 @@ pub struct Broker {
     /// it may preempt later checks.
     preempt_after: Duration,
     idle_since: Option<Instant>,
+}
+
+/// The inputs an admission pass that started nothing depended on.  While the spool is
+/// unchanged and its wake time has not come, another pass would decide the same, so the
+/// broker skips it and its cost does not grow with the queue.
+struct Settled {
+    /// The anchor connection's `data_version` read before the pass.
+    data_version: i64,
+    /// The earliest moment a time threshold the pass found pending could admit, place, or
+    /// preempt a row, or abandon a preemption, with no change to the spool.
+    wake: Option<Instant>,
+}
+
+/// The longest an admission pass that started nothing is trusted before the queue is walked
+/// again, whatever its thresholds say.
+const MAX_WAKE: Duration = Duration::from_secs(60);
+
+/// The earliest of the moments an admission pass found it must look again by.
+#[derive(Default)]
+struct Wake(Option<Instant>);
+
+impl Wake {
+    /// Look again once `seconds` have passed; at once for zero.
+    ///
+    /// The thresholds are measured on the wall clock but the wake is kept on the monotonic
+    /// clock, which stops while the machine is suspended, so no wake is set further than
+    /// `MAX_WAKE` ahead: a threshold that came due during a suspension acts within that.
+    fn after(&mut self, seconds: f64) {
+        let seconds = if seconds.is_finite() {
+            seconds.clamp(0.0, MAX_WAKE.as_secs_f64())
+        } else {
+            0.0
+        };
+        self.at(Instant::now() + Duration::from_secs_f64(seconds));
+    }
+
+    fn at(&mut self, moment: Instant) {
+        self.0 = Some(self.0.map_or(moment, |earlier| earlier.min(moment)));
+    }
 }
 
 /// A preemption the scheduler decided on in one pass: the starving row and the running
@@ -490,7 +534,8 @@ impl Broker {
             project_quota_backend,
             socket,
             _owner: owner,
-            _spool_anchor: connection,
+            spool_anchor: connection,
+            settled: None,
             overflow_pools,
             children: HashMap::new(),
             pending_setups: HashMap::new(),
@@ -663,10 +708,12 @@ impl Broker {
         Ok(())
     }
 
+    /// Observe running work, then run an admission pass unless nothing it depends on has
+    /// changed since the last one that started nothing.
     fn pump_once(&mut self) -> Result<()> {
         let connection = connect(&self.paths)?;
         maintain_child_cpu_leases(&connection)?;
-        let state = load_live_scheduler_state(&connection)?;
+        let state = load_running_state(&connection)?;
         self.validate_active(
             &state.active,
             &state.placed,
@@ -689,7 +736,35 @@ impl Broker {
         maintain_child_cpu_leases(&connection)?;
         drop(connection);
 
+        // Read before the pass, so a commit that lands while it runs, the pass's own
+        // included, makes the next tick look again.
+        let data_version = self.spool_data_version()?;
+        if self.settled.as_ref().is_some_and(|settled| {
+            settled.data_version == data_version
+                && settled.wake.is_none_or(|wake| Instant::now() < wake)
+        }) {
+            return Ok(());
+        }
+        self.settled = None;
+        let wake = self.admit()?;
+        self.settled = Some(Settled {
+            data_version,
+            wake: wake.0,
+        });
+        Ok(())
+    }
+
+    fn spool_data_version(&self) -> Result<i64> {
+        self.spool_anchor
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(map_database_error)
+    }
+
+    /// Start, place, or preempt for queued rows until none can be, and say when a time
+    /// threshold could change that with no change to the spool.
+    fn admit(&mut self) -> Result<Wake> {
         loop {
+            let mut wake = Wake::default();
             let connection = connect(&self.paths)?;
             let state = load_live_scheduler_state(&connection)?;
             self.validate_active(
@@ -698,7 +773,11 @@ impl Broker {
                 &state.batch_followers,
                 &state.batch_owners,
             )?;
-            if self.abandon_overdue_preemptions(&connection, &state.preemption)? {
+            if state.recovery {
+                // The proof helper on disk decides admission too; it is not in the spool.
+                wake.after(0.0);
+            }
+            if self.abandon_overdue_preemptions(&connection, &state.preemption, &mut wake)? {
                 // The abandoned preemption no longer holds later rows; plan from that state.
                 continue;
             }
@@ -708,7 +787,7 @@ impl Broker {
             // lacks would only add that row to the victims.
             let plan = match &state.hold {
                 Some(_) => None,
-                None => self.preemption_plan(&connection, &state, &used)?,
+                None => self.preemption_plan(&connection, &state, &used, &mut wake)?,
             };
             let hold = state
                 .hold
@@ -719,18 +798,18 @@ impl Broker {
             let selected = match self.next_admissible(&state, &used, hold.as_ref()) {
                 Some(next) => Some((next, None)),
                 None => self
-                    .next_overflow(&connection, &state, &used, hold.as_ref())?
+                    .next_overflow(&connection, &state, &used, hold.as_ref(), &mut wake)?
                     .map(|(next, pool)| (next, Some(pool))),
             };
             drop(connection);
             let Some((next, pool)) = selected else {
                 let Some(plan) = plan else {
-                    return Ok(());
+                    return Ok(wake);
                 };
                 if self.request_preemption(&plan)? {
                     continue;
                 }
-                return Ok(());
+                return Ok(wake);
             };
             self.start_worker(&next, pool.as_ref())?;
         }
@@ -749,16 +828,19 @@ impl Broker {
         connection: &Connection,
         state: &LiveSchedulerState,
         used: &BTreeMap<String, u64>,
+        wake: &mut Wake,
     ) -> Result<Option<PreemptionPlan>> {
         let Some(starving) = starving_row(&state.active, &state.queued, &self.local_runtime, used)
         else {
             return Ok(None);
         };
-        if starving.kind != "land"
-            && overflow::waited(connection, state.preemption.queued_since(starving))?
-                < self.preempt_after.as_secs_f64()
-        {
-            return Ok(None);
+        if starving.kind != "land" {
+            let waited = overflow::waited(connection, state.preemption.queued_since(starving))?;
+            let threshold = self.preempt_after.as_secs_f64();
+            if waited < threshold {
+                wake.after(threshold - waited);
+                return Ok(None);
+            }
         }
         let candidates: Vec<&RunRecord> = state
             .active
@@ -805,14 +887,26 @@ impl Broker {
         &self,
         connection: &Connection,
         preemption: &preempt::Live,
+        wake: &mut Wake,
     ) -> Result<bool> {
         let mut abandoned = false;
         for stop in &preemption.stops {
-            let overdue = self
-                .cancellation_started
-                .get(&stop.run_id)
-                .is_some_and(|delivered| delivered.elapsed() >= preempt::STOP_BOUND);
-            if stop.abandoned || !overdue || !preempt::abandon(connection, &stop.run_id)? {
+            if stop.abandoned {
+                continue;
+            }
+            let delivered = self.cancellation_started.get(&stop.run_id);
+            let overdue =
+                delivered.is_some_and(|delivered| delivered.elapsed() >= preempt::STOP_BOUND);
+            if !overdue {
+                // Delivering the stop changes nothing in the spool, so look again until it
+                // is delivered and then when its bound runs out.
+                match delivered {
+                    Some(delivered) => wake.at(*delivered + preempt::STOP_BOUND),
+                    None => wake.after(0.0),
+                }
+                continue;
+            }
+            if !preempt::abandon(connection, &stop.run_id)? {
                 continue;
             }
             abandoned = true;
@@ -868,6 +962,7 @@ impl Broker {
         state: &LiveSchedulerState,
         used: &BTreeMap<String, u64>,
         hold: Option<&preempt::Hold>,
+        wake: &mut Wake,
     ) -> Result<Option<(RunRecord, Pool)>> {
         if self.overflow_pools.is_empty() {
             return Ok(None);
@@ -899,7 +994,7 @@ impl Broker {
             {
                 continue;
             }
-            let waited = overflow::waited_seconds(connection, &run.created_at)?;
+            let waited = overflow::waited(connection, &run.created_at)?;
             let clock = overflow::clock(connection, &self.paths.state_dir)?;
             for pool in &self.overflow_pools {
                 if allowed_runtimes
@@ -911,17 +1006,30 @@ impl Broker {
                 if !required_capabilities.is_subset(&pool.capabilities) {
                     continue;
                 }
-                if waited < pool.wait_threshold {
+                let threshold = pool.wait_threshold as f64;
+                if waited < threshold {
+                    wake.after(threshold - waited);
                     continue;
                 }
                 let pool_used =
                     overflow::pool_allocations(&state.active, &state.placed, &pool.name);
-                if overflow::pool_allows_placement(connection, pool, &pool_used, &clock)?
-                    && pool.fits(&run.resources, &pool_used)
-                    && overflow::budget_allows(connection, pool, &run.resources)?
-                {
-                    return Ok(Some((run.clone(), pool.clone())));
+                let Some(opens_in) =
+                    overflow::pool_placement_wait(connection, pool, &pool_used, &clock)?
+                else {
+                    continue;
+                };
+                if opens_in > 0.0 {
+                    wake.after(opens_in);
+                    continue;
                 }
+                if !pool.fits(&run.resources, &pool_used) {
+                    continue;
+                }
+                if !overflow::budget_allows(connection, pool, &run.resources)? {
+                    wake.after(overflow::budget_rollover_in(connection, pool)?);
+                    continue;
+                }
+                return Ok(Some((run.clone(), pool.clone())));
             }
         }
         Ok(None)
