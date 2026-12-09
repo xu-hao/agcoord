@@ -204,6 +204,9 @@ def _overflow_pools_summary(snapshot: dict) -> str:
         if pool.get("available") is False:
             since = pool.get("unavailable_since")
             items.insert(0, f"unavailable since {since}" if since else "unavailable")
+        backoff = pool.get("capacity_backoff")
+        if isinstance(backoff, dict) and backoff.get("until"):
+            items.insert(0, f"backing off until {backoff['until']}")
         budget = pool.get("budget")
         if (
             isinstance(budget, dict)

@@ -2977,6 +2977,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &overflow_pools,
             &all_active,
             &live_placed,
+            &crate::overflow::clock(&connection, &paths.state_dir)?,
         )?,
         "maintenance": maintenance.as_ref().map(|record| maintenance_value(
             record,

@@ -724,3 +724,116 @@ raise SystemExit(subprocess.call(argv))
         assert row["status"] == "passed"
     finally:
         running.stop()
+
+
+def test_start_wait_timeout_after_submission_shows_a_capacity_backoff_not_an_outage(
+    tmp_path: Path,
+):
+    checkout = _make_git_checkout(tmp_path)
+    executor = _write_script(
+        tmp_path / "accepted-executor",
+        f"""#!/bin/sh
+trap 'exit 123' TERM INT
+'{sys.executable}' -c 'import sys; from agcoord.overflow_image import report_stage; report_stage("submitted", sys.exit)'
+while :; do sleep 0.05; done
+""",
+    )
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, mode=0o700)
+    (state_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "overflow_pools": [
+                    {
+                        "name": "short",
+                        "capacities": {"jobs": 1, "cpu": 4},
+                        "executor": [str(executor)],
+                        "wait_threshold": 0,
+                        "max_start_wait": 1,
+                        "max_runtime": 3600,
+                        "failure_threshold": 1,
+                        "probe_after": 3600,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    running = RunningCoordinator(state_dir, capacities={"jobs": 2, "cpu": 2})
+    client = running.start()
+    holder_entered = tmp_path / "holder-entered"
+    holder_release = tmp_path / "holder-release"
+    try:
+        holder_id = client.submit(
+            [
+                sys.executable,
+                "-c",
+                "import pathlib,sys,time\n"
+                "pathlib.Path(sys.argv[1]).touch()\n"
+                "while not pathlib.Path(sys.argv[2]).exists():\n"
+                "    time.sleep(0.02)\n",
+                str(holder_entered),
+                str(holder_release),
+            ],
+            checkout=str(checkout),
+            label="hold local",
+            resources={"cpu": 2},
+            overflow=False,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
+        wait_for(holder_entered.exists, "holder never started")
+        waiting_id = client.submit(
+            [sys.executable, "-c", "pass"],
+            checkout=str(checkout),
+            label="waits for a machine",
+            resources={"cpu": 2},
+            overflow=True,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
+        pool = wait_for(
+            lambda: (
+                p
+                if (p := client.snapshot()["overflow_pools"][0])["capacity_backoff"]
+                else None
+            ),
+            "the start-wait timeout did not back the pool off",
+            timeout=10.0,
+        )
+        assert pool["available"] is True
+        assert pool["unavailable_since"] is None
+        assert pool["consecutive_prestart_failures"] == 0
+        assert pool["consecutive_start_wait_timeouts"] == 1
+        assert pool["capacity_backoff"]["reason"] == "overflow-start-wait-exceeded"
+        until = pool["capacity_backoff"]["until"]
+        assert client.status(waiting_id)["status"] == "queued"
+
+        listed_text = _run_agc(state_dir, "list")
+        assert listed_text.returncode == 0, listed_text.stderr
+        assert f"overflow pool short backing off until {until}" in listed_text.stdout
+        assert "unavailable" not in listed_text.stdout
+        listed_json = json.loads(_run_agc(state_dir, "list", "--json").stdout)
+        assert listed_json["overflow_pools"][0]["capacity_backoff"]["until"] == until
+        summary = _overflow_pools_summary(client.snapshot())
+        assert f"backing off until {until}" in summary
+        assert "unavailable" not in summary
+
+        # During the backoff the job runs locally once capacity frees.
+        holder_release.touch()
+        passed = wait_for(
+            lambda: (
+                s
+                if (s := client.status(waiting_id))["status"]
+                in {"passed", "failed", "interrupted"}
+                else None
+            ),
+            "the waiting job never ran locally",
+        )
+        assert passed["status"] == "passed", passed
+        assert passed["pool"] is None
+        assert client.status(holder_id)["status"] == "passed"
+    finally:
+        holder_release.touch()
+        running.stop()

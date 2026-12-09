@@ -900,6 +900,7 @@ impl Broker {
                 continue;
             }
             let waited = overflow::waited_seconds(connection, &run.created_at)?;
+            let clock = overflow::clock(connection, &self.paths.state_dir)?;
             for pool in &self.overflow_pools {
                 if allowed_runtimes
                     .as_ref()
@@ -915,7 +916,7 @@ impl Broker {
                 }
                 let pool_used =
                     overflow::pool_allocations(&state.active, &state.placed, &pool.name);
-                if overflow::pool_allows_placement(connection, pool, &pool_used)?
+                if overflow::pool_allows_placement(connection, pool, &pool_used, &clock)?
                     && pool.fits(&run.resources, &pool_used)
                     && overflow::budget_allows(connection, pool, &run.resources)?
                 {
@@ -1326,9 +1327,41 @@ impl Broker {
                 &current,
                 &self.overflow_pools,
                 &self.paths.logs,
+                &overflow::clock(connection, &self.paths.state_dir)?,
             )?
         {
             match outcome {
+                overflow::UnstartedOutcome::BackedOff {
+                    pool,
+                    timeouts,
+                    until,
+                } => {
+                    preempt::release(connection, &run.run_id)?;
+                    if current.kind == "land" {
+                        let _ = reconcile_batch_on_leader_exit(
+                            &self.paths,
+                            connection,
+                            &current,
+                            "requeued",
+                            overflow::EXECUTOR_FAILED_EXIT,
+                            None,
+                        )?;
+                    }
+                    connection
+                        .execute_batch("COMMIT")
+                        .map_err(map_database_error)?;
+                    self.append_run_log(
+                        &run.run_id,
+                        &format!(
+                            "AGCoord: overflow pool {pool} accepted {} but had no machine for it \
+                             within its start wait; requeued at its original position with \
+                             nothing charged; the pool backs off until {until} (start-wait \
+                             timeout {timeouts} in a row)",
+                            run.run_id,
+                        ),
+                    );
+                    return Ok(());
+                }
                 overflow::UnstartedOutcome::Requeued { pool, returns } => {
                     preempt::release(connection, &run.run_id)?;
                     if current.kind == "land" {

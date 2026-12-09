@@ -601,7 +601,9 @@ Executors separate pre-start failures from post-start losses:
 - **Exit status `123` (`EXIT_NOT_STARTED`):** nothing started remotely—for example, image build
   or push failed, registry or cloud authentication failed, job submission failed, the remote job
   ended before ever entering a running state, or the pool's `max_start_wait` stopped the
-  executor while still queued for a machine. Because user code never ran, the broker returns the job to `queued` at
+  executor before the provider accepted the job (no `submitted` stage was reported). A start
+  wait that runs out after the provider accepted the job is not a failure: see
+  [capacity backoff](#capacity-backoff). Because user code never ran, the broker returns the job to `queued` at
   its original `sequence` (preserving queue position), releases the pool placement and budget
   reservation with zero CPU-seconds charged, and records one pre-start return on the job. Up to
   `3` pre-start returns per job are allowed; a fourth pre-start failure ends the job `interrupted`
@@ -627,6 +629,30 @@ or automatically after `probe_after` seconds (default `300`), when the broker al
 eligible job onto the pool as a probe. If that probe starts remotely, the pool returns to
 available and clears `unavailable_since` and `last_error`; if it fails before start again, the
 pool stays unavailable and updates `unavailable_since`, `last_error`, and the cooldown timer.
+
+### Capacity backoff
+
+A pool whose provider accepted a job but had no machine for it within the start wait is short of
+machines, not broken, and a job is never ended for waiting for a machine. When the start wait
+runs out after a `submitted` (or `scheduled`) stage was reported and the executor exits `123`,
+the broker requeues the job at its original `sequence` with zero CPU-seconds charged, uses up
+none of its pre-start returns, and leaves the pool's `consecutive_prestart_failures` and
+availability unchanged. Instead the pool enters a capacity backoff, a state distinct from
+unavailable: until the backoff ends, the broker places no new job on the pool, so waiting jobs
+run locally or on another pool; jobs already placed there keep running. The first consecutive
+start-wait timeout backs the pool off for `probe_after` seconds (default `300`), each further one
+doubles that, and the backoff never exceeds 1800 seconds (or `probe_after`, when that is longer),
+as the Kubernetes cluster autoscaler backs off a node group whose nodes do not arrive. A
+`running` report from any job on the pool ends the backoff and resets the count, and
+`agc pool reset <pool>` clears it. A failure before the provider accepted the job takes the
+pre-start path above unchanged.
+
+Each entry in `snapshot["overflow_pools"]` exposes `consecutive_start_wait_timeouts` and
+`capacity_backoff`, which is `null` unless a backoff is in force and otherwise
+`{"reason": "overflow-start-wait-exceeded", "until": <UTC timestamp>}`. `agc list` prints an
+`AGCoord: overflow pool <name> backing off until <timestamp> — no machine arrived within its
+start wait (<n> in a row)` banner line, and `agc tui` shows `backing off until <timestamp>` for
+the pool in its status bar.
 
 A `land` keeps its local worker for preflight
 and publication, and only its gate command goes through the executor. The claim is held by the
@@ -692,9 +718,11 @@ limit, `max_runtime` from the container's start, ends after the broker's.
 
 When the start wait runs out before `running` is reported, the broker stops the executor like a
 cancelled job with `failure_reason=overflow-start-wait-exceeded`. An executor that then exits
-`123` has confirmed that nothing ran: the job takes the not-started path above, is requeued at
-its original position, and counts one pre-start return, so a job that never starts is placed at
-most four times and then ends `interrupted` with exit status 125 and
+`123` has confirmed that nothing ran. If the provider had accepted the job (a `submitted` or later
+stage was reported), the job is requeued with nothing charged and the pool enters a
+[capacity backoff](#capacity-backoff). Otherwise the job takes the not-started path above, is
+requeued at its original position, and counts one pre-start return, so a job that never reaches
+its provider is placed at most four times and then ends `interrupted` with exit status 125 and
 `failure_reason=overflow-not-started`. Any other exit ends the job `interrupted` with exit status
 125 and `failure_reason=overflow-start-wait-exceeded`, because the broker cannot tell whether the
 command ran. A job that has run for `max_runtime` after its `running` report is stopped like a
@@ -895,9 +923,9 @@ grants under both CPU quotas (the lower of the two), or `null` without `cpu_quot
 A pool's `capacities.cpu` must not exceed the project's CPU quota. Google starts no job machine
 beyond it, and a job placed in the pool then waits for a machine while the broker counts it as
 running: it holds pool capacity and is not admitted locally while its start wait runs. When the
-start wait runs out the job is stopped and requeued; each such timeout counts as a pre-start
-failure toward the pool's `failure_threshold`, so at the default of 3 the pool becomes
-unavailable after three jobs in a row wait out their start wait. A new
+start wait runs out the job is stopped and requeued with nothing charged, and the pool enters a
+[capacity backoff](#capacity-backoff) that grows with each consecutive timeout; such timeouts
+never mark the pool unavailable and never end the job. A new
 project's all-regions quota is often 12 CPUs, one 8-CPU machine. Google decides each request,
 and may hold a new project ineligible for an increase until it has usage history; `gcloud beta
 quotas info describe CPUS-ALL-REGIONS-per-project --service=compute.googleapis.com
