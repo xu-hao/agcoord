@@ -14392,6 +14392,10 @@ fn cgroup_fixture_classifies_cgroup_oom_with_oom_and_oom_kill_as_memory_oom() {
 }
 
 fn spawn_wait(state_dir: &Path, run_id: &str, seen_status: &str) -> Child {
+    spawn_wait_with(state_dir, run_id, seen_status, &[])
+}
+
+fn spawn_wait_with(state_dir: &Path, run_id: &str, seen_status: &str, extra: &[&str]) -> Child {
     Command::new(BROKER)
         .args([
             "wait",
@@ -14404,6 +14408,7 @@ fn spawn_wait(state_dir: &Path, run_id: &str, seen_status: &str) -> Child {
             "--attempts",
             "1",
         ])
+        .args(extra)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -14546,4 +14551,114 @@ fn a_blocking_wait_returns_on_a_change_or_owner_loss_and_ends_when_its_input_clo
     wait_for(Duration::from_secs(10), || {
         status(&state, "check-waiting")["finished_at"].is_string()
     });
+}
+
+/// A job that prints `started`, prints `more` once `more` exists, and ends once `release`
+/// exists or this test process has exited.
+fn printing_when_told(more: &Path, release: &Path) -> Vec<String> {
+    vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "echo started; \
+         while [ ! -e \"$1\" ] && kill -0 \"$3\" 2>/dev/null; do sleep 0.02; done; echo more; \
+         while [ ! -e \"$2\" ] && kill -0 \"$3\" 2>/dev/null; do sleep 0.02; done"
+            .to_owned(),
+        "agcoord-test".to_owned(),
+        more.to_str().unwrap().to_owned(),
+        release.to_str().unwrap().to_owned(),
+        std::process::id().to_string(),
+    ]
+}
+
+#[test]
+fn a_blocking_wait_given_a_log_offset_also_returns_once_the_log_grows_past_it() {
+    let temporary = TestDirectory::new("blocking-log-wait");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let more = temporary.path().join("more");
+    let release = temporary.path().join("release");
+    let _release = ReleaseFiles(vec![more.clone(), release.clone()]);
+    let _broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    submit_ok(
+        &state,
+        &Submission {
+            run_id: "check-printing",
+            kind: "check",
+            repository: "repo-log-wait",
+            checkout: &checkout,
+            command: printing_when_told(&more, &release),
+            gate_run_id: None,
+        },
+    );
+    let started = "started\n".len() as u64;
+    wait_for(Duration::from_secs(10), || {
+        status(&state, "check-printing")["log_bytes"] == json!(started)
+    });
+    let running = status(&state, "check-printing");
+    assert_eq!(running["status"], "running");
+
+    // Output already past the offset is compared only from the wait's second read, so a wait
+    // that ends for new output has lasted a read interval however busy the run.
+    let behind = Instant::now();
+    let caught_up = finished_within(
+        spawn_wait_with(&state, "check-printing", "running", &["--log-offset", "0"]),
+        Duration::from_secs(5),
+    );
+    assert!(behind.elapsed() >= Duration::from_millis(250));
+    assert!(
+        caught_up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&caught_up.stderr)
+    );
+    let row: Value = serde_json::from_slice(&caught_up.stdout).unwrap();
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["log_bytes"], json!(started));
+
+    // At the log's end the wait holds while the run prints nothing...
+    let offset = started.to_string();
+    let mut quiet = spawn_wait_with(
+        &state,
+        "check-printing",
+        "running",
+        &["--log-offset", &offset],
+    );
+    thread::sleep(Duration::from_millis(600));
+    assert!(
+        quiet.try_wait().unwrap().is_none(),
+        "the wait returned although the run printed nothing"
+    );
+    // ...and returns the still running run once it prints more.
+    fs::write(&more, "more").unwrap();
+    let grown = finished_within(quiet, Duration::from_secs(5));
+    assert!(
+        grown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&grown.stderr)
+    );
+    let row: Value = serde_json::from_slice(&grown.stdout).unwrap();
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["log_bytes"], json!("started\nmore\n".len()));
+
+    let invalid = run(&[
+        "wait",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "check-printing",
+        "--status",
+        "running",
+        "--attempts",
+        "1",
+        "--log-offset",
+        "-1",
+    ]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&invalid.stderr).unwrap()["code"],
+        "broker-wait-invalid"
+    );
+
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, "check-printing", "passed");
 }

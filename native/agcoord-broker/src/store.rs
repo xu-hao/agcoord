@@ -2652,9 +2652,6 @@ pub fn public_run(
     batch: Value,
     attempts: Option<&crate::preempt::Attempts>,
 ) -> Value {
-    let log_bytes = fs::metadata(paths.logs.join(format!("{}.log", run.run_id)))
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
     let publication = run.publication_adapter.as_ref().map(|adapter| {
         json!({
             "adapter": adapter,
@@ -2696,7 +2693,7 @@ pub fn public_run(
         "exit_status": run.exit_status,
         "worker_pid": run.worker_pid,
         "cancel_requested": run.cancel_requested,
-        "log_bytes": log_bytes,
+        "log_bytes": log_bytes(paths, &run.run_id),
         "position": position,
     })
 }
@@ -3150,16 +3147,40 @@ fn wait_read_interval(position: Option<u32>) -> Duration {
     }
 }
 
-/// Block until the run's status or attempt count differs from what the caller last saw, or
-/// until no broker owns the spool, then return the run's ordinary `status` object.
+/// The size of a run's combined log, which its status object reports as `log_bytes`; a run that
+/// has written nothing has no log file yet.
+fn log_bytes(paths: &Paths, run_id: &str) -> u64 {
+    fs::metadata(paths.logs.join(format!("{run_id}.log")))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0)
+}
+
+/// What a blocking `wait` waits for, from the run's last `status` object its caller saw.
+pub struct WaitRequest {
+    pub run_id: String,
+    pub seen_status: String,
+    pub seen_attempts: u64,
+    /// The log size the caller has read up to; when given, the wait also ends once the log is
+    /// larger.
+    pub log_offset: Option<u64>,
+}
+
+/// Block until the run's status or attempt count differs from what the caller last saw, until
+/// its log grows past the caller's `log_offset` when one is given, or until no broker owns the
+/// spool, then return the run's ordinary `status` object.
 ///
 /// Each read is a few indexed lookups outside any held transaction, and a run far back in the
-/// queue reads less often, so the waiters together cost little however long the queue is.
+/// queue reads less often, so the waiters together cost little however long the queue is. The
+/// log size is compared from the second read on, so a wait that ends for new output has lasted
+/// at least one read interval, and a caller streaming a run that prints continuously starts at
+/// most one wait per interval instead of one per line.
 /// The wait ends early, as `broker-wait-abandoned`, when its standard input reaches end of
 /// file: the caller that holds it open has gone.
-pub fn wait(paths: &Paths, run_id: &str, seen_status: &str, seen_attempts: u64) -> Result<Value> {
+pub fn wait(paths: &Paths, request: &WaitRequest) -> Result<Value> {
+    let run_id = request.run_id.as_str();
     let connection = open_protocol5(paths)?;
     let mut read = connection.prepare(WAIT_READ).map_err(map_database_error)?;
+    let mut first_read = true;
     loop {
         // One statement, so one read transaction, per poll.
         let current: Option<(String, i64, Option<i64>)> = read
@@ -3172,14 +3193,19 @@ pub fn wait(paths: &Paths, run_id: &str, seen_status: &str, seen_attempts: u64) 
             None => (None, true),
             Some((current, attempts, position)) => (
                 position.map(|position| u32::try_from(position).unwrap_or(u32::MAX)),
-                current != seen_status || attempts.max(1) as u64 != seen_attempts,
+                current != request.seen_status || attempts.max(1) as u64 != request.seen_attempts,
             ),
         };
-        if changed || live_owner_metadata(&paths.state_dir)?.is_none() {
+        let printed = !first_read
+            && request
+                .log_offset
+                .is_some_and(|offset| log_bytes(paths, run_id) > offset);
+        if changed || printed || live_owner_metadata(&paths.state_dir)?.is_none() {
             drop(read);
             drop(connection);
             return status(paths, run_id);
         }
+        first_read = false;
         if caller_closed_input(wait_read_interval(position))? {
             return Err(AppError::new(
                 "broker-wait-abandoned",
