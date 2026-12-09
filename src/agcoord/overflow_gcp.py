@@ -62,10 +62,13 @@ ACCOUNT_HELP = (
 )
 
 
-#: What a stop may spend asking the provider whether the job has started: half of the broker's
-#: grace.  The rest is for waking, handing off the cleanup, and ending, so an executor on a busy
-#: machine still exits by itself before the broker's kill.
-STOP_STATE_CHECK_TIMEOUT_SECONDS = BROKER_STOP_GRACE_SECONDS / 2
+#: What an executor keeps back from the broker's grace for ending after its last remote call.
+STOP_EXIT_MARGIN_SECONDS = 0.25
+#: What a stop may spend asking the provider whether the job has started: the broker's grace
+#: less the exit margin, so an answer that arrives in time still gives its verdict before the
+#: kill.  The bound is not what keeps the cleanup safe, because that is already handed off; a
+#: kill before the verdict loses only the verdict.
+STOP_STATE_CHECK_TIMEOUT_SECONDS = BROKER_STOP_GRACE_SECONDS - STOP_EXIT_MARGIN_SECONDS
 
 
 def stop_remote_job(

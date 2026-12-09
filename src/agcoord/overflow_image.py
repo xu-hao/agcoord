@@ -164,7 +164,9 @@ class Handoff:
 
     The process runs the commands in order once :meth:`release` is called or this executor
     ends, whichever comes first, however it ends: the executor's end closes the pipe the
-    process waits on.  A kill therefore cannot keep the cleanup from running.
+    process waits on.  A kill of the executor's process group therefore cannot keep the cleanup
+    from running.  The process is not protected from the service manager ending every process
+    of the broker's unit when the broker service itself stops.
     """
 
     def __init__(self, commands: Sequence[Sequence[str]]) -> None:

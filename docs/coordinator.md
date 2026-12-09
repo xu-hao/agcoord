@@ -648,21 +648,24 @@ and ignore the repeats, and the two Google Cloud executors spend the time in thi
 1. At once, before any call to the provider, they hand their cleanup to a detached process in its
    own session: for Batch, deleting the job; for Cloud Run, cancelling the execution and deleting
    the job; for both, deleting the pushed image. The process holds the cleanup until the executor
-   releases it, or until the executor ends, however it ends.
-2. If they never saw the job start, they ask the provider once for its state, for at most one
-   second, because it may have started since the last check. The job is read before the cleanup
-   can delete it.
+   releases it, or until the executor ends, however the executor ends while the broker keeps
+   running.
+2. If they never saw the job start, they ask the provider once for its state, for at most 1.75
+   seconds (the grace less a quarter second to exit), because it may have started since the last
+   check. The job is read before the cleanup can delete it.
 3. They release the cleanup and exit, `123` if the provider answered that nothing had started,
    and `128` plus the signal number otherwise. A check that fails or does not answer within the
-   second does not confirm that nothing started, so that run is not requeued.
+   1.75 seconds does not confirm that nothing started, so that run is not requeued.
 
-A kill that still arrives before the executor releases the cleanup, for example from a machine too
-loaded to finish in time, therefore cannot leave the remote job or image behind: the cleanup runs
-when the executor's end releases it. Only the executor's verdict is lost, so the run ends as for
-any exit other than `123`. A provider that answers the state check slower than one second, such as
-a slow `gcloud` start, is treated as not answering. A custom executor that touches a remote
-resource should likewise hand off its cleanup in the first moments of a stop, before any call that
-can be slow.
+A kill by the broker's group stop that still arrives before the executor releases the cleanup, for
+example from a machine too loaded to finish in time, therefore cannot leave the remote job or
+image behind: the cleanup runs when the executor's end releases it. Only the executor's verdict is
+lost, so the run ends as for any exit other than `123`. This does not hold when the broker service
+itself stops: the service manager then ends every process left in the broker's unit, the detached
+process included, so a run stopped as `broker-stopped` can still leave its remote job and image to
+the provider's own limits. A provider that answers the state check slower than 1.75 seconds is
+treated as not answering. A custom executor that touches a remote resource should likewise hand
+off its cleanup in the first moments of a stop, before any call that can be slow.
 
 #### Start wait and runtime
 

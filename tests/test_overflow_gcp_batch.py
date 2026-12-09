@@ -478,7 +478,8 @@ def test_a_state_check_answered_within_the_stop_budget_keeps_the_not_started_ver
     process = cloud.start("sleep", "600", options=("--poll-interval=60",), leader=True)
     try:
         cloud.wait_until_waiting_between_polls(process)
-        cloud.provider_answers_state_checks_after(0.3)
+        # Slower than a second, as a `gcloud` that is slow to start can be, and still in time.
+        cloud.provider_answers_state_checks_after(1.3)
 
         stop = cloud.stop_as_the_broker_does(process)
 
