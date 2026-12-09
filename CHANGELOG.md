@@ -68,6 +68,16 @@ versioning; dates use ISO 8601.
   could leave the job running that long. The SSH executor's one-second pause between `running`
   reports now ends at a stop in the same way. #491 — GCP overflow executors do not exit within
   10 seconds of SIGTERM in their stop tests on hosted CI.
+- Keep the test suite away from a live coordinator. A test whose client was given no state
+  directory, for example because `--state-dir` followed the job's `--` and so went to the job,
+  reached the user's default state directory and submitted its job to the coordinator serving
+  there; in-process clients did the same, and when the suite itself ran as an admitted job they
+  followed its `AGCOORD_STATE_DIR` to that job's coordinator. Each test now runs with a `HOME`
+  and XDG base directories of its own and without the admitted-run variables, and the default
+  state directory there is a regular file, so such a client fails inside the test, naming it.
+  The suite also fails any test that touches, or hands a child process, a state directory the
+  session started with. #503 — Tests reach the user's live coordinator when they forget an
+  explicit state directory.
 
 ## 0.12.0 — 2026-12-08
 

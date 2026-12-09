@@ -31,6 +31,26 @@ documentation. Register new canonical documents in
 [the changelog](changelog.md). Tests must own and stop every broker, worker,
 repository, and temporary state they start.
 
+### Keep tests away from a live coordinator
+
+Every test runs in a home of its own. `tests/conftest.py` points `HOME` and the XDG base
+directories at a fresh directory for each test, and removes `AGCOORD_STATE_DIR`,
+`AGCOORD_RUN_ID`, and `AGCOORD_RUN_KIND` from the test process, which inherits them when the
+suite itself runs as an admitted job. The default state directory in that home is a regular
+file, so a client that a test gives no state directory fails at once, naming it, instead of
+reaching the user's default state directory, where a live coordinator may be serving. Give
+every client the test's own state directory: `state_dir=` in Python, or `--state-dir` before
+`--` on a command line, because everything after `--` belongs to the job's command.
+
+While each test's setup, call, and teardown run, the suite also fails the test if it opens,
+lists, creates, removes, or connects to a path inside a state directory the session started
+with (the default one, and an admitted run's own), or names one to a child process on its
+command line or in its environment, or starts a child whose environment would resolve the
+default state directory there. The check refuses the operation before it happens and never
+reads those directories; an admitted run's own temporary directory is exempt, and a child
+started with an environment that names no home at all is not checked. Building the
+development broker keeps the session's Rust toolchain through `CARGO_HOME` and `RUSTUP_HOME`.
+
 ## Coordinate validation
 
 Once AGCoord is installed, submit every check through the local coordinator and declare

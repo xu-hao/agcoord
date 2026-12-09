@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable, Sequence, TypeVar
@@ -19,13 +20,23 @@ from agcoord.queue import (
     broker_config,
     configured_capacities,
     queue_paths,
+    state_dir_for,
 )
+from state_directory_guard import StateDirectoryGuard
 
 
 T = TypeVar("T")
 
 ROOT = Path(__file__).resolve().parent.parent
 NATIVE_BROKER_ENV = "AGCOORD_TEST_NATIVE_BROKER"
+#: What an admitted AGCoord run sets for its own command. A test is never that run's caller,
+#: so neither the test process nor any child it starts keeps them.
+ADMITTED_RUN_VARIABLES = ("AGCOORD_RUN_ID", "AGCOORD_RUN_KIND", "AGCOORD_STATE_DIR")
+#: The home this session started with, before each test was given its own.
+SESSION_HOME = Path.home()
+#: Fails any test that reaches a state directory this session started with.
+STATE_DIRECTORY_GUARD = StateDirectoryGuard(os.environ)
+sys.addaudithook(STATE_DIRECTORY_GUARD.audit)
 _native_broker_scratch: Path | None = None
 _native_broker: Path | None = None
 
@@ -59,14 +70,59 @@ def write_broker_config(state_dir: Path, **sections: object) -> Path:
 
 
 def caller_environment() -> dict[str, str]:
-    environment = dict(os.environ)
-    for variable in (
-        "AGCOORD_RUN_ID",
-        "AGCOORD_RUN_KIND",
-        "AGCOORD_STATE_DIR",
+    """Return this process's environment without the variables of an admitted run."""
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if name not in ADMITTED_RUN_VARIABLES
+    }
+
+
+@pytest.fixture(autouse=True)
+def _own_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give each test a home of its own, so a client given no state directory stays inside it.
+
+    ``HOME`` and the XDG base directories point into a fresh directory, and the variables of
+    an admitted run (present when the suite itself runs as an AGCoord job) leave this
+    process too. The default state directory in that home is a regular file, so a client
+    that falls back to it fails at once, naming it, and starts nothing.
+    """
+    home = tmp_path_factory.mktemp("home")
+    for name in ADMITTED_RUN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    for name, directory in (
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_STATE_HOME", ".local/state"),
     ):
-        environment.pop(variable, None)
-    return environment
+        monkeypatch.setenv(name, str(home / directory))
+    unusable = state_dir_for()
+    unusable.parent.mkdir(parents=True)
+    unusable.write_text(
+        "A test gave a client no state directory. This file stands where the default state "
+        "directory would be, so that client failed here instead of reaching a coordinator.\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_setup(item: pytest.Item):
+    with STATE_DIRECTORY_GUARD.watching():
+        return (yield)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item: pytest.Item):
+    with STATE_DIRECTORY_GUARD.watching():
+        return (yield)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
+    with STATE_DIRECTORY_GUARD.watching():
+        return (yield)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -104,9 +160,14 @@ def native_broker_executable() -> Path:
             raise RuntimeError(
                 f"cargo is not installed; set {NATIVE_BROKER_ENV} to a prebuilt agcoord-broker"
             )
+        # The test's own home holds no toolchain, so name the one the session's home holds.
+        toolchain = dict(os.environ)
+        toolchain.setdefault("CARGO_HOME", str(SESSION_HOME / ".cargo"))
+        toolchain.setdefault("RUSTUP_HOME", str(SESSION_HOME / ".rustup"))
         completed = subprocess.run(
             [cargo, "build", "--locked", "-p", "agcoord-broker"],
             cwd=ROOT,
+            env=toolchain,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
