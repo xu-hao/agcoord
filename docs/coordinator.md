@@ -2806,21 +2806,31 @@ so the client starts no process per poll and sends the broker no request. A job 
 the first eight in the queue is read every quarter of a second, so its client learns within
 about a second that it started, finished, or was cancelled; a job further back is read less
 often, at an interval that grows with its position up to two seconds and shrinks again as it
-moves forward, so a deep queue's many waiters together cost the host little. The
-client then streams the admitted job's log every tenth of a second. A `--json` client and
-`agc wait`, which stream nothing, hold the same blocking wait for the job's whole life.
+moves forward, so a deep queue's many waiters together cost the host little. A `--json` client
+and `agc wait`, which stream nothing, hold the same blocking wait for the job's whole life.
+
+Following a running job costs as little. The client prints the job's log to its end and then
+holds the same wait, which also returns once the log grows past what was printed, so a job that
+prints nothing for an hour costs its client one held process and the broker no request. The wait
+compares the log from its second read on, so new output appears within about a quarter of a
+second, and a client following a job that prints continuously starts at most one wait per quarter
+second and reads only what was added. `agc log <run-id> --follow` follows any job the same way;
+like `agc wait`, it exits 75 without cancelling the job when the coordinator stays unreachable.
 
 The wait also returns when no broker owns the spool. The client then reconnects exactly as any
 command does — an unmanaged client starts its broker again, a managed one asks systemd — and
 keeps waiting, so a broker restart is invisible to it. A spool with no broker is unreachable
 even when it is readable: a drain or host recovery that left no broker running admits nothing,
-so the client does not start a wait against it. A broker that stays unreachable through the
+so the client does not start a wait against it. A follower whose job still prints on such a
+spool reads the job's row and log itself, no more often than every quarter of a second, and
+prints what was added. A broker that stays unreachable through the
 five-second retry window ends the wait with exit 75 as described above; the job keeps its place
 in the queue and is not cancelled. `SIGINT` on a streaming submitting client still requests
 cancellation and exits 130. A `--json` submitting client (`agc --json run`, `full`, or `land`)
 is the exception: it handles no interrupt, so `SIGINT` ends it without cancelling the job, as
 every other way of ending a client does, `SIGTERM` included; use `agc cancel <run-id>`. A client whose installed broker predates the `wait` command polls
-the job's row instead, at an interval that doubles from a tenth of a second to one second.
+the job's row instead, and reads a running job's log after each poll, at an interval that doubles
+from a tenth of a second to one second while neither the job nor its log changes.
 
 To submit without keeping a client, pass `--detach` to `agc run`, `agc full`, or `agc land`: the
 command prints `AGCoord: accepted <run-id>` (with `--json`, `{"run_id": …}`) once the job is
