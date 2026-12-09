@@ -38,6 +38,7 @@ from agcoord.overflow_image import (
     ignore_stop_signals,
     load_repository_config,
     placement,
+    report_stage,
     repository_root,
     stop_on_signals,
     write_build_context,
@@ -247,7 +248,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
         name = f"agcoord-{placed.run_id}"
         image = f"agcoord-run:{placed.run_id}"
         executor.build_run_image(root, toolchain, image)
+        report_stage("image-pushed", _say)
         started = True
+        # The destination's own limit counts from the container's start, which follows.
+        report_stage("running", _say)
         status = executor.run(
             name=name,
             image=image,

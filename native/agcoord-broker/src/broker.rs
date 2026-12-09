@@ -682,7 +682,7 @@ impl Broker {
                 .get(&run.run_id)
                 .and_then(|name| self.overflow_pools.iter().find(|pool| pool.name == *name))
             {
-                Self::expire_overflow(&connection, run, pool)?;
+                self.expire_overflow(&connection, run, pool)?;
             }
             self.observe(&connection, run)?;
         }
@@ -926,13 +926,17 @@ impl Broker {
         Ok(None)
     }
 
-    /// Stop a placed run that has held its pool capacity for the pool's whole runtime
-    /// limit.  The limit bounds what a reservation can cost, so it is enforced here rather
-    /// than left to the executor.
-    fn expire_overflow(connection: &Connection, run: &RunRecord, pool: &Pool) -> Result<()> {
-        if run.cancel_requested || !overflow::runtime_exceeded(connection, &run.run_id, pool)? {
+    /// Stop a placed run whose command was not reported running within the pool's start
+    /// wait, or has run for the pool's whole runtime since it was.  The bounds limit what a
+    /// reservation can cost, so they are enforced here rather than left to the executor.
+    fn expire_overflow(&self, connection: &Connection, run: &RunRecord, pool: &Pool) -> Result<()> {
+        if run.cancel_requested {
             return Ok(());
         }
+        let clock = overflow::clock(connection, &self.paths.state_dir)?;
+        let Some(reason) = overflow::bound_exceeded(connection, &run.run_id, pool, &clock)? else {
+            return Ok(());
+        };
         connection
             .execute(
                 "UPDATE runs SET cancel_requested = 1, cancel_requested_at = ?1,
@@ -941,7 +945,7 @@ impl Broker {
                    AND status = 'running'
                    AND cancel_requested = 0
                    AND NOT (kind = 'land' AND phase = 'publishing')",
-                params![now(connection)?, overflow::RUNTIME_EXCEEDED, run.run_id],
+                params![now(connection)?, reason, run.run_id],
             )
             .map_err(map_database_error)?;
         Ok(())
@@ -1040,7 +1044,7 @@ impl Broker {
             let executor_not_started = placed
                 && overflow::executor_not_started(&run, exit_status)
                 && (!run.cancel_requested
-                    || run.failure_reason.as_deref() == Some(overflow::RUNTIME_EXCEEDED));
+                    || overflow::stopped_at_bound(run.failure_reason.as_deref()));
             let executor_failed = placed && overflow::executor_failed(&run, exit_status);
             let (status, selected_exit, failure_reason) = if executor_not_started {
                 (
@@ -1116,8 +1120,7 @@ impl Broker {
         let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
         let (status, exit_status, failure_reason) = if placed
             && overflow::executor_not_started(&run, -1)
-            && (!run.cancel_requested
-                || run.failure_reason.as_deref() == Some(overflow::RUNTIME_EXCEEDED))
+            && (!run.cancel_requested || overflow::stopped_at_bound(run.failure_reason.as_deref()))
         {
             (
                 "not-started",
@@ -1327,7 +1330,7 @@ impl Broker {
         if !unreclaimed
             && status == "not-started"
             && (!current.cancel_requested
-                || current.failure_reason.as_deref() == Some(overflow::RUNTIME_EXCEEDED))
+                || overflow::stopped_at_bound(current.failure_reason.as_deref()))
             && let Some(outcome) = overflow::handle_unstarted_exit(
                 connection,
                 &current,
@@ -1436,7 +1439,8 @@ impl Broker {
             )
             .map_err(map_database_error)?;
         preempt::release(connection, &run.run_id)?;
-        overflow::settle(connection, &current, started_remotely)?;
+        let settled_at = overflow::clock(connection, &self.paths.state_dir)?;
+        overflow::settle(connection, &current, started_remotely, &settled_at)?;
         let finalized_followers = reconcile_batch_on_leader_exit(
             &self.paths,
             connection,
@@ -2616,7 +2620,8 @@ impl Broker {
             let log_offset =
                 std::fs::metadata(self.paths.logs.join(format!("{}.log", current.run_id)))
                     .map_or(0, |meta| meta.len());
-            overflow::place(&connection, &current, pool, log_offset)?;
+            let placed_at = overflow::clock(&connection, &self.paths.state_dir)?;
+            overflow::place(&connection, &current, pool, log_offset, &placed_at)?;
         } else {
             // A local check that may still be preempted keeps its submitted environment,
             // which the row itself drops once its worker exists, so it can be requeued.
@@ -3141,6 +3146,13 @@ impl Broker {
                 "failed",
                 overflow::RUNTIME_EXCEEDED_EXIT,
                 Some(overflow::RUNTIME_EXCEEDED),
+            )
+        } else if run.failure_reason.as_deref() == Some(overflow::START_WAIT_EXCEEDED) {
+            // The executor did not confirm that nothing ran, so there is no verdict.
+            (
+                "interrupted",
+                overflow::EXECUTOR_FAILED_EXIT,
+                Some(overflow::START_WAIT_EXCEEDED),
             )
         } else {
             ("cancelled", 130, None)

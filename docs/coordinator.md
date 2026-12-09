@@ -506,6 +506,7 @@ are frozen when the broker starts:
       "max_claim": {"cpu": 16},
       "executor": ["run-in-cloud"],
       "wait_threshold": 300,
+      "max_start_wait": 900,
       "max_runtime": 3600,
       "budget": {"cpu_hours_per_day": 100, "rollover_utc": "08:00"},
       "cpu_hour_price": 0.034
@@ -520,7 +521,11 @@ as positive integers, `jobs` included; a claim on a name the pool does not list 
 placed there. `max_claim` is optional and gives, per listed resource, the largest amount one
 job may claim there, for a target that can run many jobs but only up to a certain size each; a
 job above it skips this pool and is offered to the next one. `executor` is a non-empty command.
-`wait_threshold` is whole seconds, default `0`. `max_runtime` is required whole seconds.
+`wait_threshold` is whole seconds, default `0`. `max_runtime` is required positive whole
+seconds and bounds the command once it is running. `max_start_wait` is optional positive whole
+seconds and bounds the wait from placement until the command is running; it defaults to the
+pool's `max_runtime`, so a pool configured before the key existed keeps the bound it had
+([start wait and runtime](#start-wait-and-runtime)).
 `privileged` is an optional boolean, default `false`; setting `"privileged": true` marks the
 pool's containers as privileged and automatically implies the `"userns"` capability without
 requiring manual duplication. Privileged pools remain eligible for ordinary overflow jobs—no
@@ -592,8 +597,8 @@ Executors separate pre-start failures from post-start losses:
 
 - **Exit status `123` (`EXIT_NOT_STARTED`):** nothing started remotely—for example, image build
   or push failed, registry or cloud authentication failed, job submission failed, the remote job
-  ended before ever entering a running state, or `max_runtime` stopped the executor while still
-  queued for a machine. Because user code never ran, the broker returns the job to `queued` at
+  ended before ever entering a running state, or the pool's `max_start_wait` stopped the
+  executor while still queued for a machine. Because user code never ran, the broker returns the job to `queued` at
   its original `sequence` (preserving queue position), releases the pool placement and budget
   reservation with zero CPU-seconds charged, and records one pre-start return on the job. Up to
   `3` pre-start returns per job are allowed; a fourth pre-start failure ends the job `interrupted`
@@ -630,18 +635,66 @@ limits, and must exit 125 instead of running a claim it cannot enforce. Each enf
 `recorded` and code `overflow-delegated`, and `agc list` shows such a job's enforcement as
 `delegated`.
 
-A placed job that has held its pool capacity for `max_runtime` after starting is stopped like a
-cancelled job and ends `failed` with exit status 124 and `failure_reason=overflow-runtime-exceeded`;
-if `max_runtime` expires before the executor has started the remote command and the executor exits
-`123`, the job is treated as not started and requeued instead. The limit
-is what bounds a budget reservation, and it stops a forgotten remote machine from running on.
-An executor for a paid pool must also set the same limit on the remote resource itself, so that
+#### Start wait and runtime
+
+A placed job has two bounds, one after the other. The start wait runs from placement until the
+executor reports that the command is running, and covers building and pushing the job image,
+the provider's queue, provisioning a machine, and pulling the image. The runtime runs from that
+report and covers the command. Neither bound eats into the other, and their sum bounds the
+whole placement.
+
+An executor reports how far a placed job has come with the admitted callback
+`CoordinatorClient.report_overflow_stage(stage)` (the broker command `overflow-stage`), which
+the broker accepts only from a live descendant of the run's admitted worker, while the run is
+running, placed, and not being stopped. The stages are `image-pushed`, `submitted`,
+`scheduled`, and `running`; the broker records the time of the first report of each and
+ignores repeats. Only `running` changes what the broker does. The built-in executors report
+what they observe:
+
+| Executor | `image-pushed` | `submitted` | `scheduled` | `running` |
+| --- | --- | --- | --- | --- |
+| `overflow-gcp-batch` | job image pushed | Batch job submitted | job seen `SCHEDULED` | job first seen `RUNNING` or `SUCCEEDED` |
+| `overflow-gcp-run` | job image pushed | execution started | never | execution first seen with a running task, or succeeded |
+| `overflow-ssh` | job image built on the destination | never | never | just before the remote container is started |
+
+Batch's own `maxRunDuration` and Cloud Run's task timeout count from the task's start, and the
+SSH destination's limit from the container's start, so each provider's limit and the broker's
+runtime bound count from the same moment, up to one state poll. A report that fails is written
+to the job's log and does not stop the job; the start wait then bounds it. An executor that
+never reports `running`, such as one written before this callback existed, is bounded by the
+start wait alone, which by default equals `max_runtime` from placement.
+
+When the start wait runs out before `running` is reported, the broker stops the executor like a
+cancelled job with `failure_reason=overflow-start-wait-exceeded`. An executor that then exits
+`123` has confirmed that nothing ran: the job takes the not-started path above, is requeued at
+its original position, and counts one pre-start return, so a job that never starts is placed at
+most four times and then ends `interrupted` with exit status 125 and
+`failure_reason=overflow-not-started`. Any other exit ends the job `interrupted` with exit status
+125 and `failure_reason=overflow-start-wait-exceeded`, because the broker cannot tell whether the
+command ran. A job that has run for `max_runtime` after its `running` report is stopped like a
+cancelled job and ends `failed` with exit status 124 and
+`failure_reason=overflow-runtime-exceeded`. The bounds are what bound a budget reservation, and
+they stop a forgotten remote machine from running on. An executor for a paid pool must also set
+`max_runtime` as a limit on the remote resource itself, counted from the command's start, so that
 a lost broker cannot leave it billing.
 
-A budget counts CPU-hours of the `cpu` claim per budget day. Placement reserves the worst case,
-the claimed CPUs for the whole `max_runtime`, in the same transaction that admits the row, so
-concurrent placements cannot exceed the budget. When the run ends the charge becomes the claimed
-CPUs for the time it actually held the pool, and the rest is returned. A job whose reservation
+`agc show --json` reports a placed job's stages in `overflow_stages`: `placed` (the placement
+the job currently holds or last held), `image_pushed`, `submitted`, `scheduled`, `running`, and
+`finished` (the job's end), each a UTC timestamp or `null` when no one observed that stage. A
+requeued job starts a new placement, so its stages describe its latest attempt. A job that never
+used a pool has `"overflow_stages": null`. Stage times are kept with the placement's accounting
+record, for three budget days after it settles.
+
+A placement made by a broker before this release has no stage times. After the upgrade its start
+wait counts from its placement, so with the default `max_start_wait` it keeps exactly the bound
+it had, and a `running` report from an upgraded executor starts its runtime as for any other job.
+
+A budget counts CPU-hours of the `cpu` claim per budget day. The charge counts from placement,
+not from `running`, because a provider bills for the machine from provisioning and the broker
+cannot see when that begins. Placement reserves the worst case, the claimed CPUs for
+`max_start_wait` plus `max_runtime`, in the same transaction that admits the row, so concurrent
+placements cannot exceed the budget. When the run ends the charge becomes the claimed CPUs for
+the time it actually held the pool, from placement to its end, and the rest is returned. A job whose reservation
 does not fit today's remaining budget is not placed and keeps waiting for local capacity. The
 budget counts claimed CPU time, not a provider's bill; use the provider's own billing alert as
 the backstop. `agc clear` does not reset a budget day.

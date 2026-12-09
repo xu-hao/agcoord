@@ -5,6 +5,25 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Count an overflow pool's `max_runtime` from the moment the job's command is running instead of
+  from placement, so building and pushing the image, the provider's queue, and machine start no
+  longer use up the time the command may run. A new optional pool key, `max_start_wait` (positive
+  whole seconds, default the pool's `max_runtime`), bounds the wait from placement until the
+  command is running. The built-in executors report each stage to the broker through a new admitted
+  callback (`CoordinatorClient.report_overflow_stage`), and `agc show --json` shows a placed job's
+  `overflow_stages`: `placed`, `image_pushed`, `submitted`, `scheduled`, `running`, and
+  `finished`, with `null` for a stage nobody observed. A job whose start wait runs out is stopped;
+  if its executor confirms nothing started it is requeued as before (at most three times, then
+  `interrupted`/`overflow-not-started`), and otherwise it ends `interrupted` with exit status 125
+  and `failure_reason=overflow-start-wait-exceeded`. The budget still charges from placement, and
+  a placement now reserves the claimed CPUs for `max_start_wait` plus `max_runtime`, which doubles
+  the reservation of a pool that keeps the default start wait. Set `max_start_wait` lower to
+  admit more concurrent jobs under a budget. A custom executor that never reports `running` keeps
+  today's bound, which is `max_runtime` from placement, but now ends `interrupted`/
+  `overflow-start-wait-exceeded` instead of `failed`/`overflow-runtime-exceeded` when it reaches
+  it. #482 — Start an overflow pool's runtime bound when the job's command starts, and bound the
+  wait for a machine separately.
+
 ## 0.12.0 — 2026-12-08
 
 - Publish the coupled AGCoord `0.12.0` PyPI distribution and native

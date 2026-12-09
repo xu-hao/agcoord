@@ -71,6 +71,7 @@ from agcoord.overflow_image import (
     ignore_stop_signals,
     load_repository_config,
     placement,
+    report_stage,
     repository_root,
     run_detached,
     stop_on_signals,
@@ -344,6 +345,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             registry, root, config, toolchain, placed.run_id, cleanup
         )
         _say(f"pushed the job image, built from {count} source files")
+        report_stage("image-pushed", _say)
 
         job = BatchJob(gcloud, args.region, resource_name("agcoord", placed.run_id))
         cleanup.append(job.delete_command())
@@ -358,11 +360,16 @@ def main(arguments: Sequence[str] | None = None) -> int:
         )
         submitted = True
         _say(f"submitted Batch job {job.name}; waiting for a machine")
+        report_stage("submitted", _say)
 
         def note_state(observed: str) -> None:
             nonlocal started
-            if observed in {"RUNNING", "SUCCEEDED"}:
+            if observed == "SCHEDULED":
+                report_stage("scheduled", _say)
+            if observed in {"RUNNING", "SUCCEEDED"} and not started:
                 started = True
+                # Batch's maxRunDuration counts from the same moment.
+                report_stage("running", _say)
 
         state = follow_job(
             state=job.state,
