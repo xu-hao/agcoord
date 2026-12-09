@@ -1696,6 +1696,7 @@ fn an_idle_broker_does_not_pay_for_a_long_queue() {
 
     let entered = temporary.path().join("entered");
     let release = temporary.path().join("release");
+    let _release = ReleaseFiles(vec![release.clone()]);
     submit_ok(
         &state,
         &Submission {
@@ -1741,8 +1742,8 @@ fn an_idle_broker_does_not_pay_for_a_long_queue() {
     );
     assert_eq!(status(&state, "idle-last")["status"], "queued");
 
-    // A commit from another process still reaches the scheduler: dropping the copies and
-    // releasing the blocker starts the rest in submission order.
+    // Skipping idle passes changes when the queue is walked, not which row starts: with the
+    // copies gone, releasing the blocker starts the rest in submission order.
     let writer = lock_queue_writes(&state);
     writer
         .execute("DELETE FROM runs WHERE run_id LIKE 'idle-copy-%'", [])
@@ -1753,6 +1754,78 @@ fn an_idle_broker_does_not_pay_for_a_long_queue() {
     wait_status(&state, "idle-first", "passed");
     wait_status(&state, "idle-last", "passed");
     assert_eq!(fs::read_to_string(&order).unwrap(), "first\nlast\n");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_commit_from_another_process_wakes_an_idle_scheduler() {
+    // The broker walks the queue again only after something changes.  A commit made by
+    // another process, with nothing ending or starting in the broker, is such a change.
+    let temporary = TestDirectory::new("foreign-commit-wakes");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4)]);
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let _release = ReleaseFiles(vec![release.clone()]);
+    let ran = temporary.path().join("ran");
+
+    // A running land holds the repository's barrier, so a later land waits behind it, and
+    // a check in that later land's worktree waits behind the queued land.
+    submit_ok_in_worktree(
+        &state,
+        &Submission {
+            run_id: "wake-running-land",
+            kind: "land",
+            repository: "repo-wake",
+            checkout: &checkout,
+            command: blocking_command(&entered, &release, None),
+            gate_run_id: None,
+        },
+        &[],
+        Some("worktree-wake-running"),
+    );
+    wait_for(Duration::from_secs(10), || entered.exists());
+    for (run_id, kind, command) in [
+        ("wake-queued-land", "land", touch_command(&ran)),
+        ("wake-check", "check", touch_command(&ran)),
+    ] {
+        submit_ok_in_worktree(
+            &state,
+            &Submission {
+                run_id,
+                kind,
+                repository: "repo-wake",
+                checkout: &checkout,
+                command,
+                gate_run_id: None,
+            },
+            &[],
+            Some("worktree-wake-queued"),
+        );
+    }
+    // Let the broker settle on a pass that starts nothing.
+    thread::sleep(Duration::from_millis(500));
+    let check = status(&state, "wake-check");
+    assert_eq!(check["status"], "queued");
+    assert_eq!(
+        check["blocked_by"],
+        json!(["repository:repo-wake:barrier:wake-queued-land"])
+    );
+
+    // Another process removes the queued land; the broker itself commits nothing.
+    let writer = lock_queue_writes(&state);
+    writer
+        .execute("DELETE FROM runs WHERE run_id = 'wake-queued-land'", [])
+        .unwrap();
+    writer.execute_batch("COMMIT").unwrap();
+    drop(writer);
+    wait_status(&state, "wake-check", "passed");
+    assert_eq!(status(&state, "wake-running-land")["status"], "running");
+
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, "wake-running-land", "passed");
     assert!(broker.terminate().success());
 }
 

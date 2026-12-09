@@ -312,10 +312,14 @@ start, place, or preempt something: after any committed change to the spool from
 submission, a cancellation, a job ending or being requeued, a child CPU lease, a pool's state, a
 recovery), after the broker delivers a preemption stop, and when a time threshold that the
 last pass found pending comes due (`preempt_after`, an overflow pool's `wait_threshold` or
-`probe_after` cooldown, its budget day rollover, or a preemption's stop bound). A pass that
-started nothing is otherwise not repeated, so an idle broker costs the same however many jobs
-wait. Each pass applies the rules here unchanged, so this changes when the queue is walked, not
-which job starts.
+`probe_after` cooldown, its budget day rollover, or a preemption's stop bound). Those thresholds
+are measured on the wall clock, so the broker also walks the queue at least once a minute: a
+threshold that came due while the machine was suspended acts within a minute of its resuming.
+A pass that started nothing is otherwise not repeated, so an idle broker costs the same however
+many jobs wait. The exception is a guarded recovery: while one is active the broker walks the
+queue on every tick, because the proof helper on disk also decides admission, and an idle
+broker's cost then grows with the queue. Each pass applies the rules here unchanged, so this
+changes when the queue is walked, not which job starts.
 
 First fit keeps the machine busy, but by itself it lets one job wait indefinitely: a job that
 needs a large share of one resource stays short while later, smaller jobs keep fitting.

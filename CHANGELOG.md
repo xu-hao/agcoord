@@ -11,7 +11,9 @@ versioning; dates use ISO 8601.
   The broker now walks the queue again only after a committed change to the spool, a preemption
   stop it delivered, or a time threshold the last pass found pending coming due (`preempt_after`,
   an overflow pool's `wait_threshold`, `probe_after` cooldown or budget rollover, or a
-  preemption's stop bound), and the same broker idles at under 0.1 of a CPU with 0, 100, or 1,000
+  preemption's stop bound), and at least once a minute so that a threshold that came due while
+  the machine was suspended still acts; while a guarded recovery is active it walks the queue on
+  every tick as before. The same broker idles at under 0.1 of a CPU with 0, 100, or 1,000
   queued jobs. Admission order and the blocking rules are unchanged. #488 — Make the broker's
   idle scheduling pass cost independent of the queue length.
 

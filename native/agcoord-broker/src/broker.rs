@@ -101,15 +101,23 @@ struct Settled {
     wake: Option<Instant>,
 }
 
+/// The longest an admission pass that started nothing is trusted before the queue is walked
+/// again, whatever its thresholds say.
+const MAX_WAKE: Duration = Duration::from_secs(60);
+
 /// The earliest of the moments an admission pass found it must look again by.
 #[derive(Default)]
 struct Wake(Option<Instant>);
 
 impl Wake {
     /// Look again once `seconds` have passed; at once for zero.
+    ///
+    /// The thresholds are measured on the wall clock but the wake is kept on the monotonic
+    /// clock, which stops while the machine is suspended, so no wake is set further than
+    /// `MAX_WAKE` ahead: a threshold that came due during a suspension acts within that.
     fn after(&mut self, seconds: f64) {
         let seconds = if seconds.is_finite() {
-            seconds.clamp(0.0, 86_400.0)
+            seconds.clamp(0.0, MAX_WAKE.as_secs_f64())
         } else {
             0.0
         };
