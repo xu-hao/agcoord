@@ -307,6 +307,16 @@ exclusion from this machine, and `resource:<name>` for each claimed resource tha
 These blockers appear in `agc list --json`, `agc show`, and the TUI's selection and detail
 views.
 
+The broker observes running jobs on every tick, but walks the queue again only when that could
+start, place, or preempt something: after any committed change to the spool from any process (a
+submission, a cancellation, a job ending or being requeued, a child CPU lease, a pool's state, a
+recovery), after the broker delivers a preemption stop, and when a time threshold that the
+last pass found pending comes due (`preempt_after`, an overflow pool's `wait_threshold` or
+`probe_after` cooldown, its budget day rollover, or a preemption's stop bound). A pass that
+started nothing is otherwise not repeated, so an idle broker costs the same however many jobs
+wait. Each pass applies the rules here unchanged, so this changes when the queue is walked, not
+which job starts.
+
 First fit keeps the machine busy, but by itself it lets one job wait indefinitely: a job that
 needs a large share of one resource stays short while later, smaller jobs keep fitting.
 Preemption shortens that wait when the later work is checks, which can be stopped and run

@@ -1652,6 +1652,110 @@ fn scheduling_ticks_and_status_polls_do_not_pay_for_terminal_history() {
     assert!(broker.terminate().success());
 }
 
+/// Queue `copies` more rows exactly like `template`, behind it, in one external commit.
+fn queue_copies(state: &Path, template: &str, prefix: &str, copies: i64) {
+    let writer = lock_queue_writes(state);
+    let columns = writer
+        .prepare(
+            "SELECT name FROM pragma_table_info('runs')
+             WHERE name NOT IN ('sequence', 'run_id') ORDER BY cid",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join(", ");
+    writer
+        .execute(
+            &format!(
+                "WITH RECURSIVE copy(number) AS (
+                     SELECT 1 UNION ALL SELECT number + 1 FROM copy WHERE number < ?2
+                 )
+                 INSERT INTO runs (run_id, {columns})
+                 SELECT ?1 || number, {columns} FROM runs, copy WHERE run_id = ?3"
+            ),
+            params![prefix, copies, template],
+        )
+        .unwrap();
+    writer.execute_batch("COMMIT").unwrap();
+}
+
+#[test]
+fn an_idle_broker_does_not_pay_for_a_long_queue() {
+    // Nothing can start while the only job slot is taken and nothing changes, so a pass
+    // that finds nothing to admit must not be repeated over every queued row each tick.
+    const QUEUED: i64 = 1_000;
+    const WINDOW: Duration = Duration::from_secs(2);
+    let temporary = TestDirectory::new("idle-long-queue");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let order = temporary.path().join("order");
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    submit_ok(
+        &state,
+        &Submission {
+            run_id: "idle-blocker",
+            kind: "check",
+            repository: "live",
+            checkout: &checkout,
+            command: blocking_command(&entered, &release, None),
+            gate_run_id: None,
+        },
+    );
+    wait_for(Duration::from_secs(10), || entered.exists());
+    let first = Submission {
+        run_id: "idle-first",
+        kind: "check",
+        repository: "live",
+        checkout: &checkout,
+        command: append_command(&order, "first"),
+        gate_run_id: None,
+    };
+    submit_ok(&state, &first);
+    queue_copies(&state, "idle-first", "idle-copy-", QUEUED);
+    let last = Submission {
+        run_id: "idle-last",
+        kind: "check",
+        repository: "other",
+        checkout: &checkout,
+        command: append_command(&order, "last"),
+        gate_run_id: None,
+    };
+    submit_ok(&state, &last);
+
+    // Let the broker take in the submissions, then watch it while nothing changes.
+    thread::sleep(Duration::from_millis(500));
+    let broker_pid = broker.pid();
+    let before = process_cpu_seconds(broker_pid);
+    thread::sleep(WINDOW);
+    let broker_cpu = process_cpu_seconds(broker_pid) - before;
+    assert!(
+        broker_cpu < WINDOW.as_secs_f64() / 4.0,
+        "the broker spent {broker_cpu:.2} CPU seconds in a {WINDOW:?} window with \
+         {QUEUED} rows queued behind a running blocker and nothing changing"
+    );
+    assert_eq!(status(&state, "idle-last")["status"], "queued");
+
+    // A commit from another process still reaches the scheduler: dropping the copies and
+    // releasing the blocker starts the rest in submission order.
+    let writer = lock_queue_writes(&state);
+    writer
+        .execute("DELETE FROM runs WHERE run_id LIKE 'idle-copy-%'", [])
+        .unwrap();
+    writer.execute_batch("COMMIT").unwrap();
+    drop(writer);
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, "idle-first", "passed");
+    wait_status(&state, "idle-last", "passed");
+    assert_eq!(fs::read_to_string(&order).unwrap(), "first\nlast\n");
+    assert!(broker.terminate().success());
+}
+
 #[test]
 fn snapshots_and_log_reads_do_not_pay_for_terminal_history() {
     // TUI refreshes and `agc list` call `snapshot` repeatedly, and pressing `l` reads `log`.
