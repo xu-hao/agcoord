@@ -2024,6 +2024,41 @@ def test_json_wait_reports_a_lost_stream_as_a_coded_object_with_the_run_id(
     assert "database is locked" in payload["message"]
 
 
+def test_an_interrupted_json_submission_reports_a_refused_cancellation_as_a_coded_object(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+):
+    cancelled: list[str] = []
+
+    class FinishingClient:
+        def __init__(self, **_options):
+            pass
+
+        def submit(self, _command, **_metadata):
+            return "check-finishing"
+
+        def status(self, _run_id):
+            # The caller's interrupt arrives while the client waits for the job.
+            raise KeyboardInterrupt
+
+        def cancel(self, run_id):
+            cancelled.append(run_id)
+            raise CoordinatorError(
+                f"run {run_id} is already passed", code="broker-run-terminal"
+            )
+
+    monkeypatch.setattr(cli, "CoordinatorClient", FinishingClient)
+
+    assert cli.main(["--json", "run", "--label", "finishing", "--checkout", str(tmp_path), "--", "true"]) == 130
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    payload = json.loads(captured.err)
+    assert (payload["code"], payload["run_id"]) == ("cancellation-failed", "check-finishing")
+    assert "is already passed" in payload["message"]
+    assert cancelled == ["check-finishing"]
+
+
 def test_a_claim_delegated_to_an_overflow_pool_is_labelled_delegated():
     from agcoord.resources import resource_enforcement_summary
 
