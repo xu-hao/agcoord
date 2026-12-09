@@ -820,6 +820,12 @@ while :; do sleep 0.05; done
         assert f"backing off until {until}" in summary
         assert "unavailable" not in summary
 
+        # Resetting a pool that is only backing off ends the backoff and says so.
+        reset = _run_agc(state_dir, "pool", "reset", "short")
+        assert reset.returncode == 0, reset.stderr
+        assert "already available" not in reset.stdout + reset.stderr
+        assert "reset overflow pool short" in reset.stdout
+
         # During the backoff the job runs locally once capacity frees.
         holder_release.touch()
         passed = wait_for(

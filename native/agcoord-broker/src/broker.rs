@@ -1355,8 +1355,8 @@ impl Broker {
                         &format!(
                             "AGCoord: overflow pool {pool} accepted {} but had no machine for it \
                              within its start wait; requeued at its original position with \
-                             nothing charged; the pool backs off until {until} (start-wait \
-                             timeout {timeouts} in a row)",
+                             nothing charged; the pool's capacity backoff runs until {until} \
+                             ({timeouts} start-wait timeouts in a row)",
                             run.run_id,
                         ),
                     );

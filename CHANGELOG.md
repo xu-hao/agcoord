@@ -9,20 +9,21 @@ versioning; dates use ISO 8601.
   from placement, so building and pushing the image, the provider's queue, and machine start no
   longer use up the time the command may run. A new optional pool key, `max_start_wait` (positive
   whole seconds, default `900`, or `max_runtime` when that is shorter), bounds the wait from
-  placement until the command is running; 900 seconds is several times the three to five minutes
-  a spot machine was measured to take, and a job that exceeds it is requeued, not failed. The
+  placement until the command is running; 900 seconds is several times the three to five minutes a
+  spot machine was measured to take, and a job that exceeds it is requeued, not failed. The
   built-in executors report each stage to the broker through a new admitted callback
   (`CoordinatorClient.report_overflow_stage`), retry the `running` report until it is accepted
   (bounded, ending without a verdict or as not started), and `agc show --json` shows a placed
   job's `overflow_stages`: `placed`, `image_pushed`, `submitted`, `scheduled`, `running`, and
   `finished`, with `null` for a stage nobody observed. The broker refuses a stage report that
   arrives after its bound. A job whose start wait runs out is stopped; if its executor confirms
-  nothing started it is requeued (see below for when that counts as a pre-start failure), and otherwise it ends `interrupted` with exit status
-  125 and `failure_reason=overflow-start-wait-exceeded`. Batch's `maxRunDuration` and Cloud
-  Run's task timeout become `max_start_wait` plus `max_runtime` plus 60 seconds, so the broker,
-  not the provider, ends a job at its runtime however late the `running` report is accepted;
-  executors receive the start wait as `AGCOORD_OVERFLOW_MAX_START_WAIT`. #482 — Start an overflow pool's runtime bound
-  when the job's command starts, and bound the wait for a machine separately.
+  nothing started it is requeued (see below for when that counts as a pre-start failure), and
+  otherwise it ends `interrupted` with exit status 125 and
+  `failure_reason=overflow-start-wait-exceeded`. Batch's `maxRunDuration` and Cloud Run's task
+  timeout become `max_start_wait` plus `max_runtime` plus 60 seconds, so the broker, not the
+  provider, ends a job at its runtime however late the `running` report is accepted; executors
+  receive the start wait as `AGCOORD_OVERFLOW_MAX_START_WAIT`. #482 — Start an overflow pool's
+  runtime bound when the job's command starts, and bound the wait for a machine separately.
 
   Budget reservations change. A placement used to reserve the claimed CPUs for `max_runtime`
   (C x R). It now reserves C x (S + R), where S is the pool's start wait, and lowers that to
@@ -45,11 +46,14 @@ versioning; dates use ISO 8601.
   none of its three pre-start returns used, the pool's `failure_threshold` count is unchanged, and
   the pool instead enters a capacity backoff, shown as `capacity_backoff` (reason and end time)
   and `consecutive_start_wait_timeouts` in `agc list --json`, an `agc list` banner line, and
-  `agc tui`. No job is placed on the pool during the backoff, which starts at `probe_after`,
-  doubles with each consecutive timeout up to 30 minutes, and ends when a job on the pool is
-  reported `running`; a job is never ended for waiting for a machine. Failures before the
-  provider accepted the job count toward the returns and `failure_threshold` as before. #497 —
-  A start-wait timeout no longer counts against the job and the pool as if the pool were broken.
+  `agc tui`. No job is placed on the pool during the backoff. Its length starts at `probe_after`
+  and doubles each time a job placed after the previous backoff ended times out, up to 30 minutes
+  or `probe_after` when that is longer; jobs that time out together grow it once. A `running`
+  report from a job on the pool ends the backoff and resets the count, and `agc pool reset` clears
+  both. A job is never ended for waiting for a machine. The Batch and Cloud Run executors resend a
+  failed `submitted` report, up to 12 times. Failures before the provider accepted the job count
+  toward the returns and `failure_threshold` as before. #497 — A start-wait timeout no longer
+  counts against the job and the pool as if the pool were broken.
 - Make a waiting client cost the host close to nothing however long the queue. A client whose
   job is queued (and a `--json` client or `agc wait`, for the job's whole life) now holds one
   blocking `agcoord-broker wait` process that reads only its own row (every quarter second near

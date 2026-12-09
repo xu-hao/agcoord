@@ -642,9 +642,12 @@ unavailable: until the backoff ends, the broker places no new job on the pool, s
 run locally or on another pool; jobs already placed there keep running. The first consecutive
 start-wait timeout backs the pool off for `probe_after` seconds (default `300`), each further one
 doubles that, and the backoff never exceeds 1800 seconds (or `probe_after`, when that is longer),
-as the Kubernetes cluster autoscaler backs off a node group whose nodes do not arrive. A
-`running` report from any job on the pool ends the backoff and resets the count, and
-`agc pool reset <pool>` clears it. A failure before the provider accepted the job takes the
+as the Kubernetes cluster autoscaler backs off a node group whose nodes do not arrive. Only a
+job placed after the previous backoff ended grows it: jobs placed before or during the current
+backoff belong to the same shortage, and their timeouts requeue them without changing the count
+or the end time, so jobs that time out together grow the backoff once. A `running` report from
+any job on the pool ends the backoff and resets the count, and `agc pool reset <pool>` clears
+both and reports the pool as reset. A failure before the provider accepted the job takes the
 pre-start path above unchanged.
 
 Each entry in `snapshot["overflow_pools"]` exposes `consecutive_start_wait_timeouts` and
@@ -685,9 +688,11 @@ running, placed, and not being stopped. The stages are `image-pushed`, `submitte
 `scheduled`, and `running`; the broker records the time of the first report of each and
 ignores repeats. A report that arrives once the bound then in force has passed (the start wait
 before `running`, the runtime after it) is refused with `broker-overflow-stage-late`, even if
-the broker has not yet stopped the job, so a late report never extends a job. Only `running`
-changes what the broker does. The built-in executors report what they observe, each stage
-once:
+the broker has not yet stopped the job, so a late report never extends a job. Two stages change
+what the broker does: `running` starts the runtime bound, and `submitted` or `scheduled` decides
+whether a start-wait timeout is a [capacity backoff](#capacity-backoff) or a pre-start failure.
+An executor therefore reports `submitted` only once its provider has accepted the job. The
+built-in executors report what they observe:
 
 | Executor | `image-pushed` | `submitted` | `scheduled` | `running` |
 | --- | --- | --- | --- | --- |
@@ -695,8 +700,10 @@ once:
 | `overflow-gcp-run` | job image pushed | execution started | never | execution first seen with a running task, or succeeded |
 | `overflow-ssh` | job image built on the destination | never | never | just before the remote container is started |
 
-A report of any stage but `running` that fails is written to the job's log and not sent again.
-A `running` report that fails or is refused is retried: the Batch and Cloud Run executors send
+A failed `image-pushed` or `scheduled` report is written to the job's log and not sent again.
+The Batch and Cloud Run executors send a failed or refused `submitted` report again at each later
+state poll, up to 12 reports, so a lost report does not turn a wait for a machine into a
+pre-start failure. A `running` report that fails or is refused is retried: the Batch and Cloud Run executors send
 it again at each later state poll, and after 12 failed reports they end the job without a
 verdict (exit status 125, `failure_reason=overflow-executor-failed`) and delete the remote job.
 The SSH executor sends it up to three times, a second apart, before it starts the container,

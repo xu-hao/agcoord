@@ -4401,7 +4401,11 @@ pub fn reset_pool(paths: &Paths, pool_name: &str) -> Result<Value> {
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(map_database_error)?;
     let reset = (|| -> Result<bool> {
-        let was_unavailable = crate::overflow::reset_pool_state(&connection, selected)?;
+        let was_unavailable = crate::overflow::reset_pool_state(
+            &connection,
+            selected,
+            &crate::overflow::clock(&connection, &paths.state_dir)?,
+        )?;
         set_metadata(&connection, "last_activity", &now(&connection)?)?;
         Ok(was_unavailable)
     })();

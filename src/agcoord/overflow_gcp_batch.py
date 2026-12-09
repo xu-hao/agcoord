@@ -365,10 +365,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
         )
         submitted = True
         _say(f"submitted Batch job {job.name}; waiting for a machine")
-        stages.once("submitted")
+        stages.submitted()
 
         def note_state(observed: str) -> None:
             nonlocal started
+            stages.submitted()
             if observed == "SCHEDULED":
                 stages.once("scheduled")
             if observed in {"RUNNING", "SUCCEEDED"}:

@@ -37,11 +37,15 @@ pub const BUDGET_RESOURCE: &str = "cpu";
 pub const RUNTIME_EXCEEDED: &str = "overflow-runtime-exceeded";
 pub const RUNTIME_EXCEEDED_EXIT: i64 = 124;
 /// The stop reason of a placed run whose command was not reported running within the pool's
-/// start wait.  An executor that then confirms nothing started requeues the run; any other
-/// exit ends it without a verdict under this reason.
+/// start wait.  An executor that then confirms nothing started requeues the run (with a
+/// capacity backoff instead of a pre-start failure when the provider had accepted it); any
+/// other exit ends it without a verdict under this reason.
 pub const START_WAIT_EXCEEDED: &str = "overflow-start-wait-exceeded";
 /// The stages an executor may report, in order, with the placement column each one fills.
-/// `running` is the one the broker acts on: the runtime bound counts from it.
+/// Two decide what the broker does: `running` starts the runtime bound, and `submitted` or
+/// `scheduled` says the provider accepted the job, so a start-wait timeout after either is a
+/// capacity shortage rather than a pre-start failure.  An executor therefore reports
+/// `submitted` only once its provider has accepted the job.
 pub const STAGES: [(&str, &str); 4] = [
     ("image-pushed", "image_pushed_at"),
     ("submitted", "submitted_at"),
@@ -1564,10 +1568,14 @@ pub fn handle_unstarted_exit(
     }))
 }
 
-/// Count one more consecutive start-wait timeout on a pool whose provider accepted the job,
-/// and back the pool off from `now` for `probe_after` doubled once per earlier consecutive
-/// timeout, at most `MAX_CAPACITY_BACKOFF` (or `probe_after` when that is longer).  Leaves
-/// the pre-start failure count and availability alone.  Returns the timeouts and the end.
+/// Record a start-wait timeout on a pool whose provider accepted the job, leaving the
+/// pre-start failure count and availability alone, and return the consecutive timeouts and
+/// the end of the pool's backoff.  A timeout of a job placed after the previous backoff
+/// ended (or with none since the last `running` report) is a new round of the shortage: it
+/// counts one more timeout and backs the pool off from `now` for `probe_after` doubled once
+/// per earlier one, at most `MAX_CAPACITY_BACKOFF` (or `probe_after` when that is longer).
+/// A job placed before or during the current backoff belongs to the same shortage and
+/// changes nothing, so jobs that time out together grow the backoff once.
 fn record_capacity_timeout(
     connection: &Connection,
     pool_name: &str,
@@ -1575,15 +1583,30 @@ fn record_capacity_timeout(
     run_id: &str,
     now: &str,
 ) -> Result<(u64, String)> {
-    let previous: i64 = connection
+    let previous: Option<(i64, Option<String>, bool)> = connection
         .query_row(
-            "SELECT start_wait_timeouts FROM overflow_pool_state WHERE pool = ?1",
-            params![pool_name],
-            |row| row.get(0),
+            "SELECT s.start_wait_timeouts, s.backoff_until,
+                    s.backoff_until IS NOT NULL
+                      AND julianday(p.placed_at) < julianday(s.backoff_until)
+               FROM overflow_pool_state s
+               JOIN overflow_placements p ON p.run_id = ?2 AND p.settled = 0
+              WHERE s.pool = ?1",
+            params![pool_name, run_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(map_database_error)?
-        .unwrap_or(0);
+        .map_err(map_database_error)?;
+    if let Some((timeouts, Some(until), true)) = &previous {
+        connection
+            .execute(
+                "UPDATE overflow_pool_state SET probe_run_id = NULL
+                  WHERE pool = ?1 AND probe_run_id = ?2",
+                params![pool_name, run_id],
+            )
+            .map_err(map_database_error)?;
+        return Ok(((*timeouts).max(0) as u64, until.clone()));
+    }
+    let previous = previous.map_or(0, |(timeouts, _, _)| timeouts);
     let timeouts = (previous.max(0) as u64).saturating_add(1);
     let delay = capacity_backoff(probe_after, timeouts);
     let until: String = connection
@@ -1766,15 +1789,19 @@ pub fn settle(
     Ok(())
 }
 
-/// Clear pre-start failure state for a configured pool and return whether it was unavailable.
-pub fn reset_pool_state(connection: &Connection, pool_name: &str) -> Result<bool> {
+/// Clear pre-start failure and capacity backoff state for a configured pool and return
+/// whether it was unavailable or backing off at the overflow clock `now`.
+pub fn reset_pool_state(connection: &Connection, pool_name: &str, now: &str) -> Result<bool> {
     if !table_present(connection, "overflow_pool_state")? {
         return Ok(false);
     }
+    ensure_stage_columns(connection)?;
     let was_unavailable: bool = connection
         .query_row(
-            "SELECT unavailable_since IS NOT NULL FROM overflow_pool_state WHERE pool = ?1",
-            params![pool_name],
+            "SELECT unavailable_since IS NOT NULL
+                    OR julianday(backoff_until) > julianday(?2)
+               FROM overflow_pool_state WHERE pool = ?1",
+            params![pool_name, now],
             |row| row.get(0),
         )
         .optional()
