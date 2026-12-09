@@ -1135,30 +1135,9 @@ def build_app(
             self.query_one("#gate-status", Static).update(f"reading log for {run_id} …")
 
             def read_log() -> str:
-                client = self._client_for_worker()
-                if hasattr(client, "read_log"):
-                    result = client.read_log(run_id, max_bytes=1024 * 1024)
-                    body = result["text"] or "(no output yet)"
-                    if result.get("truncated"):
-                        body += "\n\n[log view truncated at 1 MiB]"
-                    return body
-                offset = 0
-                pages: list[str] = []
-                total = 0
-                truncated = False
-                while total < 1024 * 1024:
-                    page = client.log(run_id, offset=offset)
-                    pages.append(page["text"])
-                    total += len(page["text"].encode("utf-8"))
-                    if page["eof"]:
-                        break
-                    if page["next_offset"] <= offset:
-                        raise CoordinatorError("gate log cursor did not advance")
-                    offset = page["next_offset"]
-                else:
-                    truncated = True
-                body = "".join(pages) or "(no output yet)"
-                if truncated:
+                result = self._client_for_worker().read_log(run_id, max_bytes=1024 * 1024)
+                body = result["text"] or "(no output yet)"
+                if result["truncated"]:
                     body += "\n\n[log view truncated at 1 MiB]"
                 return body
 
