@@ -8,6 +8,7 @@ the boundary the host pays for.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -70,12 +71,16 @@ class Waiting:
         self.wrapper.chmod(0o755)
         self._select_wrapper()
         self.clients: list[subprocess.Popen[str]] = []
+        # The blocker keeps the only slot until the test releases it or this test process
+        # exits. A timer of its own could free the slot before a test's own deadline, at a
+        # moment no test chose.
         self.blocker = self.client.submit(
             [
                 "sh",
                 "-c",
-                'i=0; while [ ! -e "$0" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done',
+                'while [ ! -e "$0" ] && kill -0 "$1" 2>/dev/null; do sleep 0.05; done',
                 str(self.release),
+                str(os.getpid()),
             ],
             checkout=str(self.checkout),
             label="blocker",
@@ -141,10 +146,8 @@ class Waiting:
     def queued(self) -> int:
         return len(self.client.snapshot()["queued"])
 
-    def restart(self) -> None:
-        """Crash the broker and start a replacement after a gap the waiter must notice."""
-        self.running.kill()
-        time.sleep(0.6)
+    def start_replacement(self) -> None:
+        """Start a broker in place of the one the test killed, and keep counting calls."""
         self.replacement = RunningCoordinator(self.state, capacities={"jobs": 1})
         self.replacement.start()
         self._select_wrapper()
@@ -217,9 +220,13 @@ def test_queued_clients_start_no_broker_process_while_they_wait(waiting: Waiting
     )
     (waiting.state / "broker.sock").unlink()
     parents = {process.pid for process in waiting.clients}
-    deadline = time.monotonic() + 20
-    while _children_waiting(parents) != parents and time.monotonic() < deadline:
-        time.sleep(0.1)
+    # Measure only once every client holds its wait: a client still on its way there starts
+    # broker processes, because the socket is gone, and they would land in the window.
+    wait_for(
+        lambda: _children_waiting(parents) == parents,
+        "the queued clients did not all hold a blocking broker wait",
+        timeout=60,
+    )
 
     before = len(waiting.counted())
     time.sleep(2)
@@ -241,11 +248,29 @@ def _held(hold: Path, exit_status: int) -> list[str]:
     ]
 
 
-def _collect(process: subprocess.Popen[str]) -> list[str]:
-    """Read a client's output lines as they arrive."""
+def _collect(process: subprocess.Popen[str]) -> tuple[list[str], threading.Thread]:
+    """Read a client's output lines as they arrive; the reader ends with the output."""
     lines: list[str] = []
-    threading.Thread(target=lambda: lines.extend(process.stdout), daemon=True).start()
-    return lines
+    reader = threading.Thread(target=lambda: lines.extend(process.stdout), daemon=True)
+    reader.start()
+    return lines, reader
+
+
+def _wait_in_thread(
+    client: CoordinatorClient, run_id: str
+) -> tuple[threading.Thread, dict[str, object]]:
+    """Start ``wait(client, run_id)`` in a thread; its final row or its error lands in the dict."""
+    result: dict[str, object] = {}
+
+    def body() -> None:
+        try:
+            result["row"] = wait(client, run_id)
+        except BaseException as exc:  # reported by the caller's assertions
+            result["error"] = exc
+
+    thread = threading.Thread(target=body)
+    thread.start()
+    return thread, result
 
 
 def test_a_waiting_client_reports_start_completion_and_cancellation_as_before(
@@ -258,7 +283,8 @@ def test_a_waiting_client_reports_start_completion_and_cancellation_as_before(
     passing = waiting.start_queued("passing", *_held(holds["passing"], 0))
     failing = waiting.start_queued("failing", *_held(holds["failing"], 3))
     cancelled = waiting.start_queued("cancelled", "true")
-    output = {process.pid: _collect(process) for process in (passing, failing, cancelled)}
+    collected = {process.pid: _collect(process) for process in (passing, failing, cancelled)}
+    output = {pid: lines for pid, (lines, _reader) in collected.items()}
     wait_for(
         lambda: len(_children_waiting({passing.pid, failing.pid, cancelled.pid})) == 3,
         "the queued clients never held a blocking broker wait",
@@ -280,30 +306,37 @@ def test_a_waiting_client_reports_start_completion_and_cancellation_as_before(
     assert passing.wait(timeout=30) == 0
     assert failing.wait(timeout=30) == 3
     for process, run_started in ((passing, True), (failing, True), (cancelled, False)):
-        text = "".join(output[process.pid])
+        lines, reader = collected[process.pid]
+        # The client has exited, so its reader ends once it has every line.
+        reader.join(timeout=10)
+        assert not reader.is_alive()
+        text = "".join(lines)
         assert "AGCoord: accepted " in text
         assert " waiting at position " in text
         assert (" running as pid " in text) is run_started
 
 
-def test_a_waiting_client_survives_a_broker_restart(waiting: Waiting):
+def test_a_waiting_client_survives_a_broker_restart(waiting: Waiting, monkeypatch):
+    # Surviving must not depend on how fast the replacement starts, so the retry window here
+    # outlasts the time this test allows the replacement; the window's own bound is tested
+    # where the broker stays unreachable.
+    monkeypatch.setattr(queue_module, "FOLLOW_RETRY_SECONDS", 30.0)
     client = waiting.waiting_client()
     run_id = client.submit(
         ["true"], checkout=str(waiting.checkout), label="survivor", resources={"jobs": 1},
-            environment=caller_environment()
+        environment=caller_environment(),
     )
-    result: dict[str, object] = {}
-    def waiter_body() -> None:
-        try:
-            result["row"] = wait(client, run_id)
-        except BaseException as exc:  # reported by the assertion below
-            result["error"] = exc
-
-    waiter = threading.Thread(target=waiter_body)
-    waiter.start()
+    waiter, result = _wait_in_thread(client, run_id)
     try:
-        wait_for(lambda: "wait" in waiting.counted(), "the client never blocked in a wait")
-        waiting.restart()
+        wait_for(lambda: _broker_waits_for(run_id), "the client never blocked in a wait")
+        waiting.running.kill()
+        # A replacement that took ownership before the wait's next read would hide the
+        # restart from it, so it starts only once that wait has returned for the lost owner.
+        wait_for(
+            lambda: not _broker_waits_for(run_id),
+            f"the client's wait outlived its broker: {result}",
+        )
+        waiting.start_replacement()
         wait_for(
             lambda: waiting.counted().count("wait") >= 2,
             f"the client did not wait again on the replacement broker: {result}"
@@ -397,19 +430,32 @@ def test_an_interrupted_agc_wait_stops_waiting_without_cancelling_the_run(waitin
 
 
 def test_a_client_polls_a_broker_released_before_the_blocking_wait(tmp_path: Path):
+    """A client whose broker refuses ``wait`` polls instead and still reports the result.
+
+    The run stays queued until the client has asked for ``wait``, which this broker refuses,
+    so the result reaches the client by polling however late the client reads the run.
+    """
     waiting = Waiting(tmp_path, refuse_wait=True)
     try:
         client = waiting.waiting_client()
         run_id = client.submit(
             ["true"], checkout=str(waiting.checkout), label="older", resources={"jobs": 1},
-            environment=caller_environment()
+            environment=caller_environment(),
         )
-        waiting.release.touch()
-        row = wait(client, run_id)
+        waiter, result = _wait_in_thread(client, run_id)
+        try:
+            wait_for(
+                lambda: "wait" in waiting.counted(),
+                f"the client never asked the broker to wait: {result}",
+            )
+        finally:
+            waiting.release.touch()
+            waiter.join(timeout=30)
     finally:
         waiting.close()
 
-    assert row["status"] == "passed"
+    assert not waiter.is_alive()
+    assert result["row"]["status"] == "passed"
     assert waiting.counted().count("wait") == 1
 
 

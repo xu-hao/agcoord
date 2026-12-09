@@ -13970,21 +13970,33 @@ fn finished_within(mut child: Child, timeout: Duration) -> Output {
     child.wait_with_output().unwrap()
 }
 
+/// A job that runs until `release` exists or this test process has exited. Unlike
+/// `blocking_command` it has no timer of its own, which would end it at a moment the test did
+/// not choose while the test still asserts it is queued or running.
+fn held_until(release: &Path) -> Vec<String> {
+    vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "while [ ! -e \"$1\" ] && kill -0 \"$2\" 2>/dev/null; do sleep 0.02; done".to_owned(),
+        "agcoord-test".to_owned(),
+        release.to_str().unwrap().to_owned(),
+        std::process::id().to_string(),
+    ]
+}
+
 #[test]
 fn a_blocking_wait_returns_on_a_change_or_owner_loss_and_ends_when_its_input_closes() {
     let temporary = TestDirectory::new("blocking-wait");
     let state = temporary.path().join("state");
     let checkout = temporary.path().join("checkout");
     fs::create_dir(&checkout).unwrap();
-    let first_entered = temporary.path().join("first-entered");
     let first_release = temporary.path().join("first-release");
-    let second_entered = temporary.path().join("second-entered");
     let second_release = temporary.path().join("second-release");
     let _release = ReleaseFiles(vec![first_release.clone(), second_release.clone()]);
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
-    for (run_id, entered, release) in [
-        ("check-blocker", &first_entered, &first_release),
-        ("check-waiting", &second_entered, &second_release),
+    for (run_id, release) in [
+        ("check-blocker", &first_release),
+        ("check-waiting", &second_release),
     ] {
         submit_ok(
             &state,
@@ -13993,7 +14005,7 @@ fn a_blocking_wait_returns_on_a_change_or_owner_loss_and_ends_when_its_input_clo
                 kind: "check",
                 repository: "repo-wait",
                 checkout: &checkout,
-                command: blocking_command(entered, release, None),
+                command: held_until(release),
                 gate_run_id: None,
             },
         );
