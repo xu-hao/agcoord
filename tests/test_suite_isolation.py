@@ -199,10 +199,12 @@ def test_reads_it_in_process():
         pass  # Code under test may swallow its own errors; the test must still fail.
 
 
-def test_connects_to_its_socket():
+def test_connects_to_its_socket(monkeypatch):
+    # A relative address keeps within the Unix socket path limit however deep the stand-in is.
+    monkeypatch.chdir(os.path.dirname(SESSION_STATE))
     with socket.socket(socket.AF_UNIX) as connection:
         try:
-            connection.connect(os.path.join(SESSION_STATE, "broker.sock"))
+            connection.connect(os.path.join(os.path.basename(SESSION_STATE), "broker.sock"))
         except OSError:
             pass
 
