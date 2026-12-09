@@ -29,6 +29,7 @@ from agcoord.overflow_image import (
     ExecutorError,
     PlacementRefused,
     Stopped,
+    attempt_name,
     build_toolchain,
     command_line,
     container_command,
@@ -249,8 +250,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
         )
         toolchain = build_toolchain(local_tool, root, config)
         executor.ensure_toolchain(toolchain)
-        name = f"agcoord-{placed.run_id}"
-        image = f"agcoord-run:{placed.run_id}"
+        attempt = attempt_name(placed.run_id)
+        name = f"agcoord-{attempt}"
+        image = f"agcoord-run:{attempt}"
         executor.build_run_image(root, toolchain, image)
         report_stage("image-pushed", _say)
         # The broker counts the runtime from this report and the destination's own limit

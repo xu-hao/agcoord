@@ -612,6 +612,15 @@ Executors separate pre-start failures from post-start losses:
   `failure_reason=overflow-executor-failed` rather than `failed`, and for a `land` nothing is
   published and no gate verdict is claimed.
 
+A requeued job is placed again under the same run ID as soon as its executor has exited, without
+waiting for the cleanup that executor handed to a detached process, which may still be deleting
+the remote job and image. Each placement starts a new attempt, and the built-in executors name
+everything they create elsewhere after the attempt, never after the run alone:
+`RUN_ID-TOKEN`, where `TOKEN` is eight random hexadecimal digits the executor draws when it
+starts. A new attempt therefore never meets a name an earlier attempt still holds, and a cleanup
+removes only its own attempt's resources. A custom executor that creates remote resources should
+name them the same way.
+
 The broker also tracks consecutive `123` pre-start failures per pool. Any job that starts
 remotely on a pool resets that pool's consecutive counter to `0`. After `failure_threshold`
 (default `3`) consecutive pre-start failures, the broker marks the pool unavailable, records
@@ -819,9 +828,10 @@ for a `"privileged": true` pool), and `--env NAME` passes one environment variab
 container; by default the container receives none of the submitter's environment.
 
 For each job the executor sends the toolchain image over SSH unless the destination already
-holds it, streams the source and builds the job's image there, and runs the command in a
-container named `agcoord-RUN_ID` with the limits above. The destination itself stops the
-container after the pool's `max_runtime`, so a lost connection or broker cannot leave it
+holds it, streams the source and builds the job's image there as `agcoord-run:RUN_ID-TOKEN`,
+and runs the command in a container named `agcoord-RUN_ID-TOKEN` with the limits above, where
+`RUN_ID-TOKEN` names this [attempt](#overflow-pools) at the job. The destination itself stops
+the container after the pool's `max_runtime`, so a lost connection or broker cannot leave it
 running. When the job ends or is stopped, the container and the job's image are removed; the
 toolchain image stays on both machines as a cache. The executor exits with the command's
 status, 123 when SSH or image preparation failed or was stopped before the remote container
@@ -1464,11 +1474,12 @@ for jobs that run on this machine, as described under [GCP result cache](#gcp-re
 does nothing for a placed job.
 
 For each job the executor builds the job's image on this machine, pushes the repository's
-toolchain image as `toolchain` and the job's image as `run` in the registry, and submits one
-Batch job named `agcoord-RUN_ID` with a single task that runs the command in that image by
-digest. The registry login uses a short-lived access token in a private temporary directory, so
-the operator's own container configuration is neither read nor changed. Because the toolchain
-stays in the registry, later jobs upload only their source layer.
+toolchain image as `toolchain` and the job's image as `run:RUN_ID-TOKEN` in the registry, and
+submits one Batch job named `agcoord-RUN_ID-TOKEN` with a single task that runs the command in
+that image by digest, where `RUN_ID-TOKEN` names this [attempt](#overflow-pools) at the job.
+The registry login uses a short-lived access token in a private temporary directory, so the
+operator's own container configuration is neither read nor changed. Because the toolchain stays
+in the registry, later jobs upload only their source layer.
 
 The machine is sized to the job: its CPU and memory requirements are the job's enforced `cpu` and
 `memory` claims, or, for a job whose claims are only admission units, the claims named `cpu` and
@@ -1494,8 +1505,12 @@ cancellation, or the pool's start wait running out while the job is still `QUEUE
 toward the pool's pre-start circuit breaker. After the job starts running, a task stopped by
 Batch at the runtime limit exits 124, and any other failure that is Batch's rather than the
 command's, such as a preempted Spot machine or lost contact, exits 125 so the run ends without
-a verdict. When the job ends or is stopped, the Batch job, the pushed job image, and the local
-job image are deleted; deleting the Batch job is what stops its machine.
+a verdict. When the job ends or is stopped, the Batch job and the attempt's tag of the job
+image, in the registry and on this machine, are deleted; deleting the Batch job is what stops
+its machine. Identical sources build identical images, so another attempt, or another job of the
+same source, can hold the very same image under its own tag. The image is therefore deleted with
+the attempt's tag only when no other tag holds it, which Artifact Registry checks itself;
+otherwise only the tag is removed, and the image goes with the last tag that holds it.
 
 The executors' standard error is the job's log, so the progress reports `gcloud` prints there,
 such as "Creating job... Done." and console links that name the project, are kept out of it.
@@ -1570,9 +1585,11 @@ execution enters `RUNNING` (such as registry login, image push, job creation, `m
 refusal, or `PENDING` failure/cancellation/stop) exit 123 so the job is requeued and counts
 toward the pool's pre-start circuit breaker. Once the execution has started, when Cloud Run ends
 the job without an exit status from the command, for example at a memory limit, the executor
-exits 125 and the run ends without a verdict. When the job ends, the Cloud Run job
-and both copies of the job's image are deleted; when it is stopped, its execution is cancelled
-first.
+exits 125 and the run ends without a verdict. As with Batch, the Cloud Run job is named
+`agcoord-RUN_ID-TOKEN` and the job's image `run:RUN_ID-TOKEN` after the
+[attempt](#overflow-pools). When the job ends, the Cloud Run job and the attempt's tag of both
+copies of the job's image are deleted, the image itself only when no other tag holds it; when it
+is stopped, its execution is cancelled first.
 
 ### Delegated cgroup v2 lifecycle
 

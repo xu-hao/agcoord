@@ -68,6 +68,20 @@ versioning; dates use ISO 8601.
   could leave the job running that long. The SSH executor's one-second pause between `running`
   reports now ends at a stop in the same way. #491 — GCP overflow executors do not exit within
   10 seconds of SIGTERM in their stop tests on hosted CI.
+- Name every remote job, container, and image an overflow executor creates after its attempt,
+  `RUN_ID-TOKEN` with eight random hexadecimal digits, instead of after the run. The broker
+  places a job that did not start again under the same run ID as soon as its executor exits,
+  while that executor's detached cleanup may still be deleting what it created. A requeued Batch
+  job was then refused as `ALREADY_EXISTS` while Batch was still deleting the previous attempt's
+  job of the same name, and counted as another pre-start failure; a requeued Cloud Run job
+  replaced the previous attempt's job, whose cleanup then deleted it and left the run
+  `interrupted` without a verdict. Batch jobs are now `agcoord-RUN_ID-TOKEN`, Cloud Run jobs the
+  same, job images `run:RUN_ID-TOKEN`, and the SSH executor's container and image
+  `agcoord-RUN_ID-TOKEN` and `agcoord-run:RUN_ID-TOKEN`. A Google Cloud executor's cleanup now
+  also deletes a job image only when no other tag holds it, and otherwise removes only its own
+  tag: identical sources build identical images, so `--delete-tags` removed the image another
+  attempt, or another job of the same source, was still to run. #505 — a requeued GCP overflow
+  attempt reuses the previous attempt's job name while its cleanup may still run.
 
 ## 0.12.0 — 2026-12-08
 

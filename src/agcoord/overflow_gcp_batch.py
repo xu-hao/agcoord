@@ -65,6 +65,7 @@ from agcoord.overflow_image import (
     Placement,
     PlacementRefused,
     Stopped,
+    attempt_name,
     build_toolchain,
     command_line,
     container_command,
@@ -344,15 +345,16 @@ def main(arguments: Sequence[str] | None = None) -> int:
             privileged=args.privileged or placed.privileged,
         )
 
+        attempt = attempt_name(placed.run_id)
         toolchain = build_toolchain(tool, root, config)
         reference, count = publish_job_image(
-            registry, root, config, toolchain, placed.run_id, cleanup
+            registry, root, config, toolchain, attempt, cleanup
         )
         _say(f"pushed the job image, built from {count} source files")
         stages = StageReports(report_stage, _say, LOST_CONTACT_CHECKS)
         stages.once("image-pushed")
 
-        job = BatchJob(gcloud, args.region, resource_name("agcoord", placed.run_id))
+        job = BatchJob(gcloud, args.region, resource_name("agcoord", attempt))
         cleanup.append(job.delete_command())
         job.submit(
             job_config(
