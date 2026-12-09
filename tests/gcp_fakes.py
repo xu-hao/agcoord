@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -382,8 +383,14 @@ class Cloud:
         environment = {
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "HOME": os.environ.get("HOME", "/"),
-            # The executor subprocess must import the package under test.
-            "PYTHONPATH": str(Path(agcoord.__file__).resolve().parents[1]),
+            # The executor subprocess must import the package under test, and reports its
+            # stages to a stand-in that accepts them.
+            "PYTHONPATH": os.pathsep.join(
+                [
+                    str(Path(__file__).resolve().parent / "stage_stand_in"),
+                    str(Path(agcoord.__file__).resolve().parents[1]),
+                ]
+            ),
             "FAKE_STATE": str(self.state),
             "AGCOORD_RUN_ID": RUN_ID,
             "AGCOORD_OVERFLOW_POOL": "cloud",
@@ -434,6 +441,29 @@ class Cloud:
         process = self.start(*command, options=options, **overrides)
         stdout, stderr = process.communicate(timeout=60)
         return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+
+    def run_in_process(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        module: object,
+        *command: str,
+    ) -> int:
+        """Run the executor's ``main`` in this process, so a test can replace its parts.
+
+        The environment, working directory, and signal handlers it changes are restored
+        afterwards.
+        """
+        for name in ("AGCOORD_STATE_DIR", "AGCOORD_RUN_KIND"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in self.environment().items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.chdir(self.repository)
+        handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            return module.main(self.command(*command)[4:])
+        finally:
+            for number, handler in handlers.items():
+                signal.signal(number, handler)
 
     def _log(self, name: str) -> list[dict[str, object]]:
         path = self.state / f"{name}.log"

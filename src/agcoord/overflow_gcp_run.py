@@ -43,8 +43,11 @@ from agcoord.overflow_gcp import (
     Gcloud,
     LogRelay,
     Registry,
+    LOST_CONTACT_CHECKS,
     STOP_STATE_CHECK_TIMEOUT_SECONDS,
+    StageReports,
     follow_job,
+    provider_run_limit,
     publish_job_image,
     resource_name,
 )
@@ -181,7 +184,9 @@ def job_spec(
         "maxRetries": 0,
         # Cloud Run stops the task itself at the pool's runtime limit, so a lost broker or
         # executor cannot leave it billing.
-        "timeoutSeconds": placed.max_runtime,
+        # Counted from the task's start; the broker, which counts from the running report,
+        # still ends the job first.
+        "timeoutSeconds": provider_run_limit(placed.max_runtime, options.poll_interval),
         "containers": [container],
     }
     if placed.limits.tmpfs is not None:
@@ -430,7 +435,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             registry, root, config, toolchain, placed.run_id, cleanup
         )
         _say(f"pushed the job image, built from {count} source files")
-        report_stage("image-pushed", _say)
+        stages = StageReports(report_stage, _say, LOST_CONTACT_CHECKS)
+        stages.once("image-pushed")
 
         job = RunJob(gcloud, args.region, resource_name("agcoord", placed.run_id, NAME_LIMIT))
         cleanup.append(job.delete_command())
@@ -450,14 +456,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
             f"started Cloud Run execution {job.execution} "
             f"with {size.cpus} CPUs and {size.memory_mib} MiB"
         )
-        report_stage("submitted", _say)
+        stages.once("submitted")
 
         def note_state(observed: str) -> None:
             nonlocal started
-            if observed in {"RUNNING", "SUCCEEDED"} and not started:
+            if observed in {"RUNNING", "SUCCEEDED"}:
                 started = True
-                # The task timeout counts from the same moment.
-                report_stage("running", _say)
+                stages.running()
 
         state = follow_job(
             state=job.state,

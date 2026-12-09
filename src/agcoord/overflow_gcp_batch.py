@@ -35,10 +35,13 @@ from agcoord.overflow_gcp import (
     CloudJobOutput,
     ExecutorLostContact,
     Gcloud,
+    LOST_CONTACT_CHECKS,
     LogRelay,
     Registry,
     STOP_STATE_CHECK_TIMEOUT_SECONDS,
+    StageReports,
     follow_job,
+    provider_run_limit,
     publish_job_image,
     resource_name,
 )
@@ -135,9 +138,10 @@ def job_config(
 
     task: dict[str, object] = {
         "runnables": [runnable],
-        # The machine itself stops the task at the pool's runtime limit, so a lost broker
-        # or executor cannot leave it billing.
-        "maxRunDuration": f"{placed.max_runtime}s",
+        # The machine itself stops the task shortly after the pool's runtime, so a lost
+        # broker or executor cannot leave it billing, while the broker, which counts from
+        # the running report, still ends the job first.
+        "maxRunDuration": f"{provider_run_limit(placed.max_runtime, options.poll_interval)}s",
         # A retry would run the command a second time without the broker knowing.
         "maxRetryCount": 0,
     }
@@ -345,7 +349,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             registry, root, config, toolchain, placed.run_id, cleanup
         )
         _say(f"pushed the job image, built from {count} source files")
-        report_stage("image-pushed", _say)
+        stages = StageReports(report_stage, _say, LOST_CONTACT_CHECKS)
+        stages.once("image-pushed")
 
         job = BatchJob(gcloud, args.region, resource_name("agcoord", placed.run_id))
         cleanup.append(job.delete_command())
@@ -360,16 +365,15 @@ def main(arguments: Sequence[str] | None = None) -> int:
         )
         submitted = True
         _say(f"submitted Batch job {job.name}; waiting for a machine")
-        report_stage("submitted", _say)
+        stages.once("submitted")
 
         def note_state(observed: str) -> None:
             nonlocal started
             if observed == "SCHEDULED":
-                report_stage("scheduled", _say)
-            if observed in {"RUNNING", "SUCCEEDED"} and not started:
+                stages.once("scheduled")
+            if observed in {"RUNNING", "SUCCEEDED"}:
                 started = True
-                # Batch's maxRunDuration counts from the same moment.
-                report_stage("running", _say)
+                stages.running()
 
         state = follow_job(
             state=job.state,

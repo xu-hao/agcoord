@@ -35,23 +35,25 @@ EXIT_NO_VERDICT = 125
 EXIT_RUNTIME_EXCEEDED = 124
 
 
-def report_stage(stage: str, say: Callable[[str], None]) -> None:
-    """Tell the broker that the placed job reached ``stage``; never fail the job for it.
+def report_stage(stage: str, say: Callable[[str], None]) -> bool:
+    """Tell the broker that the placed job reached ``stage``, and say whether it accepted.
 
     The broker counts the pool's runtime bound from ``running`` and shows every stage's
-    time in ``agc show``.  A report that cannot be delivered is written to the job's log:
-    the job goes on, and the pool's start wait bounds it as if it had not been reported.
+    time in ``agc show``.  A report that cannot be delivered is written to the job's log
+    and returns False; the caller decides whether to report again.
     """
     from agcoord.queue import STATE_DIR_ENV, CoordinatorClient, CoordinatorError
 
     state_dir = os.environ.get(STATE_DIR_ENV)
     if not state_dir:
         say(f"cannot report stage {stage} to the broker: {STATE_DIR_ENV} is not set")
-        return
+        return False
     try:
         CoordinatorClient(state_dir=state_dir, autostart=False).report_overflow_stage(stage)
     except (CoordinatorError, OSError) as error:
         say(f"cannot report stage {stage} to the broker: {error}")
+        return False
+    return True
 
 
 class ExecutorError(RuntimeError):

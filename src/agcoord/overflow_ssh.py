@@ -20,6 +20,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import time
 from typing import Sequence
 
 from agcoord.overflow_image import (
@@ -49,6 +50,10 @@ from agcoord.overflow_image import (
 SSH_FAILED = 255
 #: Seconds the remote container is given to stop after its runtime limit before it is killed.
 STOP_GRACE = 10
+#: How many times the running report is sent before the container would start, and the
+#: pause between attempts.
+RUNNING_REPORT_ATTEMPTS = 3
+RUNNING_REPORT_PAUSE_SECONDS = 1.0
 
 
 class SshExecutor:
@@ -249,9 +254,18 @@ def main(arguments: Sequence[str] | None = None) -> int:
         image = f"agcoord-run:{placed.run_id}"
         executor.build_run_image(root, toolchain, image)
         report_stage("image-pushed", _say)
+        # The broker counts the runtime from this report and the destination's own limit
+        # from the container's start, which follows it, so the broker ends the job first.
+        # Nothing has run yet, so a report the broker never accepts ends as not started.
+        for attempt in range(1, RUNNING_REPORT_ATTEMPTS + 1):
+            if report_stage("running", _say):
+                break
+            if attempt == RUNNING_REPORT_ATTEMPTS:
+                raise ExecutorError(
+                    f"the broker did not accept that the job is running after {attempt} reports"
+                )
+            time.sleep(RUNNING_REPORT_PAUSE_SECONDS)
         started = True
-        # The destination's own limit counts from the container's start, which follows.
-        report_stage("running", _say)
         status = executor.run(
             name=name,
             image=image,

@@ -239,6 +239,7 @@
           "scheduler::a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_started",
           "scheduler::an_executor_stopped_at_the_start_wait_without_confirming_ends_without_a_verdict",
           "scheduler::only_the_placed_runs_worker_tree_may_report_its_stages",
+          "scheduler::a_spool_whose_placements_predate_stage_times_is_readable_before_an_owner_upgrades_it",
           "scheduler::a_land_sends_only_its_gate_through_the_pool_executor",
           "scheduler::a_claim_above_a_pool_single_job_limit_falls_through_to_the_next_pool",
           "scheduler::a_required_claim_is_delegated_to_the_pool_instead_of_enforced_locally",

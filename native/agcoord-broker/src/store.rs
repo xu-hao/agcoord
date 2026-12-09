@@ -1899,6 +1899,7 @@ pub fn open_protocol5(paths: &Paths) -> Result<Connection> {
     validate_schema(&connection)?;
     ensure_land_batch_schema(&connection)?;
     crate::preempt::ensure_schema(&connection)?;
+    crate::overflow::ensure_stage_columns(&connection)?;
     maintenance_record(&connection)?;
     Ok(connection)
 }
@@ -3331,16 +3332,19 @@ pub fn validate_child_cpu_leases(connection: &Connection) -> Result<()> {
 /// is running, placed, and not being stopped: a report then cannot outlive the attempt it
 /// describes.  The first report of each stage wins.
 pub fn report_overflow_stage(paths: &Paths, request: &OverflowStageRequest) -> Result<Value> {
-    let _owner = owner_info(paths)?;
+    let owner = owner_info(paths)?;
     let connection = open_protocol5(paths)?;
     connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(map_database_error)?;
     let run = load_run(&connection, &request.run_id)?;
-    let placed = crate::overflow::live_placements(&connection)?.contains_key(&run.run_id);
+    let pool = crate::overflow::live_placements(&connection)?
+        .get(&run.run_id)
+        .and_then(|name| owner.overflow_pools.iter().find(|pool| pool.name == *name))
+        .cloned();
     let admitted = run.status == "running"
         && !run.cancel_requested
-        && placed
+        && pool.is_some()
         && run.worker_pid.is_some()
         && run.worker_start_token.is_some()
         && same_worker_process(run.worker_pid, run.worker_start_token.as_deref())
@@ -3361,7 +3365,13 @@ pub fn report_overflow_stage(paths: &Paths, request: &OverflowStageRequest) -> R
         ));
     }
     let now = crate::overflow::clock(&connection, &paths.state_dir)?;
-    let at = crate::overflow::record_stage(&connection, &run.run_id, &request.stage, &now)?;
+    let at = crate::overflow::record_stage(
+        &connection,
+        &run,
+        pool.as_ref().unwrap(),
+        &request.stage,
+        &now,
+    )?;
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;

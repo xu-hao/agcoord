@@ -86,8 +86,9 @@ def test_the_command_runs_as_one_batch_job_sized_to_the_claim(cloud: Cloud):
         }
     ]
     assert task["computeResource"] == {"cpuMilli": 4000, "memoryMib": 3072}
-    # The machine stops the task itself at the pool's limit, and never runs it twice.
-    assert task["maxRunDuration"] == "900s"
+    # The machine never runs the task twice, and stops it itself only after the pool's
+    # 900-second runtime, two one-second polls, and a minute, so the broker ends it first.
+    assert task["maxRunDuration"] == "962s"
     assert task["maxRetryCount"] == 0
     assert job["allocationPolicy"] == {
         "instances": [{"policy": {"provisioningModel": "STANDARD"}}],
@@ -652,3 +653,70 @@ def test_log_relay_holds_out_of_order_chunks_and_flushes_sequence_gaps(capsys):
     captured = capsys.readouterr()
     assert captured.out == "first\nthird\nfourth\n"
     assert any("missing sequence numbers" in line for line in said)
+
+
+class StageRecorder:
+    """Stands in for the broker's stage callback: records each report and answers it."""
+
+    def __init__(self, refuse_running: int = 0) -> None:
+        self.reports: list[str] = []
+        self.refuse_running = refuse_running
+
+    def __call__(self, stage: str, say) -> bool:
+        self.reports.append(stage)
+        if stage == "running" and self.refuse_running > 0:
+            self.refuse_running -= 1
+            say(f"cannot report stage {stage} to the broker: refused")
+            return False
+        return True
+
+
+def test_each_stage_is_reported_once_in_order_as_the_job_is_observed(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+):
+    from agcoord import overflow_gcp_batch
+
+    # A state seen again, even after another, sends nothing more.
+    cloud.answer(
+        "states",
+        ["QUEUED", "SCHEDULED", "QUEUED", "SCHEDULED", "SCHEDULED", "RUNNING", "RUNNING", "SUCCEEDED"],
+    )
+    recorder = StageRecorder()
+    monkeypatch.setattr(overflow_gcp_batch, "report_stage", recorder)
+
+    assert cloud.run_in_process(monkeypatch, overflow_gcp_batch, "true") == 0
+
+    assert recorder.reports == ["image-pushed", "submitted", "scheduled", "running"]
+
+
+def test_a_running_report_the_broker_did_not_accept_is_sent_again_at_the_next_poll(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from agcoord import overflow_gcp_batch
+
+    cloud.answer("states", ["RUNNING", "RUNNING", "RUNNING", "RUNNING", "SUCCEEDED"])
+    recorder = StageRecorder(refuse_running=2)
+    monkeypatch.setattr(overflow_gcp_batch, "report_stage", recorder)
+
+    assert cloud.run_in_process(monkeypatch, overflow_gcp_batch, "true") == 0
+
+    assert recorder.reports == ["image-pushed", "submitted", "running", "running", "running"]
+    assert capsys.readouterr().err.count("cannot report stage running") == 2
+
+
+def test_a_running_report_never_accepted_ends_the_job_without_a_verdict(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from agcoord import overflow_gcp_batch
+    from agcoord.overflow_gcp import LOST_CONTACT_CHECKS
+
+    cloud.answer("states", ["RUNNING"])
+    recorder = StageRecorder(refuse_running=LOST_CONTACT_CHECKS)
+    monkeypatch.setattr(overflow_gcp_batch, "report_stage", recorder)
+
+    assert cloud.run_in_process(monkeypatch, overflow_gcp_batch, "sleep", "600") == 125
+
+    assert recorder.reports.count("running") == LOST_CONTACT_CHECKS
+    assert "the broker did not accept that the job is running" in capsys.readouterr().err
+    # Deleting the job is what stops its machine.
+    assert cloud.wait_for_gcloud("batch", "jobs", "delete")[3] == JOB
