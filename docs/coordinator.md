@@ -2743,8 +2743,8 @@ A submitting client streams the job it accepted. A preempted check is followed a
 attempts: the client prints the rest of the stopped attempt's output and the preemption line,
 reports that the job waits again, and continues with the next attempt. The stream ends with
 the job's own exit
-status, with 70 when a terminal row carries none, with 130 when the caller interrupted it and
-cancellation was requested, and with 75 when the client lost contact with the coordinator
+status, with 70 when a terminal row carries none, with 130 when the caller interrupted it
+(described below), and with 75 when the client lost contact with the coordinator
 after acceptance. In that last case the client first retries a transient error for five
 seconds, then prints that the job was not cancelled and is still queued or running, how to wait
 for its result (`agc wait <id>`) and read its output (`agc log <id>`), and claims no verdict;
@@ -2773,11 +2773,16 @@ keeps waiting, so a broker restart is invisible to it. A spool with no broker is
 even when it is readable: a drain or host recovery that left no broker running admits nothing,
 so the client does not start a wait against it. A broker that stays unreachable through the
 five-second retry window ends the wait with exit 75 as described above; the job keeps its place
-in the queue and is not cancelled. `SIGINT` on a streaming submitting client still requests
-cancellation and exits 130. A `--json` submitting client (`agc --json run`, `full`, or `land`)
-is the exception: it handles no interrupt, so `SIGINT` ends it without cancelling the job, as
-every other way of ending a client does, `SIGTERM` included; use `agc cancel <run-id>`. A client whose installed broker predates the `wait` command polls
+in the queue and is not cancelled. A client whose installed broker predates the `wait` command polls
 the job's row instead, at an interval that doubles from a tenth of a second to one second.
+
+`SIGINT` on a submitting client (`agc run`, `full`, or `land`, with or without `--json`) requests
+cancellation of the job it submitted and exits 130, whether or not the broker accepts the
+cancellation; a land that is already publishing, for example, cannot be cancelled. A streaming
+client prints the outcome. A `--json` client prints no final row and instead writes one object to
+standard error: `{"code": "cancellation-requested", "message": …, "run_id": …}`, or
+`"code": "cancellation-failed"` with the broker's reason in `message`. Every other way of ending
+a client, `SIGTERM` included, leaves the job queued or running; use `agc cancel <run-id>`.
 
 To submit without keeping a client, pass `--detach` to `agc run`, `agc full`, or `agc land`: the
 command prints `AGCoord: accepted <run-id>` (with `--json`, `{"run_id": …}`) once the job is

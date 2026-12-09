@@ -1150,6 +1150,22 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 file=sys.stderr,
             )
             return EXIT_COORDINATOR_UNREACHABLE
+        except KeyboardInterrupt:
+            # This client submitted the job, so an interrupt cancels it, as it does when
+            # the client streams the job instead.
+            try:
+                client.cancel(run_id)
+            except CoordinatorError as exc:
+                code = "cancellation-failed"
+                message = f"interrupted while waiting for {run_id}; could not cancel it: {exc}"
+            else:
+                code = "cancellation-requested"
+                message = f"interrupted while waiting for {run_id}; cancellation requested"
+            print(
+                json.dumps({"code": code, "message": message, "run_id": run_id}, sort_keys=True),
+                file=sys.stderr,
+            )
+            return 130
         emit(final)
         return int(final["exit_status"] if final["exit_status"] is not None else 70)
     print(f"AGCoord: accepted {run_id}", file=out, flush=True)
