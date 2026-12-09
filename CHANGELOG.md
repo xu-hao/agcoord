@@ -5,6 +5,35 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Make following a running job cost close to nothing while the job prints nothing. A client
+  streaming a running job's log (`agc run`, `agc full`, `agc land`, and
+  `agc log <run-id> --follow`) used to read the job's status and a log page every tenth of a
+  second, each call preceded by an `inspect`, so every follower sent the broker's single
+  socket-serving thread about 37 requests a second. It now holds the same blocking
+  `agcoord-broker wait` a queued client holds, passing how much of the log it has read in the
+  wait's new `--log-offset BYTES` option, so the wait also ends once the log grows past that. A
+  job that prints nothing costs its follower one held process and no broker requests, new output
+  appears within about a quarter second, and a job that prints continuously costs its follower at
+  most one wait, one log read and two `inspect` requests each quarter second. On a test-owned
+  release broker with 24 clients following 24 running jobs, socket requests fell from 879 a
+  second to none for jobs that printed one line and then nothing, and the CPU of the broker,
+  clients and jobs together from 0.96 to 0.11, as much as with no client following; for jobs that
+  printed a line every tenth of a second, requests fell to 274 a second plus 91 waits, and the CPU
+  from 0.98 to 0.78. `agc log --follow` now ends with exit 75, without cancelling the job, when
+  the coordinator stays unreachable, as `agc run` does. #489 — clients following a running job
+  send about 37 socket requests a second each.
+- An idle broker no longer uses more CPU the longer its queue is. It used to walk every queued
+  job, comparing each with every earlier one, on every 25 ms tick, even when nothing could start:
+  a test broker with one running job and 1,000 jobs queued behind it used about 0.9 of a CPU.
+  The broker now walks the queue again only after a committed change to the spool, a preemption
+  stop it delivered, or a time threshold the last pass found pending coming due (`preempt_after`,
+  an overflow pool's `wait_threshold`, `probe_after` cooldown or budget rollover, or a
+  preemption's stop bound), and at least once a minute so that a threshold that came due while
+  the machine was suspended still acts; while a guarded recovery is active it walks the queue on
+  every tick as before. The same broker idles at under 0.1 of a CPU with 0, 100, or 1,000
+  queued jobs. Admission order and the blocking rules are unchanged. #488 — Make the broker's
+  idle scheduling pass cost independent of the queue length.
+
 - Count an overflow pool's `max_runtime` from the moment the job's command is running instead of
   from placement, so building and pushing the image, the provider's queue, and machine start no
   longer use up the time the command may run. A new optional pool key, `max_start_wait` (positive
@@ -78,6 +107,27 @@ versioning; dates use ISO 8601.
   The suite also fails any test that touches, or hands a child process, a state directory the
   session started with. #503 — Tests reach the user's live coordinator when they forget an
   explicit state directory.
+
+- Make every stop of a Google Cloud overflow executor hand off its cleanup within the broker's
+  two-second grace, however slowly the provider answers. The Batch and Cloud Run executors used
+  to ask the provider for the job's state, allowing up to 5 seconds, before they handed the
+  deletion of the remote job and image to a detached process; the broker's kill came 2 seconds
+  after its first signal, so a provider that took longer left a queued or running job, and its
+  machine, behind until the provider's own limit ended it, and the run lost the verdict that
+  would have requeued it. For example, with a provider that answered after 3 seconds, a stopped
+  executor was killed 2.03 seconds after the first signal and made no deletion call; it now makes
+  the deletion calls, ends with `143` after about 1.8 seconds, and the run ends as a stop. The cleanup
+  is handed off first and held until the state check is done or the executor ends, so a kill can
+  no longer orphan the job, and the state check is bounded to 1.75 seconds (it was 5), the broker's
+  grace less a quarter second to exit: a provider that does not answer in that time no longer
+  confirms that nothing started, so that stop is not requeued as one that never started. A
+  provider that answers within that time, however slow `gcloud` is to start, still gives the `123`
+  verdict, and the job is read before it is deleted. The stop budget is documented in the
+  coordinator guide, including that stopping the broker service itself still ends the detached
+  cleanup with the service's other processes. A repeated stop signal that arrived just as an executor began to handle the
+  first could also raise again inside the handling, ending the executor with a traceback and no
+  cleanup; only the first stop signal now raises, for every executor. #493 — a stop can kill a
+  GCP overflow executor before it hands off cleanup when the remote state check is slow.
 
 ## 0.12.0 — 2026-12-08
 
