@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import tarfile
+import time
 from typing import IO, Callable, Mapping, Sequence
 
 
@@ -97,14 +98,17 @@ class StopSignals:
     def sleep(self, seconds: float) -> None:
         """Wait ``seconds``, unless a stop signal raises :class:`Stopped` first.
 
-        A signal that arrived before the wait began ends it at once, like one during it.
+        A stop signal that arrived before the wait began ends it at once, like one during it.
+        Nothing else ends it early, such as another signal Python handles.
         """
+        deadline = time.monotonic() + max(seconds, 0.0)
         wait = select.poll()
         wait.register(self._readable, select.POLLIN)
-        if wait.poll(max(seconds, 0.0) * 1000):
-            # A stop signal's handler raises Stopped as the wait returns.  A byte that
-            # outlives that records a signal already handled, and must not end the next wait.
-            self._drain()
+        while (remaining := deadline - time.monotonic()) > 0:
+            if wait.poll(remaining * 1000):
+                # A stop signal's handler raises Stopped as the wait returns.  A byte that
+                # outlives that records another signal, or a stop already handled.
+                self._drain()
 
     def _drain(self) -> None:
         try:
@@ -120,8 +124,8 @@ _stop_signals: StopSignals | None = None
 def stop_on_signals() -> StopSignals:
     """Turn the broker's stop signal into :class:`Stopped` in the main thread.
 
-    The returned :class:`StopSignals` provides the wait between polls that a stop ends at
-    once, whenever its signal arrives.
+    Every wait an executor makes itself goes through the returned :class:`StopSignals`, so a
+    stop ends it at once, whenever its signal arrives.
     """
     global _stop_signals
     if _stop_signals is None:

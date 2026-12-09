@@ -20,7 +20,6 @@ import shlex
 import signal
 import subprocess
 import sys
-import time
 from typing import Sequence
 
 from agcoord.overflow_image import (
@@ -232,7 +231,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     name = image = None
     executor = None
     started = False
-    stop_on_signals()
+    stops = stop_on_signals()
     try:
         command = command_line(args.command)
         placed = placement(os.environ)
@@ -264,7 +263,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 raise ExecutorError(
                     f"the broker did not accept that the job is running after {attempt} reports"
                 )
-            time.sleep(RUNNING_REPORT_PAUSE_SECONDS)
+            stops.sleep(RUNNING_REPORT_PAUSE_SECONDS)
         started = True
         status = executor.run(
             name=name,
