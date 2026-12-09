@@ -6287,18 +6287,36 @@ pub fn reuse_batch_member_gate(paths: &Paths, request: &BatchMemberReuseRequest)
     Ok(outcome)
 }
 
-pub fn copy_leader_log_to_member(paths: &Paths, leader_run_id: &str, member_run_id: &str) {
+/// Make a batch member's log a copy of its leader's, before the transaction that ends the member
+/// commits: a client following the member prints its log once it sees the row has ended.
+///
+/// The caller holds the database write lock meanwhile, so the kernel copies the file rather
+/// than this process reading the whole log into memory and writing it out again. A leader that
+/// has no log leaves nothing to copy. A copy that fails does not hold up the member's end: it is
+/// reported on standard error as an incident naming both runs and paths.
+fn copy_leader_log_to_member(paths: &Paths, leader_run_id: &str, member_run_id: &str) {
     if leader_run_id == member_run_id {
         return;
     }
     let source = paths.logs.join(format!("{leader_run_id}.log"));
     let target = paths.logs.join(format!("{member_run_id}.log"));
-    if let Ok(bytes) = fs::read(&source) {
-        let _ = fs::write(&target, bytes);
+    match fs::copy(&source, &target) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !source.exists() => {}
+        Err(error) => eprintln!(
+            "AGCoord: incident: cannot copy the log of batch leader {leader_run_id} at {} to \
+             member {member_run_id} at {}: {error}; the member's log does not hold the batch log",
+            source.display(),
+            target.display()
+        ),
     }
 }
 
-pub fn finish_batch_member(paths: &Paths, request: &BatchMemberFinishRequest) -> Result<Value> {
+pub fn finish_batch_member(
+    paths: &Paths,
+    request: &BatchMemberFinishRequest,
+    crash_after_commit: bool,
+) -> Result<Value> {
     if !(0..=255).contains(&request.exit_status) {
         return Err(AppError::new(
             "broker-land-result-invalid",
@@ -6379,14 +6397,20 @@ pub fn finish_batch_member(paths: &Paths, request: &BatchMemberFinishRequest) ->
             params![member_status, failure_reason, request.run_id, member.run_id],
         )
         .map_err(map_database_error)?;
+    copy_leader_log_to_member(paths, &request.run_id, &member.run_id);
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
-    copy_leader_log_to_member(paths, &request.run_id, &member.run_id);
+    if crash_after_commit {
+        std::process::exit(86);
+    }
     status(paths, &request.member_run_id)
 }
 
 /// Finalize or re-queue any still-active batch followers inside the leader's finish transaction.
+///
+/// A follower that ends with its leader gets a copy of the leader's log before that transaction
+/// commits, so the caller writes the leader's own last lines first.
 pub fn reconcile_batch_on_leader_exit(
     paths: &Paths,
     connection: &Connection,
@@ -6394,7 +6418,7 @@ pub fn reconcile_batch_on_leader_exit(
     leader_status: &str,
     leader_exit_status: i64,
     leader_failure_reason: Option<&str>,
-) -> Result<Vec<String>> {
+) -> Result<()> {
     ensure_land_batch_schema(connection)?;
     let finished_at = now(connection)?;
     let active_batch_id: Option<i64> = connection
@@ -6479,10 +6503,6 @@ pub fn reconcile_batch_on_leader_exit(
             params![leader.run_id],
         )
         .map_err(map_database_error)?;
-    if entries.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut finalized_for_log_copy = Vec::new();
     let leader_requeue = leader.cancel_requested
         || matches!(leader_status, "cancelled" | "interrupted" | "requeued");
     for (member_id, orig_checkout, orig_env) in entries {
@@ -6575,11 +6595,10 @@ pub fn reconcile_batch_on_leader_exit(
                     )
                     .map_err(map_database_error)?;
             }
-            finalized_for_log_copy.push(member_id);
+            copy_leader_log_to_member(paths, &leader.run_id, &member_id);
         }
     }
-    let _ = paths;
-    Ok(finalized_for_log_copy)
+    Ok(())
 }
 
 pub fn is_terminal(status: &str) -> bool {

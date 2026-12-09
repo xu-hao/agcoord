@@ -7,12 +7,11 @@ use crate::platform::{
 };
 use crate::store::{
     LiveSchedulerState, Paths, RunRecord, configured_preempt_after, configured_stop_grace, connect,
-    copy_leader_log_to_member, initialize_native, load_live_runs, load_live_scheduler_state,
-    load_run, load_running_state, load_runs, local_allocations, local_blockers,
-    maintain_child_cpu_leases, maintenance_record, map_database_error, mark_maintenance_drained,
-    now, overflow_candidate, parse_land_options, publication_failure_reason,
-    reconcile_batch_on_leader_exit, select_land_batch_candidates, starving_row,
-    validate_child_cpu_leases,
+    initialize_native, load_live_runs, load_live_scheduler_state, load_run, load_running_state,
+    load_runs, local_allocations, local_blockers, maintain_child_cpu_leases, maintenance_record,
+    map_database_error, mark_maintenance_drained, now, overflow_candidate, parse_land_options,
+    publication_failure_reason, reconcile_batch_on_leader_exit, select_land_batch_candidates,
+    starving_row, validate_child_cpu_leases,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
 use crate::{cgroup, overflow, preempt, project_quota, resources, socket};
@@ -919,34 +918,89 @@ impl Broker {
                 preemptor = stop.preemptor,
             );
             eprintln!("{incident}");
-            self.append_run_log(&stop.run_id, &incident);
+            self.append_run_log(&stop.run_id, &[incident]);
         }
         Ok(abandoned)
     }
 
-    /// Append one coordinator line to a run's log, starting on a line of its own.
-    fn append_run_log(&self, run_id: &str, line: &str) {
+    /// Append coordinator lines to a run's log, starting on a line of their own.
+    ///
+    /// When the log already ends with exactly these lines it is left as it is, so a pass
+    /// that is repeated after its commit failed, or a preemption requeue that a replacement
+    /// owner completes, does not write them twice.  A log that cannot be written does not
+    /// hold up the change the lines explain: each failure is reported on standard error as
+    /// an incident naming the run and the log's path.
+    fn append_run_log(&self, run_id: &str, lines: &[String]) {
         use std::io::{Read, Seek, SeekFrom, Write};
-        let Ok(mut log) = OpenOptions::new()
+        let path = self.paths.logs.join(format!("{run_id}.log"));
+        let mut log = match OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
             .mode(0o600)
-            .open(self.paths.logs.join(format!("{run_id}.log")))
-        else {
-            return;
+            .open(&path)
+        {
+            Ok(log) => log,
+            Err(error) => {
+                eprintln!(
+                    "AGCoord: incident: cannot open the log of {run_id} at {}: {error}; its \
+                     coordinator lines are not in it",
+                    path.display()
+                );
+                return;
+            }
         };
-        let mut last = [0_u8; 1];
-        let unterminated = log.seek(SeekFrom::End(-1)).is_ok()
-            && log.read_exact(&mut last).is_ok()
-            && last[0] != b'\n';
-        // One append, so the line is never interleaved with output of a worker still alive.
+        let block: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        // The end of the log: as many bytes as the block, and the one before them.
+        let tail = log.seek(SeekFrom::End(0)).and_then(|size| {
+            let mut tail = vec![0_u8; (block.len() as u64 + 1).min(size) as usize];
+            log.seek(SeekFrom::Start(size - tail.len() as u64))?;
+            log.read_exact(&mut tail)?;
+            Ok(tail)
+        });
+        let unterminated = match &tail {
+            Ok(tail)
+                if tail.ends_with(block.as_bytes())
+                    && (tail.len() == block.len() || tail[0] == b'\n') =>
+            {
+                return;
+            }
+            Ok(tail) => tail.last().is_some_and(|last| *last != b'\n'),
+            Err(error) => {
+                eprintln!(
+                    "AGCoord: incident: cannot read the end of the log of {run_id} at {}: \
+                     {error}; its coordinator lines are appended without checking for an \
+                     earlier copy",
+                    path.display()
+                );
+                false
+            }
+        };
+        // One append, so the lines are never interleaved with output of a worker still alive.
         let text = if unterminated {
-            format!("\n{line}\n")
+            format!("\n{block}")
         } else {
-            format!("{line}\n")
+            block
         };
-        let _ = log.write_all(text.as_bytes());
+        if let Err(error) = log.write_all(text.as_bytes()) {
+            eprintln!(
+                "AGCoord: incident: cannot append the coordinator lines of {run_id} to its log \
+                 at {}: {error}",
+                path.display()
+            );
+        }
+    }
+
+    /// Write the lines that explain how a run ends or why it returns to the queue, inside the
+    /// transaction that records it and before that commits.
+    ///
+    /// A client following the run prints its log to the end once it sees the row change and
+    /// may then stop reading, so every line that belongs to the change is in the log before
+    /// any client can see it, unless writing the log fails, which is reported and does not
+    /// hold up the change.
+    fn log_finish(&self, run_id: &str, lines: &[String]) {
+        self.append_run_log(run_id, lines);
+        self.crash("finish-log");
     }
 
     /// Choose the earliest queued row that may leave this machine, with the first
@@ -1392,36 +1446,38 @@ impl Broker {
             // as for a cancellation; only the outcome differs.  It waits again at its
             // original sequence, and its caller keeps waiting for the final attempt.
             preempt::requeue(connection, &current, stop)?;
-            connection
-                .execute_batch("COMMIT")
-                .map_err(map_database_error)?;
-            // Written once the requeue is durable, so no pass that is repeated after a
-            // failed commit writes the line twice.  A cancel that stopped waiting before the
-            // attempt's group emptied did not leave anything behind, but it is an incident.
+            // A cancel that stopped waiting before the attempt's group emptied did not leave
+            // anything behind, but it is an incident.
             let failed_cancels = preempt::failed_cancels(&current.resource_receipt);
-            if !failed_cancels.is_empty() {
-                let incident = format!(
+            let incident = (!failed_cancels.is_empty()).then(|| {
+                format!(
                     "AGCoord: incident: the cancel of {victim} for the preemption requested \
                      by {preemptor} failed ({failed}); the attempt was reclaimed cleanly \
                      afterwards, so {victim} is requeued",
                     victim = run.run_id,
                     preemptor = stop.preemptor,
                     failed = failed_cancels.join(", "),
-                );
-                eprintln!("{incident}");
-                self.append_run_log(&run.run_id, &incident);
-            }
-            self.append_run_log(
-                &run.run_id,
-                &format!(
-                    "AGCoord: preempted by {} at {}, attempt {}; requeued at its original \
-                     position as attempt {}",
-                    stop.preemptor,
-                    stop.requested_at,
-                    stop.attempt,
-                    stop.attempt + 1,
-                ),
+                )
+            });
+            let notice = format!(
+                "AGCoord: preempted by {} at {}, attempt {}; requeued at its original \
+                 position as attempt {}",
+                stop.preemptor,
+                stop.requested_at,
+                stop.attempt,
+                stop.attempt + 1,
             );
+            self.log_finish(
+                &run.run_id,
+                &incident.iter().cloned().chain([notice]).collect::<Vec<_>>(),
+            );
+            connection
+                .execute_batch("COMMIT")
+                .map_err(map_database_error)?;
+            self.stop_at("finish-commit");
+            if let Some(incident) = incident {
+                eprintln!("{incident}");
+            }
             return Ok(());
         }
         if !unreclaimed
@@ -1437,9 +1493,18 @@ impl Broker {
         {
             match outcome {
                 overflow::UnstartedOutcome::Requeued { pool, returns } => {
+                    self.log_finish(
+                        &run.run_id,
+                        &[format!(
+                            "AGCoord: overflow pool {pool} did not start {}; requeued at its \
+                             original position (return {returns}/{})",
+                            run.run_id,
+                            overflow::MAX_UNSTARTED_RETURNS,
+                        )],
+                    );
                     preempt::release(connection, &run.run_id)?;
                     if current.kind == "land" {
-                        let _ = reconcile_batch_on_leader_exit(
+                        reconcile_batch_on_leader_exit(
                             &self.paths,
                             connection,
                             &current,
@@ -1451,18 +1516,19 @@ impl Broker {
                     connection
                         .execute_batch("COMMIT")
                         .map_err(map_database_error)?;
-                    self.append_run_log(
-                        &run.run_id,
-                        &format!(
-                            "AGCoord: overflow pool {pool} did not start {}; requeued at its \
-                             original position (return {returns}/{})",
-                            run.run_id,
-                            overflow::MAX_UNSTARTED_RETURNS,
-                        ),
-                    );
+                    self.stop_at("finish-commit");
                     return Ok(());
                 }
                 overflow::UnstartedOutcome::Exhausted { pool, returns } => {
+                    self.log_finish(
+                        &run.run_id,
+                        &[format!(
+                            "AGCoord: overflow pool {pool} did not start {} after {returns} \
+                             requeues; ending interrupted ({})",
+                            run.run_id,
+                            overflow::EXECUTOR_NOT_STARTED,
+                        )],
+                    );
                     connection
                         .execute(
                             "UPDATE runs SET status = 'interrupted', phase = 'complete',
@@ -1478,7 +1544,7 @@ impl Broker {
                         )
                         .map_err(map_database_error)?;
                     preempt::release(connection, &run.run_id)?;
-                    let finalized_followers = reconcile_batch_on_leader_exit(
+                    reconcile_batch_on_leader_exit(
                         &self.paths,
                         connection,
                         &current,
@@ -1489,18 +1555,7 @@ impl Broker {
                     connection
                         .execute_batch("COMMIT")
                         .map_err(map_database_error)?;
-                    self.append_run_log(
-                        &run.run_id,
-                        &format!(
-                            "AGCoord: overflow pool {pool} did not start {} after {returns} \
-                             requeues; ending interrupted ({})",
-                            run.run_id,
-                            overflow::EXECUTOR_NOT_STARTED,
-                        ),
-                    );
-                    for member_id in finalized_followers {
-                        copy_leader_log_to_member(&self.paths, &run.run_id, &member_id);
-                    }
+                    self.stop_at("finish-commit");
                     return Ok(());
                 }
             }
@@ -1512,6 +1567,19 @@ impl Broker {
         } else {
             (status, exit_status, failure_reason)
         };
+        if let Some(stop) = stop.filter(|_| unreclaimed) {
+            self.log_finish(
+                &run.run_id,
+                &[format!(
+                    "AGCoord: preempted by {} at {}, attempt {}; not requeued, because the \
+                     resources of that attempt were not reclaimed cleanly ({})",
+                    stop.preemptor,
+                    stop.requested_at,
+                    stop.attempt,
+                    preempt::RECLAIM_FAILED,
+                )],
+            );
+        }
         let started_remotely = status == "passed"
             || (status == "failed"
                 && !matches!(
@@ -1538,7 +1606,7 @@ impl Broker {
         preempt::release(connection, &run.run_id)?;
         let settled_at = overflow::clock(connection, &self.paths.state_dir)?;
         overflow::settle(connection, &current, started_remotely, &settled_at)?;
-        let finalized_followers = reconcile_batch_on_leader_exit(
+        reconcile_batch_on_leader_exit(
             &self.paths,
             connection,
             &current,
@@ -1549,22 +1617,7 @@ impl Broker {
         connection
             .execute_batch("COMMIT")
             .map_err(map_database_error)?;
-        if let Some(stop) = stop.filter(|_| unreclaimed) {
-            self.append_run_log(
-                &run.run_id,
-                &format!(
-                    "AGCoord: preempted by {} at {}, attempt {}; not requeued, because the \
-                     resources of that attempt were not reclaimed cleanly ({})",
-                    stop.preemptor,
-                    stop.requested_at,
-                    stop.attempt,
-                    preempt::RECLAIM_FAILED,
-                ),
-            );
-        }
-        for member_id in finalized_followers {
-            copy_leader_log_to_member(&self.paths, &run.run_id, &member_id);
-        }
+        self.stop_at("finish-commit");
         Ok(())
     }
 
