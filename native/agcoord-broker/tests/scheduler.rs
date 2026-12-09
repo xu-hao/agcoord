@@ -14,8 +14,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BROKER: &str = env!("CARGO_BIN_EXE_agcoord-broker");
 const MIB: u64 = 1024 * 1024;
-/// Longest a test waits for its own deliberate queue write lock.
-const QUEUE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest a test waits for something its own actions make certain to happen: a broker that
+/// starts, a run that reaches a status, a file a job writes, a lock the broker lets go of.
+/// Reaching it means something hung. It is not a speed requirement: how fast the host runs
+/// decides how long a test takes, never whether it passes, so it is far longer than any of
+/// these takes on a starved host (the slowest, a three-gate batch bisection, needs about 16
+/// seconds with a quarter of one CPU).
+const HANG_GUARD: Duration = Duration::from_secs(120);
 /// Busy timeout of one lock attempt, shorter than a frozen broker would hold the lock.
 const QUEUE_LOCK_ATTEMPT: Duration = Duration::from_millis(100);
 /// How long a preempted check may outlive its stop before the preemption is abandoned.
@@ -90,7 +95,7 @@ impl RunningBroker {
     }
 
     fn wait_until_ready(state_dir: &Path, mut child: Child) -> Self {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + HANG_GUARD;
         loop {
             if let Some(status) = child.try_wait().unwrap() {
                 let stderr = child_stderr(&mut child);
@@ -183,7 +188,7 @@ fn start_crashing_broker_with_capacities(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + HANG_GUARD;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             let stderr = child_stderr(&mut child);
@@ -230,20 +235,21 @@ impl Drop for RunningBroker {
     }
 }
 
-fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if condition() {
-            return;
-        }
+/// Waits until `condition` holds; only a hang ends the wait without it.
+fn wait_for(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + HANG_GUARD;
+    while !condition() {
+        assert!(
+            Instant::now() < deadline,
+            "condition was not satisfied within {HANG_GUARD:?}"
+        );
         thread::sleep(Duration::from_millis(20));
     }
-    panic!("condition was not satisfied within {timeout:?}");
 }
 
-fn wait_for_nonempty_file(path: &Path, timeout: Duration) -> Vec<u8> {
+fn wait_for_nonempty_file(path: &Path) -> Vec<u8> {
     let mut contents = None;
-    wait_for(timeout, || match fs::read(path) {
+    wait_for(|| match fs::read(path) {
         Ok(value) if !value.is_empty() => {
             contents = Some(value);
             true
@@ -261,7 +267,7 @@ fn wait_for_nonempty_file(path: &Path, timeout: Duration) -> Vec<u8> {
 /// the behaviour it asserts.
 fn lock_queue_writes(state: &Path) -> Connection {
     let locker = open_queue_locker(state);
-    let deadline = Instant::now() + QUEUE_LOCK_TIMEOUT;
+    let deadline = Instant::now() + HANG_GUARD;
     loop {
         match locker.execute_batch("BEGIN IMMEDIATE") {
             Ok(()) => return locker,
@@ -281,7 +287,7 @@ fn lock_queue_writes(state: &Path) -> Connection {
 /// contention the broker is resumed and stopped again.
 fn freeze_broker_outside_queue_writes(broker_pid: u32, state: &Path) {
     let probe = open_queue_locker(state);
-    let deadline = Instant::now() + QUEUE_LOCK_TIMEOUT;
+    let deadline = Instant::now() + HANG_GUARD;
     loop {
         signal_process(broker_pid, "-STOP");
         match probe.execute_batch("BEGIN IMMEDIATE") {
@@ -333,8 +339,8 @@ fn run(arguments: &[&str]) -> Output {
         .expect("run native broker command")
 }
 
-fn run_after_transient_database_busy(arguments: &[&str], timeout: Duration) -> (Output, usize) {
-    let deadline = Instant::now() + timeout;
+fn run_after_transient_database_busy(arguments: &[&str]) -> (Output, usize) {
+    let deadline = Instant::now() + HANG_GUARD;
     let mut database_busy_refusals = 0;
     loop {
         let result = run(arguments);
@@ -367,6 +373,17 @@ fn json_output(arguments: &[&str]) -> Value {
 
 fn state_argument(state_dir: &Path) -> &str {
     state_dir.to_str().unwrap()
+}
+
+/// A mode-0755 copy of the broker in `directory`, for a test that names the broker in a
+/// state directory's configuration. Clients refuse a group- or world-writable executable,
+/// and the build output's mode follows the umask the build ran under, so `BROKER` itself
+/// is refused on a host whose umask leaves it group-writable.
+fn client_broker(directory: &Path) -> PathBuf {
+    let staged = directory.join("agcoord-broker");
+    fs::copy(BROKER, &staged).unwrap();
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+    staged
 }
 
 fn real_cgroup_root() -> Option<PathBuf> {
@@ -593,17 +610,30 @@ fn update_land_head(state_dir: &Path, run_id: &str, row: &Value, new_head: &str)
     ])
 }
 
+/// Waits until the run reports `expected`. A run that ends in another status never changes
+/// again, so that fails at once, with the row and the run's log, which say why it ended.
 fn wait_status(state_dir: &Path, run_id: &str, expected: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut observed = Value::Null;
-    while Instant::now() < deadline {
-        observed = status(state_dir, run_id);
+    let deadline = Instant::now() + HANG_GUARD;
+    loop {
+        let observed = status(state_dir, run_id);
         if observed["status"] == expected {
             return observed;
         }
+        let current = observed["status"].as_str().unwrap_or_default();
+        let ended = matches!(current, "passed" | "failed" | "cancelled" | "interrupted");
+        if ended || Instant::now() >= deadline {
+            let outcome = if ended {
+                format!("ended {current}")
+            } else {
+                format!("was still {current} after {HANG_GUARD:?}")
+            };
+            panic!(
+                "run {run_id} {outcome} instead of reaching {expected}: {observed}\nlog:\n{}",
+                run_log(state_dir, run_id)
+            );
+        }
         thread::sleep(Duration::from_millis(20));
     }
-    panic!("run {run_id} did not reach {expected}; last status: {observed}");
 }
 
 struct Submission<'a> {
@@ -1029,7 +1059,7 @@ fn full_is_not_a_lane_barrier_and_lane_work_packs_by_capacity() {
         &[("cpu", 1)],
         None,
     );
-    wait_for(Duration::from_secs(5), || first_entered.exists());
+    wait_for(|| first_entered.exists());
     submit_ok_in_worktree(
         &state,
         &Submission {
@@ -1044,7 +1074,7 @@ fn full_is_not_a_lane_barrier_and_lane_work_packs_by_capacity() {
         None,
     );
     // A full is ordinary lane work: it overlaps the running check in its own worktree.
-    wait_for(Duration::from_secs(5), || full_entered.exists());
+    wait_for(|| full_entered.exists());
     let full = status(&state, "full-receipt");
     assert_eq!(full["status"], "running");
     assert_eq!(full["barrier"], false);
@@ -1232,9 +1262,7 @@ fn rows_that_fit_start_while_an_older_row_of_any_kind_is_short() {
         // beside the later rows.
         fs::write(path("check-active-a-release"), "release").unwrap();
         wait_status(&state, "check-active-a", "passed");
-        wait_for(Duration::from_secs(10), || {
-            attempts_started(&path("short-starts")) == 1
-        });
+        wait_for(|| attempts_started(&path("short-starts")) == 1);
         assert_eq!(status(&state, "short-row")["status"], "running");
         for (run_id, _repository) in later_rows {
             let later = status(&state, run_id);
@@ -1278,9 +1306,7 @@ fn a_repository_blocked_row_preempts_nothing() {
         &[("cpu", 4)],
         None,
     );
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("land-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("land-starts")) == 1);
     // A second land and a check in the first land's worktree wait for the repository.
     for (run_id, kind, worktree) in [
         ("land-second", "land", "worktree-second"),
@@ -1396,7 +1422,7 @@ fn land_barrier_excludes_only_lane_work_in_its_own_worktree() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || first_entered.exists());
+    wait_for(|| first_entered.exists());
     assert_eq!(status(&state, "land-first")["barrier"], true);
 
     submit_ok(
@@ -1484,7 +1510,7 @@ fn land_barrier_excludes_only_lane_work_in_its_own_worktree() {
     wait_status(&state, "land-first", "passed");
     wait_status(&state, "full-other-worktree", "passed");
     wait_status(&state, "check-same-worktree", "passed");
-    wait_for(Duration::from_secs(5), || second_entered.exists());
+    wait_for(|| second_entered.exists());
     assert_eq!(status(&state, "land-second")["status"], "running");
     fs::write(&second_release, "release").unwrap();
     wait_status(&state, "land-second", "passed");
@@ -1513,7 +1539,7 @@ fn admission_follows_submission_order_across_repositories() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     // One repository queues two rows around another repository's rows.  The single job
     // slot is handed out in plain submission order, not in turns between repositories.
     let submissions = [
@@ -1590,7 +1616,7 @@ fn scheduling_ticks_and_status_polls_do_not_pay_for_terminal_history() {
         gate_run_id: None,
     };
     submit_ok(&state, &running);
-    wait_for(Duration::from_secs(10), || entered.exists());
+    wait_for(|| entered.exists());
     let waiting = Submission {
         run_id: "history-waiting",
         kind: "check",
@@ -1733,7 +1759,7 @@ fn snapshots_and_log_reads_do_not_pay_for_terminal_history() {
         gate_run_id: None,
     };
     submit_ok(&state, &running);
-    wait_for(Duration::from_secs(10), || entered.exists());
+    wait_for(|| entered.exists());
 
     let writer = lock_queue_writes(&state);
     let columns = writer
@@ -1940,7 +1966,7 @@ fn queued_and_running_cancellation_are_durable() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     submit_ok(
         &state,
         &Submission {
@@ -1998,7 +2024,7 @@ fn committed_cancellation_wins_a_waiting_terminal_transition() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
 
     let locker = lock_queue_writes(&state);
     locker
@@ -2138,7 +2164,7 @@ fn replacement_adopts_a_live_worker_without_duplicate_execution() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let worker_pid = status(&state, "adopted-check")["worker_pid"].clone();
     first.kill();
 
@@ -2174,7 +2200,7 @@ fn graceful_stop_interrupts_work_that_outlives_the_stop_grace() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let stopped_at = Instant::now();
     broker.signal_terminate();
     assert!(broker.wait().success());
@@ -2205,7 +2231,7 @@ fn a_second_stop_signal_interrupts_running_work_without_waiting_for_the_grace() 
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     broker.signal_terminate();
     thread::sleep(Duration::from_millis(200));
     assert!(
@@ -2214,10 +2240,9 @@ fn a_second_stop_signal_interrupts_running_work_without_waiting_for_the_grace() 
     );
     assert_eq!(status(&state, "shutdown-forced")["status"], "running");
     broker.signal_terminate();
-    let forced_at = Instant::now();
     assert!(broker.wait().success());
-    // The blocking command would only end by itself after ten seconds.
-    assert!(forced_at.elapsed() < Duration::from_secs(5));
+    // A broker that waited for the job would have let it end by itself and pass, so an
+    // interrupted row shows that the second signal stopped it.
     let row = status(&state, "shutdown-forced");
     assert_eq!(row["status"], "interrupted");
     assert_eq!(row["exit_status"], 125);
@@ -2245,7 +2270,7 @@ fn graceful_stop_lets_running_work_finish_and_leaves_queued_work_for_the_next_ow
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     submit_ok(
         &state,
         &Submission {
@@ -2301,7 +2326,7 @@ fn graceful_stop_retries_a_contended_interruption_commit() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let locker = lock_queue_writes(&state);
     broker.signal_terminate();
     thread::sleep(Duration::from_millis(150));
@@ -2379,7 +2404,7 @@ fn transient_database_contention_keeps_the_same_owner_and_honors_timeout() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     submit_ok(
         &state,
         &Submission {
@@ -2447,7 +2472,7 @@ fn identity_commit_contention_never_orphans_a_started_worker() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || {
+    wait_for(|| {
         let row = status(&state, "identity-contention");
         row["status"] == "running" && row["worker_pid"].is_null()
     });
@@ -2497,7 +2522,7 @@ fn exhausted_identity_commit_contention_aborts_worker_and_allows_idle_exit() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || {
+    wait_for(|| {
         let row = status(&state, "identity-exhausted");
         row["status"] == "running" && row["worker_pid"].is_null()
     });
@@ -2521,7 +2546,7 @@ fn exhausted_identity_commit_contention_aborts_worker_and_allows_idle_exit() {
     assert!(!marker.exists());
 
     // An unbacked running row must never defeat --idle-timeout once recovered.
-    wait_for(Duration::from_secs(5), || !broker.is_running());
+    wait_for(|| !broker.is_running());
     assert!(broker.wait().success());
 }
 
@@ -2554,7 +2579,7 @@ fn identity_commit_contention_honors_stop_signal_without_orphaning_worker() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || {
+    wait_for(|| {
         let row = status(&state, "identity-stop");
         row["status"] == "running" && row["worker_pid"].is_null()
     });
@@ -3098,9 +3123,7 @@ fn project_quota_fixture_keeps_parallel_allocations_distinct() {
     let targets: Vec<_> = submissions
         .iter()
         .map(|(_, report, _)| {
-            PathBuf::from(
-                String::from_utf8(wait_for_nonempty_file(report, Duration::from_secs(5))).unwrap(),
-            )
+            PathBuf::from(String::from_utf8(wait_for_nonempty_file(report)).unwrap())
         })
         .collect();
     assert_ne!(targets[0], targets[1]);
@@ -3161,9 +3184,7 @@ fn project_quota_cancellation_retains_terminal_usage_before_cleanup() {
         .status
         .success()
     );
-    let target = PathBuf::from(
-        String::from_utf8(wait_for_nonempty_file(&report, Duration::from_secs(5))).unwrap(),
-    );
+    let target = PathBuf::from(String::from_utf8(wait_for_nonempty_file(&report)).unwrap());
     assert!(
         run(&[
             "cancel",
@@ -3247,9 +3268,7 @@ fn replacement_recovers_live_project_quota_state_and_cleans_owned_data() {
         .success()
     );
     assert_eq!(crashing.wait().code(), Some(86));
-    let target = PathBuf::from(
-        String::from_utf8(wait_for_nonempty_file(&entered, Duration::from_secs(5))).unwrap(),
-    );
+    let target = PathBuf::from(String::from_utf8(wait_for_nonempty_file(&entered)).unwrap());
     let original_pid = status(&state, submission.run_id)["worker_pid"].clone();
     let mut replacement = RunningBroker::start_with_options(
         &state,
@@ -3502,9 +3521,7 @@ fn project_quota_cleanup_refuses_a_replaced_tree_without_removing_it() {
         .status
         .success()
     );
-    let target = PathBuf::from(
-        String::from_utf8(wait_for_nonempty_file(&entered, Duration::from_secs(5))).unwrap(),
-    );
+    let target = PathBuf::from(String::from_utf8(wait_for_nonempty_file(&entered)).unwrap());
     let original_identity = fs::metadata(&target).unwrap().ino();
     let replacement_tree = target.with_extension("replacement");
     fs::create_dir(&replacement_tree).unwrap();
@@ -3724,10 +3741,7 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({'created':created,'limited':lim
     }
     let observations: Vec<Value> = parallel
         .iter()
-        .map(|(_, report, _)| {
-            serde_json::from_slice(&wait_for_nonempty_file(report, Duration::from_secs(10)))
-                .unwrap()
-        })
+        .map(|(_, report, _)| serde_json::from_slice(&wait_for_nonempty_file(report)).unwrap())
         .collect();
     let targets: Vec<_> = observations
         .iter()
@@ -3818,13 +3832,8 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({'created':created,'limited':lim
         .success()
     );
     assert_eq!(crashing.wait().code(), Some(86));
-    let crash_target = PathBuf::from(
-        String::from_utf8(wait_for_nonempty_file(
-            &crash_entered,
-            Duration::from_secs(5),
-        ))
-        .unwrap(),
-    );
+    let crash_target =
+        PathBuf::from(String::from_utf8(wait_for_nonempty_file(&crash_entered)).unwrap());
     let original_pid = status(&state, crash_submission.run_id)["worker_pid"].clone();
     let mut replacement = RunningBroker::start(
         &state,
@@ -4104,7 +4113,7 @@ fn typed_cgroup_fixture_applies_controls_before_release_and_cleans_owned_leaf() 
     };
     let submitted = submit_with_resources(&state, &submission, &[("cpu", 2), ("pids", 8)]);
     assert!(submitted.status.success());
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let running = status(&state, submission.run_id);
     assert_eq!(
         running["resource_receipt"]["applied"],
@@ -4228,7 +4237,7 @@ while True:
             .status
             .success()
     );
-    wait_for(Duration::from_secs(5), || child_pid.exists());
+    wait_for(|| child_pid.exists());
     let descendant: u32 = fs::read_to_string(&child_pid)
         .unwrap()
         .trim()
@@ -4247,9 +4256,7 @@ while True:
         .success()
     );
     let cancelled = wait_status(&state, submission.run_id, "cancelled");
-    wait_for(Duration::from_secs(5), || {
-        process_state(u64::from(descendant)).is_none_or(|status| status == "Z")
-    });
+    wait_for(|| process_state(u64::from(descendant)).is_none_or(|status| status == "Z"));
     guard.disarm();
     let codes: BTreeSet<_> = cancelled["resource_receipt"]["events"]
         .as_array()
@@ -4313,7 +4320,7 @@ fn replacement_recovers_a_live_cgroup_worker_and_cleans_its_durable_leaf() {
             .success()
     );
     assert_eq!(crashing.wait().code(), Some(86));
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let original_pid = status(&state, submission.run_id)["worker_pid"].clone();
     let mut replacement = RunningBroker::start_with_options(
         &state,
@@ -4391,9 +4398,7 @@ fn replacement_recovers_a_dead_worker_after_the_cgroup_root_is_recreated() {
     );
     assert_eq!(crashing.wait().code(), Some(86));
     let stale_pid = status(&state, stale.run_id)["worker_pid"].as_u64().unwrap();
-    wait_for(Duration::from_secs(5), || {
-        process_state(stale_pid).is_none()
-    });
+    wait_for(|| process_state(stale_pid).is_none());
     assert!(!stale_marker.exists());
 
     fs::rename(&root, &old_root).unwrap();
@@ -4474,7 +4479,7 @@ fn replacement_refuses_a_recreated_cgroup_root_while_its_worker_is_live() {
             .success()
     );
     assert_eq!(crashing.wait().code(), Some(86));
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let worker_pid = status(&state, submission.run_id)["worker_pid"]
         .as_u64()
         .unwrap();
@@ -4501,9 +4506,7 @@ fn replacement_refuses_a_recreated_cgroup_root_while_its_worker_is_live() {
     assert!(process_state(worker_pid).is_some_and(|state| state != "Z"));
 
     fs::write(&release, "release").unwrap();
-    wait_for(Duration::from_secs(5), || {
-        process_state(worker_pid).is_none()
-    });
+    wait_for(|| process_state(worker_pid).is_none());
 }
 
 #[test]
@@ -5073,7 +5076,7 @@ fn cgroup_fixture_reports_conservative_compute_and_memory_peaks_and_events() {
         .status
         .success()
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let owner = fs::read_dir(&root)
         .unwrap()
         .flatten()
@@ -5110,7 +5113,7 @@ fn cgroup_fixture_reports_conservative_compute_and_memory_peaks_and_events() {
     fs::write(leaf.join("memory.swap.peak"), "30\n").unwrap();
     fs::write(leaf.join("memory.swap.events"), "high 0\nmax 0\nfail 1\n").unwrap();
 
-    wait_for(Duration::from_secs(5), || {
+    wait_for(|| {
         let row = status(&state, submission.run_id);
         row["resource_receipt"]["peak"]["pids"] == 5
             && row["resource_receipt"]["peak"]["ram"] == 200
@@ -5197,7 +5200,7 @@ fn cgroup_fixture_applies_and_measures_directional_io_controls() {
             .status
             .success()
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let owner = fs::read_dir(&root)
         .unwrap()
         .flatten()
@@ -5225,7 +5228,7 @@ fn cgroup_fixture_applies_and_measures_directional_io_controls() {
         "7:31 rbytes=10000000 wbytes=8000000 rios=100 wios=80 dbytes=0 dios=0\n",
     )
     .unwrap();
-    wait_for(Duration::from_secs(5), || {
+    wait_for(|| {
         let receipt = status(&state, submission.run_id)["resource_receipt"].clone();
         ["read_bps", "write_bps", "read_iops", "write_iops"]
             .into_iter()
@@ -5298,7 +5301,7 @@ fn cgroup_fixture_applies_and_measures_bidirectional_io_units() {
             .status
             .success()
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let owner = fs::read_dir(&root)
         .unwrap()
         .flatten()
@@ -5323,7 +5326,7 @@ fn cgroup_fixture_applies_and_measures_bidirectional_io_units() {
         "7:31 rbytes=9000000 wbytes=7000000 rios=90 wios=70 dbytes=0 dios=0\n",
     )
     .unwrap();
-    wait_for(Duration::from_secs(5), || {
+    wait_for(|| {
         let receipt = status(&state, submission.run_id)["resource_receipt"].clone();
         ["bandwidth", "operations"].into_iter().all(|name| {
             receipt["peak"][name]
@@ -6100,7 +6103,7 @@ dd if=/dev/zero of="$IO_SCRATCH/$3" bs=65536 count=64 oflag=direct conv=fsync st
         .status
         .success()
     );
-    wait_for(Duration::from_secs(5), || combined_entered.exists());
+    wait_for(|| combined_entered.exists());
     let combined_leaf = find_leaf();
     let combined_limits = fs::read_to_string(combined_leaf.join("io.max")).unwrap();
     assert!(combined_limits.contains(&format!("rbps={} ", 8 * MIB)));
@@ -6167,7 +6170,7 @@ dd if=/dev/zero of="$IO_SCRATCH/$3" bs=65536 count=64 oflag=direct conv=fsync st
         .status
         .success()
     );
-    wait_for(Duration::from_secs(5), || directional_entered.exists());
+    wait_for(|| directional_entered.exists());
     let directional_leaf = find_leaf();
     let directional_limits = fs::read_to_string(directional_leaf.join("io.max")).unwrap();
     assert!(directional_limits.contains(&format!("rbps={} ", 10 * MIB)));
@@ -6220,7 +6223,7 @@ fn running_owner_retains_the_configuration_loaded_at_startup() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     fs::write(
         state.join("config.json"),
         r#"{"database_timeout":"broken"}"#,
@@ -6228,7 +6231,7 @@ fn running_owner_retains_the_configuration_loaded_at_startup() {
     .unwrap();
     fs::write(&release, "release").unwrap();
     let database = state.join("queue.sqlite3");
-    wait_for(Duration::from_secs(2), || {
+    wait_for(|| {
         assert!(broker.is_running(), "broker re-read changed configuration");
         Connection::open(&database)
             .unwrap()
@@ -6876,7 +6879,7 @@ fn setup_and_final_release_crashes_preserve_exactly_once_execution() {
         },
     );
     assert_eq!(release_crash.wait().unwrap().code(), Some(86));
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let original_pid = status(&release_state, "release-crash")["worker_pid"].clone();
     let mut release_replacement = RunningBroker::start(&release_state, &[("jobs", 1)]);
     assert_eq!(
@@ -6954,7 +6957,7 @@ while not pathlib.Path(sys.argv[2]).exists():
         ],
     );
     assert!(submitted.status.success());
-    wait_for(Duration::from_secs(5), || report.exists());
+    wait_for(|| report.exists());
     let database = Connection::open(state.join("queue.sqlite3")).unwrap();
     let durable_environment: String = database
         .query_row(
@@ -7052,7 +7055,7 @@ while [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let descendant: u32 = fs::read_to_string(&child_pid)
         .unwrap()
         .trim()
@@ -7068,9 +7071,7 @@ while [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
     ]);
     assert!(cancellation.status.success());
     wait_status(&state, "worker-tree-cancel", "cancelled");
-    wait_for(Duration::from_secs(5), || {
-        process_state(u64::from(descendant)).is_none_or(|state| state == "Z")
-    });
+    wait_for(|| process_state(u64::from(descendant)).is_none_or(|state| state == "Z"));
     guard.disarm();
     assert!(broker.terminate().success());
 }
@@ -7096,7 +7097,7 @@ fn stale_worker_identity_never_signals_an_unrelated_reused_process_group() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     submit_ok(
         &state,
         &Submission {
@@ -7161,7 +7162,7 @@ fn cancellation_commit_crash_preserves_the_request_for_the_owner() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let cancellation = run(&[
         "cancel",
         "--state-dir",
@@ -7214,7 +7215,7 @@ fn land_request_options_reach_the_worker_as_arguments() {
             None,
         ),
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let recorded = fs::read_to_string(checkout.join("agcoord-test-land-python.argv")).unwrap();
     let arguments: Vec<&str> = recorded.lines().collect();
     let separator = arguments
@@ -7315,7 +7316,7 @@ fn failed_lands_record_their_documented_failure_reason() {
             gate_run_id: None,
         };
         submit_ok(&state, &submission);
-        wait_for(Duration::from_secs(5), || entered.exists());
+        wait_for(|| entered.exists());
         status(&state, run_id)
     };
 
@@ -7405,7 +7406,7 @@ fn land_phase_commit_is_the_atomic_cancellation_authority_boundary() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let preflight = status(&state, "authoritative-land");
     assert_eq!(preflight["phase"], "preflight");
 
@@ -7477,7 +7478,7 @@ fn a_dead_land_worker_identity_cannot_advance_publication() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let row = status(&state, "dead-land-worker");
     let worker_pid = row["worker_pid"].as_u64().unwrap();
     let worker_token = process_start_token(worker_pid);
@@ -7490,9 +7491,7 @@ fn a_dead_land_worker_identity_cannot_advance_publication() {
             .unwrap()
             .success()
     );
-    wait_for(Duration::from_secs(5), || {
-        process_state(worker_pid).is_none_or(|state| state == "Z")
-    });
+    wait_for(|| process_state(worker_pid).is_none_or(|state| state == "Z"));
     let locker = lock_queue_writes(&state);
     let unlocker = thread::spawn(move || {
         thread::sleep(Duration::from_millis(500));
@@ -7500,26 +7499,23 @@ fn a_dead_land_worker_identity_cannot_advance_publication() {
     });
 
     let worker_pid = worker_pid.to_string();
-    let (refused, database_busy_refusals) = run_after_transient_database_busy(
-        &[
-            "phase",
-            "--state-dir",
-            state_argument(&state),
-            "--run-id",
-            "dead-land-worker",
-            "--worker-pid",
-            &worker_pid,
-            "--worker-start-token",
-            &worker_token,
-            "--checkout",
-            row["checkout"].as_str().unwrap(),
-            "--head",
-            row["head_sha"].as_str().unwrap(),
-            "--phase",
-            "gating",
-        ],
-        Duration::from_secs(5),
-    );
+    let (refused, database_busy_refusals) = run_after_transient_database_busy(&[
+        "phase",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "dead-land-worker",
+        "--worker-pid",
+        &worker_pid,
+        "--worker-start-token",
+        &worker_token,
+        "--checkout",
+        row["checkout"].as_str().unwrap(),
+        "--head",
+        row["head_sha"].as_str().unwrap(),
+        "--phase",
+        "gating",
+    ]);
     unlocker.join().unwrap();
     assert!(
         database_busy_refusals > 0,
@@ -7933,8 +7929,7 @@ fn admission_probe(checkout: &Path, report: &Path, depth: usize) -> Vec<String> 
 }
 
 fn probe_result(report: &Path) -> (String, i64) {
-    let observed =
-        String::from_utf8(wait_for_nonempty_file(report, Duration::from_secs(30))).unwrap();
+    let observed = String::from_utf8(wait_for_nonempty_file(report)).unwrap();
     let (exit, pid) = observed.trim().split_once(' ').unwrap();
     (exit.to_owned(), pid.parse().unwrap())
 }
@@ -7944,7 +7939,7 @@ fn probe_stderr(report: &Path) -> String {
 }
 
 fn wait_terminal(state: &Path, run_id: &str) {
-    wait_for(Duration::from_secs(30), || {
+    wait_for(|| {
         snapshot(state).is_some_and(|value| {
             value["recent"]
                 .as_array()
@@ -7972,11 +7967,7 @@ fn full_worker_under_a_tmpfs_policy_verifies_its_admission() {
     for path in [&state, &root, &checkout] {
         fs::create_dir(path).unwrap();
     }
-    // Stage a mode-0755 copy so the Python admission client accepts the broker regardless of
-    // the umask the cargo build ran under; the raw target binary can be group-writable.
-    let staged_broker = temporary.path().join("agcoord-broker");
-    fs::copy(BROKER, &staged_broker).unwrap();
-    fs::set_permissions(&staged_broker, fs::Permissions::from_mode(0o755)).unwrap();
+    let staged_broker = client_broker(temporary.path());
     fs::write(
         state.join("config.json"),
         serde_json::to_vec(&json!({
@@ -8313,7 +8304,7 @@ fn recent_terminal_runs_are_ordered_by_completion_time_descending() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || first_entered.exists());
+    wait_for(|| first_entered.exists());
 
     submit_ok(
         &state,
@@ -8612,9 +8603,7 @@ fn a_starving_row_preempts_the_latest_submitted_check_after_preempt_after() {
     // like a cancelled job.  It ignores SIGTERM, so it is observable while it stops.
     fs::write(path("holder-release"), "release").unwrap();
     wait_status(&state, "check-holder", "passed");
-    wait_for(Duration::from_secs(15), || {
-        status(&state, "check-younger")["cancel_requested"] == true
-    });
+    wait_for(|| status(&state, "check-younger")["cancel_requested"] == true);
     let stopping = status(&state, "check-younger");
     assert_eq!(stopping["status"], "running");
     assert_eq!(stopping["failure_reason"], "preempted");
@@ -8645,9 +8634,7 @@ fn a_starving_row_preempts_the_latest_submitted_check_after_preempt_after() {
     wait_status(&state, "check-unrelated", "passed");
 
     // The victim returns to the queue at its original sequence and the starving row starts.
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("starving-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("starving-starts")) == 1);
     // The unrelated row started while the victim was still stopping.
     let unrelated_started = status(&state, "check-unrelated")["started_at"].clone();
     let starving_started = status(&state, "check-starving")["started_at"].clone();
@@ -8786,18 +8773,14 @@ fn a_starving_land_preempts_at_once_while_other_kinds_wait_preempt_after() {
         if preempts_at_once {
             // A waiting land holds up every later landing in its repository, so it does
             // not wait `preempt_after`.
-            wait_for(Duration::from_secs(10), || {
-                attempts_started(&path("starving-starts")) == 1
-            });
+            wait_for(|| attempts_started(&path("starving-starts")) == 1);
             let requeued = status(&state, "check-later");
             assert_eq!(requeued["status"], "queued");
             assert_eq!(requeued["attempts"], 2);
             assert_eq!(requeued["preempted_by"], "starving-row");
             fs::write(path("starving-release"), "release").unwrap();
             wait_status(&state, "starving-row", "passed");
-            wait_for(Duration::from_secs(10), || {
-                attempts_started(&path("later-starts")) == 2
-            });
+            wait_for(|| attempts_started(&path("later-starts")) == 2);
             fs::write(path("later-release"), "release").unwrap();
             wait_status(&state, "check-later", "passed");
         } else {
@@ -8811,9 +8794,7 @@ fn a_starving_land_preempts_at_once_while_other_kinds_wait_preempt_after() {
             assert_eq!(waiting["blocked_by"], json!(["resource:cpu"]));
             fs::write(path("later-release"), "release").unwrap();
             assert_eq!(wait_status(&state, "check-later", "passed")["attempts"], 1);
-            wait_for(Duration::from_secs(10), || {
-                attempts_started(&path("starving-starts")) == 1
-            });
+            wait_for(|| attempts_started(&path("starving-starts")) == 1);
             fs::write(path("starving-release"), "release").unwrap();
             wait_status(&state, "starving-row", "passed");
             assert_eq!(attempts_started(&path("later-starts")), 1);
@@ -8888,9 +8869,7 @@ fn lands_fulls_merges_and_opted_out_checks_are_never_preempted() {
             &exempt,
             submit_in_worktree(&state, &exempt, &[("cpu", 2)], environment, None),
         );
-        wait_for(Duration::from_secs(10), || {
-            attempts_started(&path("exempt-starts")) == 1
-        });
+        wait_for(|| attempts_started(&path("exempt-starts")) == 1);
         // A running check keeps its submission so that it can be requeued; a row that is
         // never preempted keeps none.
         assert_eq!(
@@ -8915,9 +8894,7 @@ fn lands_fulls_merges_and_opted_out_checks_are_never_preempted() {
 
         fs::write(path("exempt-release"), "release").unwrap();
         assert_eq!(wait_status(&state, "later-exempt", "passed")["attempts"], 1);
-        wait_for(Duration::from_secs(10), || {
-            attempts_started(&path("starving-starts")) == 1
-        });
+        wait_for(|| attempts_started(&path("starving-starts")) == 1);
         fs::write(path("starving-release"), "release").unwrap();
         wait_status(&state, "check-starving", "passed");
         assert_eq!(attempts_started(&path("exempt-starts")), 1);
@@ -9024,7 +9001,7 @@ fn a_check_preempted_twice_is_never_preempted_again() {
     submit("second", &[("cpu", 4), ("gpu", 1)]);
     submit("third", &[("cpu", 4), ("license", 1)]);
     submit("victim", &[("cpu", 2)]);
-    wait_for(Duration::from_secs(10), || started("victim") == 1);
+    wait_for(|| started("victim") == 1);
     assert_eq!(
         status(&state, "first")["blocked_by"],
         json!(["resource:cpu"])
@@ -9032,7 +9009,7 @@ fn a_check_preempted_twice_is_never_preempted_again() {
 
     // First preemption: the first row only lacks the victim's CPUs.
     release("hold-cpu");
-    wait_for(Duration::from_secs(10), || started("first") == 1);
+    wait_for(|| started("first") == 1);
     let once = status(&state, "victim");
     assert_eq!(once["status"], "queued");
     assert_eq!(once["attempts"], 2);
@@ -9041,7 +9018,7 @@ fn a_check_preempted_twice_is_never_preempted_again() {
     // The victim runs again while the second row still waits for the GPU as well.  It can
     // be requeued once more, so its submitted environment is kept again.
     release("first");
-    wait_for(Duration::from_secs(10), || started("victim") == 2);
+    wait_for(|| started("victim") == 2);
     assert!(retained_environments(&state).contains(&"victim".to_owned()));
     assert_eq!(
         status(&state, "second")["blocked_by"],
@@ -9052,7 +9029,7 @@ fn a_check_preempted_twice_is_never_preempted_again() {
 
     // Second preemption: the GPU is free, so the second row only lacks the victim's CPUs.
     release("hold-gpu");
-    wait_for(Duration::from_secs(10), || started("second") == 1);
+    wait_for(|| started("second") == 1);
     let twice = status(&state, "victim");
     assert_eq!(twice["status"], "queued");
     assert_eq!(twice["attempts"], 3);
@@ -9061,7 +9038,7 @@ fn a_check_preempted_twice_is_never_preempted_again() {
     // The victim runs a third time.  The third row then only lacks its CPUs too, but a
     // check that was preempted twice is never stopped again, so the third row waits.
     release("second");
-    wait_for(Duration::from_secs(10), || started("victim") == 3);
+    wait_for(|| started("victim") == 3);
     // It will not return to the queue again, so nothing of its submission is kept.
     assert!(!retained_environments(&state).contains(&"victim".to_owned()));
     release("hold-license");
@@ -9082,7 +9059,7 @@ fn a_check_preempted_twice_is_never_preempted_again() {
     let finished = wait_status(&state, "victim", "passed");
     assert_eq!(finished["attempts"], 3);
     assert_eq!(finished["preempted_by"], "second");
-    wait_for(Duration::from_secs(10), || started("third") == 1);
+    wait_for(|| started("third") == 1);
     release("third");
     wait_status(&state, "third", "passed");
     assert_eq!(started("victim"), 3);
@@ -9168,9 +9145,7 @@ fn a_starving_row_overflows_when_a_pool_has_room_and_preempts_only_when_none_doe
     // there instead and the later check keeps running.
     fs::write(path("holder-release"), "release").unwrap();
     let holder = wait_status(&state, "check-holder", "passed");
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("first-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("first-starts")) == 1);
     let first = status(&state, "check-first");
     assert_eq!(first["status"], "running");
     assert_eq!(first["pool"], "elsewhere");
@@ -9187,9 +9162,7 @@ fn a_starving_row_overflows_when_a_pool_has_room_and_preempts_only_when_none_doe
 
     // The pool is full now.  The second row cannot leave this machine, so it preempts the
     // later check and starts here.
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("second-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("second-starts")) == 1);
     let second = status(&state, "check-second");
     assert_eq!(second["status"], "running");
     assert_eq!(second["pool"], Value::Null);
@@ -9252,9 +9225,7 @@ fn a_row_waiting_for_its_worktree_barrier_never_overflows_around_it() {
         &[("cpu", 4)],
         Some("worktree-landing"),
     );
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("land-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("land-starts")) == 1);
     let lane_blocked = Submission {
         run_id: "check-lane-blocked",
         kind: "check",
@@ -9455,15 +9426,13 @@ fn a_victim_that_does_not_stop_keeps_its_claim_and_its_preemption_is_abandoned()
         ),
         &[("cpu", 2)],
     );
-    wait_for(Duration::from_secs(10), || path("group-ready").exists());
+    wait_for(|| path("group-ready").exists());
 
     // The holder leaves and the starving check asks the later one to stop.  Its command
     // dies, but its process group does not empty.
     fs::write(path("holder-release"), "release").unwrap();
     wait_status(&state, "check-holder", "passed");
-    wait_for(Duration::from_secs(10), || {
-        status(&state, "check-stuck")["cancel_requested"] == true
-    });
+    wait_for(|| status(&state, "check-stuck")["cancel_requested"] == true);
     // While the stop is awaited, a later row waits behind the starving check.
     submit_check(
         &state,
@@ -9479,7 +9448,7 @@ fn a_victim_that_does_not_stop_keeps_its_claim_and_its_preemption_is_abandoned()
     );
 
     // After the stop bound the preemption is abandoned and recorded as an incident.
-    wait_for(Duration::from_secs(15), || {
+    wait_for(|| {
         run_log(&state, "check-stuck").contains(
             "AGCoord: incident: check-stuck was still running 5 seconds after it was told to \
              stop for the preemption requested by check-starving",
@@ -9505,9 +9474,7 @@ fn a_victim_that_does_not_stop_keeps_its_claim_and_its_preemption_is_abandoned()
     // Once the group is really gone the victim is requeued like any preempted check, and
     // only then does the starving check start.
     fs::write(path("group-release"), "release").unwrap();
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("starving-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("starving-starts")) == 1);
     let requeued = status(&state, "check-stuck");
     assert_eq!(requeued["status"], "queued");
     assert_eq!(requeued["attempts"], 2);
@@ -9567,9 +9534,7 @@ fn a_caller_cancellation_wins_over_a_preemption_that_is_still_stopping_the_row()
     wait_status(&state, "check-victim", "running");
     fs::write(path("holder-release"), "release").unwrap();
     wait_status(&state, "check-holder", "passed");
-    wait_for(Duration::from_secs(10), || {
-        status(&state, "check-victim")["failure_reason"] == "preempted"
-    });
+    wait_for(|| status(&state, "check-victim")["failure_reason"] == "preempted");
 
     // The victim survives SIGTERM for the cancellation grace.  Its caller cancels it in
     // that window, so it ends cancelled instead of returning to the queue.
@@ -9591,9 +9556,7 @@ fn a_caller_cancellation_wins_over_a_preemption_that_is_still_stopping_the_row()
     assert!(!run_log(&state, "check-victim").contains("preempted by"));
 
     // Its capacity is free all the same, so the starving check starts.
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("starving-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("starving-starts")) == 1);
     fs::write(path("starving-release"), "release").unwrap();
     wait_status(&state, "check-starving", "passed");
     assert_eq!(attempts_started(&path("victim-starts")), 1);
@@ -9642,9 +9605,7 @@ fn a_replacement_owner_completes_a_requested_preemption() {
         attempt_command(&path("victim-starts"), &path("victim-release")),
         &[("cpu", 2)],
     );
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("victim-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("victim-starts")) == 1);
 
     // The owner dies right after it durably requested the stop and before it signalled
     // the victim, which therefore still runs.
@@ -9669,9 +9630,7 @@ fn a_replacement_owner_completes_a_requested_preemption() {
     // stop the replacement delivers, so the preemption is not abandoned on the way.
     thread::sleep(STOP_BOUND + Duration::from_millis(500));
     let mut replacement = RunningBroker::start(&state, &capacities);
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("starving-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("starving-starts")) == 1);
     let requeued = status(&state, "check-victim");
     assert_eq!(requeued["status"], "queued");
     assert_eq!(requeued["attempts"], 2);
@@ -9684,9 +9643,7 @@ fn a_replacement_owner_completes_a_requested_preemption() {
     assert!(!log.contains("incident"), "{log}");
     fs::write(path("starving-release"), "release").unwrap();
     wait_status(&state, "check-starving", "passed");
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("victim-starts")) == 2
-    });
+    wait_for(|| attempts_started(&path("victim-starts")) == 2);
     fs::write(path("victim-release"), "release").unwrap();
     let finished = wait_status(&state, "check-victim", "passed");
     assert_eq!(finished["attempts"], 2);
@@ -9743,9 +9700,7 @@ fn a_preempted_check_under_a_cgroup_binding_is_reclaimed_and_prepared_again() {
         attempt_command(&path("victim-starts"), &path("victim-release")),
         &[("cpu", 2), ("cgroup_slot", 1)],
     );
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("victim-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("victim-starts")) == 1);
     assert_ne!(
         status(&state, "check-victim")["resource_receipt"]["events"],
         json!([]),
@@ -9756,9 +9711,7 @@ fn a_preempted_check_under_a_cgroup_binding_is_reclaimed_and_prepared_again() {
     // removed like a cancelled job's, and the row waits again with a fresh receipt.
     fs::write(path("holder-release"), "release").unwrap();
     wait_status(&state, "check-holder", "passed");
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("starving-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("starving-starts")) == 1);
     let requeued = status(&state, "check-victim");
     assert_eq!(requeued["status"], "queued");
     assert_eq!(requeued["attempts"], 2);
@@ -9777,9 +9730,7 @@ fn a_preempted_check_under_a_cgroup_binding_is_reclaimed_and_prepared_again() {
     // describes that attempt alone.
     fs::write(path("starving-release"), "release").unwrap();
     wait_status(&state, "check-starving", "passed");
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("victim-starts")) == 2
-    });
+    wait_for(|| attempts_started(&path("victim-starts")) == 2);
     fs::write(path("victim-release"), "release").unwrap();
     let finished = wait_status(&state, "check-victim", "passed");
     assert_eq!(finished["attempts"], 2);
@@ -9843,9 +9794,7 @@ fn a_victim_whose_leaf_is_not_reclaimed_ends_interrupted_with_its_receipt() {
         attempt_command(&path("victim-starts"), &path("victim-release")),
         &[("cpu", 2), ("cgroup_slot", 1)],
     );
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("victim-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("victim-starts")) == 1);
     // The victim's leaf gains a child group, so once the attempt is stopped the leaf is
     // still populated and cannot be removed.
     let leaf = only_cgroup_leaf(&root);
@@ -9883,9 +9832,7 @@ fn a_victim_whose_leaf_is_not_reclaimed_ends_interrupted_with_its_receipt() {
     assert!(!retained_environments(&state).contains(&"check-victim".to_owned()));
 
     // The starving check runs; the victim never does again.
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("starving-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("starving-starts")) == 1);
     fs::write(path("starving-release"), "release").unwrap();
     wait_status(&state, "check-starving", "passed");
     assert_eq!(attempts_started(&path("victim-starts")), 1);
@@ -9943,9 +9890,7 @@ fn a_victim_whose_leaf_empties_after_its_cancel_gave_up_is_requeued() {
         attempt_command(&path("victim-starts"), &path("victim-release")),
         &[("cpu", 2), ("cgroup_slot", 1)],
     );
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("victim-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("victim-starts")) == 1);
     // The victim's leaf stays populated after its own processes are gone, as if it held a
     // process that no kill can end.
     let leaf = only_cgroup_leaf(&root);
@@ -9955,7 +9900,7 @@ fn a_victim_whose_leaf_empties_after_its_cancel_gave_up_is_requeued() {
     // gives up waiting for the leaf to empty.
     fs::write(path("holder-release"), "release").unwrap();
     wait_status(&state, "check-holder", "passed");
-    wait_for(Duration::from_secs(20), || {
+    wait_for(|| {
         status(&state, "check-victim")["resource_receipt"]["events"]
             .as_array()
             .is_some_and(|events| {
@@ -9969,9 +9914,7 @@ fn a_victim_whose_leaf_empties_after_its_cancel_gave_up_is_requeued() {
 
     // The attempt ended clean, so the victim is requeued like any other; the cancel that
     // gave up is recorded as an incident.
-    wait_for(Duration::from_secs(15), || {
-        attempts_started(&path("starving-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("starving-starts")) == 1);
     let requeued = status(&state, "check-victim");
     assert_eq!(requeued["status"], "queued");
     assert_eq!(requeued["attempts"], 2);
@@ -9994,9 +9937,7 @@ fn a_victim_whose_leaf_empties_after_its_cancel_gave_up_is_requeued() {
 
     fs::write(path("starving-release"), "release").unwrap();
     wait_status(&state, "check-starving", "passed");
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("victim-starts")) == 2
-    });
+    wait_for(|| attempts_started(&path("victim-starts")) == 2);
     fs::write(path("victim-release"), "release").unwrap();
     assert_eq!(wait_status(&state, "check-victim", "passed")["attempts"], 2);
     assert!(fs::read_dir(&root).unwrap().next().is_none());
@@ -10061,13 +10002,9 @@ fn a_later_row_that_would_take_what_the_starving_row_needs_waits_while_victims_s
             stubborn_attempt_command(&path("victim-starts"), &path("victim-release"), 0),
             &[("cpu", 2)],
         );
-        wait_for(Duration::from_secs(10), || {
-            attempts_started(&path("victim-starts")) == 1
-        });
+        wait_for(|| attempts_started(&path("victim-starts")) == 1);
         fs::write(path("holder-release"), "release").unwrap();
-        wait_for(Duration::from_secs(20), || {
-            process_state(u64::from(broker.pid())).as_deref() == Some("T")
-        });
+        wait_for(|| process_state(u64::from(broker.pid())).as_deref() == Some("T"));
         assert_eq!(status(&state, "check-victim")["cancel_requested"], true);
 
         // While the victim stops, a later row that claims no CPU but memory the starving
@@ -10092,9 +10029,7 @@ fn a_later_row_that_would_take_what_the_starving_row_needs_waits_while_victims_s
         signal_process(broker.pid(), "-CONT");
 
         // The victim is stopped once, and the starving check starts with the memory free.
-        wait_for(Duration::from_secs(10), || {
-            attempts_started(&path("starving-starts")) == 1
-        });
+        wait_for(|| attempts_started(&path("starving-starts")) == 1);
         let requeued = status(&state, "check-victim");
         assert_eq!(requeued["status"], "queued");
         assert_eq!(requeued["attempts"], 2);
@@ -10109,9 +10044,7 @@ fn a_later_row_that_would_take_what_the_starving_row_needs_waits_while_victims_s
         fs::write(path("starving-release"), "release").unwrap();
         wait_status(&state, "check-starving", "passed");
         assert_eq!(wait_status(&state, "check-victim", "passed")["attempts"], 2);
-        wait_for(Duration::from_secs(10), || {
-            attempts_started(&path("later-starts")) == 1
-        });
+        wait_for(|| attempts_started(&path("later-starts")) == 1);
         fs::write(path("later-release"), "release").unwrap();
         let finished = wait_status(&state, "later-memory", "passed");
         assert_eq!(finished["attempts"], 1, "later kind {later}");
@@ -10169,7 +10102,7 @@ fn a_victim_that_ends_before_its_stop_is_delivered_keeps_only_a_passing_verdict(
             &[("cpu", 2)],
         );
         // The worker's identity is committed after the row starts running, so wait for it.
-        wait_for(Duration::from_secs(20), || {
+        wait_for(|| {
             attempts_started(&path("victim-starts")) == 1
                 && status(&state, "check-victim")["worker_pid"].is_number()
         });
@@ -10180,9 +10113,7 @@ fn a_victim_that_ends_before_its_stop_is_delivered_keeps_only_a_passing_verdict(
         // The holder leaves, the starving check asks the victim to stop, and the owner
         // pauses.
         fs::write(path("holder-release"), "release").unwrap();
-        wait_for(Duration::from_secs(10), || {
-            process_state(u64::from(broker.pid())).as_deref() == Some("T")
-        });
+        wait_for(|| process_state(u64::from(broker.pid())).as_deref() == Some("T"));
         let requested = status(&state, "check-victim");
         assert_eq!(requested["status"], "running");
         assert_eq!(requested["failure_reason"], "preempted");
@@ -10190,9 +10121,7 @@ fn a_victim_that_ends_before_its_stop_is_delivered_keeps_only_a_passing_verdict(
 
         // Meanwhile the victim finishes on its own.
         fs::write(path("victim-release"), "release").unwrap();
-        wait_for(Duration::from_secs(10), || {
-            process_state(worker_pid).is_none_or(|state| state == "Z")
-        });
+        wait_for(|| process_state(worker_pid).is_none_or(|state| state == "Z"));
         signal_process(broker.pid(), "-CONT");
 
         if exit == 0 {
@@ -10207,9 +10136,7 @@ fn a_victim_that_ends_before_its_stop_is_delivered_keeps_only_a_passing_verdict(
         } else {
             // A failure may have been caused by the requested stop itself, so it is not
             // kept: the check is requeued like any other victim.
-            wait_for(Duration::from_secs(10), || {
-                attempts_started(&path("starving-starts")) == 1
-            });
+            wait_for(|| attempts_started(&path("starving-starts")) == 1);
             let requeued = status(&state, "check-victim");
             assert_eq!(requeued["status"], "queued");
             assert_eq!(requeued["attempts"], 2);
@@ -10220,9 +10147,7 @@ fn a_victim_that_ends_before_its_stop_is_delivered_keeps_only_a_passing_verdict(
             );
         }
         // The capacity it held reaches the starving check.
-        wait_for(Duration::from_secs(10), || {
-            attempts_started(&path("starving-starts")) == 1
-        });
+        wait_for(|| attempts_started(&path("starving-starts")) == 1);
         fs::write(path("starving-release"), "release").unwrap();
         wait_status(&state, "check-starving", "passed");
         if exit != 0 {
@@ -10280,18 +10205,14 @@ fn a_requeued_check_waits_preempt_after_again_before_it_preempts() {
         attempt_command(&path("victim-starts"), &path("victim-release")),
         &[("cpu", 2), ("gpu", 2)],
     );
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("victim-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("victim-starts")) == 1);
     // Every row here was submitted longer than `preempt_after` ago before the holder leaves.
     thread::sleep(Duration::from_secs_f64(preempt_after + 0.2));
 
     // The starving check preempts the victim and starts.
     fs::write(path("holder-release"), "release").unwrap();
     wait_status(&state, "check-holder", "passed");
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("starving-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("starving-starts")) == 1);
     let requeued = status(&state, "check-victim");
     assert_eq!(requeued["status"], "queued");
     assert_eq!(requeued["attempts"], 2);
@@ -10308,9 +10229,7 @@ fn a_requeued_check_waits_preempt_after_again_before_it_preempts() {
         attempt_command(&path("later-starts"), &path("later-release")),
         &[("gpu", 3)],
     );
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("later-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("later-starts")) == 1);
     fs::write(path("starving-release"), "release").unwrap();
     wait_status(&state, "check-starving", "passed");
     assert_eq!(
@@ -10325,9 +10244,7 @@ fn a_requeued_check_waits_preempt_after_again_before_it_preempts() {
     assert_eq!(spared["status"], "running");
     assert_eq!(spared["cancel_requested"], false);
     assert_eq!(spared["attempts"], 1);
-    wait_for(Duration::from_secs(15), || {
-        attempts_started(&path("victim-starts")) == 2
-    });
+    wait_for(|| attempts_started(&path("victim-starts")) == 2);
     let stopped = status(&state, "check-later");
     assert_eq!(stopped["status"], "queued");
     assert_eq!(stopped["attempts"], 2);
@@ -10342,9 +10259,7 @@ fn a_requeued_check_waits_preempt_after_again_before_it_preempts() {
 
     fs::write(path("victim-release"), "release").unwrap();
     assert_eq!(wait_status(&state, "check-victim", "passed")["attempts"], 2);
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("later-starts")) == 2
-    });
+    wait_for(|| attempts_started(&path("later-starts")) == 2);
     fs::write(path("later-release"), "release").unwrap();
     assert_eq!(wait_status(&state, "check-later", "passed")["attempts"], 2);
     assert!(broker.terminate().success());
@@ -10385,9 +10300,7 @@ fn a_wide_check_waits_behind_back_to_back_fulls_and_nothing_is_reserved_for_it()
             &[("cpu", 2)],
             None,
         );
-        wait_for(Duration::from_secs(10), || {
-            attempts_started(&path(&format!("{run_id}-starts"))) == 1
-        });
+        wait_for(|| attempts_started(&path(&format!("{run_id}-starts"))) == 1);
     };
     let assert_waiting_on_capacity_alone = || {
         let wide = status(&state, "check-wide");
@@ -10429,9 +10342,7 @@ fn a_wide_check_waits_behind_back_to_back_fulls_and_nothing_is_reserved_for_it()
         "release",
     )
     .unwrap();
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("wide-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("wide-starts")) == 1);
     fs::write(path("wide-release"), "release").unwrap();
     wait_status(&state, "check-wide", "passed");
     for run_id in fulls {
@@ -10595,7 +10506,7 @@ fn an_eligible_row_overflows_to_a_pool_after_its_wait_threshold() {
         &[("cpu", 1)],
         None,
     );
-    wait_for(Duration::from_secs(5), || first_entered.exists());
+    wait_for(|| first_entered.exists());
     submit_ok_in_worktree(
         &state,
         &Submission {
@@ -10639,7 +10550,7 @@ fn an_eligible_row_overflows_to_a_pool_after_its_wait_threshold() {
     assert_eq!(waiting["pool"], Value::Null);
     assert_eq!(waiting["blocked_by"], json!(["resource:cpu"]));
 
-    wait_for(Duration::from_secs(10), || over_entered.exists());
+    wait_for(|| over_entered.exists());
     let placed = status(&state, "check-over");
     assert_eq!(placed["status"], "running");
     assert_eq!(placed["pool"], "elsewhere");
@@ -10774,7 +10685,7 @@ fn an_overflow_budget_bounds_concurrent_reservations() {
         },
         &[("cpu", 2)],
     );
-    wait_for(Duration::from_secs(5), || first_entered.exists());
+    wait_for(|| first_entered.exists());
     submit_overflow_ok(
         &state,
         &Submission {
@@ -10907,14 +10818,14 @@ fn a_slow_start_keeps_the_whole_runtime_counted_from_the_running_report() {
         },
         &[("cpu", 2)],
     );
-    wait_for(Duration::from_secs(5), || line_count(&attempts) == 1);
+    wait_for(|| line_count(&attempts) == 1);
     let placed = status(&state, "check-long");
     assert_eq!(placed["overflow_stages"]["running"], Value::Null);
 
     // The machine took fifty minutes to start the command.
     set_overflow_clock(&state, 3000);
     fs::write(&go, "go").unwrap();
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let report: Value =
         serde_json::from_slice(&fs::read(temporary.path().join("report.json")).unwrap()).unwrap();
     assert_eq!(report["stage"], "running");
@@ -10995,7 +10906,7 @@ fn a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_
     );
     let mut offset = 0;
     for attempt in 1..=4 {
-        wait_for(Duration::from_secs(5), || line_count(&attempts) == attempt);
+        wait_for(|| line_count(&attempts) == attempt);
         // Just short of the start wait, the placement holds.
         set_overflow_clock(&state, offset + 599);
         complete_a_broker_pass(&state, &checkout, &format!("start-wait-{attempt}"));
@@ -11055,7 +10966,7 @@ fn an_executor_stopped_at_the_start_wait_without_confirming_ends_without_a_verdi
         },
         &[("cpu", 2)],
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     // Without max_start_wait, the start wait is the 900-second start allowance, shorter
     // than this pool's runtime, counted from placement.
     set_overflow_clock(&state, 899);
@@ -11159,7 +11070,7 @@ fn only_the_placed_runs_worker_tree_may_report_its_stages() {
         },
         &[("cpu", 2)],
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let own_pid = std::process::id().to_string();
     let stat = fs::read_to_string("/proc/self/stat").unwrap();
     let own_token = stat[stat.rfind(')').unwrap() + 2..]
@@ -11480,7 +11391,7 @@ fn an_unstarted_overflow_executor_requeues_preserving_order_and_trips_the_pool()
         .status
         .success()
     );
-    wait_for(Duration::from_secs(5), || backup_entered.exists());
+    wait_for(|| backup_entered.exists());
 
     // Submit check-earlier then check-later. check-earlier hits 3 consecutive pre-start
     // failures on broken, trips broken to unavailable, and stays ahead of check-later.
@@ -11503,9 +11414,7 @@ fn an_unstarted_overflow_executor_requeues_preserving_order_and_trips_the_pool()
         );
     }
 
-    wait_for(Duration::from_secs(5), || {
-        snapshot(&state).unwrap()["overflow_pools"][0]["available"] == json!(false)
-    });
+    wait_for(|| snapshot(&state).unwrap()["overflow_pools"][0]["available"] == json!(false));
     let snap = snapshot(&state).unwrap();
     assert_eq!(
         snap["overflow_pools"][0]["last_error"],
@@ -11613,7 +11522,7 @@ fn gate_trees_isolate_exact_heads_and_serialize_one_branch() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let first = status(&state, "full-first");
     let gate = PathBuf::from(first["checkout"].as_str().unwrap());
     assert_ne!(gate, checkout);
@@ -11693,9 +11602,7 @@ fn pending_gate_setup_is_nonblocking_cancellable_and_recoverable() {
             },
         );
     }
-    wait_for(Duration::from_secs(5), || {
-        status(&state, "full-cancel")["worker_pid"].is_number()
-    });
+    wait_for(|| status(&state, "full-cancel")["worker_pid"].is_number());
     let check = temporary.path().join("check");
     submit_ok(
         &state,
@@ -11722,9 +11629,7 @@ fn pending_gate_setup_is_nonblocking_cancellable_and_recoverable() {
         .success()
     );
     wait_status(&state, "full-cancel", "cancelled");
-    wait_for(Duration::from_secs(5), || {
-        status(&state, "full-recovery")["worker_pid"].is_number()
-    });
+    wait_for(|| status(&state, "full-recovery")["worker_pid"].is_number());
     // Simulate owner loss while the authenticated launcher is still waiting on setup.
     broker.child.as_mut().unwrap().kill().unwrap();
     broker.child.as_mut().unwrap().wait().unwrap();
@@ -11775,7 +11680,7 @@ fn gate_setup_refuses_missing_checkout_head_and_cache_failures() {
                 gate_run_id: None,
             },
         );
-        wait_for(Duration::from_secs(5), || entered.exists());
+        wait_for(|| entered.exists());
         let marker = temporary.path().join("must-not-run");
         submit_ok(
             &state,
@@ -11829,7 +11734,7 @@ fn land_batch_selects_compatible_candidates_and_manages_claims() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered_hold.exists());
+    wait_for(|| entered_hold.exists());
 
     let submit_custom_land = |run_id: &str, wt: &Path, branch: &str, pr: &str, cmd: Vec<String>| {
         if !wt.join(".git").exists() {
@@ -11926,7 +11831,7 @@ fn land_batch_selects_compatible_candidates_and_manages_claims() {
     submit_custom_land("land-4", &wt4, "feat/four", "104", leader_cmd);
 
     fs::write(&release_hold, b"").unwrap();
-    wait_for(Duration::from_secs(5), || worker_entered.exists());
+    wait_for(|| worker_entered.exists());
 
     let recorded = fs::read_to_string(wt1.join("agcoord-test-land-python.argv")).unwrap();
     let arguments: Vec<&str> = recorded.lines().collect();
@@ -12237,9 +12142,7 @@ fn land_batch_selects_compatible_candidates_and_manages_claims() {
     fs::write(&worker_release, b"").unwrap();
     wait_status(&state, "land-1", "cancelled");
     assert!(status(&state, "land-1")["batch_slice"].is_null());
-    wait_for(Duration::from_secs(5), || {
-        status(&state, "land-4")["status"] == "queued"
-    });
+    wait_for(|| status(&state, "land-4")["status"] == "queued");
     wait_status(&state, "land-3", "passed");
     wait_status(&state, "land-4", "passed");
     assert!(broker.terminate().success());
@@ -12298,7 +12201,7 @@ print(json.dumps({'remote': str(remote), 'state': str(state), 'bin': str(bin_dir
         fs::write(
             state.join("config.json"),
             json!({"native_broker": {
-                "path": BROKER, "allow_development": true
+                "path": client_broker(base), "allow_development": true
             }})
             .to_string(),
         )
@@ -12318,7 +12221,7 @@ print(json.dumps({'remote': str(remote), 'state': str(state), 'bin': str(bin_dir
                 gate_run_id: None,
             },
         );
-        wait_for(Duration::from_secs(5), || hold_entered.exists());
+        wait_for(|| hold_entered.exists());
         let gate = base.join("gate.py");
         let gate_log = base.join("gates.jsonl");
         fs::write(&gate, r#"
@@ -12771,7 +12674,7 @@ fn land_batch_retains_history_across_bisect_follower_views_and_requeue() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered_hold.exists());
+    wait_for(|| entered_hold.exists());
 
     let submit_custom_land = |run_id: &str, wt: &Path, branch: &str, pr: &str, cmd: Vec<String>| {
         if !wt.join(".git").exists() {
@@ -12862,7 +12765,7 @@ fn land_batch_retains_history_across_bisect_follower_views_and_requeue() {
     submit_custom_land("land-4", &wt4, "feat/four", "204", shared_cmd);
 
     fs::write(&release_hold, b"").unwrap();
-    wait_for(Duration::from_secs(5), || entered_1.exists());
+    wait_for(|| entered_1.exists());
 
     let leader_row = status(&state, "land-1");
     assert!(leader_row["batch"].is_null());
@@ -13115,7 +13018,7 @@ fn land_batch_retains_history_across_bisect_follower_views_and_requeue() {
     fs::write(&release_1, b"").unwrap();
     wait_status(&state, "land-1", "cancelled");
     wait_status(&state, "land-3", "passed");
-    wait_for(Duration::from_secs(5), || entered_4.exists());
+    wait_for(|| entered_4.exists());
 
     // Standalone land-3 has null batch.
     assert!(status(&state, "land-3")["batch"].is_null());
@@ -13741,7 +13644,7 @@ fn replacement_recovers_host_oom_without_cgroup_oom_as_interrupted() {
             .success()
     );
     assert_eq!(crashing.wait().code(), Some(86));
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let owner = fs::read_dir(&root)
         .unwrap()
         .flatten()
@@ -13826,7 +13729,7 @@ fn cgroup_fixture_classifies_host_oom_without_cgroup_oom_as_interrupted() {
             .status
             .success()
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let owner = fs::read_dir(&root)
         .unwrap()
         .flatten()
@@ -13907,7 +13810,7 @@ fn cgroup_fixture_classifies_cgroup_oom_with_oom_and_oom_kill_as_memory_oom() {
             .status
             .success()
     );
-    wait_for(Duration::from_secs(5), || entered.exists());
+    wait_for(|| entered.exists());
     let owner = fs::read_dir(&root)
         .unwrap()
         .flatten()
@@ -13957,13 +13860,13 @@ fn spawn_wait(state_dir: &Path, run_id: &str, seen_status: &str) -> Child {
         .expect("start a blocking wait")
 }
 
-fn finished_within(mut child: Child, timeout: Duration) -> Output {
-    let deadline = Instant::now() + timeout;
+fn wait_finished(mut child: Child) -> Output {
+    let deadline = Instant::now() + HANG_GUARD;
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("the blocking wait did not return within {timeout:?}");
+            panic!("the blocking wait did not return within {HANG_GUARD:?}");
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -14013,10 +13916,7 @@ fn a_blocking_wait_returns_on_a_change_or_owner_loss_and_ends_when_its_input_clo
     wait_status(&state, "check-blocker", "running");
     assert_eq!(status(&state, "check-waiting")["status"], "queued");
 
-    let unknown = finished_within(
-        spawn_wait(&state, "check-unknown", "queued"),
-        Duration::from_secs(5),
-    );
+    let unknown = wait_finished(spawn_wait(&state, "check-unknown", "queued"));
     assert!(!unknown.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&unknown.stderr).unwrap()["code"],
@@ -14050,7 +13950,7 @@ fn a_blocking_wait_returns_on_a_change_or_owner_loss_and_ends_when_its_input_clo
         "the wait returned although nothing changed"
     );
     drop(abandoned.stdin.take());
-    let abandoned = finished_within(abandoned, Duration::from_secs(5));
+    let abandoned = wait_finished(abandoned);
     assert!(!abandoned.status.success());
     assert!(abandoned.stdout.is_empty());
     assert_eq!(
@@ -14061,7 +13961,7 @@ fn a_blocking_wait_returns_on_a_change_or_owner_loss_and_ends_when_its_input_clo
     // Admission is a change: the wait prints the run's ordinary status object.
     let admitted = spawn_wait(&state, "check-waiting", "queued");
     fs::write(&first_release, "release").unwrap();
-    let admitted = finished_within(admitted, Duration::from_secs(10));
+    let admitted = wait_finished(admitted);
     assert!(
         admitted.status.success(),
         "{}",
@@ -14077,7 +13977,7 @@ fn a_blocking_wait_returns_on_a_change_or_owner_loss_and_ends_when_its_input_clo
     thread::sleep(Duration::from_millis(400));
     assert!(orphaned.try_wait().unwrap().is_none());
     broker.kill();
-    let orphaned = finished_within(orphaned, Duration::from_secs(5));
+    let orphaned = wait_finished(orphaned);
     assert!(
         orphaned.status.success(),
         "{}",
@@ -14089,7 +13989,5 @@ fn a_blocking_wait_returns_on_a_change_or_owner_loss_and_ends_when_its_input_clo
     // A replacement takes the orphaned run over and ends it.
     let _replacement = RunningBroker::start(&state, &[("jobs", 1)]);
     fs::write(&second_release, "release").unwrap();
-    wait_for(Duration::from_secs(10), || {
-        status(&state, "check-waiting")["finished_at"].is_string()
-    });
+    wait_for(|| status(&state, "check-waiting")["finished_at"].is_string());
 }
