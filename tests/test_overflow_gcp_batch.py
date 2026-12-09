@@ -18,6 +18,7 @@ import tarfile
 import pytest
 
 from gcp_fakes import (
+    BROKER_STOP_GRACE_SECONDS,
     CONTRACT,
     GCLOUD_PROGRESS,
     JOB_IMAGE,
@@ -425,6 +426,90 @@ def test_stopping_fails_closed_when_final_prestart_state_check_fails(cloud: Clou
         if process.poll() is None:
             process.kill()
         process.communicate()
+
+
+def _batch_cleanup_was_requested(cloud: Cloud) -> None:
+    assert cloud.wait_for_gcloud("batch", "jobs", "delete")[3] == JOB
+    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
+
+
+def test_a_stop_whose_state_check_never_answers_hands_off_the_cleanup_within_the_grace(
+    cloud: Cloud,
+):
+    cloud.answer("states", ["QUEUED"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",), leader=True)
+    try:
+        cloud.wait_until_waiting_between_polls(process)
+        cloud.provider_answers_state_checks_after(600)
+
+        stop = cloud.stop_as_the_broker_does(process)
+
+        # The executor gives up on the check in time to end by itself, failing closed: it
+        # cannot say that nothing started, so the run is not requeued.
+        assert not stop.killed
+        assert stop.returncode == 128 + signal.SIGTERM
+        assert stop.seconds < BROKER_STOP_GRACE_SECONDS
+        _batch_cleanup_was_requested(cloud)
+    finally:
+        cloud.reap(process)
+
+
+def test_a_kill_during_the_state_check_does_not_leave_the_batch_job_behind(cloud: Cloud):
+    cloud.answer("states", ["QUEUED"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",), leader=True)
+    try:
+        cloud.wait_until_waiting_between_polls(process)
+        cloud.provider_answers_state_checks_after(600)
+
+        # A broker that kills sooner than the executor's own bound ends it mid-check.
+        stop = cloud.stop_as_the_broker_does(process, grace=0.3)
+
+        assert stop.killed
+        assert stop.returncode == -signal.SIGKILL
+        _batch_cleanup_was_requested(cloud)
+    finally:
+        cloud.reap(process)
+
+
+def test_a_state_check_answered_within_the_stop_budget_keeps_the_not_started_verdict(
+    cloud: Cloud,
+):
+    cloud.answer("states", ["QUEUED"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",), leader=True)
+    try:
+        cloud.wait_until_waiting_between_polls(process)
+        cloud.provider_answers_state_checks_after(0.3)
+
+        stop = cloud.stop_as_the_broker_does(process)
+
+        assert not stop.killed
+        assert stop.returncode == 123
+        _batch_cleanup_was_requested(cloud)
+        # The job is read before it is deleted: its state is gone afterwards.
+        calls = cloud.gcloud()
+        assert max(calls.index(call) for call in cloud.called("batch", "jobs", "describe")) < (
+            calls.index(cloud.called("batch", "jobs", "delete")[0])
+        )
+    finally:
+        cloud.reap(process)
+
+
+def test_a_repeated_stop_signal_cannot_end_the_executor_before_it_hands_off_cleanup(
+    cloud: Cloud,
+):
+    cloud.repeat_the_stop_before_it_is_ignored()
+    cloud.answer("states", ["RUNNING"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",))
+    try:
+        cloud.wait_until_waiting_between_polls(process)
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 128 + signal.SIGTERM
+        assert "Traceback" not in process.stderr.read()
+        _batch_cleanup_was_requested(cloud)
+    finally:
+        cloud.reap(process)
 
 
 def test_it_refuses_a_registry_that_is_not_an_artifact_registry_path(cloud: Cloud):
