@@ -591,7 +591,10 @@ machine, such as the workstation key described under [GCP result cache](#gcp-res
 added only to a job admitted locally and never reach a placed job's executor. The executor runs
 the command on the pool's machine, relays its output, and exits with its status; that exit
 status, the log, and cancellation are those of any other worker, so stopping the job signals the
-executor's process group and the executor must stop the remote run.
+executor's process group and the executor must stop the remote run. The built-in executors act
+on that signal at once, even during a wait of their own (between checks of a Google Cloud job,
+or between the SSH executor's `running` reports) and even when it arrives just as the wait
+begins.
 
 Executors separate pre-start failures from post-start losses:
 

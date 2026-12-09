@@ -1,9 +1,16 @@
-"""The resource contract carried across the overflow placement boundary."""
+"""What the executors share: the resource contract they carry across the overflow placement
+boundary, and the waits a stop ends."""
 
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import textwrap
 
 import pytest
 
+import agcoord
 from agcoord.overflow_image import (
     ContainerLimits,
     container_command,
@@ -134,3 +141,54 @@ def test_container_command_merges_stderr_and_sequence_tags_chunks(tmp_path):
     assert fallback.returncode == 9
     assert fallback.stdout.startswith("abc123:0:c:umask=0077\n")
     assert fallback.stdout.splitlines()[-1] == "abc123:4:c:['x y', 'z']"
+
+
+_EXECUTOR_WAITS = textwrap.dedent(
+    """
+    import json, signal, threading, time
+
+    from agcoord.overflow_image import Stopped, stop_on_signals
+
+    stops = stop_on_signals()
+    others = []
+    signal.signal(signal.SIGUSR1, lambda number, _frame: others.append(number))
+
+    # A signal Python handles that is not a stop leaves its byte in the pipe the waits read.
+    signal.raise_signal(signal.SIGUSR1)
+    deadline = time.monotonic() + 0.2
+    stops.sleep(0.2)
+    print(json.dumps({"other_signals": len(others), "waited_out": time.monotonic() >= deadline}))
+
+    # A stop handled on another thread does not interrupt the main thread's wait itself.
+    waiting = threading.Event()
+
+    def stop():
+        waiting.wait()
+        signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+
+    threading.Thread(target=stop, daemon=True).start()
+    try:
+        waiting.set()
+        stops.sleep(600)
+    except Stopped:
+        print(json.dumps({"stopped": True}))
+    """
+)
+
+
+def test_only_a_stop_ends_an_executor_wait_before_its_time():
+    # The executor's stop handlers and signal wakeup are its process's own, so the waits run
+    # in a process of their own too.
+    completed = subprocess.run(
+        [sys.executable, "-c", _EXECUTOR_WAITS],
+        env={**os.environ, "PYTHONPATH": str(Path(agcoord.__file__).resolve().parents[1])},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert [json.loads(line) for line in completed.stdout.splitlines()] == [
+        {"other_signals": 1, "waited_out": True},
+        {"stopped": True},
+    ]

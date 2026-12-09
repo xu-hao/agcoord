@@ -489,20 +489,11 @@ def test_stopping_the_executor_before_cloud_run_starts_reports_not_started(cloud
         process.communicate()
 
 
-def _wait_for_stderr(process: subprocess.Popen[str], marker: str) -> None:
-    assert process.stderr is not None
-    for line in process.stderr:
-        if marker in line:
-            return
-    pytest.fail(f"executor exited before printing {marker!r}")
-
-
 def test_stopping_during_poll_sleep_checks_remote_state_before_reporting_not_started(cloud: Cloud):
     cloud.answer("states", ["RUNNING"])
     process = cloud.start("sleep", "600", options=("--poll-interval=60",))
     try:
-        _wait_for_stderr(process, "started Cloud Run execution")
-        assert process.poll() is None
+        cloud.wait_until_waiting_between_polls(process)
 
         process.send_signal(signal.SIGTERM)
 
@@ -516,12 +507,33 @@ def test_stopping_during_poll_sleep_checks_remote_state_before_reporting_not_sta
         process.communicate()
 
 
+def test_a_stop_signal_that_leaves_the_wait_between_polls_running_still_ends_it(cloud: Cloud):
+    # A stop signal that arrives just before the executor starts waiting for its next poll
+    # does not interrupt that wait; the stand-in puts every SIGTERM in that position.
+    cloud.stop_signal_leaves_waits_uninterrupted()
+    cloud.answer("states", ["PENDING"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",))
+    try:
+        cloud.wait_until_waiting_between_polls(process)
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 123
+        assert "stopped before the Cloud Run execution started" in process.stderr.read()
+        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == EXECUTION
+        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == JOB
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == JOB_IMAGE
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+
+
 def test_stopping_fails_closed_when_final_prestart_state_check_fails(cloud: Cloud):
     process = cloud.start("sleep", "600", options=("--poll-interval=60",))
     try:
-        _wait_for_stderr(process, "started Cloud Run execution")
+        cloud.wait_until_waiting_between_polls(process)
         cloud.fail_times("describe", 5)
-        assert process.poll() is None
 
         process.send_signal(signal.SIGTERM)
 

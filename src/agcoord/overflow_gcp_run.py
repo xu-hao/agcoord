@@ -410,7 +410,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     cleanup: list[list[str]] = []
     job: RunJob | None = None
     started = False
-    stop_on_signals()
+    stops = stop_on_signals()
     try:
         command = command_line(args.command)
         placed = placement(os.environ, CLOUD_RUN)
@@ -469,6 +469,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             relay=job.relay_output,
             finished=FINISHED,
             poll_interval=options.poll_interval,
+            sleep=stops.sleep,
             say=_say,
             has_pending=job.has_pending_output,
             flush=job.flush_output,

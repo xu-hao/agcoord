@@ -433,6 +433,8 @@ def _run_in_process(
         monkeypatch.setenv(name, value)
     monkeypatch.chdir(destination.repository)
     handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+    wakeup = signal.set_wakeup_fd(-1)
+    signal.set_wakeup_fd(wakeup)
     try:
         status = overflow_ssh.main(
             ["--ssh-option", "Port=2222", "builder@workstation", "--", "true"]
@@ -440,6 +442,7 @@ def _run_in_process(
     finally:
         for number, handler in handlers.items():
             signal.signal(number, handler)
+        signal.set_wakeup_fd(wakeup)
     return status, reports
 
 
