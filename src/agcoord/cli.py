@@ -29,9 +29,11 @@ from .queue import (
     CoordinatorError,
     CoordinatorUnreachable,
     EXIT_COORDINATOR_UNREACHABLE,
+    EXIT_INTERRUPTED,
     TmpfsClaimError,
     _report_interruption,
     broker_config,
+    cancel_interrupted,
     follow,
     follow_log,
     format_batch_history,
@@ -1147,19 +1149,8 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
         except KeyboardInterrupt:
             # This client submitted the job, so an interrupt cancels it, as it does when
             # the client streams the job instead.
-            try:
-                client.cancel(run_id)
-            except CoordinatorError as exc:
-                code = "cancellation-failed"
-                message = f"interrupted while waiting for {run_id}; could not cancel it: {exc}"
-            else:
-                code = "cancellation-requested"
-                message = f"interrupted while waiting for {run_id}; cancellation requested"
-            print(
-                json.dumps({"code": code, "message": message, "run_id": run_id}, sort_keys=True),
-                file=sys.stderr,
-            )
-            return 130
+            print(json.dumps(cancel_interrupted(client, run_id), sort_keys=True), file=sys.stderr)
+            return EXIT_INTERRUPTED
         emit(final)
         return int(final["exit_status"] if final["exit_status"] is not None else 70)
     print(f"AGCoord: accepted {run_id}", file=out, flush=True)
@@ -1197,7 +1188,7 @@ def _wait_for_run(
             f"\nGate queue: stopped waiting for {run_id}; it was not cancelled",
             file=sys.stderr,
         )
-        return 130
+        return EXIT_INTERRUPTED
     exit_status = int(final["exit_status"] if final["exit_status"] is not None else 70)
     if emit:
         emit(final)

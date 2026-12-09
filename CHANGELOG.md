@@ -10,8 +10,11 @@ versioning; dates use ISO 8601.
   Python traceback, killed by the signal, and leave its job queued or running. The client now
   requests cancellation and exits 130. It prints no final row and instead writes
   `{"code": "cancellation-requested", "message": …, "run_id": …}` to standard error, or
-  `cancellation-failed` with the broker's reason when the job cannot be cancelled, such as a land
-  that is already publishing. A script that interrupted a `--json` submission to leave its job
+  `{"code": "cancellation-failed", "message": …, "reason": …, "run_id": …}` when the job cannot
+  be cancelled, where `reason` is the refusal's code, such as `broker-publication-authoritative`
+  for a land that is already publishing. Every submitting client now ignores a second `SIGINT`
+  while its cancellation request is in flight, so it always learns whether the cancellation was
+  committed. A script that interrupted a `--json` submission to leave its job
   running should submit with `--detach` and wait with `agc wait`, whose interrupt cancels
   nothing, or end the client with `SIGTERM`. #487 — SIGINT on an `agc --json` submission ends the
   client without cancelling its job.

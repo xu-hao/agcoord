@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -58,6 +59,7 @@ FOLLOW_POLL_SECONDS = 0.1
 WAIT_POLL_MAX_SECONDS = 1.0
 WAIT_READ_SECONDS = 0.25
 EXIT_COORDINATOR_UNREACHABLE = 75
+EXIT_INTERRUPTED = 130
 MAX_LOG_BYTES = 64 * 1024
 CANCEL_GRACE_SECONDS = 5.0
 RUN_ID_ENV = "AGCOORD_RUN_ID"
@@ -3290,6 +3292,39 @@ def _print_log(
         offset = next_offset
 
 
+def cancel_interrupted(client: CoordinatorClient, run_id: str) -> dict[str, Any]:
+    """Cancel the job an interrupted submitting client submitted, and say what came of it.
+
+    Returns the object a ``--json`` client prints: ``code`` is ``cancellation-requested`` or,
+    when the request was refused or could not be sent, ``cancellation-failed`` with ``reason``,
+    that error's own code (``None`` when it carries none). A further ``SIGINT`` is ignored while
+    the request is in flight, so a second interrupt cannot end the client before it knows
+    whether the broker committed the cancellation.
+    """
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        client.cancel(run_id)
+    except CoordinatorError as exc:
+        message = f"could not cancel {run_id}: {exc}"
+        if exc.code == "broker-publication-authoritative":
+            message += (
+                f"; its publication continues: wait for its result with `agc wait {run_id}`"
+            )
+        return {
+            "code": "cancellation-failed",
+            "message": message,
+            "reason": exc.code,
+            "run_id": run_id,
+        }
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    return {
+        "code": "cancellation-requested",
+        "message": f"cancellation requested for {run_id}",
+        "run_id": run_id,
+    }
+
+
 def follow(
     client: CoordinatorClient,
     run_id: str,
@@ -3358,12 +3393,9 @@ def follow(
         print(f"\nGate queue: {lost}", file=err, flush=True)
         return EXIT_COORDINATOR_UNREACHABLE
     except KeyboardInterrupt:
-        try:
-            client.cancel(run_id)
-            print(f"\nGate queue: cancellation requested for {run_id}", file=err)
-        except CoordinatorError as exc:
-            print(f"\nGate queue: could not cancel {run_id}: {exc}", file=err)
-        return 130
+        outcome = cancel_interrupted(client, run_id)
+        print(f"\nGate queue: {outcome['message']}", file=err)
+        return EXIT_INTERRUPTED
 
 
 def follow_log(client: CoordinatorClient, run_id: str, *, out=None) -> None:
