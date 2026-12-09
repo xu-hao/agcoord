@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -68,14 +69,65 @@ class Stopped(Exception):
     """The broker asked this executor to stop."""
 
 
-def stop_on_signals() -> None:
-    """Turn the broker's stop signal into :class:`Stopped` in the main thread."""
+class StopSignals:
+    """The broker's stop signals, raised as :class:`Stopped` in the main thread.
 
-    def stop(_signal: int, _frame: object) -> None:
-        raise Stopped()
+    Python runs a signal's handler at the interpreter's next check for signals.  A stop
+    signal that arrives after that check, just before a wait begins, leaves the wait
+    uninterrupted, so an executor waiting for its next check of a remote job would sleep
+    through the whole poll interval however early it was stopped.  Every stop signal is
+    therefore also written to a pipe, and :meth:`sleep` waits on that pipe.
+    """
 
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
+    def __init__(self) -> None:
+        self._readable, self._written = os.pipe()
+        os.set_blocking(self._readable, False)
+        os.set_blocking(self._written, False)
+
+    def install(self) -> None:
+        self._drain()
+        signal.set_wakeup_fd(self._written, warn_on_full_buffer=False)
+
+        def stop(_signal: int, _frame: object) -> None:
+            raise Stopped()
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+
+    def sleep(self, seconds: float) -> None:
+        """Wait ``seconds``, unless a stop signal raises :class:`Stopped` first.
+
+        A signal that arrived before the wait began ends it at once, like one during it.
+        """
+        wait = select.poll()
+        wait.register(self._readable, select.POLLIN)
+        if wait.poll(max(seconds, 0.0) * 1000):
+            # A stop signal's handler raises Stopped as the wait returns.  A byte that
+            # outlives that records a signal already handled, and must not end the next wait.
+            self._drain()
+
+    def _drain(self) -> None:
+        try:
+            while os.read(self._readable, 64):
+                pass
+        except BlockingIOError:
+            pass
+
+
+_stop_signals: StopSignals | None = None
+
+
+def stop_on_signals() -> StopSignals:
+    """Turn the broker's stop signal into :class:`Stopped` in the main thread.
+
+    The returned :class:`StopSignals` provides the wait between polls that a stop ends at
+    once, whenever its signal arrives.
+    """
+    global _stop_signals
+    if _stop_signals is None:
+        _stop_signals = StopSignals()
+    _stop_signals.install()
+    return _stop_signals
 
 
 def ignore_stop_signals() -> None:

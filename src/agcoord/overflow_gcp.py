@@ -18,7 +18,6 @@ import secrets
 import subprocess
 import sys
 import tempfile
-import time
 from typing import Callable, Collection, Iterator, Sequence
 
 from agcoord.overflow_image import ExecutorError, RepositoryOverflow, build_job_image
@@ -357,6 +356,7 @@ def follow_job(
     relay: Callable[[], int],
     finished: Collection[str],
     poll_interval: float,
+    sleep: Callable[[float], None],
     say: Callable[[str], None],
     has_pending: Callable[[], bool] = lambda: False,
     flush: Callable[[], bool] = lambda: False,
@@ -368,12 +368,15 @@ def follow_job(
     to give up on it.  A check that fails is repeated at the next poll; only a run of
     failures as long as ``LOST_CONTACT_CHECKS`` ends the job without a verdict.  Output
     that cannot be read is read again later, and its loss is reported, never fatal.
+
+    ``sleep`` waits between polls.  The executors pass :meth:`StopSignals.sleep`, which a
+    stop ends at once even when its signal arrived just before the wait began.
     """
     current = ""
     failures = 0
     try:
         while current not in finished:
-            time.sleep(poll_interval)
+            sleep(poll_interval)
             try:
                 observed = state()
             except ExecutorError as error:
@@ -393,7 +396,7 @@ def follow_job(
             except ExecutorError:
                 pass
         for drain_index in range(MAX_LOG_DRAIN_READS):
-            time.sleep(poll_interval)
+            sleep(poll_interval)
             try:
                 printed = relay()
             except ExecutorError:

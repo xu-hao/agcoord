@@ -1500,7 +1500,8 @@ What `gcloud` said is shown only when one of its commands fails, as part of the 
 
 Both Google Cloud executors keep following a job through `gcloud` calls that fail for a while:
 a failed check of the job's state is repeated at the next poll, and only twelve failures in a
-row end the run without a verdict.
+row end the run without a verdict. A stop does not wait for the next poll: its signal ends the
+wait between two checks at once, even when it arrives just as that wait begins.
 
 #### GCP Cloud Run executor
 

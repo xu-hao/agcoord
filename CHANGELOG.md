@@ -60,6 +60,13 @@ versioning; dates use ISO 8601.
   `agc wait <run-id>` to wait for any run later and exit with its result as `agc run` would.
   #483 — waiting agc run clients poll by starting a status process, so a long queue saturates the
   machine.
+- Stop a Google Cloud overflow executor at once when its stop signal arrives just as it begins
+  the wait between two checks of the job. Python had not yet run the signal's handler when that
+  wait began, so the executor slept out the rest of `--poll-interval` (5 seconds by default)
+  before checking the job's state and deleting the job. The broker repeats its stop signal
+  several times a second, which hid this, but a single signal, for example one sent by hand,
+  could leave the job running that long. #491 — GCP overflow executors do not exit within 10
+  seconds of SIGTERM in their stop tests on hosted CI.
 
 ## 0.12.0 — 2026-12-08
 

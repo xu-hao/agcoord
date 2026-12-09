@@ -379,6 +379,33 @@ class Cloud:
             json.dumps({"match": match, "times": times})
         )
 
+    def stop_signal_leaves_waits_uninterrupted(self) -> None:
+        """From the ``submitted`` report on, let a SIGTERM leave the executor's waits running.
+
+        That is the state of a stop signal that arrived just before the executor began a
+        wait, made certain instead of left to timing; the stage stand-in describes how.
+        """
+        self.state.joinpath("stop-signal-off-main-thread").touch()
+
+    def wait_until_waiting_between_polls(self, process: subprocess.Popen[str]) -> None:
+        """Return once the executor has reported its job submitted and sleeps until its next poll.
+
+        After the ``submitted`` report, the executor's main thread does nothing that blocks
+        until it waits for its next check of the job, so a main thread asleep after that
+        report is in that wait.
+        """
+        stages = self.state / "stages.log"
+        main_thread = Path(f"/proc/{process.pid}/task/{process.pid}/stat")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            assert process.poll() is None, process.communicate()
+            submitted = stages.exists() and "submitted" in stages.read_text().split()
+            # The state follows the command name, which may itself contain parentheses.
+            if submitted and main_thread.read_text().rsplit(")", 1)[1].split()[0] == "S":
+                return
+            time.sleep(0.01)
+        pytest.fail("the executor never waited between polls after submitting its job")
+
     def environment(self, **overrides: str) -> dict[str, str]:
         environment = {
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
@@ -451,8 +478,8 @@ class Cloud:
     ) -> int:
         """Run the executor's ``main`` in this process, so a test can replace its parts.
 
-        The environment, working directory, and signal handlers it changes are restored
-        afterwards.
+        The environment, working directory, signal handlers, and signal wakeup file it
+        changes are restored afterwards.
         """
         for name in ("AGCOORD_STATE_DIR", "AGCOORD_RUN_KIND"):
             monkeypatch.delenv(name, raising=False)
@@ -460,11 +487,14 @@ class Cloud:
             monkeypatch.setenv(name, value)
         monkeypatch.chdir(self.repository)
         handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+        wakeup = signal.set_wakeup_fd(-1)
+        signal.set_wakeup_fd(wakeup)
         try:
             return module.main(self.command(*command)[4:])
         finally:
             for number, handler in handlers.items():
                 signal.signal(number, handler)
+            signal.set_wakeup_fd(wakeup)
 
     def _log(self, name: str) -> list[dict[str, object]]:
         path = self.state / f"{name}.log"
