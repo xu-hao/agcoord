@@ -1988,6 +1988,7 @@ fn snapshots_and_log_reads_do_not_pay_for_terminal_history() {
     assert_eq!(repo_snap["recent"].as_array().unwrap().len(), 1);
     assert_eq!(repo_snap["recent"][0]["run_id"], "history-oldest");
     assert_eq!(log_page["text"], "oldest log line\n");
+    assert_eq!(log_page["data"], "b2xkZXN0IGxvZyBsaW5lCg==");
     assert!(
         snapshot_cpu < 0.08,
         "one unfiltered snapshot spent {snapshot_cpu:.3} CPU seconds beside {HISTORY} finished rows"

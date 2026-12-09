@@ -2776,6 +2776,14 @@ Optional `--repository`, `--agent`, `--kind`, `--pool`, and `--limit` filter fla
 matching runs across the durable spool rather than limiting matches to the global default window.
 `--pool local` selects runs without an overflow placement, including queued runs.
 
+`agc log` and a client streaming its job print the job's log exactly as the job wrote it. The
+coordinator reads a log in [pages of bytes](native_broker.md#reading-a-runs-log), and a page can
+end inside a multi-byte UTF-8 character: the client prints that character whole, with the page
+that completes it. Bytes that are not UTF-8 print as the replacement character U+FFFD, and so
+does an incomplete character where the printed log ends: at the end of a finished job's output,
+or where a running job's output stood when `agc log` without `--follow` read it. `agc --json log`
+prints the log's first page as the broker returns it, with its exact bytes in `data`.
+
 Queued work is cancellable. Running checks and full gates, plus land preflight and gating,
 receive process-group cancellation and become terminal only after every descendant is gone.
 Cancelling a check that a preemption is already stopping ends it `cancelled` instead of

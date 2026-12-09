@@ -17,6 +17,19 @@ versioning; dates use ISO 8601.
   an `AGCoord: incident:` line in the broker's diagnostics, naming the run and the log's path, and
   does not hold up the change. #508 — lines written after a run's terminal commit can be missed
   by a follower.
+- Print a job's log exactly as the job wrote it. `agc run`, `agc full`, `agc land`, `agc log`
+  (with or without `--follow`) and the TUI's log view read a log in pages of at most 64 KiB, or
+  up to whatever the job has written so far, and decoded each page on its own, so a multi-byte
+  UTF-8 character that a page ended inside printed as two or more U+FFFD replacement characters.
+  Each broker `log` page now also carries its exact bytes in a new `data` field (standard base64),
+  and the clients decode those as one stream, printing such a character whole with the page that
+  completes it. Bytes that are not UTF-8 still print as U+FFFD, as does a character left
+  incomplete where the printed log ends. `text` remains, decoded from its page alone, so
+  `agc --json log` prints it as before alongside `data`. The client refuses a log page without
+  `data`, so it requires a broker that sends it, as a broker of its own release line does.
+  `CoordinatorClient.read_log` cut short by `max_bytes` inside a character now returns that
+  character's first byte as `next_offset`, so a read resuming there prints it whole. #507 — a
+  follower prints replacement characters when a multi-byte character is split across log pages.
 - Make following a running job cost close to nothing while the job prints nothing. A client
   streaming a running job's log (`agc run`, `agc full`, `agc land`, and
   `agc log <run-id> --follow`) used to read the job's status and a log page every tenth of a
