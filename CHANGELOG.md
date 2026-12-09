@@ -20,8 +20,9 @@ versioning; dates use ISO 8601.
   nothing started it is requeued as before (at most three times, then
   `interrupted`/`overflow-not-started`), and otherwise it ends `interrupted` with exit status
   125 and `failure_reason=overflow-start-wait-exceeded`. Batch's `maxRunDuration` and Cloud
-  Run's task timeout become `max_runtime` plus two state polls plus 60 seconds, so the broker,
-  not the provider, ends a job at its runtime. #482 — Start an overflow pool's runtime bound
+  Run's task timeout become `max_start_wait` plus `max_runtime` plus 60 seconds, so the broker,
+  not the provider, ends a job at its runtime however late the `running` report is accepted;
+  executors receive the start wait as `AGCOORD_OVERFLOW_MAX_START_WAIT`. #482 — Start an overflow pool's runtime bound
   when the job's command starts, and bound the wait for a machine separately.
 
   Budget reservations change. A placement used to reserve the claimed CPUs for `max_runtime`
@@ -38,7 +39,11 @@ versioning; dates use ISO 8601.
   seconds on every pool; built-in executors given the full `max_runtime` for the command; larger
   reservations at placement, as above; and a custom executor that never reports `running` stopped
   when its start wait runs out, ending `interrupted`/`overflow-start-wait-exceeded` instead of
-  running for `max_runtime`.
+  running for `max_runtime`. A job waiting for a machine, for example beyond the provider's CPU
+  quota, used to wait until its `max_runtime` ran out; it is now stopped and requeued when its
+  start wait runs out, each such timeout counts as a pre-start failure toward the pool's
+  `failure_threshold`, and at the default of 3 the pool becomes unavailable after three jobs in a
+  row wait out their start wait.
 
 ## 0.12.0 — 2026-12-08
 

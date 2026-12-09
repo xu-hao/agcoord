@@ -447,6 +447,7 @@ class Placement:
 
     run_id: str
     max_runtime: int
+    max_start_wait: int
     resources: Mapping[str, int]
     limits: ContainerLimits
     privileged: bool = False
@@ -469,10 +470,11 @@ def placement(
     environment: Mapping[str, str],
     target: EnforcementTarget = CONTAINER,
 ) -> Placement:
-    """Read the run ID, runtime limit, and claims the broker gave a placed job's executor."""
+    """Read the run ID, start wait, runtime limit, and claims the broker gave a placed job's executor."""
     try:
         run_id = environment["AGCOORD_RUN_ID"]
         max_runtime = int(environment["AGCOORD_OVERFLOW_MAX_RUNTIME"])
+        max_start_wait = int(environment["AGCOORD_OVERFLOW_MAX_START_WAIT"])
         resources = json.loads(environment["AGCOORD_OVERFLOW_RESOURCES"])
         contract = json.loads(environment["AGCOORD_OVERFLOW_CONTRACT"])
     except (KeyError, ValueError) as exc:
@@ -483,6 +485,7 @@ def placement(
     raw_privileged = environment.get(OVERFLOW_PRIVILEGED_ENV, "0")
     if (
         max_runtime <= 0
+        or max_start_wait <= 0
         or not isinstance(resources, dict)
         or not isinstance(contract, dict)
         or raw_privileged not in {"", "0", "1"}
@@ -491,6 +494,7 @@ def placement(
     return Placement(
         run_id=run_id,
         max_runtime=max_runtime,
+        max_start_wait=max_start_wait,
         resources=resources,
         limits=container_limits(resources, contract, target),
         privileged=raw_privileged == "1",

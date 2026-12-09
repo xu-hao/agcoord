@@ -124,6 +124,7 @@ class Destination:
             "AGCOORD_RUN_ID": "check-0123456789ab",
             "AGCOORD_OVERFLOW_POOL": "workstation",
             "AGCOORD_OVERFLOW_MAX_RUNTIME": "60",
+            "AGCOORD_OVERFLOW_MAX_START_WAIT": "60",
             "AGCOORD_OVERFLOW_RESOURCES": json.dumps(RESOURCES),
             "AGCOORD_OVERFLOW_CONTRACT": json.dumps(CONTRACT),
         }

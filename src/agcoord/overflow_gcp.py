@@ -11,7 +11,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -293,19 +292,22 @@ class ExecutorLostContact(ExecutorError):
     """A post-submission failure where the remote command may already have run."""
 
 
-#: Seconds, beyond two state polls, by which a provider's own run limit exceeds the pool's
-#: runtime: room for the broker's scheduling pass, the ``running`` report, and stopping
-#: the executor, so the broker always ends a job at its runtime bound before the provider.
+#: Seconds by which a provider's own run limit exceeds the latest end the broker can give a
+#: job: room for the broker's scheduling pass, stopping the executor, and the difference
+#: between the provider's clock and the broker's.
 PROVIDER_LIMIT_SLACK = 60
 
 
-def provider_run_limit(max_runtime: int, poll_interval: float) -> int:
+def provider_run_limit(max_start_wait: int, max_runtime: int) -> int:
     """Return the whole seconds a provider may run the task, counted from its start.
 
-    The provider starts counting when the task starts, up to one poll before the executor
-    sees it running and reports ``running``, from which the broker counts the runtime.
+    The broker counts the runtime from its record of ``running``, which comes after the
+    task starts by however long the executor took to see and report it.  However long that
+    is, the broker refuses a ``running`` report once the start wait has passed since
+    placement, and the task cannot start before its placement, so the broker's runtime
+    bound ends less than ``max_start_wait + max_runtime`` after the task's start.
     """
-    return max_runtime + 2 * math.ceil(poll_interval) + PROVIDER_LIMIT_SLACK
+    return max_start_wait + max_runtime + PROVIDER_LIMIT_SLACK
 
 
 class StageReports:

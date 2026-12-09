@@ -186,7 +186,7 @@ def job_spec(
         # executor cannot leave it billing.
         # Counted from the task's start; the broker, which counts from the running report,
         # still ends the job first.
-        "timeoutSeconds": provider_run_limit(placed.max_runtime, options.poll_interval),
+        "timeoutSeconds": provider_run_limit(placed.max_start_wait, placed.max_runtime),
         "containers": [container],
     }
     if placed.limits.tmpfs is not None:

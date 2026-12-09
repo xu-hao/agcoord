@@ -395,6 +395,7 @@ class Cloud:
             "AGCOORD_RUN_ID": RUN_ID,
             "AGCOORD_OVERFLOW_POOL": "cloud",
             "AGCOORD_OVERFLOW_MAX_RUNTIME": "900",
+            "AGCOORD_OVERFLOW_MAX_START_WAIT": "600",
             "AGCOORD_OVERFLOW_RESOURCES": json.dumps(RESOURCES),
             "AGCOORD_OVERFLOW_CONTRACT": json.dumps(CONTRACT),
         }

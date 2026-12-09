@@ -923,9 +923,14 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
 /// reader of a spool, not only a serving owner, can read stage times.  A spool without
 /// overflow tables is left as it is.
 pub fn ensure_stage_columns(connection: &Connection) -> Result<()> {
-    if !schema_present(connection)? {
+    if !schema_present(connection)? || missing_stage_columns(connection)?.is_empty() {
         return Ok(());
     }
+    add_missing_stage_columns(connection)
+}
+
+fn missing_stage_columns(connection: &Connection) -> Result<Vec<&'static str>> {
+    let mut missing = Vec::new();
     for (_stage, column) in STAGES {
         let present: i64 = connection
             .query_row(
@@ -935,14 +940,37 @@ pub fn ensure_stage_columns(connection: &Connection) -> Result<()> {
             )
             .map_err(map_database_error)?;
         if present == 0 {
+            missing.push(column);
+        }
+    }
+    Ok(missing)
+}
+
+/// Add whatever stage columns are still missing.  Two first readers of an old spool may
+/// both have seen them missing, so the columns are checked again under the write lock,
+/// which a caller's own transaction already holds when there is one.
+fn add_missing_stage_columns(connection: &Connection) -> Result<()> {
+    let own_transaction = connection.is_autocommit();
+    if own_transaction {
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(map_database_error)?;
+    }
+    let added = (|| {
+        for column in missing_stage_columns(connection)? {
             connection
                 .execute_batch(&format!(
                     "ALTER TABLE overflow_placements ADD COLUMN {column} TEXT;"
                 ))
                 .map_err(map_database_error)?;
         }
+        Ok(())
+    })();
+    if own_transaction {
+        let end = if added.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        connection.execute_batch(end).map_err(map_database_error)?;
     }
-    Ok(())
+    added
 }
 
 /// The instant overflow timing measures against, as a stored UTC timestamp.
@@ -1645,6 +1673,33 @@ pub fn bound_exceeded(
     })
 }
 
+/// Ask a placed run to stop at the bound it ran past, and say whether it was asked.  The
+/// start wait applies only while no `running` report is recorded, checked in the same
+/// statement, so a report committed after the bound was read keeps the run going.
+pub fn request_bound_stop(
+    connection: &Connection,
+    run_id: &str,
+    reason: &str,
+    requested_at: &str,
+) -> Result<bool> {
+    let changed = connection
+        .execute(
+            "UPDATE runs SET cancel_requested = 1, cancel_requested_at = ?1,
+                 failure_reason = ?2
+             WHERE run_id = ?3
+               AND status = 'running'
+               AND cancel_requested = 0
+               AND NOT (kind = 'land' AND phase = 'publishing')
+               AND (?2 != ?4 OR NOT EXISTS (
+                   SELECT 1 FROM overflow_placements
+                    WHERE run_id = ?3 AND settled = 0 AND running_at IS NOT NULL
+               ))",
+            params![requested_at, reason, run_id, START_WAIT_EXCEEDED],
+        )
+        .map_err(map_database_error)?;
+    Ok(changed > 0)
+}
+
 /// Record that a placed run's executor reached `stage`, at `now` unless an earlier report
 /// of that stage was recorded, and return the recorded time.  The caller has proven that
 /// the report comes from the run's admitted worker tree while the run is running.
@@ -1694,7 +1749,7 @@ pub fn record_stage(
                 "UPDATE overflow_placements
                  SET cpu_seconds = MIN(
                      cpu_seconds,
-                     ?2 * (CAST(round((julianday(running_at) - julianday(placed_at)) * 86400.0)
+                     ?2 * (CAST((julianday(running_at) - julianday(placed_at)) * 86400.0
                                 AS INTEGER) + 1 + ?3)
                  )
                  WHERE run_id = ?1 AND settled = 0 AND running_at IS NOT NULL",
@@ -2087,7 +2142,9 @@ mod tests {
         assert_eq!(placed, 16 * (900 + 3600));
         let connection = pre_stage_store(placed);
         ensure_schema(&connection).unwrap();
-        // Two minutes from placement to running: 16 CPUs for 121 seconds plus the runtime.
+        // Two minutes from placement to running: 16 CPUs for those seconds, converted to
+        // whole seconds exactly as a settlement converts them (cut to the second, plus one),
+        // plus the runtime.
         record_stage(
             &connection,
             &run,
@@ -2096,7 +2153,16 @@ mod tests {
             "2026-12-01T10:02:00.000Z",
         )
         .unwrap();
-        assert_eq!(reserved(&connection), 16 * (121 + 3600));
+        let held: i64 = connection
+            .query_row(
+                "SELECT CAST((julianday('2026-12-01T10:02:00.000Z')
+                              - julianday('2026-12-01T10:00:00.000Z')) * 86400 AS INTEGER) + 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(held == 120 || held == 121);
+        assert_eq!(reserved(&connection), 16 * (held + 3600));
         // Other stages, and a repeated running report, leave it alone.
         record_stage(
             &connection,
@@ -2114,7 +2180,86 @@ mod tests {
             "2026-12-01T10:04:00.000Z",
         )
         .unwrap();
-        assert_eq!(reserved(&connection), 16 * (121 + 3600));
+        assert_eq!(reserved(&connection), 16 * (held + 3600));
+    }
+
+    #[test]
+    fn a_running_report_committed_after_the_start_wait_was_read_keeps_the_run_going() {
+        let connection = pre_stage_store(16 * (900 + 3600));
+        ensure_schema(&connection).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE runs (
+                     run_id TEXT PRIMARY KEY, status TEXT, kind TEXT, phase TEXT,
+                     cancel_requested INTEGER, cancel_requested_at TEXT, failure_reason TEXT
+                 );
+                 INSERT INTO runs VALUES
+                     ('check-old', 'running', 'check', 'running', 0, NULL, NULL);",
+            )
+            .unwrap();
+        let pool = cloud_pool(json!({"max_start_wait": 900}));
+        let run = placed_run("check-old", 16);
+        // The broker reads the start wait as passed ...
+        let reason = bound_exceeded(&connection, "check-old", &pool, "2026-12-01T10:15:00.500Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reason, START_WAIT_EXCEEDED);
+        // ... a running report made before the bound commits before the stop is written ...
+        record_stage(
+            &connection,
+            &run,
+            &pool,
+            "running",
+            "2026-12-01T10:14:59.000Z",
+        )
+        .unwrap();
+        // ... so the stop is not written and the run keeps running.
+        assert!(
+            !request_bound_stop(&connection, "check-old", reason, "2026-12-01T10:15:00.600Z")
+                .unwrap()
+        );
+        let cancel: i64 = connection
+            .query_row("SELECT cancel_requested FROM runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cancel, 0);
+        // Its runtime bound still stops it.
+        assert!(
+            request_bound_stop(
+                &connection,
+                "check-old",
+                RUNTIME_EXCEEDED,
+                "2026-12-01T11:14:59.000Z"
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn two_first_readers_of_an_old_spool_both_add_the_stage_columns_without_conflict() {
+        let directory = std::env::temp_dir().join(format!(
+            "agcoord-stage-columns-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let database = directory.join("queue.sqlite3");
+        pre_stage_store(0)
+            .execute("VACUUM INTO ?1", params![database.to_str().unwrap()])
+            .unwrap();
+        let first = Connection::open(&database).unwrap();
+        let second = Connection::open(&database).unwrap();
+        // Both openers see the columns missing before either adds them ...
+        assert_eq!(missing_stage_columns(&first).unwrap().len(), STAGES.len());
+        assert_eq!(missing_stage_columns(&second).unwrap().len(), STAGES.len());
+        // ... the second adds them, and the first, checking again under the lock, adds none.
+        ensure_stage_columns(&second).unwrap();
+        add_missing_stage_columns(&first).unwrap();
+        assert!(missing_stage_columns(&first).unwrap().is_empty());
+        drop((first, second));
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

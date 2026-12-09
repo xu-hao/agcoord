@@ -87,8 +87,9 @@ def test_the_command_runs_as_one_batch_job_sized_to_the_claim(cloud: Cloud):
     ]
     assert task["computeResource"] == {"cpuMilli": 4000, "memoryMib": 3072}
     # The machine never runs the task twice, and stops it itself only after the pool's
-    # 900-second runtime, two one-second polls, and a minute, so the broker ends it first.
-    assert task["maxRunDuration"] == "962s"
+    # 600-second start wait, its 900-second runtime, and a minute, so the broker ends it
+    # first.
+    assert task["maxRunDuration"] == "1560s"
     assert task["maxRetryCount"] == 0
     assert job["allocationPolicy"] == {
         "instances": [{"policy": {"provisioningModel": "STANDARD"}}],
@@ -720,3 +721,17 @@ def test_a_running_report_never_accepted_ends_the_job_without_a_verdict(
     assert "the broker did not accept that the job is running" in capsys.readouterr().err
     # Deleting the job is what stops its machine.
     assert cloud.wait_for_gcloud("batch", "jobs", "delete")[3] == JOB
+
+
+@pytest.mark.parametrize(("start_wait", "runtime"), [(1, 1), (60, 900), (900, 3600)])
+def test_the_provider_limit_ends_after_the_latest_end_the_broker_can_give_a_job(
+    start_wait: int, runtime: int
+):
+    from agcoord.overflow_gcp import PROVIDER_LIMIT_SLACK, provider_run_limit
+
+    # However long the executor takes to see the task running and report it, the task
+    # starts no earlier than its placement and the broker accepts the report only before
+    # the start wait has passed since placement; the runtime counts from that report.
+    latest_report_after_start = start_wait
+    latest_end_after_start = latest_report_after_start + runtime
+    assert provider_run_limit(start_wait, runtime) >= latest_end_after_start + PROVIDER_LIMIT_SLACK

@@ -8346,7 +8346,7 @@ fn write_overflow_executor(directory: &Path) -> PathBuf {
     let executor = directory.join("agcoord-test-executor");
     fs::write(
         &executor,
-        "#!/bin/sh\nprintf '%s\\n' \"$AGCOORD_OVERFLOW_POOL\" \"$AGCOORD_OVERFLOW_MAX_RUNTIME\" \"$AGCOORD_OVERFLOW_RESOURCES\" \"$@\" >\"$0.seen\"\nprintf '%s\\n' \"$AGCOORD_OVERFLOW_CONTRACT\" >\"$0.contract\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$AGCOORD_OVERFLOW_POOL\" \"$AGCOORD_OVERFLOW_MAX_RUNTIME\" \"$AGCOORD_OVERFLOW_MAX_START_WAIT\" \"$AGCOORD_OVERFLOW_RESOURCES\" \"$@\" >\"$0.seen\"\nprintf '%s\\n' \"$AGCOORD_OVERFLOW_CONTRACT\" >\"$0.contract\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
     )
     .unwrap();
     fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
@@ -10645,11 +10645,19 @@ fn an_eligible_row_overflows_to_a_pool_after_its_wait_threshold() {
     assert_eq!(placed["pool"], "elsewhere");
     let seen = fs::read_to_string(executor.with_extension("seen")).unwrap();
     let seen: Vec<_> = seen.lines().collect();
+    // The pool's runtime, and its start wait, by default the runtime when that is shorter.
     assert_eq!(
-        &seen[..5],
-        ["elsewhere", "60", "{\"cpu\":2,\"jobs\":1}", "--flag", "--"]
+        &seen[..6],
+        [
+            "elsewhere",
+            "60",
+            "60",
+            "{\"cpu\":2,\"jobs\":1}",
+            "--flag",
+            "--"
+        ]
     );
-    assert_eq!(seen[5], "/bin/sh");
+    assert_eq!(seen[6], "/bin/sh");
 
     // The pool holds the placed claim; this machine's allocations and the row that did
     // not allow overflow are unaffected.

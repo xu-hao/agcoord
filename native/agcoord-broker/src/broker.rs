@@ -937,17 +937,7 @@ impl Broker {
         let Some(reason) = overflow::bound_exceeded(connection, &run.run_id, pool, &clock)? else {
             return Ok(());
         };
-        connection
-            .execute(
-                "UPDATE runs SET cancel_requested = 1, cancel_requested_at = ?1,
-                     failure_reason = ?2
-                 WHERE run_id = ?3
-                   AND status = 'running'
-                   AND cancel_requested = 0
-                   AND NOT (kind = 'land' AND phase = 'publishing')",
-                params![now(connection)?, reason, run.run_id],
-            )
-            .map_err(map_database_error)?;
+        overflow::request_bound_stop(connection, &run.run_id, reason, &now(connection)?)?;
         Ok(())
     }
 
@@ -2774,6 +2764,10 @@ impl Broker {
             environment.insert(
                 "AGCOORD_OVERFLOW_MAX_RUNTIME".to_owned(),
                 pool.max_runtime.to_string(),
+            );
+            environment.insert(
+                "AGCOORD_OVERFLOW_MAX_START_WAIT".to_owned(),
+                pool.max_start_wait.to_string(),
             );
             environment.insert(
                 "AGCOORD_OVERFLOW_RESOURCES".to_owned(),

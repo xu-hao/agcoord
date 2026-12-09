@@ -85,10 +85,10 @@ def test_the_command_runs_once_as_one_cloud_run_job_sized_to_the_claim(cloud: Cl
     expected_wrapped = container_command(["python", "-m", "pytest", "-q"], log_token=token_match.group(1))
     assert spec == {
         # Cloud Run never runs the command a second time.  It stops the command only after
-        # the pool's 900-second runtime, two one-second polls, and a minute, so the broker
-        # always ends it first.
+        # the pool's 600-second start wait, its 900-second runtime, and a minute, so the
+        # broker always ends it first.
         "maxRetries": 0,
-        "timeoutSeconds": 962,
+        "timeoutSeconds": 1560,
         "serviceAccountName": RUNNER,
         "containers": [
             {
@@ -181,6 +181,7 @@ def _placed(cpus: int | None, memory: int | None, tmpfs: int | None) -> Placemen
     return Placement(
         run_id=RUN_ID,
         max_runtime=900,
+        max_start_wait=600,
         resources=resources,
         limits=ContainerLimits(cpus=cpus, memory=memory, tmpfs=tmpfs),
     )

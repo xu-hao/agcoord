@@ -141,7 +141,7 @@ def job_config(
         # The machine itself stops the task shortly after the pool's runtime, so a lost
         # broker or executor cannot leave it billing, while the broker, which counts from
         # the running report, still ends the job first.
-        "maxRunDuration": f"{provider_run_limit(placed.max_runtime, options.poll_interval)}s",
+        "maxRunDuration": f"{provider_run_limit(placed.max_start_wait, placed.max_runtime)}s",
         # A retry would run the command a second time without the broker knowing.
         "maxRetryCount": 0,
     }
