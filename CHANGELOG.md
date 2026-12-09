@@ -5,6 +5,23 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Make following a running job cost close to nothing while the job prints nothing. A client
+  streaming a running job's log (`agc run`, `agc full`, `agc land`, and
+  `agc log <run-id> --follow`) used to read the job's status and a log page every tenth of a
+  second, each call preceded by an `inspect`, so every follower sent the broker's single
+  socket-serving thread about 37 requests a second. It now holds the same blocking
+  `agcoord-broker wait` a queued client holds, passing how much of the log it has read in the
+  wait's new `--log-offset BYTES` option, so the wait also ends once the log grows past that. A
+  job that prints nothing costs its follower one held process and no broker requests, new output
+  appears within about a quarter second, and a job that prints continuously costs its follower at
+  most one wait, one log read and two `inspect` requests each quarter second. On a test-owned
+  release broker with 24 clients following 24 running jobs, socket requests fell from 879 a
+  second to none for jobs that printed one line and then nothing, and the CPU of the broker,
+  clients and jobs together from 0.96 to 0.11, as much as with no client following; for jobs that
+  printed a line every tenth of a second, requests fell to 274 a second plus 91 waits, and the CPU
+  from 0.98 to 0.78. `agc log --follow` now ends with exit 75, without cancelling the job, when
+  the coordinator stays unreachable, as `agc run` does. #489 — clients following a running job
+  send about 37 socket requests a second each.
 - Count an overflow pool's `max_runtime` from the moment the job's command is running instead of
   from placement, so building and pushing the image, the provider's queue, and machine start no
   longer use up the time the command may run. A new optional pool key, `max_start_wait` (positive
