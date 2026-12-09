@@ -53,6 +53,7 @@ fn print_help() {
             "  {NAME} submit --state-dir PATH [OPTIONS] -- COMMAND...\n",
             "  {NAME} snapshot|status|log|cancel|clear|pool-reset --state-dir PATH [OPTIONS]\n",
             "  {NAME} wait --state-dir PATH --run-id ID --status STATUS --attempts N\n",
+            "       [--log-offset BYTES]\n",
             "  {NAME} verify|phase|report --state-dir PATH [OPTIONS]\n",
             "  {NAME} lease-request|lease-status|lease-list --state-dir PATH [OPTIONS]\n",
             "  {NAME} lease-release|lease-cancel --state-dir PATH [OPTIONS]\n",
@@ -73,7 +74,8 @@ fn print_help() {
             "  submit           Append one validated immutable run\n",
             "  snapshot         Read the live queue snapshot\n",
             "  status           Read one durable run\n",
-            "  wait             Block until one run changes, then read it; ends when input closes\n",
+            "  wait             Block until one run changes or its log grows past BYTES, then\n",
+            "                   read it; ends when input closes\n",
             "  log              Read one bounded run-log page\n",
             "  cancel           Request durable cancellation\n",
             "  clear            Remove terminal history while the queue is idle\n",
@@ -1496,7 +1498,7 @@ fn parse_child_lease_list(arguments: &[String]) -> Result<(Paths, Option<String>
 
 /// Parse `wait` arguments. A broker that has `wait` refuses bad ones as `broker-wait-invalid`,
 /// so a client never mistakes them for the `broker-command-invalid` of a broker without it.
-fn parse_wait(arguments: &[String]) -> Result<(Paths, String, String, u64)> {
+fn parse_wait(arguments: &[String]) -> Result<(Paths, store::WaitRequest)> {
     parse_wait_arguments(arguments).map_err(|error| {
         if error.code == "broker-command-invalid" {
             AppError {
@@ -1509,11 +1511,12 @@ fn parse_wait(arguments: &[String]) -> Result<(Paths, String, String, u64)> {
     })
 }
 
-fn parse_wait_arguments(arguments: &[String]) -> Result<(Paths, String, String, u64)> {
+fn parse_wait_arguments(arguments: &[String]) -> Result<(Paths, store::WaitRequest)> {
     let mut state_dir = None;
     let mut run_id = None;
     let mut status = None;
     let mut attempts = None;
+    let mut log_offset = None;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -1536,6 +1539,13 @@ fn parse_wait_arguments(arguments: &[String]) -> Result<(Paths, String, String, 
                         .ok_or_else(|| AppError::usage("--attempts must be a positive integer"))?,
                 );
             }
+            "--log-offset" => {
+                let value = option_value(arguments, &mut index, "--log-offset")?;
+                log_offset =
+                    Some(value.parse::<u64>().map_err(|_| {
+                        AppError::usage("--log-offset must be a non-negative integer")
+                    })?);
+            }
             option => return Err(AppError::usage(format!("unknown option: {option}"))),
         }
         index += 1;
@@ -1543,9 +1553,12 @@ fn parse_wait_arguments(arguments: &[String]) -> Result<(Paths, String, String, 
     let state_dir = state_dir.ok_or_else(|| AppError::usage("--state-dir is required"))?;
     Ok((
         Paths::new(&state_dir).configured()?,
-        run_id.ok_or_else(|| AppError::usage("--run-id is required"))?,
-        status.ok_or_else(|| AppError::usage("--status is required"))?,
-        attempts.ok_or_else(|| AppError::usage("--attempts is required"))?,
+        store::WaitRequest {
+            run_id: run_id.ok_or_else(|| AppError::usage("--run-id is required"))?,
+            seen_status: status.ok_or_else(|| AppError::usage("--status is required"))?,
+            seen_attempts: attempts.ok_or_else(|| AppError::usage("--attempts is required"))?,
+            log_offset,
+        },
     ))
 }
 
@@ -1730,8 +1743,8 @@ fn run_command(arguments: &[String]) -> Result<()> {
         // A blocking wait is a command-line command only: served over the socket it would
         // stall the broker's one serving thread.
         [command, rest @ ..] if command == "wait" => {
-            let (paths, run_id, status, attempts) = parse_wait(rest)?;
-            emit_json(&store::wait(&paths, &run_id, &status, attempts)?)
+            let (paths, request) = parse_wait(rest)?;
+            emit_json(&store::wait(&paths, &request)?)
         }
         [command] if command == "identity" => Err(AppError::usage("identity requires --json")),
         [command, rest @ ..] => emit_json(&dispatch_rpc_command(command, rest)?),

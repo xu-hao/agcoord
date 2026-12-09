@@ -1652,6 +1652,183 @@ fn scheduling_ticks_and_status_polls_do_not_pay_for_terminal_history() {
     assert!(broker.terminate().success());
 }
 
+/// Queue `copies` more rows exactly like `template`, behind it, in one external commit.
+fn queue_copies(state: &Path, template: &str, prefix: &str, copies: i64) {
+    let writer = lock_queue_writes(state);
+    let columns = writer
+        .prepare(
+            "SELECT name FROM pragma_table_info('runs')
+             WHERE name NOT IN ('sequence', 'run_id') ORDER BY cid",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join(", ");
+    writer
+        .execute(
+            &format!(
+                "WITH RECURSIVE copy(number) AS (
+                     SELECT 1 UNION ALL SELECT number + 1 FROM copy WHERE number < ?2
+                 )
+                 INSERT INTO runs (run_id, {columns})
+                 SELECT ?1 || number, {columns} FROM runs, copy WHERE run_id = ?3"
+            ),
+            params![prefix, copies, template],
+        )
+        .unwrap();
+    writer.execute_batch("COMMIT").unwrap();
+}
+
+#[test]
+fn an_idle_broker_does_not_pay_for_a_long_queue() {
+    // Nothing can start while the only job slot is taken and nothing changes, so a pass
+    // that finds nothing to admit must not be repeated over every queued row each tick.
+    const QUEUED: i64 = 1_000;
+    const WINDOW: Duration = Duration::from_secs(2);
+    let temporary = TestDirectory::new("idle-long-queue");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let order = temporary.path().join("order");
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let _release = ReleaseFiles(vec![release.clone()]);
+    submit_ok(
+        &state,
+        &Submission {
+            run_id: "idle-blocker",
+            kind: "check",
+            repository: "live",
+            checkout: &checkout,
+            command: blocking_command(&entered, &release, None),
+            gate_run_id: None,
+        },
+    );
+    wait_for(Duration::from_secs(10), || entered.exists());
+    let first = Submission {
+        run_id: "idle-first",
+        kind: "check",
+        repository: "live",
+        checkout: &checkout,
+        command: append_command(&order, "first"),
+        gate_run_id: None,
+    };
+    submit_ok(&state, &first);
+    queue_copies(&state, "idle-first", "idle-copy-", QUEUED);
+    let last = Submission {
+        run_id: "idle-last",
+        kind: "check",
+        repository: "other",
+        checkout: &checkout,
+        command: append_command(&order, "last"),
+        gate_run_id: None,
+    };
+    submit_ok(&state, &last);
+
+    // Let the broker take in the submissions, then watch it while nothing changes.
+    thread::sleep(Duration::from_millis(500));
+    let broker_pid = broker.pid();
+    let before = process_cpu_seconds(broker_pid);
+    thread::sleep(WINDOW);
+    let broker_cpu = process_cpu_seconds(broker_pid) - before;
+    assert!(
+        broker_cpu < WINDOW.as_secs_f64() / 4.0,
+        "the broker spent {broker_cpu:.2} CPU seconds in a {WINDOW:?} window with \
+         {QUEUED} rows queued behind a running blocker and nothing changing"
+    );
+    assert_eq!(status(&state, "idle-last")["status"], "queued");
+
+    // Skipping idle passes changes when the queue is walked, not which row starts: with the
+    // copies gone, releasing the blocker starts the rest in submission order.
+    let writer = lock_queue_writes(&state);
+    writer
+        .execute("DELETE FROM runs WHERE run_id LIKE 'idle-copy-%'", [])
+        .unwrap();
+    writer.execute_batch("COMMIT").unwrap();
+    drop(writer);
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, "idle-first", "passed");
+    wait_status(&state, "idle-last", "passed");
+    assert_eq!(fs::read_to_string(&order).unwrap(), "first\nlast\n");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_commit_from_another_process_wakes_an_idle_scheduler() {
+    // The broker walks the queue again only after something changes.  A commit made by
+    // another process, with nothing ending or starting in the broker, is such a change.
+    let temporary = TestDirectory::new("foreign-commit-wakes");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4)]);
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let _release = ReleaseFiles(vec![release.clone()]);
+    let ran = temporary.path().join("ran");
+
+    // A running land holds the repository's barrier, so a later land waits behind it, and
+    // a check in that later land's worktree waits behind the queued land.
+    submit_ok_in_worktree(
+        &state,
+        &Submission {
+            run_id: "wake-running-land",
+            kind: "land",
+            repository: "repo-wake",
+            checkout: &checkout,
+            command: blocking_command(&entered, &release, None),
+            gate_run_id: None,
+        },
+        &[],
+        Some("worktree-wake-running"),
+    );
+    wait_for(Duration::from_secs(10), || entered.exists());
+    for (run_id, kind, command) in [
+        ("wake-queued-land", "land", touch_command(&ran)),
+        ("wake-check", "check", touch_command(&ran)),
+    ] {
+        submit_ok_in_worktree(
+            &state,
+            &Submission {
+                run_id,
+                kind,
+                repository: "repo-wake",
+                checkout: &checkout,
+                command,
+                gate_run_id: None,
+            },
+            &[],
+            Some("worktree-wake-queued"),
+        );
+    }
+    // Let the broker settle on a pass that starts nothing.
+    thread::sleep(Duration::from_millis(500));
+    let check = status(&state, "wake-check");
+    assert_eq!(check["status"], "queued");
+    assert_eq!(
+        check["blocked_by"],
+        json!(["repository:repo-wake:barrier:wake-queued-land"])
+    );
+
+    // Another process removes the queued land; the broker itself commits nothing.
+    let writer = lock_queue_writes(&state);
+    writer
+        .execute("DELETE FROM runs WHERE run_id = 'wake-queued-land'", [])
+        .unwrap();
+    writer.execute_batch("COMMIT").unwrap();
+    drop(writer);
+    wait_status(&state, "wake-check", "passed");
+    assert_eq!(status(&state, "wake-running-land")["status"], "running");
+
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, "wake-running-land", "passed");
+    assert!(broker.terminate().success());
+}
+
 #[test]
 fn snapshots_and_log_reads_do_not_pay_for_terminal_history() {
     // TUI refreshes and `agc list` call `snapshot` repeatedly, and pressing `l` reads `log`.
@@ -14452,6 +14629,10 @@ fn cgroup_fixture_classifies_cgroup_oom_with_oom_and_oom_kill_as_memory_oom() {
 }
 
 fn spawn_wait(state_dir: &Path, run_id: &str, seen_status: &str) -> Child {
+    spawn_wait_with(state_dir, run_id, seen_status, &[])
+}
+
+fn spawn_wait_with(state_dir: &Path, run_id: &str, seen_status: &str, extra: &[&str]) -> Child {
     Command::new(BROKER)
         .args([
             "wait",
@@ -14464,6 +14645,7 @@ fn spawn_wait(state_dir: &Path, run_id: &str, seen_status: &str) -> Child {
             "--attempts",
             "1",
         ])
+        .args(extra)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -14606,4 +14788,114 @@ fn a_blocking_wait_returns_on_a_change_or_owner_loss_and_ends_when_its_input_clo
     wait_for(Duration::from_secs(10), || {
         status(&state, "check-waiting")["finished_at"].is_string()
     });
+}
+
+/// A job that prints `started`, prints `more` once `more` exists, and ends once `release`
+/// exists or this test process has exited.
+fn printing_when_told(more: &Path, release: &Path) -> Vec<String> {
+    vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "echo started; \
+         while [ ! -e \"$1\" ] && kill -0 \"$3\" 2>/dev/null; do sleep 0.02; done; echo more; \
+         while [ ! -e \"$2\" ] && kill -0 \"$3\" 2>/dev/null; do sleep 0.02; done"
+            .to_owned(),
+        "agcoord-test".to_owned(),
+        more.to_str().unwrap().to_owned(),
+        release.to_str().unwrap().to_owned(),
+        std::process::id().to_string(),
+    ]
+}
+
+#[test]
+fn a_blocking_wait_given_a_log_offset_also_returns_once_the_log_grows_past_it() {
+    let temporary = TestDirectory::new("blocking-log-wait");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let more = temporary.path().join("more");
+    let release = temporary.path().join("release");
+    let _release = ReleaseFiles(vec![more.clone(), release.clone()]);
+    let _broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    submit_ok(
+        &state,
+        &Submission {
+            run_id: "check-printing",
+            kind: "check",
+            repository: "repo-log-wait",
+            checkout: &checkout,
+            command: printing_when_told(&more, &release),
+            gate_run_id: None,
+        },
+    );
+    let started = "started\n".len() as u64;
+    wait_for(Duration::from_secs(10), || {
+        status(&state, "check-printing")["log_bytes"] == json!(started)
+    });
+    let running = status(&state, "check-printing");
+    assert_eq!(running["status"], "running");
+
+    // Output already past the offset is compared only from the wait's second read, so a wait
+    // that ends for new output has lasted a read interval however busy the run.
+    let behind = Instant::now();
+    let caught_up = finished_within(
+        spawn_wait_with(&state, "check-printing", "running", &["--log-offset", "0"]),
+        Duration::from_secs(5),
+    );
+    assert!(behind.elapsed() >= Duration::from_millis(250));
+    assert!(
+        caught_up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&caught_up.stderr)
+    );
+    let row: Value = serde_json::from_slice(&caught_up.stdout).unwrap();
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["log_bytes"], json!(started));
+
+    // At the log's end the wait holds while the run prints nothing...
+    let offset = started.to_string();
+    let mut quiet = spawn_wait_with(
+        &state,
+        "check-printing",
+        "running",
+        &["--log-offset", &offset],
+    );
+    thread::sleep(Duration::from_millis(600));
+    assert!(
+        quiet.try_wait().unwrap().is_none(),
+        "the wait returned although the run printed nothing"
+    );
+    // ...and returns the still running run once it prints more.
+    fs::write(&more, "more").unwrap();
+    let grown = finished_within(quiet, Duration::from_secs(5));
+    assert!(
+        grown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&grown.stderr)
+    );
+    let row: Value = serde_json::from_slice(&grown.stdout).unwrap();
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["log_bytes"], json!("started\nmore\n".len()));
+
+    let invalid = run(&[
+        "wait",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "check-printing",
+        "--status",
+        "running",
+        "--attempts",
+        "1",
+        "--log-offset",
+        "-1",
+    ]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&invalid.stderr).unwrap()["code"],
+        "broker-wait-invalid"
+    );
+
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, "check-printing", "passed");
 }

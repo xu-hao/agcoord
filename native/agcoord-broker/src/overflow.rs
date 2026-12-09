@@ -1164,6 +1164,23 @@ pub fn budget_allows(
     Ok(used.saturating_add(pool.reservation(resources)) <= budget.cpu_seconds)
 }
 
+/// Seconds until the pool's budget day rolls over and its allowance is whole again.
+pub fn budget_rollover_in(connection: &Connection, pool: &Pool) -> Result<f64> {
+    let minutes = pool
+        .budget
+        .as_ref()
+        .map_or(0, |budget| budget.rollover_minutes);
+    let shift = format!("-{minutes} minutes");
+    let seconds: f64 = connection
+        .query_row(
+            "SELECT (julianday(date('now', ?1, '+1 day')) - julianday('now', ?1)) * 86400.0",
+            params![shift],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    Ok(seconds.max(0.0))
+}
+
 /// Seconds, with their fraction, a row has waited since the stored instant `since`: its
 /// submission, or the moment it last entered the queue.
 pub fn waited(connection: &Connection, since: &str) -> Result<f64> {
@@ -1175,11 +1192,6 @@ pub fn waited(connection: &Connection, since: &str) -> Result<f64> {
         )
         .map_err(map_database_error)?;
     Ok(waited.unwrap_or(0.0).max(0.0))
-}
-
-/// Whole seconds a row has waited since `since`.
-pub fn waited_seconds(connection: &Connection, since: &str) -> Result<u64> {
-    Ok(waited(connection, since)? as u64)
 }
 
 /// Record a placement, its worst-case reservation, and the pre-placement row state needed
@@ -1299,15 +1311,16 @@ pub fn forget_cleared(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Whether `pool` may accept a new placement right now: either it is available, or its
-/// cooldown has elapsed and no probe or running placement is already active on it.
-pub fn pool_allows_placement(
+/// Seconds until `pool` may accept a new placement if nothing else changes: zero when it
+/// may now, the rest of its cooldown when only that keeps it closed, and `None` while a
+/// probe or a running placement on it does.
+pub fn pool_placement_wait(
     connection: &Connection,
     pool: &Pool,
     pool_used: &BTreeMap<String, u64>,
-) -> Result<bool> {
+) -> Result<Option<f64>> {
     if !table_present(connection, "overflow_pool_state")? {
-        return Ok(true);
+        return Ok(Some(0.0));
     }
     let state: Option<(Option<String>, Option<String>, Option<String>)> = connection
         .query_row(
@@ -1319,13 +1332,15 @@ pub fn pool_allows_placement(
         .optional()
         .map_err(map_database_error)?;
     let Some((Some(since), last_failure_at, probe_run_id)) = state else {
-        return Ok(true);
+        return Ok(Some(0.0));
     };
     if probe_run_id.is_some() || !pool_used.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let anchor = last_failure_at.as_deref().unwrap_or(since.as_str());
-    Ok(waited(connection, anchor)? >= pool.probe_after as f64)
+    Ok(Some(
+        (pool.probe_after as f64 - waited(connection, anchor)?).max(0.0),
+    ))
 }
 
 /// Extract the last non-empty diagnostic line emitted by a placed attempt's executor.
