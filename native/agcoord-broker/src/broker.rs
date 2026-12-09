@@ -1288,6 +1288,7 @@ impl Broker {
             connection
                 .execute_batch("COMMIT")
                 .map_err(map_database_error)?;
+            self.stop_at("finish-commit");
             // Written once the requeue is durable, so no pass that is repeated after a
             // failed commit writes the line twice.  A cancel that stopped waiting before the
             // attempt's group emptied did not leave anything behind, but it is an incident.
@@ -1344,6 +1345,7 @@ impl Broker {
                     connection
                         .execute_batch("COMMIT")
                         .map_err(map_database_error)?;
+                    self.stop_at("finish-commit");
                     self.append_run_log(
                         &run.run_id,
                         &format!(
@@ -1382,6 +1384,7 @@ impl Broker {
                     connection
                         .execute_batch("COMMIT")
                         .map_err(map_database_error)?;
+                    self.stop_at("finish-commit");
                     self.append_run_log(
                         &run.run_id,
                         &format!(
@@ -1442,6 +1445,7 @@ impl Broker {
         connection
             .execute_batch("COMMIT")
             .map_err(map_database_error)?;
+        self.stop_at("finish-commit");
         if let Some(stop) = stop.filter(|_| unreclaimed) {
             self.append_run_log(
                 &run.run_id,

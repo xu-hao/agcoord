@@ -8532,6 +8532,39 @@ fn run_log(state: &Path, run_id: &str) -> String {
     fs::read_to_string(state.join("logs").join(format!("{run_id}.log"))).unwrap_or_default()
 }
 
+/// Read a run's log to its current end through the `log` command, page by page, as a client
+/// following the run does once its row has ended.
+fn follower_log(state: &Path, run_id: &str) -> String {
+    let mut text = String::new();
+    let mut offset = 0;
+    loop {
+        let page = json_output(&[
+            "log",
+            "--state-dir",
+            state_argument(state),
+            "--run-id",
+            run_id,
+            "--offset",
+            &offset.to_string(),
+            "--limit",
+            "65536",
+        ]);
+        text.push_str(page["text"].as_str().unwrap());
+        offset = page["next_offset"].as_u64().unwrap();
+        if page["eof"] == true {
+            return text;
+        }
+    }
+}
+
+/// Wait until a broker started with `--stop-after` has stopped itself at its stop point while
+/// `reached` holds, so a stop the test already continued is never mistaken for the next one.
+fn wait_until_stopped(broker: &RunningBroker, mut reached: impl FnMut() -> bool) {
+    wait_for(Duration::from_secs(10), || {
+        process_state(u64::from(broker.pid())).as_deref() == Some("T") && reached()
+    });
+}
+
 /// The time at which `preemptor` asked `victim` to stop, read from the line that marks the
 /// victim's first preemption in its log.
 fn first_preemption_requested_at(state: &Path, victim: &str, preemptor: &str) -> String {
@@ -11022,6 +11055,87 @@ fn a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_
 }
 
 #[test]
+fn a_follower_that_sees_a_run_requeued_or_ended_finds_the_coordinator_line_in_its_log() {
+    let temporary = TestDirectory::new("overflow-line-before-commit");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let attempts = temporary.path().join("attempts");
+    let executor = temporary.path().join("agcoord-test-unstarted-executor");
+    fs::write(
+        &executor,
+        format!(
+            "#!/bin/sh\necho start >>'{}'\necho 'executor could not start' >&2\nexit 123\n",
+            attempts.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "never",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_runtime": 60,
+            "failure_threshold": 10,
+        }),
+    );
+    // The broker stops itself right after each commit that returns the run to the queue or
+    // ends it, which is when a follower can first see that row.
+    let mut broker = RunningBroker::start_with_options(
+        &state,
+        &[("jobs", 4), ("cpu", 1)],
+        &["--stop-after", "finish-commit"],
+    );
+    let ran = temporary.path().join("ran");
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-unstarted",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: touch_command(&ran),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+
+    for returns in 1..=3 {
+        wait_until_stopped(&broker, || line_count(&attempts) == returns);
+        let requeued = status(&state, "check-unstarted");
+        assert_eq!(requeued["status"], "queued");
+        let log = follower_log(&state, "check-unstarted");
+        assert!(
+            log.ends_with(&format!(
+                "executor could not start\nAGCoord: overflow pool never did not start \
+                 check-unstarted; requeued at its original position (return {returns}/3)\n"
+            )),
+            "{log}"
+        );
+        signal_process(broker.pid(), "-CONT");
+    }
+    wait_until_stopped(&broker, || line_count(&attempts) == 4);
+    // A follower that reads the ended row prints the log to its end and exits; the line that
+    // says why the run ended is already there.
+    let ended = status(&state, "check-unstarted");
+    assert_eq!(ended["status"], "interrupted");
+    assert_eq!(ended["failure_reason"], "overflow-not-started");
+    let log = follower_log(&state, "check-unstarted");
+    let closing = "AGCoord: overflow pool never did not start check-unstarted after 3 requeues; \
+                   ending interrupted (overflow-not-started)\n";
+    assert!(log.ends_with(closing), "{log}");
+    assert_eq!(ended["log_bytes"], log.len());
+    signal_process(broker.pid(), "-CONT");
+    assert!(broker.terminate().success());
+    // Nothing was added once the run had ended, and no line was written twice.
+    assert_eq!(run_log(&state, "check-unstarted"), log);
+    assert_eq!(log.matches("AGCoord: ").count(), 4, "{log}");
+    assert!(!ran.exists());
+}
+
+#[test]
 fn an_executor_stopped_at_the_start_wait_without_confirming_ends_without_a_verdict() {
     let temporary = TestDirectory::new("overflow-start-wait-unconfirmed");
     let state = temporary.path().join("state");
@@ -12242,6 +12356,237 @@ fn land_batch_selects_compatible_candidates_and_manages_claims() {
     });
     wait_status(&state, "land-3", "passed");
     wait_status(&state, "land-4", "passed");
+    assert!(broker.terminate().success());
+}
+
+/// Submit one `land` request of the batch-test repository, for publication request
+/// `request`, from its own worktree and branch, whose land runner runs `command` directly.
+fn submit_batch_land(
+    state: &Path,
+    run_id: &str,
+    worktree: &Path,
+    branch: &str,
+    request: &str,
+    command: &[String],
+) {
+    for args in [
+        vec!["init", "-q", "-b", branch],
+        vec!["config", "user.name", "AGCoord test"],
+        vec!["config", "user.email", "test@example.invalid"],
+        vec!["commit", "-q", "--allow-empty", "-m", "initial"],
+    ] {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(worktree)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let head = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let passthrough = worktree.join("agcoord-test-land-python");
+    fs::write(
+        &passthrough,
+        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&passthrough, fs::Permissions::from_mode(0o755)).unwrap();
+    let worktree_id = format!("worktree-{run_id}");
+    let pid = std::process::id().to_string();
+    let land_python = format!("_AGCOORD_LAND_PYTHON={}", passthrough.display());
+    let mut arguments = vec![
+        "submit",
+        "--state-dir",
+        state_argument(state),
+        "--run-id",
+        run_id,
+        "--kind",
+        "land",
+        "--label",
+        run_id,
+        "--repository-id",
+        "repo-batch",
+        "--repository",
+        "repo-batch",
+        "--worktree-id",
+        &worktree_id,
+        "--checkout",
+        worktree.to_str().unwrap(),
+        "--branch",
+        branch,
+        "--head",
+        &head,
+        "--resource",
+        "jobs=1",
+        "--caller-pid",
+        &pid,
+        "--publication-adapter",
+        "github",
+        "--publication-request-json",
+        request,
+        "--env",
+        &land_python,
+        "--",
+    ];
+    arguments.extend(command.iter().map(String::as_str));
+    let output = Command::new(BROKER).args(arguments).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_batch_member_that_ends_already_has_the_batch_log() {
+    let temporary = TestDirectory::new("land-batch-member-log");
+    let state = temporary.path().join("state");
+    let worktrees: Vec<PathBuf> = (1..=4)
+        .map(|index| temporary.path().join(format!("wt{index}")))
+        .collect();
+    for worktree in &worktrees {
+        fs::create_dir(worktree).unwrap();
+    }
+    // The broker stops itself right after each commit that ends a run.
+    let mut broker = RunningBroker::start_with_options(
+        &state,
+        &[("jobs", 1)],
+        &["--stop-after", "finish-commit"],
+    );
+    let entered_hold = temporary.path().join("hold-entered");
+    let release_hold = temporary.path().join("hold-release");
+    let entered_gate = temporary.path().join("gate-entered");
+    let release_gate = temporary.path().join("gate-release");
+    let _releases = ReleaseFiles(vec![release_hold.clone(), release_gate.clone()]);
+    submit_ok(
+        &state,
+        &Submission {
+            run_id: "hold-slot",
+            kind: "check",
+            repository: "repo-hold",
+            checkout: &worktrees[0],
+            command: blocking_command(&entered_hold, &release_hold, None),
+            gate_run_id: None,
+        },
+    );
+    wait_for(Duration::from_secs(5), || entered_hold.exists());
+
+    // The leader's gate prints a line, then fails once it is released.
+    let gate = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "echo 'combined gate output'; touch \"$1\"; i=0; \
+         while [ ! -e \"$2\" ] && [ \"$i\" -lt 500 ]; do sleep 0.02; i=$((i + 1)); done; exit 3"
+            .to_owned(),
+        "agcoord-test".to_owned(),
+        entered_gate.to_str().unwrap().to_owned(),
+        release_gate.to_str().unwrap().to_owned(),
+    ];
+    for (index, run_id) in ["land-1", "land-2", "land-3"].into_iter().enumerate() {
+        let branch = format!("feat/{run_id}");
+        let request = (101 + index).to_string();
+        submit_batch_land(
+            &state,
+            run_id,
+            &worktrees[index + 1],
+            &branch,
+            &request,
+            &gate,
+        );
+    }
+    fs::write(&release_hold, "release").unwrap();
+    wait_until_stopped(&broker, || {
+        status(&state, "hold-slot")["status"] == "passed"
+    });
+    signal_process(broker.pid(), "-CONT");
+    wait_for(Duration::from_secs(10), || entered_gate.exists());
+
+    let leader = status(&state, "land-1");
+    let pid = leader["worker_pid"].as_u64().unwrap().to_string();
+    let token: String = rusqlite::Connection::open(state.join("queue.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT worker_start_token FROM runs WHERE run_id = 'land-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let identity = [
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-1",
+        "--worker-pid",
+        &pid,
+        "--worker-start-token",
+        &token,
+        "--checkout",
+        leader["checkout"].as_str().unwrap(),
+        "--head",
+        leader["head_sha"].as_str().unwrap(),
+    ];
+    let claimed = Command::new(BROKER)
+        .arg("claim-batch")
+        .args(identity)
+        .args(["--members-json", r#"["land-2","land-3"]"#])
+        .output()
+        .unwrap();
+    assert!(
+        claimed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&claimed.stderr)
+    );
+
+    // The leader reports a member's result; that command stops right after the member's
+    // terminal commit, where a follower of the member can first see it ended.
+    let finished = Command::new(BROKER)
+        .arg("batch-finish")
+        .args(identity)
+        .args([
+            "--member-run-id",
+            "land-2",
+            "--exit-status",
+            "0",
+            "--gate-exit-status",
+            "0",
+            "--crash-after",
+            "finish-commit",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        finished.status.code(),
+        Some(86),
+        "{}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    assert_eq!(status(&state, "land-2")["status"], "passed");
+    let log = follower_log(&state, "land-2");
+    assert!(log.contains("combined gate output\n"), "{log:?}");
+
+    // The leader's gate fails while the other member is still in its batch, so the member
+    // ends with the leader.
+    fs::write(&release_gate, "release").unwrap();
+    wait_until_stopped(&broker, || status(&state, "land-1")["status"] == "failed");
+    let member = status(&state, "land-3");
+    assert_eq!(member["status"], "failed");
+    let log = follower_log(&state, "land-3");
+    assert!(log.contains("combined gate output\n"), "{log:?}");
+    assert_eq!(member["log_bytes"], log.len());
+    signal_process(broker.pid(), "-CONT");
     assert!(broker.terminate().success());
 }
 

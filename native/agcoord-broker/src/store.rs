@@ -6192,7 +6192,11 @@ pub fn copy_leader_log_to_member(paths: &Paths, leader_run_id: &str, member_run_
     }
 }
 
-pub fn finish_batch_member(paths: &Paths, request: &BatchMemberFinishRequest) -> Result<Value> {
+pub fn finish_batch_member(
+    paths: &Paths,
+    request: &BatchMemberFinishRequest,
+    crash_after_commit: bool,
+) -> Result<Value> {
     if !(0..=255).contains(&request.exit_status) {
         return Err(AppError::new(
             "broker-land-result-invalid",
@@ -6276,6 +6280,9 @@ pub fn finish_batch_member(paths: &Paths, request: &BatchMemberFinishRequest) ->
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
+    if crash_after_commit {
+        std::process::exit(86);
+    }
     copy_leader_log_to_member(paths, &request.run_id, &member.run_id);
     status(paths, &request.member_run_id)
 }
