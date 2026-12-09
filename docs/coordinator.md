@@ -652,6 +652,35 @@ limits, and must exit 125 instead of running a claim it cannot enforce. Each enf
 `recorded` and code `overflow-delegated`, and `agc list` shows such a job's enforcement as
 `delegated`.
 
+#### Stop budget
+
+The broker sends the stop signal to the executor's process group on every pass of its loop
+(every 25 milliseconds) and kills the group two seconds after the first signal. An executor's
+whole stop has to fit in those two seconds, so the built-in executors accept the first signal
+and ignore the repeats, and the two Google Cloud executors spend the time in this order:
+
+1. At once, before any call to the provider, they hand their cleanup to a detached process in its
+   own session: for Batch, deleting the job; for Cloud Run, cancelling the execution and deleting
+   the job; for both, deleting the pushed image. The process holds the cleanup until the executor
+   releases it, or until the executor ends, however the executor ends while the broker keeps
+   running.
+2. If they never saw the job start, they ask the provider once for its state, for at most 1.75
+   seconds (the grace less a quarter second to exit), because it may have started since the last
+   check. The job is read before the cleanup can delete it.
+3. They release the cleanup and exit, `123` if the provider answered that nothing had started,
+   and `128` plus the signal number otherwise. A check that fails or does not answer within the
+   1.75 seconds does not confirm that nothing started, so that run is not requeued.
+
+A kill by the broker's group stop that still arrives before the executor releases the cleanup, for
+example from a machine too loaded to finish in time, therefore cannot leave the remote job or
+image behind: the cleanup runs when the executor's end releases it. Only the executor's verdict is
+lost, so the run ends as for any exit other than `123`. This does not hold when the broker service
+itself stops: the service manager then ends every process left in the broker's unit, the detached
+process included, so a run stopped as `broker-stopped` can still leave its remote job and image to
+the provider's own limits. A provider that answers the state check slower than 1.75 seconds is
+treated as not answering. A custom executor that touches a remote resource should likewise hand
+off its cleanup in the first moments of a stop, before any call that can be slow.
+
 #### Start wait and runtime
 
 A placed job has two bounds, one after the other. The start wait runs from placement until the

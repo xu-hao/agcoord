@@ -81,6 +81,27 @@ versioning; dates use ISO 8601.
   reports now ends at a stop in the same way. #491 — GCP overflow executors do not exit within
   10 seconds of SIGTERM in their stop tests on hosted CI.
 
+- Make every stop of a Google Cloud overflow executor hand off its cleanup within the broker's
+  two-second grace, however slowly the provider answers. The Batch and Cloud Run executors used
+  to ask the provider for the job's state, allowing up to 5 seconds, before they handed the
+  deletion of the remote job and image to a detached process; the broker's kill came 2 seconds
+  after its first signal, so a provider that took longer left a queued or running job, and its
+  machine, behind until the provider's own limit ended it, and the run lost the verdict that
+  would have requeued it. For example, with a provider that answered after 3 seconds, a stopped
+  executor was killed 2.03 seconds after the first signal and made no deletion call; it now makes
+  the deletion calls, ends with `143` after about 1.8 seconds, and the run ends as a stop. The cleanup
+  is handed off first and held until the state check is done or the executor ends, so a kill can
+  no longer orphan the job, and the state check is bounded to 1.75 seconds (it was 5), the broker's
+  grace less a quarter second to exit: a provider that does not answer in that time no longer
+  confirms that nothing started, so that stop is not requeued as one that never started. A
+  provider that answers within that time, however slow `gcloud` is to start, still gives the `123`
+  verdict, and the job is read before it is deleted. The stop budget is documented in the
+  coordinator guide, including that stopping the broker service itself still ends the detached
+  cleanup with the service's other processes. A repeated stop signal that arrived just as an executor began to handle the
+  first could also raise again inside the handling, ending the executor with a traceback and no
+  cleanup; only the first stop signal now raises, for every executor. #493 — a stop can kill a
+  GCP overflow executor before it hands off cleanup when the remote state check is slow.
+
 ## 0.12.0 — 2026-12-08
 
 - Publish the coupled AGCoord `0.12.0` PyPI distribution and native
