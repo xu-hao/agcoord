@@ -30,6 +30,7 @@ from .queue import (
     CoordinatorError,
     CoordinatorUnreachable,
     EXIT_COORDINATOR_UNREACHABLE,
+    LogText,
     TmpfsClaimError,
     _report_interruption,
     broker_config,
@@ -1027,16 +1028,30 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
         if emit:
             emit(client.log(args.run_id, offset=0))
             return 0
+        # The pages' bytes are decoded as one stream, so a character a page ends inside prints
+        # whole with the page that completes it; what is incomplete where printing stops, at a
+        # finished run's end or at a running one's current end without --follow, prints as U+FFFD.
+        text = LogText()
+
+        def show(page: dict) -> None:
+            decoded = text.decode(page)
+            if decoded:
+                print(decoded, end="", file=out, flush=args.follow)
+
+        def finish() -> int:
+            remainder = text.finish()
+            if remainder:
+                print(remainder, end="", file=out, flush=args.follow)
+            return 0
+
         if not args.follow and hasattr(client, "iter_log_pages"):
             for page in client.iter_log_pages(args.run_id, offset=0):
-                if page["text"]:
-                    print(page["text"], end="", file=out)
-            return 0
+                show(page)
+            return finish()
         offset = 0
         while True:
             page = client.log(args.run_id, offset=offset)
-            if page["text"]:
-                print(page["text"], end="", file=out, flush=args.follow)
+            show(page)
             next_offset = page["next_offset"]
             if not page["eof"]:
                 if next_offset <= offset:
@@ -1045,14 +1060,13 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 continue
             offset = next_offset
             if not args.follow:
-                return 0
+                return finish()
             row = client.status(args.run_id)
             if row["status"] not in {"queued", "running"}:
                 trailing = client.log(args.run_id, offset=offset)
-                if trailing["text"]:
-                    print(trailing["text"], end="", file=out, flush=True)
+                show(trailing)
                 if trailing["eof"] or trailing["next_offset"] <= offset:
-                    return 0
+                    return finish()
                 offset = trailing["next_offset"]
                 continue
             time.sleep(0.1)

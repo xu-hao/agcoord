@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from copy import deepcopy
 from io import BytesIO, StringIO
 import json
@@ -23,6 +24,19 @@ from conftest import (
     wait_for,
     write_broker_config,
 )
+
+
+def _log_page(run_id: str, offset: int, text: str, *, eof: bool) -> dict[str, object]:
+    """One broker log page holding ``text``, as its exact bytes and decoded on its own."""
+    data = text.encode("utf-8")
+    return {
+        "run_id": run_id,
+        "offset": offset,
+        "next_offset": offset + len(data),
+        "data": base64.b64encode(data).decode("ascii"),
+        "text": text,
+        "eof": eof,
+    }
 
 
 def _row(
@@ -212,20 +226,8 @@ def fake_client(monkeypatch):
         def log(self, run_id, *, offset=0):
             observations["log"].append((run_id, offset))
             if offset == 0:
-                return {
-                    "run_id": run_id,
-                    "offset": 0,
-                    "next_offset": 6,
-                    "text": "first\n",
-                    "eof": False,
-                }
-            return {
-                "run_id": run_id,
-                "offset": 6,
-                "next_offset": 13,
-                "text": "second\n",
-                "eof": True,
-            }
+                return _log_page(run_id, 0, "first\n", eof=False)
+            return _log_page(run_id, 6, "second\n", eof=True)
 
         def submit(self, command, **metadata):
             observations["submitted"].append((list(command), metadata))
@@ -1751,7 +1753,7 @@ def test_follow_retries_a_transient_coordinator_error_and_keeps_the_verdict(
             return _row(run_id, "running" if calls["status"] < 3 else "passed", "check", "flaky")
 
         def log(self, run_id, *, offset=0):
-            return {"run_id": run_id, "offset": offset, "next_offset": offset, "text": "", "eof": True}
+            return _log_page(run_id, offset, "", eof=True)
 
     monkeypatch.setattr(cli, "CoordinatorClient", FlakyClient)
 
@@ -1829,7 +1831,7 @@ def test_follow_blocks_while_queued_and_streams_promptly_once_admitted(
 
         def log(self, run_id, *, offset=0):
             logged.append(current())
-            return {"run_id": run_id, "offset": offset, "next_offset": offset, "text": "", "eof": True}
+            return _log_page(run_id, offset, "", eof=True)
 
     monkeypatch.setattr(cli, "CoordinatorClient", QueuedClient)
     monkeypatch.setattr(queue_module.time, "sleep", lambda seconds: sleeps.append((current(), seconds)))
@@ -1883,13 +1885,7 @@ def test_follow_prints_a_preemption_notice_and_returns_the_final_attempt(
 
         def log(self, run_id, *, offset=0):
             _status, visible = polls[state["poll"] - 1]
-            return {
-                "run_id": run_id,
-                "offset": offset,
-                "next_offset": visible,
-                "text": transcript[offset:visible],
-                "eof": True,
-            }
+            return _log_page(run_id, offset, transcript[offset:visible], eof=True)
 
     monkeypatch.setattr(cli, "CoordinatorClient", PreemptedClient)
     monkeypatch.setattr(queue_module.time, "sleep", lambda _seconds: None)
@@ -1955,7 +1951,7 @@ def test_follow_reports_a_broker_stopped_job_as_no_verdict_and_returns_its_exit_
             return row
 
         def log(self, run_id, *, offset=0):
-            return {"run_id": run_id, "offset": offset, "next_offset": offset, "text": "", "eof": True}
+            return _log_page(run_id, offset, "", eof=True)
 
     monkeypatch.setattr(cli, "CoordinatorClient", StoppedClient)
 
@@ -1983,7 +1979,7 @@ def test_run_reports_host_oom_interruption_without_blaming_memory_claim(
             return row
 
         def log(self, run_id, *, offset=0):
-            return {"run_id": run_id, "offset": offset, "next_offset": offset, "text": "", "eof": True}
+            return _log_page(run_id, offset, "", eof=True)
 
     monkeypatch.setattr(cli, "CoordinatorClient", HostOomClient)
 
@@ -2061,28 +2057,14 @@ def test_cli_log_drains_multipage_output_without_per_page_status_or_sleep(monkey
             if run_id == "done-run":
                 for idx, chunk in enumerate(pages):
                     start = sum(len(p) for p in pages[:idx])
-                    end = start + len(chunk)
                     if offset == start:
-                        return {
-                            "run_id": run_id,
-                            "offset": offset,
-                            "next_offset": end,
-                            "text": chunk,
-                            "eof": idx == len(pages) - 1,
-                        }
-                return {"run_id": run_id, "offset": offset, "next_offset": offset, "text": "", "eof": True}
+                        return _log_page(run_id, offset, chunk, eof=idx == len(pages) - 1)
+                return _log_page(run_id, offset, "", eof=True)
 
             available = run_state["available"]
             remaining = full_text[offset:available]
             piece = remaining[:8]
-            next_off = offset + len(piece)
-            return {
-                "run_id": run_id,
-                "offset": offset,
-                "next_offset": next_off,
-                "text": piece,
-                "eof": next_off >= available,
-            }
+            return _log_page(run_id, offset, piece, eof=offset + len(piece) >= available)
 
         def status(self, run_id: str):
             status_calls.append(run_id)
