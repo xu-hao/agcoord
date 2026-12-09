@@ -40,6 +40,8 @@ _NON_SOCKET_COMMANDS = frozenset(
         "host-client-preflight",
         "host-recover-hold",
         "host-drain-hold",
+        # A blocking wait would stall the broker's one serving thread.
+        "wait",
     }
 )
 # Read-only commands can safely fall back to subprocess execution if a closing broker
@@ -357,23 +359,44 @@ class NativeBrokerCommand:
             raise NativeClientError(
                 f"cannot run native broker command {command!r}: {exc}"
             ) from exc
-        if len(completed.stdout) > MAX_NATIVE_JSON_BYTES or len(completed.stderr) > MAX_NATIVE_JSON_BYTES:
-            raise NativeClientError(
-                f"native broker command {command!r} returned oversized output"
+        return _command_result(command, completed.returncode, completed.stdout, completed.stderr)
+
+    def invoke_blocking(
+        self,
+        command: str,
+        *,
+        state_dir: str | os.PathLike[str],
+        arguments: Sequence[str] = (),
+    ) -> Any:
+        """Run one command that blocks until it has an answer, however long that takes.
+
+        Its standard input is a pipe only this process holds open, so the command ends as
+        soon as this process stops waiting for it, whether it returns, raises, or is killed.
+        """
+        argv = [str(self.path), command, "--state-dir", str(state_dir), *arguments]
+        lifeline, held = os.pipe()
+        try:
+            process = subprocess.Popen(
+                argv,
+                stdin=lifeline,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
-        if completed.returncode != 0:
-            refusal = _decode_refusal(completed.stderr)
-            if refusal is not None:
-                raise NativeClientError(refusal[1], code=refusal[0])
+        except OSError as exc:
+            os.close(held)
             raise NativeClientError(
-                f"native broker command {command!r} failed with exit status "
-                f"{completed.returncode} and no valid refusal"
-            )
-        if completed.stderr.strip():
-            raise NativeClientError(
-                f"native broker command {command!r} wrote unexpected standard error"
-            )
-        return _decode_json(completed.stdout, subject=f"native broker {command} result")
+                f"cannot run native broker command {command!r}: {exc}"
+            ) from exc
+        finally:
+            os.close(lifeline)
+        try:
+            stdout, stderr = process.communicate()
+        finally:
+            os.close(held)
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        return _command_result(command, process.returncode, stdout, stderr)
 
     def serve_arguments(
         self,
@@ -384,6 +407,26 @@ class NativeBrokerCommand:
         for name, units in sorted(capacities.items()):
             command.extend(("--capacity", f"{name}={units}"))
         return command
+
+
+def _command_result(command: str, returncode: int, stdout: bytes, stderr: bytes) -> Any:
+    if len(stdout) > MAX_NATIVE_JSON_BYTES or len(stderr) > MAX_NATIVE_JSON_BYTES:
+        raise NativeClientError(
+            f"native broker command {command!r} returned oversized output"
+        )
+    if returncode != 0:
+        refusal = _decode_refusal(stderr)
+        if refusal is not None:
+            raise NativeClientError(refusal[1], code=refusal[0])
+        raise NativeClientError(
+            f"native broker command {command!r} failed with exit status "
+            f"{returncode} and no valid refusal"
+        )
+    if stderr.strip():
+        raise NativeClientError(
+            f"native broker command {command!r} wrote unexpected standard error"
+        )
+    return _decode_json(stdout, subject=f"native broker {command} result")
 
 
 def _validate_host_platform() -> None:

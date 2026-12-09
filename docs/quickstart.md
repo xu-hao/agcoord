@@ -68,6 +68,7 @@ from any shell:
 agc list
 agc show check-f299fa38517f
 agc log check-f299fa38517f --follow
+agc wait check-f299fa38517f
 agc tui
 ```
 

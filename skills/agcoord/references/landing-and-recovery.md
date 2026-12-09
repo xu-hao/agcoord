@@ -10,7 +10,7 @@ Compatible queued lands form adaptive power-of-two batches ($B \in \{1, 2, 4, 8\
 
 ## Exit 75 and landing handbacks
 
-Exit 75 (`EXIT_COORDINATOR_UNREACHABLE`) means the client stream disconnected while the broker may still be running the job. Reconnect with `agc show <id>` or `agc log <id> --follow`; do not count it as a failed gate.
+Exit 75 (`EXIT_COORDINATOR_UNREACHABLE`) means the client stream disconnected while the broker may still be running the job. The job was not cancelled: wait for its result with `agc wait <id>` (which exits with the job's result) and read its output with `agc log <id>`; do not count it as a failed gate.
 
 Apply the indicated recovery and submit a new landing request when needed:
 

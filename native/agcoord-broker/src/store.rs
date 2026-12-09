@@ -3061,6 +3061,109 @@ pub fn status(paths: &Paths, run_id: &str) -> Result<Value> {
     Ok(result)
 }
 
+/// How often a blocking `wait` reads its run's row and probes the owner lock while the run is
+/// near the front of the queue or running.
+const WAIT_READ_INTERVAL: Duration = Duration::from_millis(250);
+/// Queue positions that keep the shortest interval.
+const WAIT_FRONT_POSITIONS: u32 = 8;
+/// The longest interval, for a run far back in the queue.
+const WAIT_READ_INTERVAL_MAX: Duration = Duration::from_secs(2);
+
+/// The run's status, attempt count, and queue position, counted no further than `?2` rows:
+/// every position past the one where the interval reaches its cap reads alike.
+const WAIT_READ: &str = "SELECT r.status,
+        COALESCE((SELECT attempts FROM run_preemptions WHERE run_id = r.run_id), 1),
+        CASE WHEN r.status = 'queued' THEN (
+            SELECT COUNT(*) FROM (
+                SELECT 1 FROM runs q
+                WHERE q.status = 'queued' AND q.sequence <= r.sequence
+                LIMIT ?2
+            )
+        ) END
+     FROM runs r WHERE r.run_id = ?1";
+
+/// The interval between reads for a run at `position` in the queue (`None` once it is not
+/// queued). It grows with the position, so the many runs far back read rarely, and shrinks
+/// again as a run moves forward.
+fn wait_read_interval(position: Option<u32>) -> Duration {
+    match position {
+        Some(position) if position > WAIT_FRONT_POSITIONS => {
+            (WAIT_READ_INTERVAL * position / WAIT_FRONT_POSITIONS).min(WAIT_READ_INTERVAL_MAX)
+        }
+        _ => WAIT_READ_INTERVAL,
+    }
+}
+
+/// Block until the run's status or attempt count differs from what the caller last saw, or
+/// until no broker owns the spool, then return the run's ordinary `status` object.
+///
+/// Each read is a few indexed lookups outside any held transaction, and a run far back in the
+/// queue reads less often, so the waiters together cost little however long the queue is.
+/// The wait ends early, as `broker-wait-abandoned`, when its standard input reaches end of
+/// file: the caller that holds it open has gone.
+pub fn wait(paths: &Paths, run_id: &str, seen_status: &str, seen_attempts: u64) -> Result<Value> {
+    let connection = open_protocol5(paths)?;
+    let mut read = connection.prepare(WAIT_READ).map_err(map_database_error)?;
+    loop {
+        // One statement, so one read transaction, per poll.
+        let current: Option<(String, i64, Option<i64>)> = read
+            .query_row(params![run_id, WAIT_FRONT_POSITIONS * 8 + 1], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()
+            .map_err(map_database_error)?;
+        let (position, changed) = match current {
+            None => (None, true),
+            Some((current, attempts, position)) => (
+                position.map(|position| u32::try_from(position).unwrap_or(u32::MAX)),
+                current != seen_status || attempts.max(1) as u64 != seen_attempts,
+            ),
+        };
+        if changed || live_owner_metadata(&paths.state_dir)?.is_none() {
+            drop(read);
+            drop(connection);
+            return status(paths, run_id);
+        }
+        if caller_closed_input(wait_read_interval(position))? {
+            return Err(AppError::new(
+                "broker-wait-abandoned",
+                "the waiting caller closed standard input",
+            ));
+        }
+    }
+}
+
+/// Sleep up to `timeout` on standard input and report whether it reached end of file.
+fn caller_closed_input(timeout: Duration) -> Result<bool> {
+    let mut descriptor = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: `descriptor` is one valid `pollfd` for the duration of the call.
+    let ready = unsafe { libc::poll(&raw mut descriptor, 1, timeout_ms) };
+    if ready <= 0 {
+        // A timeout, or a signal that interrupted the sleep: read the row again.
+        return Ok(false);
+    }
+    if descriptor.revents & libc::POLLNVAL != 0 {
+        return Ok(true);
+    }
+    let mut buffer = [0_u8; 512];
+    // SAFETY: the buffer is valid for writes of its whole length.
+    let read = unsafe { libc::read(libc::STDIN_FILENO, buffer.as_mut_ptr().cast(), buffer.len()) };
+    if read < 0 {
+        let error = std::io::Error::last_os_error();
+        return Ok(!matches!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+        ));
+    }
+    // Bytes the caller writes are ignored; only end of file ends the wait.
+    Ok(read == 0)
+}
+
 pub fn log(paths: &Paths, run_id: &str, offset: u64, limit: usize) -> Result<Value> {
     if limit == 0 || limit > MAX_LOG_BYTES {
         return Err(AppError::new(
@@ -6867,6 +6970,20 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn a_wait_reads_less_often_the_further_back_its_run_is_queued() {
+        let ms = |position| wait_read_interval(position).as_millis();
+        assert_eq!(ms(None), 250);
+        assert_eq!(ms(Some(1)), 250);
+        assert_eq!(ms(Some(8)), 250);
+        assert_eq!(ms(Some(9)), 281);
+        assert_eq!(ms(Some(16)), 500);
+        assert_eq!(ms(Some(32)), 1000);
+        assert_eq!(ms(Some(64)), 2000);
+        assert_eq!(ms(Some(65)), 2000);
+        assert_eq!(ms(Some(1000)), 2000);
+    }
 
     #[test]
     fn configured_preempt_after_defaults_to_300_independent_of_overflow_wait_threshold() {

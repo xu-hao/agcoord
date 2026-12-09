@@ -85,6 +85,41 @@ boundary protects kernel resource controls, publication ordering, unrelated proc
 host from admitted commands; it does not claim to make a user-writable SQLite file tamper-proof.
 A future multi-user service would require a different authenticated IPC and service identity.
 
+### Blocking wait for a run
+
+A client waiting for one run uses neither the socket nor a polling loop of short commands. It
+starts one process:
+
+```text
+agcoord-broker wait --state-dir PATH --run-id ID --status STATUS --attempts N
+```
+
+`STATUS` and `N` are the `status` and `attempts` of the run's last `status` object the client
+saw. The command opens the spool once and repeatedly reads only that run's status, attempt
+count, and queue position, in one statement that counts no further than position 65, and probes
+the owner lock: every quarter of a second while the run is running or among the first eight
+queued, and for a run further back every quarter of a second times its position divided by
+eight, at most every two seconds. Readers are not free: each holds a SQLite connection whose
+file locks every other reader's lock call scans, so reading the many runs far back less often
+keeps the waiters' total cost close to proportional to their number. It prints the run's
+ordinary `status` object and exits 0 as soon as the status or attempt count differs, or when no broker owns the
+spool, so its caller can reconnect; an unknown run is `broker-run-unknown`, and a missing or
+malformed argument is `broker-wait-invalid`, never the generic `broker-command-invalid`. It holds no read
+transaction between reads, so it never delays a checkpoint. The caller keeps the command's
+standard input open for as long as it wants the wait: when that input reaches end of file,
+because the caller exited or closed it, the command exits with `broker-wait-abandoned`, so a
+killed client never leaves a waiter behind. A wait costs one process for as long as the run
+does not change, however long that is, and its reads are indexed lookups. Because it blocks, `wait` is a
+command-line command only and is never dispatched over the socket, where it would stall the
+broker's single serving thread.
+
+The Python client and the broker ship at the same version and the client accepts only a broker
+on its own release line, as [executable discovery](#executable-discovery) requires. A broker of
+that line released before `wait` existed refuses it as `broker-command-invalid`; a client that
+receives that refusal, and only that one, stops asking that broker and polls `status` instead,
+with the back-off the [coordinator guide](coordinator.md#observation-and-cancellation)
+describes. Any other refusal of `wait` is reported, not read as an older broker.
+
 ## Trust model
 
 The implementation trusts:
@@ -452,7 +487,7 @@ The scheduler/state implementation freezes these refusal families:
 
 | Family | Stable codes |
 | --- | --- |
-| Command and configuration | `broker-command-invalid`, `broker-config-invalid` |
+| Command and configuration | `broker-command-invalid`, `broker-config-invalid`, `broker-wait-invalid`, `broker-wait-abandoned` |
 | State and ownership | `broker-state-invalid`, `broker-state-missing`, `broker-already-owned`, `broker-not-running`, `broker-owner-lock-unavailable`, `broker-owner-metadata-invalid` |
 | Protocol and storage | `broker-protocol-mismatch`, `broker-protocol-unsupported`, `broker-schema-invalid`, `broker-row-invalid`, `broker-wal-unavailable`, `broker-database-busy`, `broker-database-error` |
 | Submission and admission | `broker-submission-invalid`, `broker-run-exists`, `broker-run-unknown`, `broker-run-terminal`, `broker-resource-unavailable`, `broker-active-state-invalid` |

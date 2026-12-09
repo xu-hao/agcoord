@@ -31,6 +31,7 @@ from .queue import (
     CoordinatorUnreachable,
     EXIT_COORDINATOR_UNREACHABLE,
     TmpfsClaimError,
+    _report_interruption,
     broker_config,
     follow,
     format_batch_history,
@@ -267,6 +268,13 @@ def build_parser() -> argparse.ArgumentParser:
     list_cmd.add_argument("--limit", type=int, help="maximum number of recent runs to return")
     show = state(commands.add_parser("show", help="show one run"))
     show.add_argument("run_id")
+    wait_cmd = state(
+        commands.add_parser(
+            "wait",
+            help="wait for one run without streaming and exit with its result",
+        )
+    )
+    wait_cmd.add_argument("run_id")
     log = state(commands.add_parser("log", help="print one run's log"))
     log.add_argument("run_id")
     log.add_argument("--follow", action="store_true", help="wait through terminal status")
@@ -445,6 +453,8 @@ def build_parser() -> argparse.ArgumentParser:
         "(lead with what is checked or landed; omit commit SHAs, branch names, and paths)"
     )
 
+    _detach_help = "print the accepted run ID and exit 0 instead of following the run"
+
     _resource_help = (
         "repeatable machine resource claim; replaces the repository's agcoord.toml default"
     )
@@ -466,6 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
             help=_resource_help,
         )
         overflow_options(command)
+        command.add_argument("--detach", action="store_true", help=_detach_help)
         if name == "run":
             command.add_argument(
                 "--no-preempt",
@@ -510,6 +521,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=_resource_help,
     )
     overflow_options(land)
+    land.add_argument("--detach", action="store_true", help=_detach_help)
     land.add_argument(
         "--no-target-sync",
         dest="synchronize_target",
@@ -982,6 +994,8 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
         else:
             print(_format_run_show(row), file=out)
         return 0
+    if args.command == "wait":
+        return _wait_for_run(client, args.run_id, emit=emit, out=out)
     if args.command == "cancel":
         row = client.cancel(args.run_id)
         emit(row) if emit else print(
@@ -1118,6 +1132,12 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
         detail = exc.describe(dict.fromkeys(defaults, source))
         raise CoordinatorError(f"{exc.code}: {detail}", code=REFUSED_CODE) from exc
 
+    if args.detach:
+        if emit:
+            emit({"run_id": run_id})
+        else:
+            print(f"AGCoord: accepted {run_id}", file=out, flush=True)
+        return 0
     if emit:
         try:
             final = wait(client, run_id)
@@ -1134,6 +1154,48 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
         return int(final["exit_status"] if final["exit_status"] is not None else 70)
     print(f"AGCoord: accepted {run_id}", file=out, flush=True)
     return follow(client, run_id, out=out)
+
+
+def _wait_for_run(
+    client: CoordinatorClient,
+    run_id: str,
+    *,
+    emit: Callable[[object], None] | None,
+    out: TextIO,
+) -> int:
+    """Wait for any run by ID and exit with the status ``agc run`` would have returned.
+
+    The waiter did not submit the run, so an interrupt stops waiting and cancels nothing.
+    """
+    client.status(run_id)  # an unknown run is refused at once, not retried
+    try:
+        final = wait(client, run_id)
+    except CoordinatorUnreachable as lost:
+        if emit:
+            print(
+                json.dumps(
+                    {"code": lost.code, "message": str(lost), "run_id": lost.run_id},
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(f"Gate queue: {lost}", file=sys.stderr, flush=True)
+        return EXIT_COORDINATOR_UNREACHABLE
+    except KeyboardInterrupt:
+        print(
+            f"\nGate queue: stopped waiting for {run_id}; it was not cancelled",
+            file=sys.stderr,
+        )
+        return 130
+    exit_status = int(final["exit_status"] if final["exit_status"] is not None else 70)
+    if emit:
+        emit(final)
+    else:
+        if final["status"] == "interrupted":
+            _report_interruption(final, sys.stderr)
+        print(f"AGCoord: {run_id} {final['status']} (exit status {exit_status})", file=out)
+    return exit_status
 
 
 def _inline_script_command(script_path: str) -> list[str]:
