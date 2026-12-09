@@ -90,6 +90,24 @@ versioning; dates use ISO 8601.
   cleanup; only the first stop signal now raises, for every executor. #493 — a stop can kill a
   GCP overflow executor before it hands off cleanup when the remote state check is slow.
 
+- Keep an overflow job's remote cleanup alive when the broker's service stops. A stopped Google
+  Cloud or SSH overflow executor hands the deletion of its remote job and image to a detached
+  process, which outlives the broker's kill of the executor's process group. The service unit's
+  `KillMode=mixed`, though, kills every process left in the unit as soon as the broker exits. A
+  `systemctl --user stop` or `restart` while a job was placed could therefore kill that process
+  and leave the remote job running, and billing, until its provider's own limit ended it. Now,
+  before it exits after a stop or a completed drain, a broker that leads its session (the managed
+  service, or a broker that a client starts) waits up to 60 seconds for the processes its jobs
+  left in that session. It logs which ones it waits for, and writes an `AGCoord: incident:` line
+  that names any still running when the wait ends. The built-in executors hand their cleanup to a
+  new process group in the broker's session instead of a new session, so the broker can find it;
+  a custom executor that hands off its cleanup should do the same. For example, a test-owned
+  service with the installed unit's `KillMode=mixed` that was stopped while its job's cleanup
+  waited on a provider call used to stop at once and kill the cleanup; it now stops once the
+  cleanup has finished. A stop can therefore take up to 60 seconds longer, but only while such a
+  process is still running. #504 — stopping the broker service can kill an overflow job's remote
+  cleanup and leave the job running.
+
 ## 0.12.0 — 2026-12-08
 
 - Publish the coupled AGCoord `0.12.0` PyPI distribution and native

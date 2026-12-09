@@ -54,6 +54,19 @@ can tell an operator stop from a verdict and submit it again. A publishing land 
 merge is never interrupted; the owner waits for its authoritative result. A caller's own
 `agc cancel` during a stop still records `cancelled`.
 
+Once no job is running, and before it exits after a stop or a completed drain, a broker that
+leads its session (the managed service does, and so does a broker that a client starts) waits
+up to 60 seconds for the processes its jobs left running in that session, and keeps answering
+clients meanwhile. Such a process is usually an overflow executor's cleanup deleting the
+remote job of a run that was just stopped or finished (see the [stop budget](#stop-budget)).
+The managed service's unit uses `KillMode=mixed`: as soon as the broker has exited, the service
+manager kills every process still in the unit, so exiting first would leave that remote job
+running until its provider's own limit ends it. Further stop signals do not shorten this wait.
+The broker writes the processes it waits for to its standard error (the service's journal on a
+managed host). If any is still running after the 60 seconds, the broker writes an
+`AGCoord: incident:` line that names each one and exits without them. An idle exit does not
+wait, because only an unmanaged broker exits when idle and nothing ends what it leaves behind.
+
 A land worker reports its final overall status durably while its row is still running. After
 an unclean owner loss, a replacement preserves the live worker's lane and resources, never
 reruns its gate, waits for the exact process group to disappear, reclaims scratch, and then
@@ -645,11 +658,11 @@ The broker sends the stop signal to the executor's process group on every pass o
 whole stop has to fit in those two seconds, so the built-in executors accept the first signal
 and ignore the repeats, and the two Google Cloud executors spend the time in this order:
 
-1. At once, before any call to the provider, they hand their cleanup to a detached process in its
-   own session: for Batch, deleting the job; for Cloud Run, cancelling the execution and deleting
-   the job; for both, deleting the pushed image. The process holds the cleanup until the executor
-   releases it, or until the executor ends, however the executor ends while the broker keeps
-   running.
+1. At once, before any call to the provider, they hand their cleanup to a detached process that
+   leads a process group of its own in the broker's session: for Batch, deleting the job; for
+   Cloud Run, cancelling the execution and deleting the job; for both, deleting the pushed image.
+   The process holds the cleanup until the executor releases it, or until the executor ends,
+   however the executor ends.
 2. If they never saw the job start, they ask the provider once for its state, for at most 1.75
    seconds (the grace less a quarter second to exit), because it may have started since the last
    check. The job is read before the cleanup can delete it.
@@ -660,12 +673,17 @@ and ignore the repeats, and the two Google Cloud executors spend the time in thi
 A kill by the broker's group stop that still arrives before the executor releases the cleanup, for
 example from a machine too loaded to finish in time, therefore cannot leave the remote job or
 image behind: the cleanup runs when the executor's end releases it. Only the executor's verdict is
-lost, so the run ends as for any exit other than `123`. This does not hold when the broker service
-itself stops: the service manager then ends every process left in the broker's unit, the detached
-process included, so a run stopped as `broker-stopped` can still leave its remote job and image to
-the provider's own limits. A provider that answers the state check slower than 1.75 seconds is
-treated as not answering. A custom executor that touches a remote resource should likewise hand
-off its cleanup in the first moments of a stop, before any call that can be slow.
+lost, so the run ends as for any exit other than `123`. When the broker service itself stops, the
+service manager kills every process left in the broker's unit as soon as the broker has exited,
+so the broker first waits up to 60 seconds for the processes left in its session (see
+[machine state and ownership](#machine-state-and-ownership)). A cleanup that ends within that wait
+leaves nothing behind. The broker reports a cleanup that is still running when the wait ends, and
+that cleanup's remote job and image are left to the provider's own limits. A provider that
+answers the state check slower than 1.75 seconds is treated as not answering. A custom executor
+that touches a remote resource should likewise hand off its cleanup in the first moments of a
+stop, before any call that can be slow. It should hand it to a process in a new process group,
+not a new session, so that the cleanup outlives the kill of the executor's group and a stopping
+broker still waits for it.
 
 #### Start wait and runtime
 

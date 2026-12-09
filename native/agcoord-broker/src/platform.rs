@@ -192,6 +192,69 @@ fn process_identity(pid: u32) -> Option<(String, u32, u32, String)> {
     ))
 }
 
+/// A live process, other than the caller, in the session the caller leads.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SessionMember {
+    pub pid: u32,
+    /// Its arguments joined by spaces, empty when they cannot be read.
+    pub command: String,
+}
+
+/// The live processes other than this one in the session this process leads, in PID order.
+///
+/// A process that does not lead its session has none: only the leader of a session started
+/// every member of it, itself or through its descendants.  A zombie has already ended.
+pub fn session_members() -> std::io::Result<Vec<SessionMember>> {
+    let own = std::process::id();
+    // SAFETY: getsid(0) only reads the calling process's session ID.
+    let session = unsafe { libc::getsid(0) };
+    if u32::try_from(session).ok() != Some(own) {
+        return Ok(Vec::new());
+    }
+    let mut members = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let Some(pid) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == own {
+            continue;
+        }
+        // A process that ended since the directory was read has no stat to read.
+        let Some((state, member_session)) = process_session(pid) else {
+            continue;
+        };
+        if member_session == own && !matches!(state.as_str(), "Z" | "X") {
+            members.push(SessionMember {
+                pid,
+                command: process_command(pid),
+            });
+        }
+    }
+    members.sort_by_key(|member| member.pid);
+    Ok(members)
+}
+
+fn process_session(pid: u32) -> Option<(String, u32)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let closing = stat.rfind(')')?;
+    let fields: Vec<_> = stat.get(closing + 2..)?.split_whitespace().collect();
+    Some((fields.first()?.to_string(), fields.get(3)?.parse().ok()?))
+}
+
+fn process_command(pid: u32) -> String {
+    fs::read(format!("/proc/{pid}/cmdline"))
+        .unwrap_or_default()
+        .split(|byte| *byte == 0)
+        .filter(|argument| !argument.is_empty())
+        .map(String::from_utf8_lossy)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn process_start_token(pid: u32) -> Option<String> {
     process_identity(pid).map(|(_state, _parent, _process_group, token)| token)
 }

@@ -132,6 +132,8 @@ class RunningCoordinator:
     The suite drives the protocol-5 owner exactly as installed clients do: the state
     directory's ``config.json`` selects the executable and every observation goes through
     the public JSON commands.  The test that constructs an instance starts and stops it.
+    ``new_session`` makes the broker lead a session of its own, as the managed service and a
+    broker that ``agc`` starts do.
     """
 
     def __init__(
@@ -141,11 +143,13 @@ class RunningCoordinator:
         capacities: dict[str, int] | None = None,
         idle_timeout: float | None = 30.0,
         options: Sequence[str] = (),
+        new_session: bool = False,
     ) -> None:
         self.paths = queue_paths(state_dir=state_dir)
         self.capacities = dict(capacities) if capacities is not None else None
         self.idle_timeout = idle_timeout
         self.options = list(options)
+        self.new_session = new_session
         self.process: subprocess.Popen[bytes] | None = None
         state_dir = self.paths.state_dir
         self.stderr_path = state_dir.parent / f"{state_dir.name}.broker-stderr"
@@ -191,6 +195,7 @@ class RunningCoordinator:
                 stdout=subprocess.DEVNULL,
                 stderr=stderr,
                 env=caller_environment(),
+                start_new_session=self.new_session,
             )
         client = CoordinatorClient(state_dir=state_dir, autostart=False)
 

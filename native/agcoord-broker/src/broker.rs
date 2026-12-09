@@ -2,8 +2,8 @@ use crate::error::{AppError, Result};
 use crate::host;
 use crate::overflow::Pool;
 use crate::platform::{
-    OwnerLock, process_group_exists, same_worker_process, signal_process_group,
-    worker_identity_conflicts,
+    OwnerLock, SessionMember, process_group_exists, same_worker_process, session_members,
+    signal_process_group, worker_identity_conflicts,
 };
 use crate::store::{
     LiveSchedulerState, Paths, RunRecord, configured_preempt_after, configured_stop_grace, connect,
@@ -34,6 +34,12 @@ const IDENTITY_COMMIT_RETRY_BOUND: Duration = Duration::from_millis(1500);
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// Failure reason of a job a stopping broker ended after its stop grace.
 const BROKER_STOPPED: &str = "broker-stopped";
+/// How long a broker that leads its session waits, before it exits after a stop or a drain,
+/// for the processes its jobs left running in that session, such as the cleanup a stopped
+/// overflow executor handed off to delete its remote job.
+pub const CLEANUP_GRACE: Duration = Duration::from_secs(60);
+/// How often that wait looks for the processes again.
+const CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub struct ServeOptions {
@@ -47,6 +53,7 @@ pub struct ServeOptions {
     pub cgroup_fixture: Option<PathBuf>,
     pub project_quota_fixture: Option<PathBuf>,
     pub local_userns: Option<bool>,
+    pub cleanup_grace: Duration,
 }
 
 pub struct Broker {
@@ -79,6 +86,7 @@ pub struct Broker {
     stopped: Arc<AtomicBool>,
     stop_signals: usize,
     stop_grace: Duration,
+    cleanup_grace: Duration,
     /// How long the oldest starving row waits, from when it last entered the queue, before
     /// it may preempt later checks.
     preempt_after: Duration,
@@ -499,6 +507,7 @@ impl Broker {
             stopped,
             stop_signals: 0,
             stop_grace,
+            cleanup_grace: options.cleanup_grace,
             preempt_after,
             idle_since: None,
         })
@@ -553,6 +562,7 @@ impl Broker {
                 Err(error) => return Err(error),
             };
             if drained {
+                self.wait_for_left_processes();
                 return Ok(());
             }
             if has_live {
@@ -3097,12 +3107,89 @@ impl Broker {
                 }
             }
             match self.observe_active_once() {
-                Ok(0) => return Ok(()),
+                Ok(0) => {
+                    self.wait_for_left_processes();
+                    return Ok(());
+                }
                 Ok(_) => {}
                 Err(error) if error.code == "broker-database-busy" => {}
                 Err(error) => return Err(error),
             }
             let _ = self.socket.poll_or_sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Before the owner exits after a stop or a drain, waits up to `cleanup_grace` for the
+    /// processes its jobs left running in the session it leads, still serving clients.
+    ///
+    /// A stopped overflow executor hands the deletion of its remote job to a process in a
+    /// new process group, so that the kill of the executor's group cannot stop it, and the
+    /// process stays in this session.  A service manager that stops the broker's service
+    /// ends every process still in the service once the broker has exited, so exiting first
+    /// would leave the remote job running.  Further stop signals do not shorten the wait.  A
+    /// process still running at its end is reported and left as it is.
+    fn wait_for_left_processes(&mut self) {
+        let Some(mut left) = Self::left_processes() else {
+            return;
+        };
+        if left.is_empty() {
+            return;
+        }
+        eprintln!(
+            "AGCoord: waiting up to {seconds} seconds for {count} left by its jobs before the \
+             broker exits: {left}",
+            seconds = self.cleanup_grace.as_secs_f64(),
+            count = process_count(left.len()),
+            left = describe_processes(&left),
+        );
+        let deadline = Instant::now() + self.cleanup_grace;
+        let mut next_look = Instant::now() + CLEANUP_POLL_INTERVAL;
+        loop {
+            self.stop_signalled();
+            self.socket.serve_pending(&self.paths.state_dir, 64);
+            let now = Instant::now();
+            if now >= next_look {
+                let Some(current) = Self::left_processes() else {
+                    return;
+                };
+                left = current;
+                if left.is_empty() {
+                    return;
+                }
+                if now >= deadline {
+                    break;
+                }
+                next_look = (now + CLEANUP_POLL_INTERVAL).min(deadline);
+            }
+            let _ = self
+                .socket
+                .poll_or_sleep(next_look.saturating_duration_since(Instant::now()));
+        }
+        eprintln!(
+            "AGCoord: incident: the broker exits with {count} left by its jobs still running \
+             after waiting {seconds} seconds; a service manager that stops the broker's \
+             service ends what is left, so a remote job being deleted runs on until its \
+             provider's own limit ends it: {left}",
+            seconds = self.cleanup_grace.as_secs_f64(),
+            count = process_count(left.len()),
+            left = describe_processes(&left),
+        );
+    }
+
+    /// The processes the owner's jobs left in its session, or `None`, after reporting it,
+    /// when they cannot be listed.
+    fn left_processes() -> Option<Vec<SessionMember>> {
+        match session_members() {
+            Ok(members) => Some(members),
+            Err(error) => {
+                eprintln!(
+                    "AGCoord: incident: the broker cannot list the processes its jobs left in \
+                     its session ({error}), so it exits without waiting for them; a service \
+                     manager that stops the broker's service ends them, so a remote job being \
+                     deleted runs on until its provider's own limit ends it"
+                );
+                None
+            }
         }
     }
 
@@ -3205,6 +3292,24 @@ fn retry_bounded_database_commit(
             Err(error) => return Err(error),
         }
     }
+}
+
+/// "1 process" or "N processes".
+fn process_count(count: usize) -> String {
+    if count == 1 {
+        "1 process".to_owned()
+    } else {
+        format!("{count} processes")
+    }
+}
+
+/// Each process as its PID and, in parentheses, its command line.
+fn describe_processes(processes: &[SessionMember]) -> String {
+    processes
+        .iter()
+        .map(|process| format!("{} ({})", process.pid, process.command))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]
