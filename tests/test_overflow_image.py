@@ -45,6 +45,7 @@ def test_placement_preserves_scratch_executability(executable, inodes):
     placed = placement({
         "AGCOORD_RUN_ID": "check-scratch",
         "AGCOORD_OVERFLOW_MAX_RUNTIME": "60",
+        "AGCOORD_OVERFLOW_MAX_START_WAIT": "60",
         "AGCOORD_OVERFLOW_RESOURCES": json.dumps(resources),
         "AGCOORD_OVERFLOW_CONTRACT": json.dumps(resource_contract(resources, bindings)),
     })

@@ -292,6 +292,65 @@ class ExecutorLostContact(ExecutorError):
     """A post-submission failure where the remote command may already have run."""
 
 
+#: Seconds by which a provider's own run limit exceeds the latest end the broker can give a
+#: job: room for the broker's scheduling pass, stopping the executor, and the difference
+#: between the provider's clock and the broker's.
+PROVIDER_LIMIT_SLACK = 60
+
+
+def provider_run_limit(max_start_wait: int, max_runtime: int) -> int:
+    """Return the whole seconds a provider may run the task, counted from its start.
+
+    The broker counts the runtime from its record of ``running``, which comes after the
+    task starts by however long the executor took to see and report it.  However long that
+    is, the broker refuses a ``running`` report once the start wait has passed since
+    placement, and the task cannot start before its placement, so the broker's runtime
+    bound ends less than ``max_start_wait + max_runtime`` after the task's start.
+    """
+    return max_start_wait + max_runtime + PROVIDER_LIMIT_SLACK
+
+
+class StageReports:
+    """Report a cloud job's stages to the broker as the executor observes them.
+
+    Each stage other than ``running`` is sent once, whatever the answer: only its display
+    depends on it.  ``running`` starts the broker's runtime bound, so a refused or failed
+    report is sent again at each later observation, and after ``attempts`` failures the job
+    ends without a verdict rather than run on until the start wait stops it.
+    """
+
+    def __init__(
+        self,
+        report: Callable[[str, Callable[[str], None]], bool],
+        say: Callable[[str], None],
+        attempts: int,
+    ) -> None:
+        self._report = report
+        self._say = say
+        self._attempts = attempts
+        self._sent: set[str] = set()
+        self._running_failures = 0
+        self.running_accepted = False
+
+    def once(self, stage: str) -> None:
+        if stage not in self._sent:
+            self._sent.add(stage)
+            self._report(stage, self._say)
+
+    def running(self) -> None:
+        if self.running_accepted:
+            return
+        if self._report("running", self._say):
+            self.running_accepted = True
+            return
+        self._running_failures += 1
+        if self._running_failures >= self._attempts:
+            raise ExecutorLostContact(
+                f"the broker did not accept that the job is running after "
+                f"{self._running_failures} reports"
+            )
+
+
 def follow_job(
     *,
     state: Callable[[], str],
@@ -325,8 +384,10 @@ def follow_job(
             failures = 0
             if observed != current:
                 current = observed
-                on_state(current)
                 say(f"job is {current}")
+            # Called at every observation, so a report the broker did not accept is sent
+            # again at the next one.
+            on_state(current)
             try:
                 relay()
             except ExecutorError:

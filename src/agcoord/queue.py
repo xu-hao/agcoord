@@ -2473,6 +2473,42 @@ class CoordinatorClient:
             raise CoordinatorError("native broker returned an invalid child lease list")
         return result
 
+    def report_overflow_stage(self, stage: str) -> str | None:
+        """Report that the placed job this overflow executor carries reached ``stage``.
+
+        ``stage`` is ``image-pushed``, ``submitted``, ``scheduled``, or ``running``; the
+        broker counts the pool's runtime bound from ``running``.  Only a process inside the
+        admitted run's worker tree may report, while the run is placed and running.  Returns
+        the recorded time of the stage, which is the first report's when it was reported
+        before.
+        """
+        run_id = self._admitted_callback_run_id()
+        self._ensure_broker(admitted_callback=True)
+        owner_pid = os.getpid()
+        owner_token = _process_start_token(owner_pid)
+        if owner_token is None:
+            raise CoordinatorError("cannot identify overflow executor process")
+        result = self._native_callback_invoke(
+            "overflow-stage",
+            (
+                "--run-id",
+                run_id,
+                "--stage",
+                stage,
+                "--owner-pid",
+                str(owner_pid),
+                "--owner-start-token",
+                owner_token,
+            ),
+        )
+        if (
+            not isinstance(result, dict)
+            or result.get("run_id") != run_id
+            or not isinstance(result.get("at"), (str, type(None)))
+        ):
+            raise CoordinatorError("native broker returned an invalid overflow stage receipt")
+        return result["at"]
+
     def release_child_cpu_lease(self, lease_id: str) -> dict[str, Any]:
         self._admitted_callback_run_id()
         self._ensure_broker(admitted_callback=True)

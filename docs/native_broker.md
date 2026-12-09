@@ -241,8 +241,9 @@ protocol, implementation, and supported target. Ordinary client commands keep th
 release-line policy.
 
 Managed admitted workers retain a deliberately narrow callback surface for their own run:
-admission verification, land phase/result reporting, own-run status, and authenticated child
-CPU leases. A user namespace cannot represent the installed file's host-root owner, so Linux
+admission verification, land phase/result reporting, own-run status, authenticated child
+CPU leases, and an overflow executor's
+[stage reports](coordinator.md#start-wait-and-runtime). A user namespace cannot represent the installed file's host-root owner, so Linux
 reports that owner as the overflow UID inside the worker. The callback selector never treats an
 overflow UID as ownership evidence by itself. It accepts only the fixed host-package path in
 managed release mode, with exact one-entry UID and GID identity maps, denied `setgroups`, the

@@ -62,6 +62,7 @@ ROW_KEYS = {
     "publication",
     "batch",
     "batch_slice",
+    "overflow_stages",
     "failure_reason",
     "phase",
     "gate_exit_status",
