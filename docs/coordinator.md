@@ -2745,7 +2745,11 @@ reports that the job waits again, and continues with the next attempt. Every lin
 coordinator writes about why a job ended or went back to the queue (a preemption, an overflow
 pool that did not start it), and the batch log a batched land's member receives from its leader,
 is in the job's log before its row changes, so a client that sees the change and prints the log
-to its end has printed them all. The stream ends with
+to its end has printed them all. The row is authoritative: a log the coordinator cannot write
+does not hold up the change and is reported in its diagnostics, and a coordinator lost just
+before recording a change may leave a line about a change its replacement decides differently
+(see [broker-authored transitions](native_broker.md#broker-authored-transitions)). The stream
+ends with
 the job's own exit
 status, with 70 when a terminal row carries none, with 130 when the caller interrupted it and
 cancellation was requested, and with 75 when the client lost contact with the coordinator

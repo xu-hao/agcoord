@@ -6185,14 +6185,25 @@ pub fn reuse_batch_member_gate(paths: &Paths, request: &BatchMemberReuseRequest)
 /// commits: a client following the member prints its log once it sees the row has ended.
 ///
 /// The caller holds the database write lock meanwhile, so the kernel copies the file rather
-/// than this process reading the whole log into memory and writing it out again.
+/// than this process reading the whole log into memory and writing it out again. A leader that
+/// has no log leaves nothing to copy. A copy that fails does not hold up the member's end: it is
+/// reported on standard error as an incident naming both runs and paths.
 fn copy_leader_log_to_member(paths: &Paths, leader_run_id: &str, member_run_id: &str) {
     if leader_run_id == member_run_id {
         return;
     }
     let source = paths.logs.join(format!("{leader_run_id}.log"));
     let target = paths.logs.join(format!("{member_run_id}.log"));
-    let _ = fs::copy(&source, &target);
+    match fs::copy(&source, &target) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !source.exists() => {}
+        Err(error) => eprintln!(
+            "AGCoord: incident: cannot copy the log of batch leader {leader_run_id} at {} to \
+             member {member_run_id} at {}: {error}; the member's log does not hold the batch log",
+            source.display(),
+            target.display()
+        ),
+    }
 }
 
 pub fn finish_batch_member(

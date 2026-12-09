@@ -8658,6 +8658,84 @@ fn a_requeue_repeated_by_a_replacement_owner_writes_its_notice_once() {
 }
 
 #[test]
+fn a_requeue_whose_notice_cannot_be_written_still_commits_and_is_reported() {
+    let temporary = TestDirectory::new("preempt-notice-unwritable");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    write_broker_config(&state, json!({"preempt_after": 0}));
+    let mut broker = RunningBroker::start(&state, &[("jobs", 8), ("cpu", 4)]);
+    let path = |name: &str| temporary.path().join(name);
+    let _releases = ReleaseFiles(vec![
+        path("holder-release"),
+        path("starving-release"),
+        path("victim-release"),
+    ]);
+    submit_check(
+        &state,
+        &checkout,
+        "check-holder",
+        "repo-a",
+        attempt_command(&path("holder-starts"), &path("holder-release")),
+        &[("cpu", 2)],
+    );
+    wait_status(&state, "check-holder", "running");
+    submit_check(
+        &state,
+        &checkout,
+        "check-starving",
+        "repo-a",
+        attempt_command(&path("starving-starts"), &path("starving-release")),
+        &[("cpu", 4)],
+    );
+    submit_check(
+        &state,
+        &checkout,
+        "check-victim",
+        "repo-b",
+        attempt_command(&path("victim-starts"), &path("victim-release")),
+        &[("cpu", 2)],
+    );
+    wait_for(Duration::from_secs(10), || {
+        attempts_started(&path("victim-starts")) == 1
+    });
+    // The running attempt keeps the file it has open, now under another name, and a
+    // directory takes the log's place, so the broker cannot open the log.
+    let log = state.join("logs").join("check-victim.log");
+    fs::rename(&log, path("first-attempt.log")).unwrap();
+    fs::create_dir(&log).unwrap();
+
+    // The victim is preempted; its requeue commits although its notice cannot be written.
+    fs::write(path("holder-release"), "release").unwrap();
+    wait_for(Duration::from_secs(10), || {
+        attempts_started(&path("starving-starts")) == 1
+    });
+    let requeued = status(&state, "check-victim");
+    assert_eq!(requeued["status"], "queued");
+    assert_eq!(requeued["attempts"], 2);
+    assert_eq!(requeued["preempted_by"], "check-starving");
+
+    // With its log writable again, the next attempt runs as usual.
+    fs::remove_dir(&log).unwrap();
+    fs::write(path("starving-release"), "release").unwrap();
+    fs::write(path("victim-release"), "release").unwrap();
+    assert_eq!(wait_status(&state, "check-victim", "passed")["attempts"], 2);
+    let (exit, stderr) = broker.terminate_with_stderr();
+    assert!(exit.success(), "{stderr}");
+    let reported = format!(
+        "AGCoord: incident: cannot open the log of check-victim at {}: ",
+        log.display()
+    );
+    assert!(stderr.contains(&reported), "{stderr}");
+    for written in [
+        fs::read_to_string(path("first-attempt.log")).unwrap(),
+        run_log(&state, "check-victim"),
+    ] {
+        assert!(!written.contains("AGCoord: preempted by"), "{written}");
+    }
+}
+
+#[test]
 fn a_starving_row_preempts_the_latest_submitted_check_after_preempt_after() {
     let temporary = TestDirectory::new("preempt-latest");
     let state = temporary.path().join("state");
@@ -12529,7 +12607,7 @@ fn submit_batch_land(
 fn a_batch_member_that_ends_already_has_the_batch_log() {
     let temporary = TestDirectory::new("land-batch-member-log");
     let state = temporary.path().join("state");
-    let worktrees: Vec<PathBuf> = (1..=4)
+    let worktrees: Vec<PathBuf> = (1..=5)
         .map(|index| temporary.path().join(format!("wt{index}")))
         .collect();
     for worktree in &worktrees {
@@ -12570,7 +12648,10 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
         entered_gate.to_str().unwrap().to_owned(),
         release_gate.to_str().unwrap().to_owned(),
     ];
-    for (index, run_id) in ["land-1", "land-2", "land-3"].into_iter().enumerate() {
+    for (index, run_id) in ["land-1", "land-2", "land-3", "land-4"]
+        .into_iter()
+        .enumerate()
+    {
         let branch = format!("feat/{run_id}");
         let request = (101 + index).to_string();
         submit_batch_land(
@@ -12616,7 +12697,7 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
     let claimed = Command::new(BROKER)
         .arg("claim-batch")
         .args(identity)
-        .args(["--members-json", r#"["land-2","land-3"]"#])
+        .args(["--members-json", r#"["land-2","land-3","land-4"]"#])
         .output()
         .unwrap();
     assert!(
@@ -12652,8 +12733,11 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
     let log = follower_log(&state, "land-2");
     assert!(log.contains("combined gate output\n"), "{log:?}");
 
-    // The leader's gate fails while the other member is still in its batch, so the member
-    // ends with the leader.
+    // The leader's gate fails while the other members are still in its batch, so they end
+    // with the leader. One of them has a directory where its log would be, so the batch log
+    // cannot be copied there: the member still ends, and the broker reports the failure.
+    let unwritable = state.join("logs").join("land-4.log");
+    fs::create_dir(&unwritable).unwrap();
     fs::write(&release_gate, "release").unwrap();
     wait_until_stopped(&broker, || status(&state, "land-1")["status"] == "failed");
     let member = status(&state, "land-3");
@@ -12661,8 +12745,18 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
     let log = follower_log(&state, "land-3");
     assert!(log.contains("combined gate output\n"), "{log:?}");
     assert_eq!(member["log_bytes"], log.len());
+    assert_eq!(status(&state, "land-4")["status"], "failed");
+    assert!(unwritable.is_dir());
     signal_process(broker.pid(), "-CONT");
-    assert!(broker.terminate().success());
+    let (exit, stderr) = broker.terminate_with_stderr();
+    assert!(exit.success(), "{stderr}");
+    let reported = format!(
+        "AGCoord: incident: cannot copy the log of batch leader land-1 at {} to member land-4 \
+         at {}: ",
+        state.join("logs").join("land-1.log").display(),
+        unwritable.display()
+    );
+    assert!(stderr.contains(&reported), "{stderr}");
 }
 
 #[test]

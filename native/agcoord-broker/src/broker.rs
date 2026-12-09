@@ -833,41 +833,69 @@ impl Broker {
     /// Append coordinator lines to a run's log, starting on a line of their own.
     ///
     /// When the log already ends with exactly these lines it is left as it is, so a pass
-    /// that is repeated after its commit failed, or that a replacement owner repeats, does
-    /// not write them twice.
+    /// that is repeated after its commit failed, or a preemption requeue that a replacement
+    /// owner completes, does not write them twice.  A log that cannot be written does not
+    /// hold up the change the lines explain: each failure is reported on standard error as
+    /// an incident naming the run and the log's path.
     fn append_run_log(&self, run_id: &str, lines: &[String]) {
         use std::io::{Read, Seek, SeekFrom, Write};
-        let Ok(mut log) = OpenOptions::new()
+        let path = self.paths.logs.join(format!("{run_id}.log"));
+        let mut log = match OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
             .mode(0o600)
-            .open(self.paths.logs.join(format!("{run_id}.log")))
-        else {
-            return;
+            .open(&path)
+        {
+            Ok(log) => log,
+            Err(error) => {
+                eprintln!(
+                    "AGCoord: incident: cannot open the log of {run_id} at {}: {error}; its \
+                     coordinator lines are not in it",
+                    path.display()
+                );
+                return;
+            }
         };
         let block: String = lines.iter().map(|line| format!("{line}\n")).collect();
         // The end of the log: as many bytes as the block, and the one before them.
-        let size = log.seek(SeekFrom::End(0)).unwrap_or(0);
-        let mut tail = vec![0_u8; (block.len() as u64 + 1).min(size) as usize];
-        let read = log
-            .seek(SeekFrom::Start(size - tail.len() as u64))
-            .and_then(|_| log.read_exact(&mut tail))
-            .is_ok();
-        if read
-            && tail.ends_with(block.as_bytes())
-            && (tail.len() == block.len() || tail[0] == b'\n')
-        {
-            return;
-        }
-        let unterminated = read && tail.last().is_some_and(|last| *last != b'\n');
+        let tail = log.seek(SeekFrom::End(0)).and_then(|size| {
+            let mut tail = vec![0_u8; (block.len() as u64 + 1).min(size) as usize];
+            log.seek(SeekFrom::Start(size - tail.len() as u64))?;
+            log.read_exact(&mut tail)?;
+            Ok(tail)
+        });
+        let unterminated = match &tail {
+            Ok(tail)
+                if tail.ends_with(block.as_bytes())
+                    && (tail.len() == block.len() || tail[0] == b'\n') =>
+            {
+                return;
+            }
+            Ok(tail) => tail.last().is_some_and(|last| *last != b'\n'),
+            Err(error) => {
+                eprintln!(
+                    "AGCoord: incident: cannot read the end of the log of {run_id} at {}: \
+                     {error}; its coordinator lines are appended without checking for an \
+                     earlier copy",
+                    path.display()
+                );
+                false
+            }
+        };
         // One append, so the lines are never interleaved with output of a worker still alive.
         let text = if unterminated {
             format!("\n{block}")
         } else {
             block
         };
-        let _ = log.write_all(text.as_bytes());
+        if let Err(error) = log.write_all(text.as_bytes()) {
+            eprintln!(
+                "AGCoord: incident: cannot append the coordinator lines of {run_id} to its log \
+                 at {}: {error}",
+                path.display()
+            );
+        }
     }
 
     /// Write the lines that explain how a run ends or why it returns to the queue, inside the
@@ -875,7 +903,8 @@ impl Broker {
     ///
     /// A client following the run prints its log to the end once it sees the row change and
     /// may then stop reading, so every line that belongs to the change is in the log before
-    /// any client can see it.
+    /// any client can see it, unless writing the log fails, which is reported and does not
+    /// hold up the change.
     fn log_finish(&self, run_id: &str, lines: &[String]) {
         self.append_run_log(run_id, lines);
         self.crash("finish-log");

@@ -12,8 +12,11 @@ versioning; dates use ISO 8601.
   (`agc run`, `agc full`, `agc land`, `agc log --follow`) that saw it finished, printed its log
   to the end and exited could miss them, and one that saw it requeued could report that it waited
   again before printing why. They are now in the log before any client can see the change, and a
-  change the coordinator repeats after a failed commit or a restart does not write them twice.
-  #508 — lines written after a run's terminal commit can be missed by a follower.
+  change the coordinator reaches again after a failed commit does not write them twice. The row
+  stays authoritative: a log that cannot be written no longer fails silently but is reported as
+  an `AGCoord: incident:` line in the broker's diagnostics, naming the run and the log's path, and
+  does not hold up the change. #508 — lines written after a run's terminal commit can be missed
+  by a follower.
 - Count an overflow pool's `max_runtime` from the moment the job's command is running instead of
   from placement, so building and pushing the image, the provider's queue, and machine start no
   longer use up the time the command may run. A new optional pool key, `max_start_wait` (positive
