@@ -39,6 +39,16 @@ def _log_page(run_id: str, offset: int, text: str, *, eof: bool) -> dict[str, ob
     }
 
 
+def _pages_to_eof(client, run_id: str, offset: int):
+    """Yield a fake client's log pages through EOF, as ``CoordinatorClient.iter_log_pages``."""
+    while True:
+        page = client.log(run_id, offset=offset)
+        yield page
+        if page["eof"]:
+            return
+        offset = page["next_offset"]
+
+
 def _row(
     run_id: str,
     status: str,
@@ -228,6 +238,9 @@ def fake_client(monkeypatch):
             if offset == 0:
                 return _log_page(run_id, 0, "first\n", eof=False)
             return _log_page(run_id, 6, "second\n", eof=True)
+
+        def iter_log_pages(self, run_id, *, offset=0):
+            yield from _pages_to_eof(self, run_id, offset)
 
         def submit(self, command, **metadata):
             observations["submitted"].append((list(command), metadata))
@@ -2065,6 +2078,9 @@ def test_cli_log_drains_multipage_output_without_per_page_status_or_sleep(monkey
             remaining = full_text[offset:available]
             piece = remaining[:8]
             return _log_page(run_id, offset, piece, eof=offset + len(piece) >= available)
+
+        def iter_log_pages(self, run_id: str, *, offset: int = 0):
+            yield from _pages_to_eof(self, run_id, offset)
 
         def status(self, run_id: str):
             status_calls.append(run_id)

@@ -13,8 +13,11 @@ versioning; dates use ISO 8601.
   and the clients decode those as one stream, printing such a character whole with the page that
   completes it. Bytes that are not UTF-8 still print as U+FFFD, as does a character left
   incomplete where the printed log ends. `text` remains, decoded from its page alone, so
-  `agc --json log` prints it as before alongside `data`. #507 — a follower prints replacement
-  characters when a multi-byte character is split across log pages.
+  `agc --json log` prints it as before alongside `data`. The client refuses a log page without
+  `data`, so it requires a broker that sends it, as a broker of its own release line does.
+  `CoordinatorClient.read_log` cut short by `max_bytes` inside a character now returns that
+  character's first byte as `next_offset`, so a read resuming there prints it whole. #507 — a
+  follower prints replacement characters when a multi-byte character is split across log pages.
 - Count an overflow pool's `max_runtime` from the moment the job's command is running instead of
   from placement, so building and pushing the image, the provider's queue, and machine start no
   longer use up the time the command may run. A new optional pool key, `max_start_wait` (positive

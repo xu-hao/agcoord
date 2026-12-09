@@ -1044,7 +1044,7 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 print(remainder, end="", file=out, flush=args.follow)
             return 0
 
-        if not args.follow and hasattr(client, "iter_log_pages"):
+        if not args.follow:
             for page in client.iter_log_pages(args.run_id, offset=0):
                 show(page)
             return finish()
@@ -1059,8 +1059,6 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 offset = next_offset
                 continue
             offset = next_offset
-            if not args.follow:
-                return finish()
             row = client.status(args.run_id)
             if row["status"] not in {"queued", "running"}:
                 trailing = client.log(args.run_id, offset=offset)

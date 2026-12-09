@@ -186,6 +186,26 @@ def test_a_follower_prints_a_character_whole_when_the_job_has_written_part_of_it
     assert _streamed(output.read_bytes(), log) == log
 
 
+def test_a_read_cut_short_inside_a_character_resumes_at_its_first_byte(logs: Logs) -> None:
+    written = b"log begins\n\xc3\xa9\n\xe2\x82\xac\n\xf0\x9f\x98\x80\nlog ends\n"
+    finished = logs.agc("run", "--label", "short reads", "--",
+                        *_job(f"import os; os.write(1, {written!r})"))
+    assert finished.returncode == 0, finished.stderr
+    run_id = logs.client.snapshot()["recent"][0]["run_id"]
+    assert logs.log_file(run_id) == written
+
+    for character, split in SPLITS:
+        start = written.index(character)
+        cut = logs.client.read_log(run_id, max_bytes=start + split)
+        resumed = logs.client.read_log(run_id, offset=cut["next_offset"])
+
+        assert cut["truncated"] is True
+        assert cut["text"].encode("utf-8") == written[:start]
+        assert cut["next_offset"] == start
+        assert resumed["text"].encode("utf-8") == written[start:]
+        assert resumed["eof"] is True
+
+
 def test_a_log_that_is_not_utf8_prints_replacements_and_ends_its_follower(logs: Logs) -> None:
     # Invalid bytes, a sequence cut short by a later byte, and an incomplete sequence at the very
     # end of the log, which no later byte will complete.

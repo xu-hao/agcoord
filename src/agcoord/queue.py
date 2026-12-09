@@ -3025,9 +3025,12 @@ class CoordinatorClient:
         else:
             truncated = True
         if eof:
-            # Stopping at the log's end decodes all it holds; a read cut short by ``max_bytes``
-            # leaves out a character it ends inside.
+            # Stopping at the log's end decodes all it holds.
             pages.append(text.finish())
+        else:
+            # A read cut short by ``max_bytes`` leaves out a character it ends inside, and
+            # ``next_offset`` is that character's first byte, so a read resuming there prints it.
+            current_offset -= text.pending()
         return {
             "run_id": run_id,
             "offset": offset,
@@ -3232,6 +3235,10 @@ class LogText:
     def decode(self, page: Mapping[str, Any]) -> str:
         """Return the text that ``page`` completes, keeping an incomplete trailing character."""
         return self._decoder.decode(_log_page_bytes(page))
+
+    def pending(self) -> int:
+        """Return how many bytes of an incomplete character the last page ended with."""
+        return len(self._decoder.getstate()[0])
 
     def finish(self) -> str:
         """Return what is left of an incomplete character at the end of the log, replaced."""
