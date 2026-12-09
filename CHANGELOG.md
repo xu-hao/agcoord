@@ -10,8 +10,12 @@ versioning; dates use ISO 8601.
   (`agc show`, `agc list --json`, the TUI). A submission whose worst-case reservation exceeds a
   pool's whole daily budget no longer counts that pool as a runtime that can hold it, so a claim
   that nothing else can hold is refused at once, naming the pool, the reservation and the budget,
-  instead of waiting in the queue for good. #486 — Tell users when an overflow pool's budget keeps
-  a job from being placed.
+  instead of waiting in the queue for good. Together with the C x (S + R) reservation below, a
+  claim an earlier release accepted may now be refused by `agc run` when nothing else can run it:
+  with `budget.cpu_hours_per_day` 24, `max_runtime` 3600 and the default start wait of 900
+  seconds, a 20-CPU claim that this machine cannot hold reserves 25 CPU-hours and is refused at
+  submission; lower `max_start_wait`, raise the budget, or claim fewer CPUs to keep it. #486 — Tell
+  users when an overflow pool's budget keeps a job from being placed.
 
 - Count an overflow pool's `max_runtime` from the moment the job's command is running instead of
   from placement, so building and pushing the image, the provider's queue, and machine start no

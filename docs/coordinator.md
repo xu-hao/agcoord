@@ -559,7 +559,7 @@ allowed runtime offers every requested resource and capability together. A pool 
 counts as such a runtime only when the claim's worst-case reservation (below) fits the pool's
 whole daily budget, since no budget day could place it otherwise; when only such pools would
 offer the claim, the refusal names each of them with the reservation and the budget, for
-example `overflow pool cloud can never hold this claim: it reserves 25 CPU-hours (20 CPUs for
+for a pool with a 24 CPU-hour budget, `overflow pool cloud can never hold this claim: it reserves 25 CPU-hours (20 CPUs for
 the 900-second start wait plus the 3600-second runtime), more than the pool's daily budget of
 24 CPU-hours`. A retained `merge` never overflows.
 
