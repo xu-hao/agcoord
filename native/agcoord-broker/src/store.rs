@@ -2308,6 +2308,60 @@ pub struct LiveSchedulerState {
     pub preemption: crate::preempt::Live,
     /// What the preemption that is still stopping its victims holds back.
     pub hold: Option<crate::preempt::Hold>,
+    /// Whether a guarded recovery limits which queued rows may start.
+    pub recovery: bool,
+}
+
+/// The running rows and what each one holds, without the queue behind them.
+pub struct RunningState {
+    pub active: Vec<RunRecord>,
+    pub placed: BTreeMap<String, String>,
+    pub batch_followers: BTreeMap<String, String>,
+    pub batch_owners: BTreeMap<String, String>,
+}
+
+/// Load running rows, their pool placements, and active land-batch membership from one
+/// snapshot.  Observing running work reads none of the queue, so it costs the same however
+/// many rows wait.
+pub fn load_running_state(connection: &Connection) -> Result<RunningState> {
+    ensure_land_batch_schema(connection)?;
+    connection
+        .execute_batch("BEGIN DEFERRED")
+        .map_err(map_database_error)?;
+    let loaded = (|| {
+        Ok(RunningState {
+            active: load_runs_with_status(connection, "running")?,
+            placed: crate::overflow::live_placements(connection)?,
+            batch_followers: active_batch_followers(connection)?,
+            batch_owners: active_batch_owners(connection)?,
+        })
+    })();
+    match loaded {
+        Ok(state) => {
+            connection
+                .execute_batch("COMMIT")
+                .map_err(map_database_error)?;
+            Ok(state)
+        }
+        Err(error) => {
+            let _ = connection.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
+fn load_runs_with_status(connection: &Connection, status: &str) -> Result<Vec<RunRecord>> {
+    let mut statement = connection
+        .prepare("SELECT * FROM runs WHERE status = ?1 ORDER BY sequence")
+        .map_err(map_database_error)?;
+    let mut rows = statement
+        .query(params![status])
+        .map_err(map_database_error)?;
+    let mut selected = Vec::new();
+    while let Some(row) = rows.next().map_err(map_database_error)? {
+        selected.push(run_from_row(row)?);
+    }
+    Ok(selected)
 }
 
 /// Load live runs, pool placements, active land-batch membership, and preemption state from
@@ -2330,7 +2384,7 @@ pub fn load_live_scheduler_state(connection: &Connection) -> Result<LiveSchedule
             .filter(|run| run.status == "queued")
             .cloned()
             .collect();
-        crate::recovery::filter_queued(connection, &mut queued)?;
+        let recovery = crate::recovery::filter_queued(connection, &mut queued)?;
         let placed = crate::overflow::live_placements(connection)?;
         let batch_followers = active_batch_followers(connection)?;
         let batch_owners = active_batch_owners(connection)?;
@@ -2344,6 +2398,7 @@ pub fn load_live_scheduler_state(connection: &Connection) -> Result<LiveSchedule
             batch_owners,
             preemption,
             hold,
+            recovery,
         })
     })();
     match loaded {

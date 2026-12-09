@@ -9,6 +9,7 @@ running a real job is a benchmark, not a test.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ import agcoord
 
 FAKE_GCLOUD = """\
 #!{python}
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 
 state = Path(os.environ["FAKE_STATE"])
@@ -100,6 +101,13 @@ def simulate_submitted_command(cmd, *, project, log_name_base, chunk_lines):
     batches.append([])
     (state / "logs.json").write_text(json.dumps(batches))
     return proc.returncode, len(chunks)
+
+
+def answer_slowly():
+    # The provider takes this many seconds to answer a check of a job's state.
+    delay = state / "describe-delay"
+    if delay.exists():
+        time.sleep(float(delay.read_text()))
 
 
 verb = argv[:3]
@@ -178,6 +186,7 @@ elif verb == ["batch", "jobs", "submit"]:
         )
     print(json.dumps({{"uid": "job-uid-1", "createTime": "2026-11-11T00:00:00Z"}}))
 elif verb == ["batch", "jobs", "describe"]:
+    answer_slowly()
     state_name = next_of("states", ["QUEUED", "RUNNING", "SUCCEEDED"])
     print(json.dumps({{"status": {{"state": state_name}}}}))
 elif verb == ["batch", "tasks", "describe"]:
@@ -221,6 +230,7 @@ elif verb == ["run", "jobs", "execute"]:
     metadata = {{"name": argv[3] + "-x7k2p", "creationTimestamp": "2026-11-11T00:00:00Z"}}
     print(json.dumps({{"metadata": metadata, "status": {{}}}}))
 elif argv[:4] == ["run", "jobs", "executions", "describe"]:
+    answer_slowly()
     name = next_of("states", ["PENDING", "RUNNING", "SUCCEEDED"])
     status = {{
         "PENDING": {{}},
@@ -316,6 +326,23 @@ CONTRACT = {
 RESOURCES = {"jobs": 1, "cpu": 4, "memory": MEMORY}
 
 
+#: How the broker ends a worker it stops: it signals the worker's process group with SIGTERM on
+#: every pass of its loop, and with SIGKILL once this long has passed since the first signal.
+BROKER_STOP_PASS_SECONDS = 0.025
+BROKER_STOP_GRACE_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class Stop:
+    """How an executor ended when the broker stopped it."""
+
+    returncode: int
+    #: Seconds from the broker's first signal until the executor itself ended.
+    seconds: float
+    #: Whether the broker's SIGKILL reached the executor while it was still running.
+    killed: bool
+
+
 def entry(identity: str, text: str, log: str = "batch_task_logs") -> dict[str, str]:
     """Return one Cloud Logging entry whose time follows from the last digit of its ID."""
     return {
@@ -387,6 +414,19 @@ class Cloud:
         """
         self.state.joinpath("stop-signal-off-main-thread").touch()
 
+    def provider_answers_state_checks_after(self, seconds: float) -> None:
+        """Make every later check of the job's state take this long to be answered."""
+        self.state.joinpath("describe-delay").write_text(str(seconds))
+
+    def repeat_the_stop_before_it_is_ignored(self) -> None:
+        """Make the broker's next stop signal arrive just as the executor accepts the first.
+
+        The executor ignores stop signals as the first step of handling a stop.  The signal
+        that arrives in the few instructions before that cannot be sent on purpose, so the
+        stage stand-in sends it from the step itself, which is the same moment made certain.
+        """
+        self.state.joinpath("repeat-stop-before-ignoring").touch()
+
     def wait_until_waiting_between_polls(self, process: subprocess.Popen[str]) -> None:
         """Return once the executor has reported its job submitted and sleeps until its next poll.
 
@@ -449,8 +489,11 @@ class Cloud:
         self,
         *command: str,
         options: tuple[str, ...] = (),
+        leader: bool = False,
         **overrides: str,
     ) -> subprocess.Popen[str]:
+        """Start the executor; ``leader`` makes it lead its own process group, as it does
+        under the broker, so that :meth:`stop_as_the_broker_does` can signal the group."""
         return subprocess.Popen(
             self.command(*command, options=options),
             cwd=self.repository,
@@ -458,7 +501,50 @@ class Cloud:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=leader,
         )
+
+    def stop_as_the_broker_does(
+        self,
+        process: subprocess.Popen[str],
+        *,
+        grace: float = BROKER_STOP_GRACE_SECONDS,
+    ) -> Stop:
+        """Replay the broker's stop of an executor that leads its own process group.
+
+        The group is signalled with SIGTERM every pass, and with SIGKILL from ``grace``
+        seconds after the first signal, until nothing of the group is left.  The group's
+        remaining members are then gone too, like the broker's drain of a finished worker.
+        """
+        group = process.pid
+        first = time.monotonic()
+        ended: float | None = None
+        killed = False
+        while True:
+            elapsed = time.monotonic() - first
+            if ended is None and process.poll() is not None:
+                ended = elapsed
+            try:
+                if elapsed >= grace:
+                    killed = killed or ended is None
+                    os.killpg(group, signal.SIGKILL)
+                else:
+                    os.killpg(group, signal.SIGTERM)
+            except ProcessLookupError:
+                break
+            time.sleep(BROKER_STOP_PASS_SECONDS)
+        assert process.returncode is not None or process.poll() is not None
+        return Stop(process.returncode, elapsed if ended is None else ended, killed)
+
+    def reap(self, process: subprocess.Popen[str]) -> None:
+        """End an executor and everything it started, whatever the test reached."""
+        if process.poll() is None:
+            process.kill()
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        process.communicate()
 
     def run(
         self,
