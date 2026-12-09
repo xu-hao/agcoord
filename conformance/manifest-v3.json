@@ -230,7 +230,7 @@
     {
       "id": "resources.overflow-pools",
       "domain": "resources",
-      "description": "A job that allowed overflow and has waited past a pool's threshold runs through that pool's executor under the pool's capacities, single-job limit, start wait counted from placement, hard runtime counted from the executor's running report, and daily CPU-hour budget, with enforcement delegated to the executor; only the run's worker tree may report its stages, a run never reported running is requeued at the start wait, counting a pre-start return unless its provider had accepted it (submitted or scheduled), in which case nothing is charged and the pool enters a capacity backoff that takes no new placements and grows once per round of a shortage, a land sends only its gate, an executor without a verdict ends the run without one, and local allocations and jobs that did not allow overflow are unaffected.",
+      "description": "A job that allowed overflow and has waited past a pool's threshold runs through that pool's executor under the pool's capacities, single-job limit, start wait counted from placement, hard runtime counted from the executor's running report, and daily CPU-hour budget, with enforcement delegated to the executor; only the run's worker tree may report its stages, a run never reported running is requeued at the start wait, counting a pre-start return unless its provider had accepted it (submitted or scheduled), in which case, whatever the stopped executor's exit, nothing is charged and the pool enters a capacity backoff that takes no new placements and grows once per round of a shortage, a land sends only its gate, an executor without a verdict ends the run without one, and local allocations and jobs that did not allow overflow are unaffected.",
       "tests": {
         "rust_native": [
           "scheduler::an_eligible_row_overflows_to_a_pool_after_its_wait_threshold",
@@ -239,6 +239,8 @@
           "scheduler::a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_started",
           "scheduler::a_start_wait_timeout_after_submission_backs_the_pool_off_without_charging_anything",
           "scheduler::start_wait_timeouts_of_jobs_placed_together_grow_the_capacity_backoff_once",
+          "scheduler::an_executor_exiting_143_at_a_capacity_stop_still_requeues_the_job",
+          "scheduler::an_executor_killed_at_a_capacity_stop_still_requeues_the_job",
           "scheduler::an_executor_stopped_at_the_start_wait_without_confirming_ends_without_a_verdict",
           "scheduler::only_the_placed_runs_worker_tree_may_report_its_stages",
           "scheduler::a_spool_whose_placements_predate_stage_times_is_readable_before_an_owner_upgrades_it",

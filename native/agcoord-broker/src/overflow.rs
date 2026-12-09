@@ -921,6 +921,29 @@ pub fn executor_not_started(run: &RunRecord, exit_status: i64) -> bool {
     }
 }
 
+/// Whether the broker stopped a placed run at its start wait after the provider accepted it
+/// (`submitted` or `scheduled` reported) and before any `running` report.  No verdict can come
+/// from that attempt: a late `running` report is refused and the executor deletes the remote
+/// job, so the run is requeued with a capacity backoff whatever the executor's exit.
+pub fn stopped_waiting_for_capacity(connection: &Connection, run: &RunRecord) -> Result<bool> {
+    if !run.cancel_requested
+        || run.failure_reason.as_deref() != Some(START_WAIT_EXCEEDED)
+        || !schema_present(connection)?
+    {
+        return Ok(false);
+    }
+    Ok(connection
+        .query_row(
+            "SELECT (submitted_at IS NOT NULL OR scheduled_at IS NOT NULL) AND running_at IS NULL
+               FROM overflow_placements WHERE run_id = ?1 AND settled = 0",
+            params![run.run_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(map_database_error)?
+        .unwrap_or(false))
+}
+
 /// Whether a placed run's executor reported that it could not obtain a verdict.  A land
 /// reports its gate's status; every other kind reports the executor's own exit status.
 pub fn executor_failed(run: &RunRecord, exit_status: i64) -> bool {

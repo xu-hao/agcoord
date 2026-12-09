@@ -1033,9 +1033,10 @@ impl Broker {
             };
             let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
             let executor_not_started = placed
-                && overflow::executor_not_started(&run, exit_status)
-                && (!run.cancel_requested
-                    || overflow::stopped_at_bound(run.failure_reason.as_deref()));
+                && ((overflow::executor_not_started(&run, exit_status)
+                    && (!run.cancel_requested
+                        || overflow::stopped_at_bound(run.failure_reason.as_deref())))
+                    || overflow::stopped_waiting_for_capacity(connection, &run)?);
             let executor_failed = placed && overflow::executor_failed(&run, exit_status);
             let (status, selected_exit, failure_reason) = if executor_not_started {
                 (
@@ -1110,8 +1111,10 @@ impl Broker {
         let run = load_run(connection, &run.run_id)?;
         let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
         let (status, exit_status, failure_reason) = if placed
-            && overflow::executor_not_started(&run, -1)
-            && (!run.cancel_requested || overflow::stopped_at_bound(run.failure_reason.as_deref()))
+            && ((overflow::executor_not_started(&run, -1)
+                && (!run.cancel_requested
+                    || overflow::stopped_at_bound(run.failure_reason.as_deref())))
+                || overflow::stopped_waiting_for_capacity(connection, &run)?)
         {
             (
                 "not-started",

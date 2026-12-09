@@ -633,9 +633,10 @@ pool stays unavailable and updates `unavailable_since`, `last_error`, and the co
 ### Capacity backoff
 
 A pool whose provider accepted a job but had no machine for it within the start wait is short of
-machines, not broken, and a job is never ended for waiting for a machine. When the start wait
-runs out after a `submitted` (or `scheduled`) stage was reported and the executor exits `123`,
-the broker requeues the job at its original `sequence` with zero CPU-seconds charged, uses up
+machines, not broken, and a job is never ended for waiting for a machine. When the broker stops
+an executor because the start wait ran out after a `submitted` (or `scheduled`) stage was
+reported and before any `running` report, then however the executor ends (`123`, `143`, or
+killed), the broker requeues the job at its original `sequence` with zero CPU-seconds charged, uses up
 none of its pre-start returns, and leaves the pool's `consecutive_prestart_failures` and
 availability unchanged. Instead the pool enters a capacity backoff, a state distinct from
 unavailable: until the backoff ends, the broker places no new job on the pool, so waiting jobs
@@ -725,12 +726,15 @@ limit, `max_runtime` from the container's start, ends after the broker's.
 
 When the start wait runs out before `running` is reported, the broker stops the executor like a
 cancelled job with `failure_reason=overflow-start-wait-exceeded`. An executor that then exits
-`123` has confirmed that nothing ran. If the provider had accepted the job (a `submitted` or later
-stage was reported), the job is requeued with nothing charged and the pool enters a
-[capacity backoff](#capacity-backoff). Otherwise the job takes the not-started path above, is
-requeued at its original position, and counts one pre-start return, so a job that never reaches
-its provider is placed at most four times and then ends `interrupted` with exit status 125 and
-`failure_reason=overflow-not-started`. Any other exit ends the job `interrupted` with exit status
+`123` has confirmed that nothing ran. If the provider had accepted the job (a `submitted` or
+`scheduled` stage was reported, and no `running`), the job is requeued with nothing charged and
+the pool enters a [capacity backoff](#capacity-backoff) whatever the executor's exit: `123`,
+`143`, or killed. No verdict can come from that attempt, because the broker refuses a `running`
+report after the start wait and the executor deletes the remote job, so requeueing is the only
+way to get one. Before the provider accepted the job, an exit `123` takes the not-started path
+above: the job is requeued at its original position and counts one pre-start return, so a job
+that never reaches its provider is placed at most four times and then ends `interrupted` with
+exit status 125 and `failure_reason=overflow-not-started`. Any other exit before acceptance ends the job `interrupted` with exit status
 125 and `failure_reason=overflow-start-wait-exceeded`, because the broker cannot tell whether the
 command ran. A job that has run for `max_runtime` after its `running` report is stopped like a
 cancelled job and ends `failed` with exit status 124 and

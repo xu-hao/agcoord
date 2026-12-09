@@ -11030,15 +11030,21 @@ fn a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_
 /// Write a test-owned executor that reports the carried command `submitted` through the
 /// broker's stage callback, as a provider that accepted the job but has no machine yet,
 /// then waits for `go` before it reports `running` and runs the command.  Stopped before
-/// `go`, it exits 123: nothing started.  Each start appends a line to `attempts`.
-fn write_submitting_executor(directory: &Path, go: &Path, attempts: &Path) -> PathBuf {
+/// `go`, it runs `on_stop`, such as `exit 123` (nothing started).  Each start appends a line
+/// to `attempts`.
+fn write_submitting_executor(
+    directory: &Path,
+    go: &Path,
+    attempts: &Path,
+    on_stop: &str,
+) -> PathBuf {
     let executor = directory.join("agcoord-submitting-executor");
     fs::write(
         &executor,
         format!(
             "#!/bin/sh\n\
              echo \"$AGCOORD_RUN_ID\" >>'{attempts}'\n\
-             trap 'exit 123' TERM\n\
+             trap '{on_stop}' TERM\n\
              token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)\n\
              report() {{ '{broker}' overflow-stage --state-dir \"$AGCOORD_STATE_DIR\" \
              --run-id \"$AGCOORD_RUN_ID\" --stage \"$1\" --owner-pid $$ \
@@ -11053,6 +11059,7 @@ fn write_submitting_executor(directory: &Path, go: &Path, attempts: &Path) -> Pa
             attempts = attempts.display(),
             go = go.display(),
             broker = BROKER,
+            on_stop = on_stop,
         ),
     )
     .unwrap();
@@ -11068,7 +11075,7 @@ fn a_start_wait_timeout_after_submission_backs_the_pool_off_without_charging_any
     fs::create_dir(&checkout).unwrap();
     let go = temporary.path().join("go");
     let attempts = temporary.path().join("attempts");
-    let executor = write_submitting_executor(temporary.path(), &go, &attempts);
+    let executor = write_submitting_executor(temporary.path(), &go, &attempts, "exit 123");
     // A threshold of one would mark the pool unavailable at its first counted failure.
     write_overflow_config(
         &state,
@@ -11161,7 +11168,7 @@ fn start_wait_timeouts_of_jobs_placed_together_grow_the_capacity_backoff_once() 
     fs::create_dir(&checkout).unwrap();
     let go = temporary.path().join("go");
     let attempts = temporary.path().join("attempts");
-    let executor = write_submitting_executor(temporary.path(), &go, &attempts);
+    let executor = write_submitting_executor(temporary.path(), &go, &attempts, "exit 123");
     write_overflow_config(
         &state,
         json!({
@@ -11222,6 +11229,69 @@ fn start_wait_timeouts_of_jobs_placed_together_grow_the_capacity_backoff_once() 
         wait_status(&state, run_id, "passed");
     }
     assert!(broker.terminate().success());
+}
+
+/// Place one job on a pool whose executor reports `submitted` and runs `on_stop` when the
+/// start wait stops it, and show that the job is requeued with a capacity backoff.
+fn a_capacity_stop_requeues_whatever_the_executor_exit(name: &str, on_stop: &str) {
+    let temporary = TestDirectory::new(name);
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let go = temporary.path().join("go");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_submitting_executor(temporary.path(), &go, &attempts, on_stop);
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "short",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_start_wait": 600,
+            "max_runtime": 3600,
+            "failure_threshold": 1,
+            "probe_after": 300,
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-stopped",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: touch_command(&temporary.path().join("ran")),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+    wait_for(Duration::from_secs(5), || {
+        status(&state, "check-stopped")["overflow_stages"]["submitted"].is_string()
+    });
+    set_overflow_clock(&state, 601);
+    wait_for(Duration::from_secs(10), || {
+        status(&state, "check-stopped")["status"] != "running"
+    });
+    let row = status(&state, "check-stopped");
+    assert_eq!(row["status"], "queued", "{row}");
+    let pool = &snapshot(&state).unwrap()["overflow_pools"][0];
+    assert_eq!(pool["available"], true, "{pool}");
+    assert_eq!(pool["consecutive_prestart_failures"], 0, "{pool}");
+    assert_eq!(pool["consecutive_start_wait_timeouts"], 1, "{pool}");
+    assert!(pool["capacity_backoff"]["until"].is_string(), "{pool}");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn an_executor_exiting_143_at_a_capacity_stop_still_requeues_the_job() {
+    a_capacity_stop_requeues_whatever_the_executor_exit("overflow-capacity-143", "exit 143");
+}
+
+#[test]
+fn an_executor_killed_at_a_capacity_stop_still_requeues_the_job() {
+    a_capacity_stop_requeues_whatever_the_executor_exit("overflow-capacity-killed", "kill -9 $$");
 }
 
 #[test]

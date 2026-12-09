@@ -50,10 +50,11 @@ versioning; dates use ISO 8601.
   and doubles each time a job placed after the previous backoff ended times out, up to 30 minutes
   or `probe_after` when that is longer; jobs that time out together grow it once. A `running`
   report from a job on the pool ends the backoff and resets the count, and `agc pool reset` clears
-  both. A job is never ended for waiting for a machine. The Batch and Cloud Run executors resend a
-  failed `submitted` report, up to 12 times. Failures before the provider accepted the job count
-  toward the returns and `failure_threshold` as before. #497 — A start-wait timeout no longer
-  counts against the job and the pool as if the pool were broken.
+  both. A job is never ended for waiting for a machine: once the provider accepted it, the broker
+  requeues it at the start wait however its executor ends (`123`, `143`, or killed). The Batch and
+  Cloud Run executors resend a failed `submitted` report, up to 12 times. Failures before the
+  provider accepted the job count toward the returns and `failure_threshold` as before. #497 — A
+  start-wait timeout no longer counts against the job and the pool as if the pool were broken.
 - Make a waiting client cost the host close to nothing however long the queue. A client whose
   job is queued (and a `--json` client or `agc wait`, for the job's whole life) now holds one
   blocking `agcoord-broker wait` process that reads only its own row (every quarter second near
