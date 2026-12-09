@@ -1164,6 +1164,76 @@ pub fn budget_allows(
     Ok(used.saturating_add(pool.reservation(resources)) <= budget.cpu_seconds)
 }
 
+/// What one pool can do now for a queued row that is eligible to leave this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolOffer {
+    /// The pool cannot take the row now for a reason other than its budget: the row may
+    /// not run there, has not waited the pool's threshold, or does not fit beside the
+    /// pool's running rows, or the pool is unavailable.
+    Unavailable,
+    /// The pool would place the row now but for its remaining daily budget.
+    BudgetShort,
+    /// The pool places the row now.
+    Places,
+}
+
+/// Decide what `pool` can do now for a row whose local blockers allow it to overflow.
+/// The scheduler places by this answer and a queued row reports `budget:<pool>` by it,
+/// so the two never disagree.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_offer(
+    connection: &Connection,
+    pool: &Pool,
+    resources: &BTreeMap<String, u64>,
+    allowed_runtimes: Option<&BTreeSet<String>>,
+    required_capabilities: &BTreeSet<String>,
+    waited: u64,
+    active: &[RunRecord],
+    placed: &BTreeMap<String, String>,
+) -> Result<PoolOffer> {
+    if allowed_runtimes.is_some_and(|allowed| !allowed.contains(&pool.name))
+        || !required_capabilities.is_subset(&pool.capabilities)
+        || waited < pool.wait_threshold
+    {
+        return Ok(PoolOffer::Unavailable);
+    }
+    let pool_used = pool_allocations(active, placed, &pool.name);
+    if !pool_allows_placement(connection, pool, &pool_used)? || !pool.fits(resources, &pool_used) {
+        return Ok(PoolOffer::Unavailable);
+    }
+    if budget_allows(connection, pool, resources)? {
+        Ok(PoolOffer::Places)
+    } else {
+        Ok(PoolOffer::BudgetShort)
+    }
+}
+
+/// The refusal for a claim whose worst-case reservation is larger than the pool's whole
+/// daily budget, so that no budget day can ever place it there; `None` when a day can.
+pub fn budget_never_covers(pool: &Pool, resources: &BTreeMap<String, u64>) -> Option<String> {
+    let budget = pool.budget.as_ref()?;
+    let reservation = pool.reservation(resources);
+    (reservation > budget.cpu_seconds).then(|| {
+        format!(
+            "overflow pool {} can never hold this claim: it reserves {} CPU-hours \
+             ({} CPUs for the {}-second start wait plus the {}-second runtime), more than \
+             the pool's daily budget of {} CPU-hours",
+            pool.name,
+            hours_text(reservation),
+            resources.get(BUDGET_RESOURCE).copied().unwrap_or(0),
+            pool.max_start_wait,
+            pool.max_runtime,
+            hours_text(budget.cpu_seconds),
+        )
+    })
+}
+
+/// CPU-seconds as hours with at most two decimals and no trailing zeros.
+fn hours_text(seconds: u64) -> String {
+    let text = format!("{:.2}", seconds as f64 / 3600.0);
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 /// Seconds, with their fraction, a row has waited since the stored instant `since`: its
 /// submission, or the moment it last entered the queue.
 pub fn waited(connection: &Connection, since: &str) -> Result<f64> {

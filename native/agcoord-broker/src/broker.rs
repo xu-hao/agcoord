@@ -9,9 +9,9 @@ use crate::store::{
     LiveSchedulerState, Paths, RunRecord, configured_preempt_after, configured_stop_grace, connect,
     copy_leader_log_to_member, initialize_native, load_live_runs, load_live_scheduler_state,
     load_run, load_runs, local_allocations, local_blockers, maintain_child_cpu_leases,
-    maintenance_record, map_database_error, mark_maintenance_drained, now, overflow_candidate,
-    parse_land_options, publication_failure_reason, reconcile_batch_on_leader_exit,
-    select_land_batch_candidates, starving_row, validate_child_cpu_leases,
+    maintenance_record, map_database_error, mark_maintenance_drained, now, parse_land_options,
+    publication_failure_reason, reconcile_batch_on_leader_exit, select_land_batch_candidates,
+    starving_row, validate_child_cpu_leases,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
 use crate::{cgroup, overflow, preempt, project_quota, resources, socket};
@@ -873,14 +873,6 @@ impl Broker {
             return Ok(None);
         }
         for run in &state.queued {
-            if !overflow_candidate(&run.kind, &run.environment) {
-                continue;
-            }
-            let Ok((allowed_runtimes, required_capabilities)) =
-                overflow::parse_placement_constraints(&run.environment)
-            else {
-                continue;
-            };
             let blockers = local_blockers(
                 run,
                 &state.active,
@@ -889,35 +881,23 @@ impl Broker {
                 used,
                 hold,
             );
-            if blockers.is_empty()
-                || blockers.iter().any(|blocker| {
-                    !blocker.starts_with("resource:")
-                        && !blocker.starts_with("preemption:")
-                        && !blocker.starts_with("runtime:")
-                        && !blocker.starts_with("capability:")
-                })
-            {
+            let Some((allowed_runtimes, required_capabilities)) =
+                crate::store::overflow_constraints(run, &blockers)
+            else {
                 continue;
-            }
+            };
             let waited = overflow::waited_seconds(connection, &run.created_at)?;
             for pool in &self.overflow_pools {
-                if allowed_runtimes
-                    .as_ref()
-                    .is_some_and(|allowed| !allowed.contains(&pool.name))
-                {
-                    continue;
-                }
-                if !required_capabilities.is_subset(&pool.capabilities) {
-                    continue;
-                }
-                if waited < pool.wait_threshold {
-                    continue;
-                }
-                let pool_used =
-                    overflow::pool_allocations(&state.active, &state.placed, &pool.name);
-                if overflow::pool_allows_placement(connection, pool, &pool_used)?
-                    && pool.fits(&run.resources, &pool_used)
-                    && overflow::budget_allows(connection, pool, &run.resources)?
+                if overflow::pool_offer(
+                    connection,
+                    pool,
+                    &run.resources,
+                    allowed_runtimes.as_ref(),
+                    &required_capabilities,
+                    waited,
+                    &state.active,
+                    &state.placed,
+                )? == overflow::PoolOffer::Places
                 {
                     return Ok(Some((run.clone(), pool.clone())));
                 }
