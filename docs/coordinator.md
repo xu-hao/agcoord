@@ -2778,7 +2778,9 @@ The wait also returns when no broker owns the spool. The client then reconnects 
 command does — an unmanaged client starts its broker again, a managed one asks systemd — and
 keeps waiting, so a broker restart is invisible to it. A spool with no broker is unreachable
 even when it is readable: a drain or host recovery that left no broker running admits nothing,
-so the client does not start a wait against it. A broker that stays unreachable through the
+so the client does not start a wait against it. A follower whose job still prints on such a
+spool reads the job's row and log itself, no more often than every quarter of a second, and
+prints what was added. A broker that stays unreachable through the
 five-second retry window ends the wait with exit 75 as described above; the job keeps its place
 in the queue and is not cancelled. `SIGINT` on a streaming submitting client still requests
 cancellation and exits 130. A `--json` submitting client (`agc --json run`, `full`, or `land`)

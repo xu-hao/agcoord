@@ -56,6 +56,7 @@ DEFAULT_JOB_CAPACITY = 2
 FOLLOW_RETRY_SECONDS = 5.0
 FOLLOW_POLL_SECONDS = 0.1
 WAIT_POLL_MAX_SECONDS = 1.0
+WAIT_READ_SECONDS = 0.25
 EXIT_COORDINATOR_UNREACHABLE = 75
 MAX_LOG_BYTES = 64 * 1024
 CANCEL_GRACE_SECONDS = 5.0
@@ -2206,6 +2207,9 @@ class CoordinatorClient:
         wait, it reads the row once and returns it if it changed or its log grew, so a run that
         finished as its broker left reports its verdict; otherwise it raises ``BrokerLost``, which
         a follower retries within its bounded window like any other unreachable coordinator.
+        With a broker that has ``wait``, given ``log_offset`` it first pauses ``WAIT_READ_SECONDS``
+        as that wait would, so following a job that prints on a spool no broker owns does not
+        read it in a loop.
         Against a broker without ``wait`` this polls ``status`` once, after a delay that doubles
         up to ``WAIT_POLL_MAX_SECONDS`` while neither the run nor its log changes.
         """
@@ -2216,6 +2220,11 @@ class CoordinatorClient:
         if self._broker_waits:
             if not self._ensure_readable_spool():
                 # A durable drain or recovery is readable, but nothing will admit the run.
+                if log_offset is not None:
+                    # No broker holds the wait, and a job left running may still print: read
+                    # it no more often than the broker's wait would, so a follower printing
+                    # its output does not read the spool as fast as processes start.
+                    time.sleep(WAIT_READ_SECONDS)
                 return self._changed_or_lost(run_id, seen, log_offset)
             arguments = [
                 "--run-id",

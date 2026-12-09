@@ -338,6 +338,7 @@ def test_a_client_following_a_running_job_sends_no_request_while_the_job_prints_
     assert client.wait(timeout=30) == 0
     reader.join(timeout=10)
     text = "".join(lines)
+    assert [text.count(line) for line in ("started\n", "more\n", "finished\n")] == [1, 1, 1]
     assert text.index("started\n") < text.index("more\n") < text.index("finished\n")
 
 
@@ -605,6 +606,40 @@ def test_a_drain_with_no_broker_ends_the_wait_at_the_bound_without_cancelling(
     row = json.loads(stored.stdout)
     assert row["status"] == "queued"
     assert row["cancel_requested"] is False
+
+
+def test_a_follower_reads_a_job_printing_with_no_broker_at_most_every_quarter_second(
+    waiting: Waiting,
+    monkeypatch,
+):
+    """With no broker to hold the wait, a follower paces its own reads of a job that prints.
+
+    The blocker stands in for a job that keeps printing after its broker died during a drain:
+    it prints while the client pauses, so a client that read before pausing finds nothing new.
+    """
+    client = waiting.waiting_client()
+    assert client.drain(reason="maintenance", wait=False)["state"] == "draining"
+    waiting.running.kill()
+    seen = client.status(waiting.blocker)
+    log = waiting.state / "logs" / f"{waiting.blocker}.log"
+    pauses: list[float] = []
+
+    def printing_pause(seconds: float) -> None:
+        pauses.append(seconds)
+        with log.open("a", encoding="utf-8") as output:
+            output.write("printed\n")
+
+    before = len(waiting.counted())
+    monkeypatch.setattr(queue_module.time, "sleep", printing_pause)
+    for _ in range(3):
+        row = client.wait_for_change(waiting.blocker, seen, log_offset=seen["log_bytes"])
+        assert row["status"] == "running"
+        assert row["log_bytes"] == seen["log_bytes"] + len("printed\n")
+        seen = row
+    monkeypatch.undo()
+
+    assert pauses == [0.25, 0.25, 0.25]
+    assert "wait" not in waiting.counted()[before:]
 
 
 def test_the_polling_fallback_doubles_its_delay_to_one_second(tmp_path: Path, monkeypatch):
