@@ -215,14 +215,34 @@ def test_queued_clients_start_no_broker_process_while_they_wait(waiting: Waiting
     assert all(process.poll() is None for process in waiting.clients)
 
 
+def _held(hold: Path, exit_status: int) -> list[str]:
+    """A job that runs until the test removes ``hold``, then exits with ``exit_status``."""
+    hold.touch()
+    return [
+        "sh",
+        "-c",
+        'i=0; while [ -e "$0" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done; '
+        f"exit {exit_status}",
+        str(hold),
+    ]
+
+
+def _collect(process: subprocess.Popen[str]) -> list[str]:
+    """Read a client's output lines as they arrive."""
+    lines: list[str] = []
+    threading.Thread(target=lambda: lines.extend(process.stdout), daemon=True).start()
+    return lines
+
+
 def test_a_waiting_client_reports_start_completion_and_cancellation_as_before(
     waiting: Waiting,
+    tmp_path: Path,
 ):
-    passing = waiting.start_agc("run", "--label", "passing", "--", "sleep", "0.3")
-    failing = waiting.start_agc(
-        "run", "--label", "failing", "--", "sh", "-c", "sleep 0.3; exit 3"
-    )
+    holds = {name: tmp_path / f"hold-{name}" for name in ("passing", "failing")}
+    passing = waiting.start_agc("run", "--label", "passing", "--", *_held(holds["passing"], 0))
+    failing = waiting.start_agc("run", "--label", "failing", "--", *_held(holds["failing"], 3))
     cancelled = waiting.start_agc("run", "--label", "cancelled", "--", "true")
+    output = {process.pid: _collect(process) for process in (passing, failing, cancelled)}
     wait_for(lambda: waiting.queued() == 3, "the clients were not queued", timeout=60)
     wait_for(
         lambda: len(_children_waiting({passing.pid, failing.pid, cancelled.pid})) == 3,
@@ -235,13 +255,20 @@ def test_a_waiting_client_reports_start_completion_and_cancellation_as_before(
     assert cancelled.wait(timeout=10) == 130
     waiting.release.touch()
 
+    for name, process in (("passing", passing), ("failing", failing)):
+        wait_for(
+            lambda: any(" running as pid " in line for line in output[process.pid]),
+            f"the {name} client never reported its job running",
+            timeout=30,
+        )
+        holds[name].unlink()
     assert passing.wait(timeout=30) == 0
     assert failing.wait(timeout=30) == 3
     for process, run_started in ((passing, True), (failing, True), (cancelled, False)):
-        output = process.stdout.read()
-        assert "AGCoord: accepted " in output
-        assert " waiting at position " in output
-        assert (" running as pid " in output) is run_started
+        text = "".join(output[process.pid])
+        assert "AGCoord: accepted " in text
+        assert " waiting at position " in text
+        assert (" running as pid " in text) is run_started
 
 
 def test_a_waiting_client_survives_a_broker_restart(waiting: Waiting):
@@ -492,3 +519,48 @@ def test_sigint_on_a_json_submission_ends_it_without_cancelling(waiting: Waiting
     row = waiting.client.status(run_id)
     assert row["status"] == "queued"
     assert row["cancel_requested"] is False
+
+
+def test_a_run_that_finishes_as_its_broker_leaves_returns_its_verdict(waiting: Waiting):
+    """A drain completes when the run finishes, so the broker is gone, not the verdict."""
+    client = waiting.waiting_client()
+    run_id = client.submit(
+        ["sh", "-c", "exit 5"], checkout=str(waiting.checkout), label="last",
+        resources={"jobs": 1}, environment=caller_environment(),
+    )
+    seen = client.status(run_id)
+    assert client.drain(reason="maintenance", wait=False)["state"] == "draining"
+    waiting.release.touch()
+    assert waiting.running.wait(timeout=30) == 0
+
+    final = client.wait_for_change(run_id, seen)
+
+    assert (final["status"], final["exit_status"]) == ("failed", 5)
+
+
+def test_the_polling_fallback_ends_at_the_bound_when_no_broker_owns_the_spool(
+    tmp_path: Path,
+    monkeypatch,
+):
+    monkeypatch.setattr(queue_module, "FOLLOW_RETRY_SECONDS", 1.0)
+    waiting = Waiting(tmp_path, refuse_wait=True)
+    try:
+        client = waiting.waiting_client()
+        run_id = client.submit(
+            ["true"], checkout=str(waiting.checkout), label="older", resources={"jobs": 1},
+            environment=caller_environment(),
+        )
+        seen = client.status(run_id)
+        assert client.wait_for_change(run_id, seen)["status"] == "queued"
+        assert client.drain(reason="maintenance", wait=False)["state"] == "draining"
+        waiting.running.kill()
+
+        started = time.monotonic()
+        with pytest.raises(CoordinatorUnreachable):
+            wait(client, run_id)
+        elapsed = time.monotonic() - started
+    finally:
+        waiting.close()
+
+    assert elapsed < 5
+    assert waiting.counted().count("wait") == 1

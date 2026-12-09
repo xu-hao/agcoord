@@ -3058,6 +3058,19 @@ const WAIT_FRONT_POSITIONS: u32 = 8;
 /// The longest interval, for a run far back in the queue.
 const WAIT_READ_INTERVAL_MAX: Duration = Duration::from_secs(2);
 
+/// The run's status, attempt count, and queue position, counted no further than `?2` rows:
+/// every position past the one where the interval reaches its cap reads alike.
+const WAIT_READ: &str = "SELECT r.status,
+        COALESCE((SELECT attempts FROM run_preemptions WHERE run_id = r.run_id), 1),
+        CASE WHEN r.status = 'queued' THEN (
+            SELECT COUNT(*) FROM (
+                SELECT 1 FROM runs q
+                WHERE q.status = 'queued' AND q.sequence <= r.sequence
+                LIMIT ?2
+            )
+        ) END
+     FROM runs r WHERE r.run_id = ?1";
+
 /// The interval between reads for a run at `position` in the queue (`None` once it is not
 /// queued). It grows with the position, so the many runs far back read rarely, and shrinks
 /// again as a run moves forward.
@@ -3079,39 +3092,27 @@ fn wait_read_interval(position: Option<u32>) -> Duration {
 /// file: the caller that holds it open has gone.
 pub fn wait(paths: &Paths, run_id: &str, seen_status: &str, seen_attempts: u64) -> Result<Value> {
     let connection = open_protocol5(paths)?;
+    let mut read = connection.prepare(WAIT_READ).map_err(map_database_error)?;
     loop {
-        let current: Option<String> = connection
-            .query_row(
-                "SELECT status FROM runs WHERE run_id = ?1",
-                params![run_id],
-                |row| row.get(0),
-            )
+        // One statement, so one read transaction, per poll.
+        let current: Option<(String, i64, Option<i64>)> = read
+            .query_row(params![run_id, WAIT_FRONT_POSITIONS * 8 + 1], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .optional()
             .map_err(map_database_error)?;
-        let changed = match current {
-            None => true,
-            Some(current) => {
-                current != seen_status
-                    || crate::preempt::attempts_of(&connection, run_id)?.attempts != seen_attempts
-            }
+        let (position, changed) = match current {
+            None => (None, true),
+            Some((current, attempts, position)) => (
+                position.map(|position| u32::try_from(position).unwrap_or(u32::MAX)),
+                current != seen_status || attempts.max(1) as u64 != seen_attempts,
+            ),
         };
         if changed || live_owner_metadata(&paths.state_dir)?.is_none() {
+            drop(read);
             drop(connection);
             return status(paths, run_id);
         }
-        let position = if seen_status == "queued" {
-            let ahead: i64 = connection
-                .query_row(
-                    "SELECT COUNT(*) FROM runs WHERE status = 'queued'
-                     AND sequence <= (SELECT sequence FROM runs WHERE run_id = ?1)",
-                    params![run_id],
-                    |row| row.get(0),
-                )
-                .map_err(map_database_error)?;
-            Some(u32::try_from(ahead).unwrap_or(u32::MAX))
-        } else {
-            None
-        };
         if caller_closed_input(wait_read_interval(position))? {
             return Err(AppError::new(
                 "broker-wait-abandoned",
@@ -6912,9 +6913,11 @@ mod tests {
         assert_eq!(ms(None), 250);
         assert_eq!(ms(Some(1)), 250);
         assert_eq!(ms(Some(8)), 250);
+        assert_eq!(ms(Some(9)), 281);
         assert_eq!(ms(Some(16)), 500);
         assert_eq!(ms(Some(32)), 1000);
         assert_eq!(ms(Some(64)), 2000);
+        assert_eq!(ms(Some(65)), 2000);
         assert_eq!(ms(Some(1000)), 2000);
     }
 

@@ -96,12 +96,13 @@ agcoord-broker wait --state-dir PATH --run-id ID --status STATUS --attempts N
 
 `STATUS` and `N` are the `status` and `attempts` of the run's last `status` object the client
 saw. The command opens the spool once and repeatedly reads only that run's status, attempt
-count, and queue position and probes the owner lock: every quarter of a second while the run is
-running or among the first eight queued, and for a run further back every quarter of a second
-times its position divided by eight, at most every two seconds. Readers are not free: each holds
-a SQLite connection whose file locks every other reader's lock call scans, so reading the many
-runs far back less often keeps the waiters' total cost close to proportional to their number. It prints the run's ordinary `status`
-object and exits 0 as soon as the status or attempt count differs, or when no broker owns the
+count, and queue position, in one statement that counts no further than position 65, and probes
+the owner lock: every quarter of a second while the run is running or among the first eight
+queued, and for a run further back every quarter of a second times its position divided by
+eight, at most every two seconds. Readers are not free: each holds a SQLite connection whose
+file locks every other reader's lock call scans, so reading the many runs far back less often
+keeps the waiters' total cost close to proportional to their number. It prints the run's
+ordinary `status` object and exits 0 as soon as the status or attempt count differs, or when no broker owns the
 spool, so its caller can reconnect; an unknown run is `broker-run-unknown`, and a missing or
 malformed argument is `broker-wait-invalid`, never the generic `broker-command-invalid`. It holds no read
 transaction between reads, so it never delays a checkpoint. The caller keeps the command's

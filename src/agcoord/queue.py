@@ -2160,10 +2160,24 @@ class CoordinatorClient:
                 raise CoordinatorError("native broker returned an invalid run status")
             return result
         self._ensure_readable_spool()
+        return self._read_status(run_id)
+
+    def _read_status(self, run_id: str) -> dict[str, Any]:
         result = self._native_invoke("status", ("--run-id", run_id))
         if not isinstance(result, dict):
             raise CoordinatorError("native broker returned an invalid run status")
         return result
+
+    def _changed_or_lost(self, run_id: str, seen: Mapping[str, Any]) -> dict[str, Any]:
+        """With no broker owning the spool, return the run's row only if it changed.
+
+        A run that finished as its broker left still reports its verdict; one that is
+        unchanged has no broker to move it, so the caller's bounded retry applies.
+        """
+        row = self._read_status(run_id)
+        if _run_changed(row, seen):
+            return row
+        raise BrokerLost(self.paths.state_dir)
 
     def wait_for_change(self, run_id: str, seen: Mapping[str, Any]) -> dict[str, Any]:
         """Block until the run's status or attempt differs from ``seen``; return its row.
@@ -2172,14 +2186,15 @@ class CoordinatorClient:
         starts no process per poll and sends the broker no request however long it lasts.
         Each call first reconnects as every command does, starting an unmanaged broker or
         asking systemd for a managed one. When no broker owns the spool, before or during the
-        wait, it raises ``BrokerLost``, which a follower retries within its bounded window
-        like any other unreachable coordinator. Against a broker without ``wait`` this polls
+        wait, it reads the row once and returns it if it changed, so a run that finished as
+        its broker left reports its verdict; otherwise it raises ``BrokerLost``, which a
+        follower retries within its bounded window like any other unreachable coordinator. Against a broker without ``wait`` this polls
         ``status`` once, after a delay that doubles up to ``WAIT_POLL_MAX_SECONDS``.
         """
         if self._broker_waits:
             if not self._ensure_readable_spool():
                 # A durable drain or recovery is readable, but nothing will admit the run.
-                raise BrokerLost(self.paths.state_dir)
+                return self._changed_or_lost(run_id, seen)
             started = time.monotonic()
             try:
                 result = self._native_command().invoke_blocking(
@@ -2212,7 +2227,10 @@ class CoordinatorClient:
                 return result
         interval = self._poll_intervals.get(run_id, FOLLOW_POLL_SECONDS)
         time.sleep(interval)
-        row = self.status(run_id)
+        if not self._ensure_readable_spool():
+            self._poll_intervals.pop(run_id, None)
+            return self._changed_or_lost(run_id, seen)
+        row = self._read_status(run_id)
         if _run_changed(row, seen):
             self._poll_intervals.pop(run_id, None)
         else:
