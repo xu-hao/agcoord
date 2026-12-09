@@ -5,6 +5,15 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Write the lines that explain why a job ended or went back to the queue before the job's row
+  changes. The coordinator's own lines (an overflow pool that did not start the job, a
+  preemption notice or incident) and the batch log a batched land's member receives from its
+  leader were written just after the change was recorded, so a client following the job
+  (`agc run`, `agc full`, `agc land`, `agc log --follow`) that saw it finished, printed its log
+  to the end and exited could miss them, and one that saw it requeued could report that it waited
+  again before printing why. They are now in the log before any client can see the change, and a
+  change the coordinator repeats after a failed commit or a restart does not write them twice.
+  #508 — lines written after a run's terminal commit can be missed by a follower.
 - Count an overflow pool's `max_runtime` from the moment the job's command is running instead of
   from placement, so building and pushing the image, the provider's queue, and machine start no
   longer use up the time the command may run. A new optional pool key, `max_start_wait` (positive

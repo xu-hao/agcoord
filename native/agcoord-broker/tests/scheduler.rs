@@ -8583,6 +8583,81 @@ fn first_preemption_requested_at(state: &Path, victim: &str, preemptor: &str) ->
 }
 
 #[test]
+fn a_requeue_repeated_by_a_replacement_owner_writes_its_notice_once() {
+    let temporary = TestDirectory::new("preempt-notice-once");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    write_broker_config(&state, json!({"preempt_after": 0}));
+    let capacities = [("jobs", 8), ("cpu", 4)];
+    // This owner dies once it has written the lines of a run's end or requeue, before that
+    // commits.
+    let mut crashing =
+        RunningBroker::start_with_options(&state, &capacities, &["--crash-after", "finish-log"]);
+    let path = |name: &str| temporary.path().join(name);
+    let _releases = ReleaseFiles(vec![
+        path("holder-release"),
+        path("starving-release"),
+        path("victim-release"),
+    ]);
+    submit_check(
+        &state,
+        &checkout,
+        "check-holder",
+        "repo-a",
+        attempt_command(&path("holder-starts"), &path("holder-release")),
+        &[("cpu", 2)],
+    );
+    wait_status(&state, "check-holder", "running");
+    submit_check(
+        &state,
+        &checkout,
+        "check-starving",
+        "repo-a",
+        attempt_command(&path("starving-starts"), &path("starving-release")),
+        &[("cpu", 4)],
+    );
+    submit_check(
+        &state,
+        &checkout,
+        "check-victim",
+        "repo-b",
+        attempt_command(&path("victim-starts"), &path("victim-release")),
+        &[("cpu", 2)],
+    );
+    wait_status(&state, "check-victim", "running");
+
+    // The holder's end writes no line. The victim is then preempted, and its owner dies
+    // between writing the notice and committing the requeue.
+    fs::write(path("holder-release"), "release").unwrap();
+    assert_eq!(crashing.wait().code(), Some(86));
+    assert_eq!(status(&state, "check-victim")["status"], "running");
+    let notice = "AGCoord: preempted by check-starving at ";
+    assert_eq!(run_log(&state, "check-victim").matches(notice).count(), 1);
+
+    // The replacement decides the same requeue again and commits it; the notice the earlier
+    // owner wrote is the one the log keeps.
+    let mut replacement = RunningBroker::start(&state, &capacities);
+    wait_for(Duration::from_secs(10), || {
+        attempts_started(&path("starving-starts")) == 1
+    });
+    let requeued = status(&state, "check-victim");
+    assert_eq!(requeued["status"], "queued");
+    assert_eq!(requeued["attempts"], 2);
+    let log = follower_log(&state, "check-victim");
+    assert_eq!(log.matches(notice).count(), 1, "{log}");
+    assert!(
+        log.ends_with(", attempt 1; requeued at its original position as attempt 2\n"),
+        "{log}"
+    );
+
+    fs::write(path("starving-release"), "release").unwrap();
+    fs::write(path("victim-release"), "release").unwrap();
+    assert_eq!(wait_status(&state, "check-victim", "passed")["attempts"], 2);
+    assert!(replacement.terminate().success());
+}
+
+#[test]
 fn a_starving_row_preempts_the_latest_submitted_check_after_preempt_after() {
     let temporary = TestDirectory::new("preempt-latest");
     let state = temporary.path().join("state");

@@ -468,6 +468,14 @@ transition and its durable evidence commit atomically. The pump retries only SQL
 locked results; semantic and structural failures are terminal or broker-fatal according to the
 coordinator contract.
 
+A run's log is complete for a transition before the transition commits. The broker writes the
+coordinator lines that explain an end or a return to the queue (an overflow pool's return or
+exhaustion, a preemption notice or incident) into the run's log, and makes a batch member it ends
+a copy of its leader's log, inside the transaction that records the change. A reader that sees
+the new status and reads the log to its end therefore reads them, and `log_bytes` in that status
+covers them. A transition repeated after its commit failed, or by a replacement owner, appends
+its lines only when the log does not already end with exactly those lines.
+
 ### Stable refusal envelope
 
 Stored resource events keep the existing backend, resource, stage, status and code fields.

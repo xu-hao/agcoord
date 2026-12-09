@@ -491,6 +491,7 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
                         | "terminal-commit"
                         | "worker-cleanup"
                         | "preemption-request"
+                        | "finish-log"
                 ) {
                     return Err(AppError::usage("unknown broker crash point"));
                 }

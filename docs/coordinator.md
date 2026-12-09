@@ -2741,7 +2741,11 @@ produce named errors rather than silently changing another row.
 
 A submitting client streams the job it accepted. A preempted check is followed across its
 attempts: the client prints the rest of the stopped attempt's output and the preemption line,
-reports that the job waits again, and continues with the next attempt. The stream ends with
+reports that the job waits again, and continues with the next attempt. Every line the
+coordinator writes about why a job ended or went back to the queue (a preemption, an overflow
+pool that did not start it), and the batch log a batched land's member receives from its leader,
+is in the job's log before its row changes, so a client that sees the change and prints the log
+to its end has printed them all. The stream ends with
 the job's own exit
 status, with 70 when a terminal row carries none, with 130 when the caller interrupted it and
 cancellation was requested, and with 75 when the client lost contact with the coordinator
