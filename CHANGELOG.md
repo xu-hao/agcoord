@@ -5,6 +5,18 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- An idle broker no longer uses more CPU the longer its queue is. It used to walk every queued
+  job, comparing each with every earlier one, on every 25 ms tick, even when nothing could start:
+  a test broker with one running job and 1,000 jobs queued behind it used about 0.9 of a CPU.
+  The broker now walks the queue again only after a committed change to the spool, a preemption
+  stop it delivered, or a time threshold the last pass found pending coming due (`preempt_after`,
+  an overflow pool's `wait_threshold`, `probe_after` cooldown or budget rollover, or a
+  preemption's stop bound), and at least once a minute so that a threshold that came due while
+  the machine was suspended still acts; while a guarded recovery is active it walks the queue on
+  every tick as before. The same broker idles at under 0.1 of a CPU with 0, 100, or 1,000
+  queued jobs. Admission order and the blocking rules are unchanged. #488 — Make the broker's
+  idle scheduling pass cost independent of the queue length.
+
 - Count an overflow pool's `max_runtime` from the moment the job's command is running instead of
   from placement, so building and pushing the image, the provider's queue, and machine start no
   longer use up the time the command may run. A new optional pool key, `max_start_wait` (positive
