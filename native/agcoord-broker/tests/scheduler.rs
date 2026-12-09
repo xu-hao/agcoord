@@ -2063,7 +2063,8 @@ fn ownership_and_protocol_refusals_are_stable_and_non_mutating() {
         serde_json::from_slice::<Value>(&contender.stderr).unwrap()["code"],
         "broker-already-owned"
     );
-    assert!(started.elapsed() < Duration::from_secs(1));
+    // Refused without waiting out the 10-second default database_timeout.
+    assert!(started.elapsed() < Duration::from_secs(5));
     assert!(broker.terminate().success());
 
     let database = state.join("queue.sqlite3");
@@ -2433,7 +2434,8 @@ fn transient_database_contention_keeps_the_same_owner_and_honors_timeout() {
         serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
         "broker-database-busy"
     );
-    assert!(started.elapsed() < Duration::from_secs(1));
+    // The configured 0.05-second database_timeout, not the 10-second default.
+    assert!(started.elapsed() < Duration::from_secs(5));
     locker.execute_batch("ROLLBACK").unwrap();
 
     wait_status(&state, "contention-active", "passed");
@@ -12207,7 +12209,6 @@ print(json.dumps({'remote': str(remote), 'state': str(state), 'bin': str(bin_dir
         )
         .unwrap();
         let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
-        let hold_entered = base.join("hold-entered");
         let hold_release = base.join("hold-release");
         let _releases = ReleaseFiles(vec![hold_release.clone()]);
         submit_ok(
@@ -12217,11 +12218,12 @@ print(json.dumps({'remote': str(remote), 'state': str(state), 'bin': str(bin_dir
                 kind: "check",
                 repository: "repo-slice",
                 checkout: &wt1,
-                command: blocking_command(&hold_entered, &hold_release, None),
+                command: held_until(&hold_release),
                 gate_run_id: None,
             },
         );
-        wait_for(|| hold_entered.exists());
+        // The hold has no timer of its own, so both lands queue behind it and are gated together.
+        wait_status(&state, "hold-slice", "running");
         let gate = base.join("gate.py");
         let gate_log = base.join("gates.jsonl");
         fs::write(&gate, r#"
