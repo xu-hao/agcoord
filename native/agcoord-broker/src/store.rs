@@ -3050,6 +3050,77 @@ pub fn status(paths: &Paths, run_id: &str) -> Result<Value> {
     Ok(result)
 }
 
+/// How often a blocking `wait` reads its run's row and probes the owner lock.
+const WAIT_READ_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Block until the run's status or attempt count differs from what the caller last saw, or
+/// until no broker owns the spool, then return the run's ordinary `status` object.
+///
+/// Each read is one indexed row lookup outside any held transaction, so a waiting caller
+/// costs the same however long the queue is. The wait ends early, as `broker-wait-abandoned`,
+/// when its standard input reaches end of file: the caller that holds it open has gone.
+pub fn wait(paths: &Paths, run_id: &str, seen_status: &str, seen_attempts: u64) -> Result<Value> {
+    let connection = open_protocol5(paths)?;
+    loop {
+        let current: Option<String> = connection
+            .query_row(
+                "SELECT status FROM runs WHERE run_id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_database_error)?;
+        let changed = match current {
+            None => true,
+            Some(current) => {
+                current != seen_status
+                    || crate::preempt::attempts_of(&connection, run_id)?.attempts != seen_attempts
+            }
+        };
+        if changed || live_owner_metadata(&paths.state_dir)?.is_none() {
+            drop(connection);
+            return status(paths, run_id);
+        }
+        if caller_closed_input(WAIT_READ_INTERVAL)? {
+            return Err(AppError::new(
+                "broker-wait-abandoned",
+                "the waiting caller closed standard input",
+            ));
+        }
+    }
+}
+
+/// Sleep up to `timeout` on standard input and report whether it reached end of file.
+fn caller_closed_input(timeout: Duration) -> Result<bool> {
+    let mut descriptor = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: `descriptor` is one valid `pollfd` for the duration of the call.
+    let ready = unsafe { libc::poll(&raw mut descriptor, 1, timeout_ms) };
+    if ready <= 0 {
+        // A timeout, or a signal that interrupted the sleep: read the row again.
+        return Ok(false);
+    }
+    if descriptor.revents & libc::POLLNVAL != 0 {
+        return Ok(true);
+    }
+    let mut buffer = [0_u8; 512];
+    // SAFETY: the buffer is valid for writes of its whole length.
+    let read = unsafe { libc::read(libc::STDIN_FILENO, buffer.as_mut_ptr().cast(), buffer.len()) };
+    if read < 0 {
+        let error = std::io::Error::last_os_error();
+        return Ok(!matches!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+        ));
+    }
+    // Bytes the caller writes are ignored; only end of file ends the wait.
+    Ok(read == 0)
+}
+
 pub fn log(paths: &Paths, run_id: &str, offset: u64, limit: usize) -> Result<Value> {
     if limit == 0 || limit > MAX_LOG_BYTES {
         return Err(AppError::new(

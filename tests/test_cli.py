@@ -1797,19 +1797,20 @@ def test_follow_reports_a_lost_stream_and_exits_75_without_claiming_a_verdict(
     assert "agc show full-locked" in captured.err
 
 
-def test_follow_backs_off_while_queued_and_streams_promptly_once_admitted(
+def test_follow_blocks_while_queued_and_streams_promptly_once_admitted(
     monkeypatch,
     tmp_path: Path,
 ):
     from agcoord import queue as queue_module
 
-    statuses = ["queued"] * 7 + ["running", "running", "passed"]
-    polls = {"count": 0}
+    statuses = ["queued", "running", "running", "passed"]
+    reads = {"count": 0}
+    waits: list[str] = []
     logged: list[str] = []
     sleeps: list[tuple[str, float]] = []
 
     def current() -> str:
-        return statuses[polls["count"] - 1]
+        return statuses[reads["count"] - 1]
 
     class QueuedClient:
         def __init__(self, **_options):
@@ -1819,8 +1820,12 @@ def test_follow_backs_off_while_queued_and_streams_promptly_once_admitted(
             return "check-queued"
 
         def status(self, run_id):
-            polls["count"] += 1
+            reads["count"] += 1
             return _row(run_id, current(), "check", "queued")
+
+        def wait_for_change(self, run_id, seen):
+            waits.append(seen["status"])
+            return self.status(run_id)
 
         def log(self, run_id, *, offset=0):
             logged.append(current())
@@ -1829,11 +1834,10 @@ def test_follow_backs_off_while_queued_and_streams_promptly_once_admitted(
     monkeypatch.setattr(cli, "CoordinatorClient", QueuedClient)
     monkeypatch.setattr(queue_module.time, "sleep", lambda seconds: sleeps.append((current(), seconds)))
 
-    assert cli.run(_args("run", "--label", "queued backoff", "--checkout", str(tmp_path), "--", "true"), out=StringIO()) == 0
-    assert [seconds for status, seconds in sleeps if status == "queued"] == pytest.approx(
-        [0.1, 0.2, 0.4, 0.8, 1.0, 1.0, 1.0]
-    )
-    assert [seconds for status, seconds in sleeps if status == "running"] == pytest.approx([0.1, 0.1])
+    assert cli.run(_args("run", "--label", "queued wait", "--checkout", str(tmp_path), "--", "true"), out=StringIO()) == 0
+    assert waits == ["queued"]
+    assert [status for status, _seconds in sleeps] == ["running", "running"]
+    assert [seconds for _status, seconds in sleeps] == pytest.approx([0.1, 0.1])
     assert logged == ["running", "running", "passed"]
 
 
@@ -1874,6 +1878,9 @@ def test_follow_prints_a_preemption_notice_and_returns_the_final_attempt(
                 row["exit_status"] = 7
             return row
 
+        def wait_for_change(self, run_id, _seen):
+            return self.status(run_id)
+
         def log(self, run_id, *, offset=0):
             _status, visible = polls[state["poll"] - 1]
             return {
@@ -1900,15 +1907,14 @@ def test_follow_prints_a_preemption_notice_and_returns_the_final_attempt(
     )
 
 
-def test_json_wait_backs_off_to_one_second_polls_until_the_final_row(
+def test_json_wait_blocks_for_the_job_s_whole_life_until_the_final_row(
     monkeypatch,
     tmp_path: Path,
 ):
     from agcoord import queue as queue_module
 
-    statuses = ["queued"] * 3 + ["running"] * 4 + ["passed"]
-    polls = {"count": 0}
-    sleeps: list[float] = []
+    statuses = iter(["queued", "running", "passed"])
+    waits: list[str] = []
 
     class WaitingClient:
         def __init__(self, **_options):
@@ -1918,15 +1924,17 @@ def test_json_wait_backs_off_to_one_second_polls_until_the_final_row(
             return "check-waiting"
 
         def status(self, run_id):
-            polls["count"] += 1
-            return _row(run_id, statuses[polls["count"] - 1], "check", "waiting")
+            return _row(run_id, next(statuses), "check", "waiting")
+
+        def wait_for_change(self, run_id, seen):
+            waits.append(seen["status"])
+            return self.status(run_id)
 
     monkeypatch.setattr(cli, "CoordinatorClient", WaitingClient)
-    monkeypatch.setattr(queue_module.time, "sleep", sleeps.append)
+    monkeypatch.setattr(queue_module.time, "sleep", lambda _seconds: pytest.fail("a wait slept"))
 
     assert cli.main(["--json", "run", "--label", "json wait", "--checkout", str(tmp_path), "--", "true"]) == 0
-    assert polls["count"] == len(statuses)
-    assert sleeps == pytest.approx([0.1, 0.2, 0.4, 0.8, 1.0, 1.0, 1.0])
+    assert waits == ["queued", "running"]
 
 
 def test_follow_reports_a_broker_stopped_job_as_no_verdict_and_returns_its_exit_status(

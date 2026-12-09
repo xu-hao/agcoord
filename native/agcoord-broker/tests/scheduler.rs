@@ -13576,3 +13576,129 @@ fn cgroup_fixture_classifies_cgroup_oom_with_oom_and_oom_kill_as_memory_oom() {
     assert!(!events.iter().any(|event| event["code"] == "host-oom"));
     assert!(broker.terminate().success());
 }
+
+fn spawn_wait(state_dir: &Path, run_id: &str, seen_status: &str) -> Child {
+    Command::new(BROKER)
+        .args([
+            "wait",
+            "--state-dir",
+            state_argument(state_dir),
+            "--run-id",
+            run_id,
+            "--status",
+            seen_status,
+            "--attempts",
+            "1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start a blocking wait")
+}
+
+fn finished_within(mut child: Child, timeout: Duration) -> Output {
+    let deadline = Instant::now() + timeout;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the blocking wait did not return within {timeout:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_blocking_wait_returns_on_a_change_or_owner_loss_and_ends_when_its_input_closes() {
+    let temporary = TestDirectory::new("blocking-wait");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let first_entered = temporary.path().join("first-entered");
+    let first_release = temporary.path().join("first-release");
+    let second_entered = temporary.path().join("second-entered");
+    let second_release = temporary.path().join("second-release");
+    let _release = ReleaseFiles(vec![first_release.clone(), second_release.clone()]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    for (run_id, entered, release) in [
+        ("check-blocker", &first_entered, &first_release),
+        ("check-waiting", &second_entered, &second_release),
+    ] {
+        submit_ok(
+            &state,
+            &Submission {
+                run_id,
+                kind: "check",
+                repository: "repo-wait",
+                checkout: &checkout,
+                command: blocking_command(entered, release, None),
+                gate_run_id: None,
+            },
+        );
+    }
+    wait_status(&state, "check-blocker", "running");
+    assert_eq!(status(&state, "check-waiting")["status"], "queued");
+
+    let unknown = finished_within(
+        spawn_wait(&state, "check-unknown", "queued"),
+        Duration::from_secs(5),
+    );
+    assert!(!unknown.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&unknown.stderr).unwrap()["code"],
+        "broker-run-unknown"
+    );
+
+    // Nothing changes, so the wait holds until its caller closes its input.
+    let mut abandoned = spawn_wait(&state, "check-waiting", "queued");
+    thread::sleep(Duration::from_millis(600));
+    assert!(
+        abandoned.try_wait().unwrap().is_none(),
+        "the wait returned although nothing changed"
+    );
+    drop(abandoned.stdin.take());
+    let abandoned = finished_within(abandoned, Duration::from_secs(5));
+    assert!(!abandoned.status.success());
+    assert!(abandoned.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&abandoned.stderr).unwrap()["code"],
+        "broker-wait-abandoned"
+    );
+
+    // Admission is a change: the wait prints the run's ordinary status object.
+    let admitted = spawn_wait(&state, "check-waiting", "queued");
+    fs::write(&first_release, "release").unwrap();
+    let admitted = finished_within(admitted, Duration::from_secs(10));
+    assert!(
+        admitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admitted.stderr)
+    );
+    let row: Value = serde_json::from_slice(&admitted.stdout).unwrap();
+    assert_eq!(row["run_id"], "check-waiting");
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["attempts"], 1);
+
+    // Losing the owner returns the unchanged row, so the caller can reconnect.
+    let mut orphaned = spawn_wait(&state, "check-waiting", "running");
+    thread::sleep(Duration::from_millis(400));
+    assert!(orphaned.try_wait().unwrap().is_none());
+    broker.kill();
+    let orphaned = finished_within(orphaned, Duration::from_secs(5));
+    assert!(
+        orphaned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&orphaned.stderr)
+    );
+    let row: Value = serde_json::from_slice(&orphaned.stdout).unwrap();
+    assert_eq!(row["status"], "running");
+
+    // A replacement takes the orphaned run over and ends it.
+    let _replacement = RunningBroker::start(&state, &[("jobs", 1)]);
+    fs::write(&second_release, "release").unwrap();
+    wait_for(Duration::from_secs(10), || {
+        status(&state, "check-waiting")["finished_at"].is_string()
+    });
+}

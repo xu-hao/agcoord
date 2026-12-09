@@ -5,6 +5,20 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Make a waiting client cost the host close to nothing however long the queue. A client whose
+  job is queued (and a `--json` client or `agc wait`, for the job's whole life) now holds one
+  blocking `agcoord-broker wait` process that reads only its own row every quarter second, instead
+  of asking the broker for the job's full status about once a second; a busy broker could not
+  answer those requests in time, so clients fell back to starting a broker process per poll. On a
+  test-owned broker with 200 queued clients, broker process starts fell from 149 a second to
+  none and the clients' CPU from 2.1 CPUs to 0.07. A broker restart during the wait is followed
+  transparently, a broker that stays unreachable still ends the wait with exit 75 without
+  cancelling the job, and a client meeting an installed broker without `wait` keeps polling.
+  Add `--detach` to `agc run`, `agc full`, and `agc land` to submit and return the run ID, and
+  `agc wait <run-id>` to wait for any run later and exit with its result as `agc run` would.
+  #483 — waiting agc run clients poll by starting a status process, so a long queue saturates the
+  machine.
+
 ## 0.12.0 — 2026-12-08
 
 - Publish the coupled AGCoord `0.12.0` PyPI distribution and native
