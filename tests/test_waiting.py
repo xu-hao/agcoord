@@ -703,18 +703,24 @@ def test_a_refused_wait_argument_is_reported_not_read_as_an_older_broker(waiting
     assert waiting.counted().count("wait") == 2
 
 
-def test_sigint_on_a_json_submission_ends_it_without_cancelling(waiting: Waiting):
-    """The documented exception: a `--json` client handles no interrupt, as before."""
+def test_sigint_on_a_json_submission_cancels_its_job_and_reports_a_coded_object(
+    waiting: Waiting,
+):
+    """A `--json` client submitted its job, so an interrupt cancels it as a streaming one does."""
     client_process = waiting.start_agc("--json", "run", "--label", "json", "--", "true")
     wait_for(lambda: waiting.queued() == 1, "the run was not queued", timeout=60)
     run_id = waiting.client.snapshot()["queued"][0]["run_id"]
     wait_for(lambda: _broker_waits_for(run_id), "the client never waited", timeout=30)
     client_process.send_signal(signal.SIGINT)
-    client_process.wait(timeout=10)
 
+    assert client_process.wait(timeout=10) == 130
+    assert client_process.stdout.read() == ""
+    reported = json.loads(client_process.stderr.read())
+    assert (reported["code"], reported["run_id"]) == ("cancellation-requested", run_id)
+    assert run_id in reported["message"]
     row = waiting.client.status(run_id)
-    assert row["status"] == "queued"
-    assert row["cancel_requested"] is False
+    assert row["status"] == "cancelled"
+    assert row["cancel_requested"] is True
 
 
 def test_a_run_that_finishes_as_its_broker_leaves_returns_its_verdict(waiting: Waiting):

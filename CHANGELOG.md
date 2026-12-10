@@ -5,6 +5,19 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Cancel the job when its `--json` submitting client (`agc --json run`, `full`, or `land`) is
+  interrupted, as a streaming client already does. `SIGINT` used to end such a client with a
+  Python traceback, killed by the signal, and leave its job queued or running. The client now
+  requests cancellation and exits 130. It prints no final row and instead writes
+  `{"code": "cancellation-requested", "message": …, "run_id": …}` to standard error, or
+  `{"code": "cancellation-failed", "message": …, "reason": …, "run_id": …}` when the job cannot
+  be cancelled, where `reason` is the refusal's code, such as `broker-publication-authoritative`
+  for a land that is already publishing. Every submitting client now ignores a second `SIGINT`
+  while its cancellation request is in flight, so it always learns whether the cancellation was
+  committed. A script that interrupted a `--json` submission to leave its job
+  running should submit with `--detach` and wait with `agc wait`, whose interrupt cancels
+  nothing, or end the client with `SIGTERM`. #487 — SIGINT on an `agc --json` submission ends the
+  client without cancelling its job.
 - Write the lines that explain why a job ended or went back to the queue before the job's row
   changes. The coordinator's own lines (an overflow pool that did not start the job, a
   preemption notice or incident) and the batch log a batched land's member receives from its

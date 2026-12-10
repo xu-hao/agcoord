@@ -16,6 +16,14 @@ remain the authority for the behavior behind each entry, and the
   for five seconds after its job was accepted exits 75, says the job continues, and names the
   commands that follow it; with `--json` it prints `{"code": "coordinator-unreachable", …,
   "run_id": …}`. The verdict is on the row, not in that exit status.
+- **An interrupted submitting client** (`SIGINT`, such as Ctrl-C) asks the broker to cancel its
+  job and exits 130 whether or not the cancellation was accepted. With `--json` it prints no row
+  and writes `{"code": "cancellation-requested", "message": …, "run_id": …}`, or
+  `{"code": "cancellation-failed", "message": …, "reason": …, "run_id": …}`. `reason` is the code
+  of the error that refused or prevented the cancellation: `broker-run-terminal` means the job
+  had already finished, so read its row; `broker-publication-authoritative` means a land is
+  publishing and continues, so wait for it with `agc wait <id>`; any other code, or `null`, means
+  the cancellation may not have reached the broker, so check the row and use `agc cancel <id>`.
 - **A job that ran and failed** is a row: `agc --json show <id>` gives `status`, `phase`,
   `failure_reason`, `gate_exit_status` for a landing, `exit_status`, and a `resource_receipt`
   whose `events` list carries `code`, `stage`, `status`, `backend`, and `resource` for every

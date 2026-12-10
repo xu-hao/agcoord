@@ -8,6 +8,7 @@ from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import threading
@@ -2038,6 +2039,117 @@ def test_json_wait_reports_a_lost_stream_as_a_coded_object_with_the_run_id(
     assert payload["code"] == "coordinator-unreachable"
     assert payload["run_id"] == "check-locked"
     assert "database is locked" in payload["message"]
+
+
+def _interrupted_submission(monkeypatch, cancel) -> list[str]:
+    """Install a client whose wait is interrupted and whose ``cancel`` is ``cancel``."""
+    cancelled: list[str] = []
+
+    class InterruptedClient:
+        def __init__(self, **_options):
+            pass
+
+        def submit(self, _command, **_metadata):
+            return "check-interrupted"
+
+        def status(self, _run_id):
+            # The caller's interrupt arrives while the client waits for the job.
+            raise KeyboardInterrupt
+
+        def cancel(self, run_id):
+            cancelled.append(run_id)
+            return cancel(run_id)
+
+    monkeypatch.setattr(cli, "CoordinatorClient", InterruptedClient)
+    return cancelled
+
+
+def _main_without_escape(argv: list[str]) -> int:
+    try:
+        return cli.main(argv)
+    except KeyboardInterrupt:
+        # Raised here, the interrupt would stop the whole test session, not just this test.
+        pytest.fail("the interrupt escaped the client as a traceback")
+
+
+@pytest.mark.parametrize(
+    ("refusal", "explained"),
+    [
+        (
+            CoordinatorError("run check-interrupted is already passed", code="broker-run-terminal"),
+            "is already passed",
+        ),
+        (
+            CoordinatorError(
+                "publication is authoritative and cannot be cancelled",
+                code="broker-publication-authoritative",
+            ),
+            "its publication continues: wait for its result with `agc wait check-interrupted`",
+        ),
+    ],
+    ids=["finished", "publishing"],
+)
+def test_an_interrupted_json_submission_reports_a_refused_cancellation_with_its_reason(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+    refusal: CoordinatorError,
+    explained: str,
+):
+    def refuse(_run_id):
+        raise refusal
+
+    cancelled = _interrupted_submission(monkeypatch, refuse)
+
+    assert _main_without_escape(
+        ["--json", "run", "--label", "refused", "--checkout", str(tmp_path), "--", "true"]
+    ) == 130
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    payload = json.loads(captured.err)
+    assert payload["code"] == "cancellation-failed"
+    assert (payload["reason"], payload["run_id"]) == (refusal.code, "check-interrupted")
+    assert explained in payload["message"]
+    assert cancelled == ["check-interrupted"]
+
+
+@pytest.mark.parametrize("as_json", [True, False], ids=["json", "streaming"])
+def test_a_second_interrupt_cannot_end_the_client_while_its_cancellation_is_in_flight(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+    as_json: bool,
+):
+    def cancel_under_a_second_interrupt(run_id):
+        # A second Ctrl-C arrives while the broker commits the cancellation. Unless the client
+        # ignores it, Python raises KeyboardInterrupt here, before the receipt is returned.
+        os.kill(os.getpid(), signal.SIGINT)
+        return {"run_id": run_id, "status": "cancelled", "cancel_requested": True}
+
+    cancelled = _interrupted_submission(monkeypatch, cancel_under_a_second_interrupt)
+    mode = ["--json"] if as_json else []
+    # SIGINT raises KeyboardInterrupt here whatever the test runner installed.
+    runner_handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        exit_status = _main_without_escape(
+            [*mode, "run", "--label", "twice", "--checkout", str(tmp_path), "--", "true"]
+        )
+        handler_after = signal.getsignal(signal.SIGINT)
+    finally:
+        signal.signal(signal.SIGINT, runner_handler)
+
+    assert exit_status == 130
+    assert handler_after is signal.default_int_handler
+    err = capsys.readouterr().err
+    if as_json:
+        assert json.loads(err) == {
+            "code": "cancellation-requested",
+            "message": "cancellation requested for check-interrupted",
+            "run_id": "check-interrupted",
+        }
+    else:
+        assert "Gate queue: cancellation requested for check-interrupted" in err
+    assert cancelled == ["check-interrupted"]
 
 
 def test_a_claim_delegated_to_an_overflow_pool_is_labelled_delegated():
