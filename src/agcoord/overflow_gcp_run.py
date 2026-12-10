@@ -456,10 +456,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
             f"started Cloud Run execution {job.execution} "
             f"with {size.cpus} CPUs and {size.memory_mib} MiB"
         )
-        stages.once("submitted")
+        stages.submitted()
 
         def note_state(observed: str) -> None:
             nonlocal started
+            stages.submitted()
             if observed in {"RUNNING", "SUCCEEDED"}:
                 started = True
                 stages.running()

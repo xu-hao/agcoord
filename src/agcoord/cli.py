@@ -971,6 +971,18 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                         f"since {since}{detail}",
                         file=out,
                     )
+                backoff = (
+                    pool_entry.get("capacity_backoff")
+                    if isinstance(pool_entry, dict)
+                    else None
+                )
+                if isinstance(backoff, dict):
+                    print(
+                        f"AGCoord: overflow pool {pool_entry['name']} backing off until "
+                        f"{backoff['until']} — no machine arrived within its start wait "
+                        f"({pool_entry.get('consecutive_start_wait_timeouts', 0)} in a row)",
+                        file=out,
+                    )
             color = (
                 getattr(out, "isatty", lambda: False)()
                 and "NO_COLOR" not in os.environ

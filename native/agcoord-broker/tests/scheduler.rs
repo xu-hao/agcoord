@@ -11382,7 +11382,349 @@ fn a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_
         log.contains("did not start check-unstarted after 3 requeues"),
         "{log}"
     );
+    // Failing before the provider accepted the job counts toward the pool's threshold and
+    // backs nothing off.
+    let pool = &snapshot(&state).unwrap()["overflow_pools"][0];
+    assert_eq!(pool["consecutive_prestart_failures"], 4, "{pool}");
+    assert_eq!(pool["capacity_backoff"], Value::Null, "{pool}");
+    assert_eq!(pool["consecutive_start_wait_timeouts"], 0, "{pool}");
     assert!(broker.terminate().success());
+}
+
+/// Write a test-owned executor that reports the carried command `submitted` through the
+/// broker's stage callback, as a provider that accepted the job but has no machine yet,
+/// then waits for `go` before it reports `running` and runs the command.  Stopped before
+/// `go`, it runs `on_stop`, such as `exit 123` (nothing started).  Each start appends a line
+/// to `attempts`.
+fn write_submitting_executor(
+    directory: &Path,
+    go: &Path,
+    attempts: &Path,
+    on_stop: &str,
+) -> PathBuf {
+    let executor = directory.join("agcoord-submitting-executor");
+    fs::write(
+        &executor,
+        format!(
+            "#!/bin/sh\n\
+             echo \"$AGCOORD_RUN_ID\" >>'{attempts}'\n\
+             trap '{on_stop}' TERM\n\
+             token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)\n\
+             report() {{ '{broker}' overflow-stage --state-dir \"$AGCOORD_STATE_DIR\" \
+             --run-id \"$AGCOORD_RUN_ID\" --stage \"$1\" --owner-pid $$ \
+             --owner-start-token \"$token\" >/dev/null || exit 125; }}\n\
+             report submitted\n\
+             while [ ! -e '{go}' ]; do sleep 0.02; done\n\
+             report running\n\
+             trap - TERM\n\
+             while [ \"$1\" != -- ]; do shift; done\n\
+             shift\n\
+             exec \"$@\"\n",
+            attempts = attempts.display(),
+            go = go.display(),
+            broker = BROKER,
+            on_stop = on_stop,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    executor
+}
+
+#[test]
+fn a_start_wait_timeout_after_submission_backs_the_pool_off_without_charging_anything() {
+    let temporary = TestDirectory::new("overflow-capacity-backoff");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let go = temporary.path().join("go");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_submitting_executor(temporary.path(), &go, &attempts, "exit 123");
+    // A threshold of one would mark the pool unavailable at its first counted failure.
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "short",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_start_wait": 600,
+            "max_runtime": 3600,
+            "failure_threshold": 1,
+            "probe_after": 300,
+            "budget": {"cpu_hours_per_day": 100},
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    let ran = temporary.path().join("ran");
+    let release = temporary.path().join("release");
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-waiting",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: blocking_command(&ran, &release, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+    let pool = || snapshot(&state).unwrap()["overflow_pools"][0].clone();
+    let mut offset = 0;
+    // More timeouts than the job's three pre-start returns; the backoff doubles from
+    // probe_after and stops growing at 30 minutes.
+    for (timeout, backoff) in [(1, 300), (2, 600), (3, 1200), (4, 1800), (5, 1800)] {
+        wait_for(Duration::from_secs(5), || {
+            line_count(&attempts) == timeout
+                && status(&state, "check-waiting")["overflow_stages"]["submitted"].is_string()
+        });
+        offset += 601;
+        set_overflow_clock(&state, offset);
+        wait_for(Duration::from_secs(5), || {
+            status(&state, "check-waiting")["status"] != "running"
+        });
+        let row = status(&state, "check-waiting");
+        let record = pool();
+        assert_eq!(record["consecutive_prestart_failures"], 0, "{record}");
+        assert_eq!(record["available"], true, "{record}");
+        assert_eq!(row["status"], "queued", "{row}");
+        assert_eq!(
+            record["consecutive_start_wait_timeouts"], timeout,
+            "{record}"
+        );
+        // Nothing is charged for the wait.
+        assert_eq!(record["budget"]["used_cpu_hours"], 0.0, "{record}");
+        let backoff_state = &record["capacity_backoff"];
+        assert_eq!(backoff_state["reason"], "overflow-start-wait-exceeded");
+        assert!(backoff_state["until"].is_string(), "{record}");
+        // During the backoff the pool takes no new job.
+        set_overflow_clock(&state, offset + backoff - 2);
+        complete_a_broker_pass(&state, &checkout, &format!("backoff-{timeout}"));
+        assert_eq!(status(&state, "check-waiting")["status"], "queued");
+        assert_eq!(line_count(&attempts), timeout);
+        offset += backoff + 1;
+        set_overflow_clock(&state, offset);
+        complete_a_broker_pass(&state, &checkout, &format!("after-backoff-{timeout}"));
+    }
+    // A machine arrives: the job runs, and its running report ends the backoff.
+    wait_for(Duration::from_secs(5), || line_count(&attempts) == 6);
+    fs::write(&go, "go").unwrap();
+    wait_for(Duration::from_secs(5), || ran.exists());
+    // While the job still runs, before its end settles the pool, the running report alone
+    // has reset the count.
+    assert_eq!(status(&state, "check-waiting")["status"], "running");
+    let record = pool();
+    assert_eq!(record["capacity_backoff"], Value::Null, "{record}");
+    assert_eq!(record["consecutive_start_wait_timeouts"], 0, "{record}");
+    fs::write(&release, "release").unwrap();
+    let passed = wait_status(&state, "check-waiting", "passed");
+    assert_eq!(passed["pool"], "short");
+    let log = run_log(&state, "check-waiting");
+    assert!(!log.contains("(return 1/3)"), "{log}");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn start_wait_timeouts_of_jobs_placed_together_grow_the_capacity_backoff_once() {
+    let temporary = TestDirectory::new("overflow-capacity-shortage");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let go = temporary.path().join("go");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_submitting_executor(temporary.path(), &go, &attempts, "exit 123");
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "pair",
+            "capacities": {"jobs": 2, "cpu": 4},
+            "executor": [executor.to_str().unwrap()],
+            "max_start_wait": 600,
+            "max_runtime": 3600,
+            "probe_after": 300,
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    let jobs = ["check-left", "check-right"];
+    for (index, run_id) in jobs.iter().enumerate() {
+        submit_overflow_ok(
+            &state,
+            &Submission {
+                run_id,
+                kind: "check",
+                repository: &format!("repo-{index}"),
+                checkout: &checkout,
+                command: touch_command(&temporary.path().join(run_id)),
+                gate_run_id: None,
+            },
+            &[("cpu", 2)],
+        );
+    }
+    let pool = || snapshot(&state).unwrap()["overflow_pools"][0].clone();
+    let mut offset = 0;
+    // Two rounds of one shortage: both jobs time out together each time.
+    for (round, timeouts, backoff) in [(1, 1, 300), (2, 2, 600)] {
+        wait_for(Duration::from_secs(5), || {
+            line_count(&attempts) == 2 * round
+                && jobs.iter().all(|run_id| {
+                    status(&state, run_id)["overflow_stages"]["submitted"].is_string()
+                })
+        });
+        offset += 601;
+        set_overflow_clock(&state, offset);
+        wait_for(Duration::from_secs(5), || {
+            jobs.iter()
+                .all(|run_id| status(&state, run_id)["status"] == "queued")
+        });
+        let record = pool();
+        assert_eq!(
+            record["consecutive_start_wait_timeouts"], timeouts,
+            "{record}"
+        );
+        assert_eq!(record["consecutive_prestart_failures"], 0, "{record}");
+        assert!(record["capacity_backoff"]["until"].is_string(), "{record}");
+        offset += backoff + 1;
+        set_overflow_clock(&state, offset);
+        // An idle broker wakes for the backoff's end on its real clock; wake it now that the
+        // test clock has passed it.
+        complete_a_broker_pass(&state, &checkout, &format!("shortage-{round}"));
+    }
+    wait_for(Duration::from_secs(5), || line_count(&attempts) == 6);
+    fs::write(&go, "go").unwrap();
+    for run_id in jobs {
+        wait_status(&state, run_id, "passed");
+    }
+    assert!(broker.terminate().success());
+}
+
+/// Place one job on a pool whose executor reports `submitted` and runs `on_stop` when the
+/// start wait stops it, and show that the job is requeued with a capacity backoff.
+fn a_capacity_stop_requeues_whatever_the_executor_exit(name: &str, on_stop: &str) {
+    let temporary = TestDirectory::new(name);
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let go = temporary.path().join("go");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_submitting_executor(temporary.path(), &go, &attempts, on_stop);
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "short",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_start_wait": 600,
+            "max_runtime": 3600,
+            "failure_threshold": 1,
+            "probe_after": 300,
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-stopped",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: touch_command(&temporary.path().join("ran")),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+    wait_for(Duration::from_secs(5), || {
+        status(&state, "check-stopped")["overflow_stages"]["submitted"].is_string()
+    });
+    set_overflow_clock(&state, 601);
+    wait_for(Duration::from_secs(10), || {
+        status(&state, "check-stopped")["status"] != "running"
+    });
+    let row = status(&state, "check-stopped");
+    assert_eq!(row["status"], "queued", "{row}");
+    let pool = &snapshot(&state).unwrap()["overflow_pools"][0];
+    assert_eq!(pool["available"], true, "{pool}");
+    assert_eq!(pool["consecutive_prestart_failures"], 0, "{pool}");
+    assert_eq!(pool["consecutive_start_wait_timeouts"], 1, "{pool}");
+    assert!(pool["capacity_backoff"]["until"].is_string(), "{pool}");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn an_executor_exiting_143_at_a_capacity_stop_still_requeues_the_job() {
+    a_capacity_stop_requeues_whatever_the_executor_exit("overflow-capacity-143", "exit 143");
+}
+
+#[test]
+fn an_executor_killed_at_a_capacity_stop_still_requeues_the_job() {
+    a_capacity_stop_requeues_whatever_the_executor_exit("overflow-capacity-killed", "kill -9 $$");
+}
+
+#[test]
+fn a_follower_that_sees_a_capacity_backoff_requeue_finds_its_line_in_the_log() {
+    let temporary = TestDirectory::new("overflow-backoff-line-before-commit");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let go = temporary.path().join("go");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_submitting_executor(temporary.path(), &go, &attempts, "exit 123");
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "short",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_start_wait": 600,
+            "max_runtime": 3600,
+            "probe_after": 300,
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let mut broker = RunningBroker::start_with_options(
+        &state,
+        &[("jobs", 4), ("cpu", 1)],
+        &["--stop-after", "finish-commit"],
+    );
+    let ran = temporary.path().join("ran");
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-backoff-log",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: touch_command(&ran),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+    wait_for(Duration::from_secs(5), || {
+        line_count(&attempts) == 1
+            && status(&state, "check-backoff-log")["overflow_stages"]["submitted"].is_string()
+    });
+    set_overflow_clock(&state, 601);
+    wait_until_stopped(&broker, || {
+        status(&state, "check-backoff-log")["status"] == "queued"
+    });
+    let requeued = status(&state, "check-backoff-log");
+    let log = follower_log(&state, "check-backoff-log");
+    assert!(
+        log.contains(
+            "AGCoord: overflow pool short accepted check-backoff-log but had no machine for it \
+             within its start wait; requeued at its original position with nothing charged; the \
+             pool's capacity backoff runs until "
+        ) && log.ends_with(" (1 start-wait timeouts in a row)\n"),
+        "{log}"
+    );
+    assert_eq!(requeued["log_bytes"], log.len());
+    signal_process(broker.pid(), "-CONT");
+    assert!(broker.terminate().success());
+    assert_eq!(run_log(&state, "check-backoff-log"), log);
+    assert_eq!(log.matches("AGCoord: ").count(), 1, "{log}");
+    assert!(!ran.exists());
 }
 
 #[test]

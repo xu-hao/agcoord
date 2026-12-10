@@ -46,7 +46,7 @@ def test_public_checker_lists_both_implementation_selector_sets():
     assert completed.returncode == 0, completed.stderr
     selectors = json.loads(completed.stdout)
     assert set(selectors) == {"rust_native"}
-    assert len(selectors["rust_native"]) == 96
+    assert len(selectors["rust_native"]) == 100
     assert "scheduler::invalid_cgroup_tmpfs_policy_refuses_at_submission" in selectors["rust_native"]
     assert (
         "client_compatibility::python_public_commands_keep_the_protocol_five_json_contract"
