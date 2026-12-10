@@ -3,6 +3,9 @@
 The `skills/agcoord/SKILL.md` Agent Skill gives supported coding hosts concise guidance for
 resource claims, portable overflow checks, and guarded pull request landing.
 
+Pair the skill with [repository defaults](repository.md) and
+[coding-agent instructions](agents.md) so commands and claims are shared by people and agents.
+
 ## First-party plugin installation
 
 | Host | Register/install | Explicit invocation |

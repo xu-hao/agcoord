@@ -176,3 +176,6 @@ step and refusal.
   that let tools such as pytest-xdist share one job's CPU budget.
 - Operate the machine. The [coordinator contract](coordinator.md) covers drain and resume,
   avoided commits after a target rewrite, crash recovery, and the TUI in full.
+
+Continue through the [Guides](index.md#guides): [host installation](installation.md),
+[repository configuration](repository.md), then [overflow preparation](overflow.md).

@@ -109,8 +109,7 @@ kernel's dotted field names, including Linux 6.17's `core_sched.force_idle_usec`
 ### Updating configuration and overflow pools on a live host
 
 A live broker freezes `capacities`, `bindings`, `capabilities`, and `overflow_pools` when it
-acquires the spool, so edits to `${XDG_STATE_HOME:-~/.local/state}/agcoord/config.json` take
-effect only when a new broker starts.
+acquires the spool. Edits to that spool's `config.json` take effect when a new broker starts.
 
 `agc host config` synthesizes only local host `capacities`, `bindings`, `cgroup_root`, and
 `native_broker` for initial setup. It refuses to replace an existing `config.json` without
@@ -121,9 +120,9 @@ capacities and timeouts. Conversely, `agc host upgrade` validates and preserves 
 or updating a pool's capacities, `max_claim`, `budget`, or `"privileged": true`—therefore modify
 the existing owner-only `config.json` in place across a maintenance drain.
 
-When wiring a [Google Cloud overflow project](coordinator.md#gcp-project-for-overflow-executors)
+When wiring a [Google Cloud overflow project](overflow_gcp.md#gcp-project-for-overflow-executors)
 managed from an operator root such as `~/.config/agcoord/gcp-overflow`, map the module outputs from
-`terraform -chdir=~/.config/agcoord/gcp-overflow output -json overflow` and raw integer resource
+`terraform -chdir="$HOME/.config/agcoord/gcp-overflow" output -json overflow` and raw integer resource
 units into an [overflow pool](coordinator.md#overflow-pools) entry:
 
 - `project_id` → `--project`, `region` → `--region`, `registry` → `--registry`, and
@@ -131,128 +130,92 @@ units into an [overflow pool](coordinator.md#overflow-pools) entry:
 - `capacities` and optional `max_claim` use raw positive integers (`jobs`, logical `cpu`, `memory`
   and `tmpfs` in exact bytes, and `tmpfs_inodes` in inodes). Every resource a placed job claims must
   appear in the pool's `capacities`, and each `max_claim` entry must be no larger than the pool's
-  capacity for that resource. `cpu` must be no larger than the module's `granted_cpu_quota`, or the
-  project's CPU quota without it, as
-  [GCP project for overflow executors](coordinator.md#gcp-project-for-overflow-executors) explains;
+  capacity for that resource. For Batch VMs, keep `cpu` within the project's granted Compute Engine
+  CPU quota (`granted_cpu_quota` when requested through the module). Cloud Run jobs have their
+  own regional quotas. See [GCP project for overflow executors](overflow_gcp.md#gcp-project-for-overflow-executors).
 - `"privileged": true` marks the pool's containers as privileged (supported by `agc overflow-ssh`
   and `agc overflow-gcp-batch`, refused by `agc overflow-gcp-run`) and automatically implies the
   `"userns"` capability without listing `"userns"` manually in `capabilities`;
 - optional `budget` sets `cpu_hours_per_day` and `rollover_utc` (`"HH:MM"` in UTC, default
   `"00:00"`).
 
-Use the following sequence on a live managed host to preserve in-flight work and owner-only `0600`
-permissions:
+For example, in a private operator directory, prepare one Batch entry from the Terraform
+outputs. Adjust the capacities, per-job limits, and budget to the project's grants.
 
-1. **Drain active work cleanly and record `drain_id`.** `drain` closes new submissions
-   (`broker-draining`), waits for accepted queued and running rows to finish normally without
-   cancelling them, and commits `state: "drained"` once `live` reaches `0`. At `drained`, the
-   outgoing managed broker yields `broker.lock` and exits cleanly (`Restart=on-failure` keeps the
-   service stopped while drained):
+```bash
+(
+  set -euo pipefail
+  umask 077
+  tf_json=$(terraform -chdir="$HOME/.config/agcoord/gcp-overflow" output -json overflow)
+  jq -n --argjson tf "$tf_json" '{
+    name: "gcp-batch",
+    capacities: {
+      jobs: 4, cpu: 64, memory: 274877906944,
+      tmpfs: 34359738368, tmpfs_inodes: 4194304
+    },
+    max_claim: {cpu: 32, memory: 137438953472},
+    executor: [
+      "agc", "overflow-gcp-batch",
+      "--project", $tf.project_id, "--region", $tf.region,
+      "--registry", $tf.registry, "--service-account", $tf.runner_service_account
+    ],
+    wait_threshold: 300,
+    max_runtime: 3600,
+    privileged: true,
+    budget: {cpu_hours_per_day: 100, rollover_utc: "00:00"}
+  }' >pool.json
+)
+```
 
-   ```bash
-   drain_json=$(agc --json drain --reason "update broker configuration")
-   drain_id=$(jq -er 'select(.state == "drained" and .live == 0) | .drain_id' <<<"$drain_json")
-   ```
+With `pool.json` ready, run the [pool update commands](overflow_ssh.md#managed-host-configuration)
+from that directory. The same commands apply to SSH, Batch, and Cloud Run entries.
 
-2. **Back up `config.json` (`0600`) and write the updated JSON atomically.** Under `umask 077`,
-   save a mode-`0600` backup, merge or upsert the pool entry into a sibling temporary file beside
-   `config.json` while preserving `bindings`, `capacities`, `cgroup_root`, and `native_broker`,
-   validate the output, and `mv` it into place:
+1. **Drain the selected spool.** The drain guard closes new submissions and waits for
+   queued and running work to finish. At `state: "drained"` and `live: 0`, the outgoing
+   broker releases `broker.lock`. The managed service stays stopped (`Restart=on-failure`).
+2. **Back up and atomically replace the configuration.** Keep the printed spool, drain ID,
+   and backup path. The mode-`0600` replacement preserves the order of existing pools.
+3. **Verify the pool while drained.** With no live owner, `agc --json list` reads the
+   edited configuration through the native snapshot and checks the pool schema. The
+   update commands also check the drain ID and the requested pool settings.
+4. **Resume that drain and verify the new broker.** A drained spool refuses startup
+   with `broker-drained`. Resume requires the exact ID and a released lock
+   (`broker-resume-owner-live`). The commands then restart the managed user service
+   and check its live snapshot for the same pool.
 
-   ```bash
-   (
-     set -euo pipefail
-     umask 077
-     state=${XDG_STATE_HOME:-$HOME/.local/state}/agcoord
-     tf_json=$(terraform -chdir="$HOME/.config/agcoord/gcp-overflow" output -json overflow)
-     cp -p "$state/config.json" "$state/config.json.bak"
-     chmod 0600 "$state/config.json.bak"
-     jq --argjson tf "$tf_json" '
-       ({
-         name: "gcp-batch",
-         capacities: {
-           jobs: 4,
-           cpu: 64,
-           memory: 274877906944,
-           tmpfs: 34359738368,
-           tmpfs_inodes: 4194304
-         },
-         max_claim: {
-           cpu: 32,
-           memory: 137438953472
-         },
-         executor: [
-           "agc", "overflow-gcp-batch",
-           "--project", $tf.project_id,
-           "--region", $tf.region,
-           "--registry", $tf.registry,
-           "--service-account", $tf.runner_service_account
-         ],
-         wait_threshold: 300,
-         max_runtime: 3600,
-         privileged: true,
-         budget: {
-           cpu_hours_per_day: 100,
-           rollover_utc: "00:00"
-         }
-       }) as $pool
-       | .overflow_pools = (
-           ((.overflow_pools // []) | map(select(.name != $pool.name))) + [$pool]
-         )
-     ' "$state/config.json" >"$state/config.json.tmp"
-     chmod 0600 "$state/config.json.tmp"
-     mv -f "$state/config.json.tmp" "$state/config.json"
-   )
-   ```
+If the edit or drained snapshot fails, the drain guard remains in place. For a startup
+failure, inspect `journalctl --user -u agcoord-broker.service` and `broker.log` in the
+printed spool. If a broker already owns the spool again, drain it before restoring the
+backup and use the new drain ID.
 
-   While the spool is still `drained`, `agc --json list` invokes `snapshot` directly against
-   `config.json` without starting a broker, validating both top-level sections and `overflow_pools`
-   before submissions reopen:
+To restore, set `state_dir` and `backup` to the printed absolute paths. Set `drain_id`
+to the active drain's ID. If startup failed after resume and the spool is open with
+no owner, set `drain_id` to an empty string. Run the restore in Bash.
 
-   ```bash
-   agc --json list | jq '{maintenance, overflow_pools}'
-   ```
-
-3. **Reopen the drain guard and restart `agcoord-broker.service`.** A `drained` spool refuses
-   `agcoord-broker serve` with `broker-drained` until resumed, and `agc resume` on a `drained`
-   marker requires `broker.lock` to be unowned (`broker-resume-owner-live`), so clear the drain
-   marker first and then restart the managed user service to adopt the updated `config.json`:
-
-   ```bash
-   agc resume "$drain_id"
-   systemctl --user restart agcoord-broker.service
-   ```
-
-4. **Verify startup and active `overflow_pools` via `agc --json list`.** Confirm that a live owner
-   holds the spool (`broker_pid` is non-null, `maintenance` is `null`) and publishes the expected
-   pool capacities, budget, and implied `"userns"` capability:
-
-   ```bash
-   agc --json list | jq -e '
-     .broker_pid != null
-     and .maintenance == null
-     and (.overflow_pools | any(.name == "gcp-batch" and .privileged == true))
-   '
-   ```
-
-   If validation or `agcoord-broker.service` startup fails with `broker-config-invalid` or
-   `host-config-invalid` (inspect standard error, `journalctl --user -u agcoord-broker.service`, or
-   `${XDG_STATE_HOME:-~/.local/state}/agcoord/broker.log`), restore the `0600` backup atomically and
-   restart the service (running `agc resume "$drain_id"` first if the failure occurred before step 3
-   reopened the drain):
-
-   ```bash
-   (
-     set -euo pipefail
-     umask 077
-     state=${XDG_STATE_HOME:-$HOME/.local/state}/agcoord
-     cp -p "$state/config.json.bak" "$state/config.json.tmp"
-     chmod 0600 "$state/config.json.tmp"
-     mv -f "$state/config.json.tmp" "$state/config.json"
-   )
-   systemctl --user restart agcoord-broker.service
-   agc --json list | jq '{broker_pid, maintenance, overflow_pools}'
-   ```
+```bash
+(
+  set -euo pipefail
+  umask 077
+  config=${state_dir:?set the printed spool path}/config.json
+  : "${drain_id?set the active drain ID or an empty string for an open spool}"
+  restored=$(mktemp "$config.XXXXXX")
+  trap 'rm -f "$restored"' EXIT
+  cp "${backup:?set the printed backup path}" "$restored"
+  managed=$(jq -r '.native_broker.managed_service // false' "$restored")
+  mv "$restored" "$config"
+  if [[ -n $drain_id ]]; then
+    agc --state-dir "$state_dir" --json list | jq -es --arg id "$drain_id" '
+      length == 1 and (.[0] | .broker_pid == null and .maintenance.state == "drained"
+                           and .maintenance.drain_id == $id)'
+    agc --state-dir "$state_dir" resume "$drain_id"
+  fi
+  if [[ $managed == true ]]; then
+    systemctl --user restart agcoord-broker.service
+  fi
+  agc --state-dir "$state_dir" --json list | jq -es '
+    length == 1 and (.[0] | .broker_pid != null and .maintenance == null)'
+)
+```
 
 ## First install
 

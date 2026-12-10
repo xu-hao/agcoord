@@ -1,0 +1,147 @@
+# Wire up a repository
+
+After the [quickstart](quickstart.md) and [host installation](installation.md), put
+repeatable commands and claims in the repository so people and agents submit the same
+work. Then add the [coding-agent instructions](agents.md) and [native skill](skills.md).
+The [repository defaults contract](coordinator.md#repository-gate-and-resource-defaults)
+defines the complete schema and precedence rules.
+
+## 1. Choose the gate and default claims
+
+Create `agcoord.toml` at the Git worktree root. This example suits a small Python
+repository; replace the command and sizes with those your checks actually need:
+
+```toml
+[gate]
+command = ["python", "-m", "pytest", "-q"]
+docs_command = ["sphinx-build", "-W", "-b", "html", "docs", "build/docs"]
+no_overflow = true
+
+[gate.resources]
+cpu = 4
+memory = "8G"
+
+[run]
+no_overflow = true
+
+[run.resources]
+cpu = { default = 1, max = 4 }
+memory = { type = "bytes", default = "2G" }
+```
+
+`[gate]` applies to `agc full` and `agc land`; `[run]` applies to `agc run` and uses
+rule tables rather than scalar resource defaults. `"8G"` means 8 × 1024³ bytes.
+Choose capacities your broker offers; defaults describe a request, not new host capacity.
+Start with `no_overflow = true` while the checks depend on local tools. Later,
+[prepare the repository for overflow](overflow.md) before allowing remote execution.
+
+If you prefer `pyproject.toml`, use `[tool.agcoord.gate]`,
+`[tool.agcoord.gate.resources]`, `[tool.agcoord.run]`, and
+`[tool.agcoord.run.resources]` with the same contents. Use one location:
+`agcoord.toml` takes precedence and the two files are never merged.
+
+## 2. Validate and submit
+
+Validate without starting a broker:
+
+```bash
+agc repo-config
+agc repo-config --json
+```
+
+The output identifies the source file and expands byte values and resource rules.
+For host-specific resource bindings, also pass `--state-dir PATH`. Fix a named
+`repo-config-invalid` or `repo-config-resource-refused` error before submitting.
+
+A focused run always supplies its command and inherits `[run]` claims:
+
+```bash
+agc run --label "API tests" -- python -m pytest -q tests/api
+agc run --label "larger API tests" --resource cpu=2 -- python -m pytest -q tests/api
+```
+
+The second command replaces only the CPU default. CLI resource values are integers;
+write `--resource memory=4294967296` for 4 GiB.
+
+Commit the configuration and other intended changes before an exact-head gate:
+
+```bash
+agc full --label "repository gate"
+```
+
+`full` requires a clean checkout and uses `[gate] command`. When ready to publish a
+pull request through the configured forge adapter, `agc land PR_NUMBER --label
+"gate and publish"` uses that same default in one gate-and-publication request; see
+[atomic landing](coordinator.md#atomic-landing). A prior `full` is optional.
+
+`docs_command` is recorded and validated for people or tools to select. No submission
+selects it automatically. To run documentation checks, pass the command explicitly:
+
+```bash
+agc run --label "documentation build" -- sphinx-build -W -b html docs build/docs
+```
+
+## Add bounded scratch only when needed
+
+For a host with the standard `memory`, `tmpfs`, and `tmpfs_inodes` bindings, add these
+entries under each applicable resources table:
+
+```toml
+# Under [gate.resources] or [run.resources]:
+tmpfs = { type = "bytes", requires = ["memory", "tmpfs_inodes"], max = "16G" }
+tmpfs_inodes = { default = 524288, requires = ["tmpfs"] }
+```
+
+A run without scratch still claims only CPU and memory. Adding
+`--resource tmpfs=1073741824` also adds the conditional inode default. Keep the
+companion's `requires = ["tmpfs"]` so an inode-only default does not make ordinary
+runs invalid. Set memory large enough for the host's
+[tmpfs policy](coordinator.md#bounded-tmpfs-scratch), which requires the page-rounded scratch size not to exceed the hard memory claim.
+Leave memory headroom for the processes too, and use the admitted scratch directory.
+
+## Divide CPU among parallel tools
+
+A local admitted job owns one CPU budget for all its descendants. Each tool that starts
+workers must acquire a share of that budget, use the granted worker count, and release
+it after the workers stop. Do not start a nested `agc run` from a gate.
+
+For pytest-xdist, install the adapter in the environment that runs pytest:
+
+```bash
+python -m pip install 'agcoord[xdist]'
+agc run --label "parallel tests" --resource cpu=4 -- python -m pytest -n auto
+```
+
+The adapter leases up to the parent claim and starts the granted number of workers.
+If two controllers run together, cap each with `--maxprocesses=2` so one does not
+reserve the entire four-CPU budget. The
+[adapter contract](coordinator.md#optional-pytest-xdist-adapter) defines exact and
+automatic worker modes.
+
+For another local tool, use the public client inside its admitted wrapper:
+
+```python
+import os
+import subprocess
+
+from agcoord import CoordinatorClient
+
+client = CoordinatorClient(state_dir=os.environ["AGCOORD_STATE_DIR"], autostart=False)
+with client.acquire_child_cpu_lease(4, minimum=1, timeout=30) as lease:
+    subprocess.run(["my-test-runner", f"--workers={lease.granted}"], check=True)
+```
+
+Replace `my-test-runner` with your tool. The context manager releases the lease on
+normal or exceptional exit; `minimum=1` permits a smaller grant while siblings are
+active. [Child CPU leases](coordinator.md#child-cpu-leases-for-parallel-tools) define
+fairness, timeout, and process-identity rules. A remote container cannot call the local
+broker: for overflow, size parallel tools explicitly within the remote claim instead.
+
+## 3. Connect coding agents
+
+Install the [native skill](skills.md), then add the [persistent agent trigger](agents.md)
+to the repository's agent instructions. Ask agents to inspect `agc repo-config`, inherit
+the defaults, and override only the claims a particular check needs. Keep enforcement
+rules and wrapper contracts linked to the reference rather than copying them into every
+prompt. Continue with [repository overflow preparation](overflow.md) when the local
+workflow is stable.

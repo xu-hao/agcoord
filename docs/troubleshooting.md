@@ -7,6 +7,9 @@ to do next. The [coordinator contract](coordinator.md), the
 remain the authority for the behavior behind each entry, and the
 [agent guide](agents.md) has the shorter table an agent needs.
 
+For setup-specific checks, see [SSH pool recovery](overflow_ssh.md#step-6-common-pitfalls-and-recovery)
+and [Google Cloud pool operation](overflow_gcp.md#smoke-test-and-day-2-operation).
+
 ## How a refusal reaches you
 
 - **A command that is refused** prints one `error:` line to standard error and exits with
