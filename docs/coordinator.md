@@ -2304,9 +2304,10 @@ as a fresh branch from the current target and rerun the full gate.
 
 ## Observation and cancellation
 
-Every accepted job has one stable ID, durable row, and combined stdout/stderr log. Use:
+Every accepted job has one stable ID, durable row, and combined stdout/stderr log.
+Brackets indicate optional arguments in the command synopsis.
 
-```bash
+```text
 agc list [--repository <repo>] [--agent <agent>] [--kind <kind>] [--pool <pool>] [--limit <n>]
 agc list --json
 agc show [--json] <run-id>
@@ -2416,11 +2417,11 @@ included, leaves the job queued or running; use `agc cancel <run-id>`.
 
 To submit without keeping a client, pass `--detach` to `agc run`, `agc full`, or `agc land`: the
 command prints `AGCoord: accepted <run-id>` (with `--json`, `{"run_id": …}`) once the job is
-durable and exits 0. Wait for any job later, from any terminal, with:
+durable and exits 0. To wait from any terminal, replace `RUN_ID` with the ID it printed.
 
 ```bash
-agc wait <run-id>
-agc --json wait <run-id>
+agc wait RUN_ID
+agc --json wait RUN_ID
 ```
 
 `agc wait` streams nothing, prints the job's final one-line status (with `--json`, the same

@@ -7,11 +7,30 @@ source and toolchain to a remote container. Prepare the repository once, then ch
 machines or jobs created on demand.
 
 Start with a working [local submission](quickstart.md) and
-[repository defaults](repository.md). Install Docker or Podman on the machine running
-the broker and verify that the broker's user can run `docker info` or `podman info`.
-The executor selects Docker when present, otherwise Podman; its `--runtime podman`
-option selects Podman explicitly. This executor option differs from `agc run --runtime`,
-which selects a configured pool by name.
+[repository defaults](repository.md).
+
+## Check the local container runtime
+
+The SSH, Batch, and Cloud Run executors build the toolchain on the broker's machine
+as admitted workers. On a managed host, the worker's AppArmor profile denies user
+namespace creation. Daemonless rootless Podman needs a user namespace and can fail
+at this build even when `podman info` succeeds in your login shell. Use a local
+container daemon that the worker can reach, such as Docker Engine or a Podman
+service accessed through its socket.
+
+From a Git checkout, test the client and socket you will use for the executor by
+submitting a probe as an admitted local worker.
+
+```bash
+agc run --label "Check local container runtime" --no-overflow --resource cpu=1 -- docker info
+```
+
+For a Podman service, configure the executor's client with `CONTAINER_HOST` pointing
+at its Unix socket and run the same probe with `podman info`. Check that it reports
+the server successfully before registering a pool. The executor selects Docker when
+present, otherwise Podman. Its `--runtime podman` option selects the local Podman
+client. On a submission, `agc run --runtime POOL_NAME` selects a pool. See
+[Podman's client connection settings](https://docs.podman.io/en/latest/markdown/podman.1.html#container-host).
 
 ## 1. Declare the toolchain
 

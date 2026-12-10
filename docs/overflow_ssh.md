@@ -4,7 +4,9 @@ This guide takes you from one working local `agc` to a check running on another 
 machine. If you have never used AGCoord, finish the [quickstart](quickstart.md) first.
 The [installation guide](installation.md) covers the optional enforced host.
 
-Your local machine runs `agc`, the broker, and Docker or Podman. The remote machine
+Your local machine runs `agc`, the broker, and a container client. On a managed host
+the executor needs a daemon-backed runtime for the local build. Verify it with the
+[admitted-worker probe](overflow.md#check-the-local-container-runtime). The remote machine
 needs SSH, Docker or Podman, and the standard Linux `timeout` command; it needs no
 AGCoord installation, Git checkout, container registry, or Git/forge credentials.
 The executor builds the toolchain locally and streams it over SSH once per cached
@@ -32,10 +34,11 @@ root-equivalent control of this remote host; give it only to a user trusted to r
 these builds. See [Docker's non-root setup](https://docs.docker.com/engine/install/linux-postinstall/).
 A privileged container using that rootful daemon also has extensive host access.
 
-Alternatively, install Podman using your distribution's packages and configure
+Alternatively, on the **SSH destination**, install Podman and configure
 [rootless Podman](https://docs.podman.io/en/latest/markdown/podman.1.html#rootless-mode)
 for `builder`, including subordinate UID/GID ranges and the cgroup support needed by
-your resource limits. Podman is daemonless: no Docker daemon or Docker group is needed.
+your resource limits. Here Podman runs directly as the SSH user under the remote
+host's policy. The submitting host's AppArmor profile applies to the local executor.
 Verify `podman info` in that user's fresh SSH session and use `--remote-runtime podman`
 in step 4. Rootless privilege is limited by that user's host permissions; validate
 nested user namespaces and resource enforcement before advertising them as capabilities.
@@ -107,8 +110,8 @@ password or host-key prompt. The executor itself always adds `BatchMode=yes`.
 A managed service may have no interactive shell environment or SSH agent. Give its
 executor explicit `--ssh-option IdentityFile=...` and
 `--ssh-option UserKnownHostsFile=...` paths as in step 4, readable by the service user.
-The local container runtime must also work for that user, including after a service
-restart picks up newly granted group membership.
+Check local socket access again from an admitted worker after changing the service
+user's groups.
 
 ## Step 3: Opt the repository into overflow
 
@@ -119,13 +122,11 @@ table. The Python smoke test below assumes the minimal Python toolchain from tha
 
 ## Step 4: Register the pool
 
-Pools belong in the broker's owner-only `config.json`, normally
-`${XDG_STATE_HOME:-$HOME/.local/state}/agcoord/config.json`. If you use `--state-dir`,
-edit that spool's file and pass the same option to the commands below. Pool changes
-are read only by a new broker. Preserve the local capacities, bindings, and
-`native_broker` settings; do not regenerate them with `agc host config --write --force`.
+Pools belong in the selected spool's owner-only `config.json`. A new broker reads
+pool changes at startup. Keep the existing local capacities, bindings, and
+`native_broker` settings when editing the pool list.
 
-Save this **single pool entry** as `ssh-pool.json` in a private operator directory
+Save this **single pool entry** as `pool.json` in a private operator directory
 outside any repository. Replace the example absolute home paths and destination:
 
 ```json
@@ -177,64 +178,77 @@ so the scheduler knows what the pool provides.
 
 ### User-mode configuration
 
-Before the first broker starts, directly edit or create `config.json`, adding the pool
-to its `overflow_pools` array while preserving the existing configuration. Use
-`umask 077`, a mode-`0600` file, and verify it with `agc --json list`.
-If a user-mode broker is already running, use the drain and atomic edit below too;
-editing a live broker's file alone does not reload it. After resume, the next client
-starts the user-mode broker automatically; omit the systemd restart.
+Before the first broker starts, add the pool to `overflow_pools` in its mode-`0600`
+`config.json`. Set `state_dir` to that spool's absolute path and check the published
+entry with `agc --state-dir "$state_dir" --json list`. For an existing user-mode
+broker, use the procedure below.
 
 ### Managed-host configuration
 
-Use the [live-host configuration procedure](native_host.md#updating-configuration-and-overflow-pools-on-a-live-host).
-Run the following in Bash as the broker's user, from the directory holding
-`ssh-pool.json`; it requires `jq`. Drain waits for accepted work to finish:
+Run this block in Bash as the broker's user from the directory holding `pool.json`,
+with `jq` and Python 3 available. If you normally pass `--state-dir`, set
+`AGCOORD_STATE_DIR` to that path first. It takes precedence over
+`$XDG_STATE_HOME/agcoord`. With neither variable set, the default is
+`$HOME/.local/state/agcoord`. For the packaged managed service, select the user
+manager's `%S/agcoord` spool.
 
-```bash
-drain_json=$(agc --json drain --reason "add SSH overflow pool")
-drain_id=$(jq -er 'select(.state == "drained" and .live == 0) | .drain_id' <<<"$drain_json")
-```
-
-Continue only after this succeeds. Back up and atomically merge the pool under private
-permissions. This replaces only an existing pool with the same name:
+Drain waits for accepted work to finish. The edit replaces a pool in its original
+position or appends a new pool. Order matters because the broker tries pools from
+first to last.
 
 ```bash
 (
   set -euo pipefail
   umask 077
-  state=${XDG_STATE_HOME:-$HOME/.local/state}/agcoord
-  cp -p "$state/config.json" "$state/config.json.bak"
-  chmod 0600 "$state/config.json.bak"
-  pool_tmp=$(mktemp "$state/config.json.XXXXXX")
+  state_dir=${AGCOORD_STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/agcoord}
+  state_dir=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' \
+    "${state_dir:?AGCOORD_STATE_DIR is empty}")
+  config=$state_dir/config.json
+  managed=$(jq -r '.native_broker.managed_service // false' "$config")
+  pool=$(jq -ces 'select(length == 1) | .[0] | select(.name | strings | length > 0)' pool.json)
+
+  drain_json=$(agc --state-dir "$state_dir" --json drain --reason "update overflow pool")
+  drain_id=$(jq -ers 'select(length == 1) | .[0] | select(.state == "drained" and .live == 0)
+                      | .drain_id | strings | select(length > 0)' <<<"$drain_json")
+  printf 'Drained %s (ID %s)\n' "$state_dir" "$drain_id"
+
+  backup=$(mktemp "$config.bak.XXXXXX")
+  cp "$config" "$backup"
+  printf 'Saved configuration to %s\n' "$backup"
+  pool_tmp=$(mktemp "$config.XXXXXX")
   trap 'rm -f "$pool_tmp"' EXIT
-  jq --slurpfile pools ssh-pool.json '
-    $pools[0] as $pool
-    | .overflow_pools = (
-        ((.overflow_pools // []) | map(select(.name != $pool.name))) + [$pool]
-      )
-  ' "$state/config.json" >"$pool_tmp"
-  chmod 0600 "$pool_tmp"
-  mv -f "$pool_tmp" "$state/config.json"
+  jq -e --argjson pool "$pool" '
+    .overflow_pools |= ((. // []) | (map(.name) | index($pool.name)) as $i
+                        | .[$i // length] = $pool)
+  ' "$config" >"$pool_tmp"
+  mv "$pool_tmp" "$config"
+  jq -e --argjson pool "$pool" 'any(.overflow_pools[]; . == $pool)' "$config" >/dev/null
+
+  pool_snapshot() {
+    agc --state-dir "$state_dir" --json list | jq -es --argjson pool "$pool" '
+      ($pool | {name, capacities, max_claim, executor, wait_threshold, max_start_wait, max_runtime, privileged}
+             | with_entries(select(.value != null))) as $expected
+      | if length == 1 and any(.[0].overflow_pools[]; (. + $expected) == .)
+      then .[0] else error("expected pool settings for " + $pool.name) end'
+  }
+  pool_snapshot | jq -e --arg id "$drain_id" '
+    .broker_pid == null and .maintenance.state == "drained" and .maintenance.drain_id == $id'
+
+  agc --state-dir "$state_dir" resume "$drain_id"
+  if [[ $managed == true ]]; then
+    systemctl --user restart agcoord-broker.service
+  fi
+  pool_snapshot | jq -e '.broker_pid != null and .maintenance == null'
 )
-agc --json list | jq '{maintenance, overflow_pools}'
 ```
 
-While drained, `list` validates the configuration without starting the broker. If it
-fails, restore the backup using the linked host recovery procedure before resuming.
-When validation succeeds, clear the drain marker and start the new managed broker:
-
-```bash
-agc resume "$drain_id"
-systemctl --user restart agcoord-broker.service
-agc --json list | jq -e '
-  .broker_pid != null and .maintenance == null
-  and (.overflow_pools | any(.name == "ssh-build"))
-'
-```
-
-For user mode, omit only the systemd command. Never resume after a failed edit or
-validation; the [host procedure](native_host.md#updating-configuration-and-overflow-pools-on-a-live-host)
-also covers restoring the backup and investigating startup errors.
+The on-disk entry must match `pool.json` in full. While drained, `list` reads that
+configuration through the broker's native snapshot. The snapshot must report the
+requested name, exact capacities, ordered executor arguments, and the timing and
+privilege settings supplied above. A failed edit or check leaves the spool drained.
+After resume, the final check verifies the running broker's snapshot. Use the
+printed spool, drain ID, and backup path for
+[recovery](native_host.md#updating-configuration-and-overflow-pools-on-a-live-host).
 
 ## Step 5: Smoke-test placement and cleanup
 

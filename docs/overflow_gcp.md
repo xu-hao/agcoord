@@ -1,7 +1,10 @@
 # Set up a Google Cloud overflow pool
 
-Use this guide after [preparing the repository for overflow](overflow.md). The local
-broker needs Docker or Podman and the Google Cloud CLI; Terraform provisions the
+Use this guide after [preparing the repository for overflow](overflow.md). Both
+executors build images on the broker's machine. On a managed host the admitted worker
+needs a daemon-backed local container runtime. Run the
+[local runtime probe](overflow.md#check-the-local-container-runtime) before setting up
+Google Cloud. The executor also needs the Google Cloud CLI. Terraform provisions the
 projects, registry, and identities. The modules require Terraform 1.5 or later and
 the Google provider 6.0 or later. This guide covers operator setup; the
 [Batch](coordinator.md#gcp-batch-executor),
@@ -41,8 +44,8 @@ and an identity for the job machines. The Terraform module in
   choosing to the email of an [executor service account](#gcp-executor-service-account) that
   pools act as;
 - when `cpu_quota` is set (default `null`), the Cloud Quotas API and a request for that many CPUs
-  under both Compute Engine CPU quotas that bound how many job machines run at once: the
-  project-wide `CPUS-ALL-REGIONS-per-project` and `CPUS-per-project-region` in `region`.
+  for Batch VMs under both the project-wide Compute Engine quota
+  `CPUS-ALL-REGIONS-per-project` and the `CPUS-per-project-region` quota in `region`.
   `quota_contact_email`, required with it, is the contact Google needs for an increase.
 
 The result cache is a separate module, `packaging/terraform/gcp-result-cache/`, described under
@@ -84,22 +87,26 @@ output "result_cache" {
 `repository_id` to `agcoord-overflow`, `cpu_quota` and `quota_contact_email` to `null`, and
 `org_id` or `folder_id` place the project when an organization requires it. The outputs are the
 facts an executor needs: `project_id`, `region`, `registry` (the image path prefix),
-`runner_service_account`, and the two package names, plus `granted_cpu_quota`, the CPUs Google
-grants under both CPU quotas (the lower of the two), or `null` without `cpu_quota`.
+`runner_service_account`, and the two package names. For **Batch**, `granted_cpu_quota` gives
+the lower of the two granted Compute Engine CPU limits, or `null` without `cpu_quota`.
 
-A pool's `capacities.cpu` must not exceed the project's CPU quota. Google starts no job machine
-beyond it, and a job placed in the pool then waits for a machine while the broker counts it as
-running: it holds pool capacity and is not admitted locally while its start wait runs. When the
+A Batch pool's `capacities.cpu` must fit the project's Compute Engine CPU quotas. When a VM
+cannot start within those limits, the placed job holds pool capacity while it waits. When the
 start wait runs out the job is stopped and requeued with nothing charged, and the pool enters a
 [capacity backoff](coordinator.md#capacity-backoff) that grows with each consecutive timeout; such timeouts
 never mark the pool unavailable and never end the job. Google decides each request,
 and may hold a new project ineligible for an increase until it has usage history; `gcloud beta
 quotas info describe CPUS-ALL-REGIONS-per-project --service=compute.googleapis.com
---project=PROJECT_ID` reports that as `quotaIncreaseEligibility`. Size the pool from
-`granted_cpu_quota`, not from `cpu_quota`, after `terraform apply -refresh-only` picks up Google's
+--project=PROJECT_ID` reports that as `quotaIncreaseEligibility`. Size the Batch pool from
+`granted_cpu_quota` after `terraform apply -refresh-only` picks up Google's
 decision. Without `cpu_quota`, read the two limits from `gcloud compute project-info describe`
 (`CPUS_ALL_REGIONS`) and `gcloud compute regions describe REGION` (`CPUS`). Returning `cpu_quota`
 to `null` removes the requests from Terraform state without lowering either quota.
+
+**Cloud Run jobs** have separate regional CPU, memory, and execution quotas. Size the
+Cloud Run pool from those limits in the target project and region. The Terraform
+`granted_cpu_quota` output covers Batch VMs only. See Google's
+[Cloud Run quotas and limits](https://cloud.google.com/run/quotas).
 
 Terraform state and variable files name your project and billing account. They are operator
 state, like the broker's `config.json`: keep them in that root, never in a repository. The
@@ -107,7 +114,7 @@ provider reads application default credentials, or a short-lived token from
 `GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token)"`. To adopt a project that already
 exists, `terraform import` it, and any repository or enabled API it already has, before the
 first apply. For mapping `terraform -chdir="$HOME/.config/agcoord/gcp-overflow" output -json overflow`
-and raw byte capacities into `~/.local/state/agcoord/config.json` on a running managed host, see
+and raw byte capacities into the running broker's `config.json`, see
 [updating configuration and overflow pools on a live host](native_host.md#updating-configuration-and-overflow-pools-on-a-live-host).
 
 ### Manual and operator setup steps
@@ -188,7 +195,7 @@ of operator-only steps that remain outside Terraform state:
 
 5. **Wire or cut over the live host configuration, verify overflow placement, and retire any old
    project.** Drain the broker, merge the `terraform output -json overflow` fields into
-   `~/.local/state/agcoord/config.json`, validate with `agc --json list`, and resume and restart
+   the same spool's `config.json`, validate the new pool with `agc --json list`, and resume and restart
    `agcoord-broker.service` as detailed in
    [updating configuration and overflow pools on a live host](native_host.md#updating-configuration-and-overflow-pools-on-a-live-host).
    Use [pool registration and the smoke test](#register-a-batch-or-cloud-run-pool) to confirm
@@ -200,7 +207,7 @@ of operator-only steps that remain outside Terraform state:
 
 ### Several overflow projects
 
-Each overflow project runs only as many job machines at once as its CPU quota allows, so a broker
+Each project's Compute Engine quotas limit the number of Batch VMs it can run at once. A broker
 can place jobs in several projects, each its own pool, including projects that belong to
 different Google accounts and billing accounts. Configure one overflow module instance per
 project in the same operator root, and one result cache that lists every project's job service
@@ -269,8 +276,8 @@ TF_VAR_second_access_token="$(gcloud auth print-access-token --account=ops@examp
 ```
 
 Add a third project the same way. The broker then gets one pool per project, each executor
-naming its project, registry, job service account, and the account it acts as, and each pool's
-`capacities.cpu` sized to that project's CPU quota:
+naming its project, registry, job service account, and the account it acts as. Size each
+Batch pool's `capacities.cpu` to that project's available Compute Engine CPU quota.
 
 ```json
 "overflow_pools": [
@@ -601,8 +608,8 @@ before adding it. These are pool entries to merge into `overflow_pools` in the b
 ```
 
 Replace the project, region, registry, and runner email with the Terraform outputs.
-Set `capacities.cpu` from granted quota, and include **every** resource your repository
-claims, including `tmpfs` and `tmpfs_inodes` when used. Capacities are aggregate pool
+Set `capacities.cpu` within the granted Compute Engine quota. Include **every** resource
+your repository claims, including `tmpfs` and `tmpfs_inodes` when used. Capacities are aggregate pool
 limits; `max_claim` limits one job. Set `"privileged": true` for a trusted Batch pool
 that provides `userns`. Use `--account` for the executor identity and `--service-account`
 for the runner identity. `--spot` opts into preemptible machines; a loss after the
@@ -627,7 +634,8 @@ command starts yields no verdict. See [Batch options](coordinator.md#gcp-batch-e
 }
 ```
 
-Set capacities and `max_claim` to your available quota and supported per-job sizes.
+Set aggregate capacities within the project's regional Cloud Run quotas and `max_claim`
+within the supported per-job sizes.
 The executor supports up to 8 CPUs and 32 GiB per job, matching the
 [Cloud Run CPU and memory sizes](https://cloud.google.com/run/docs/configuring/jobs/cpu).
 Enforced scratch is added to the memory claim when selecting a size, so their sum

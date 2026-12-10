@@ -151,8 +151,8 @@ agc drain --reason "upgrading broker"
 # 2. Fetch and install the matching release broker
 agc host install --user
 
-# 3. Resume the queue if drained
-agc resume <drain_id>
+# 3. If drained, replace DRAIN_ID with the ID printed by agc drain
+agc resume DRAIN_ID
 ```
 
 ### Upgrading Managed host mode
