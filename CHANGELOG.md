@@ -18,6 +18,18 @@ versioning; dates use ISO 8601.
   running should submit with `--detach` and wait with `agc wait`, whose interrupt cancels
   nothing, or end the client with `SIGTERM`. #487 — SIGINT on an `agc --json` submission ends the
   client without cancelling its job.
+- Write the lines that explain why a job ended or went back to the queue before the job's row
+  changes. The coordinator's own lines (an overflow pool that did not start the job, a
+  preemption notice or incident) and the batch log a batched land's member receives from its
+  leader were written just after the change was recorded, so a client following the job
+  (`agc run`, `agc full`, `agc land`, `agc log --follow`) that saw it finished, printed its log
+  to the end and exited could miss them, and one that saw it requeued could report that it waited
+  again before printing why. They are now in the log before any client can see the change, and a
+  change the coordinator reaches again after a failed commit does not write them twice. The row
+  stays authoritative: a log that cannot be written no longer fails silently but is reported as
+  an `AGCoord: incident:` line in the broker's diagnostics, naming the run and the log's path, and
+  does not hold up the change. #508 — lines written after a run's terminal commit can be missed
+  by a follower.
 - Print a job's log exactly as the job wrote it. `agc run`, `agc full`, `agc land`, `agc log`
   (with or without `--follow`) and the TUI's log view read a log in pages of at most 64 KiB, or
   up to whatever the job has written so far, and decoded each page on its own, so a multi-byte
@@ -64,21 +76,21 @@ versioning; dates use ISO 8601.
   from placement, so building and pushing the image, the provider's queue, and machine start no
   longer use up the time the command may run. A new optional pool key, `max_start_wait` (positive
   whole seconds, default `900`, or `max_runtime` when that is shorter), bounds the wait from
-  placement until the command is running; 900 seconds is several times the three to five minutes
-  a spot machine was measured to take, and a job that exceeds it is requeued, not failed. The
+  placement until the command is running; 900 seconds is several times the three to five minutes a
+  spot machine was measured to take, and a job that exceeds it is requeued, not failed. The
   built-in executors report each stage to the broker through a new admitted callback
   (`CoordinatorClient.report_overflow_stage`), retry the `running` report until it is accepted
   (bounded, ending without a verdict or as not started), and `agc show --json` shows a placed
   job's `overflow_stages`: `placed`, `image_pushed`, `submitted`, `scheduled`, `running`, and
   `finished`, with `null` for a stage nobody observed. The broker refuses a stage report that
   arrives after its bound. A job whose start wait runs out is stopped; if its executor confirms
-  nothing started it is requeued as before (at most three times, then
-  `interrupted`/`overflow-not-started`), and otherwise it ends `interrupted` with exit status
-  125 and `failure_reason=overflow-start-wait-exceeded`. Batch's `maxRunDuration` and Cloud
-  Run's task timeout become `max_start_wait` plus `max_runtime` plus 60 seconds, so the broker,
-  not the provider, ends a job at its runtime however late the `running` report is accepted;
-  executors receive the start wait as `AGCOORD_OVERFLOW_MAX_START_WAIT`. #482 — Start an overflow pool's runtime bound
-  when the job's command starts, and bound the wait for a machine separately.
+  nothing started it is requeued (see below for when that counts as a pre-start failure), and
+  otherwise it ends `interrupted` with exit status 125 and
+  `failure_reason=overflow-start-wait-exceeded`. Batch's `maxRunDuration` and Cloud Run's task
+  timeout become `max_start_wait` plus `max_runtime` plus 60 seconds, so the broker, not the
+  provider, ends a job at its runtime however late the `running` report is accepted; executors
+  receive the start wait as `AGCOORD_OVERFLOW_MAX_START_WAIT`. #482 — Start an overflow pool's
+  runtime bound when the job's command starts, and bound the wait for a machine separately.
 
   Budget reservations change. A placement used to reserve the claimed CPUs for `max_runtime`
   (C x R). It now reserves C x (S + R), where S is the pool's start wait, and lowers that to
@@ -96,9 +108,20 @@ versioning; dates use ISO 8601.
   when its start wait runs out, ending `interrupted`/`overflow-start-wait-exceeded` instead of
   running for `max_runtime`. A job waiting for a machine, for example beyond the provider's CPU
   quota, used to wait until its `max_runtime` ran out; it is now stopped and requeued when its
-  start wait runs out, each such timeout counts as a pre-start failure toward the pool's
-  `failure_threshold`, and at the default of 3 the pool becomes unavailable after three jobs in a
-  row wait out their start wait.
+  start wait runs out. When the provider had accepted it (`submitted` or a later stage was
+  reported), the timeout is not a failure: the job keeps its position with nothing charged and
+  none of its three pre-start returns used, the pool's `failure_threshold` count is unchanged, and
+  the pool instead enters a capacity backoff, shown as `capacity_backoff` (reason and end time)
+  and `consecutive_start_wait_timeouts` in `agc list --json`, an `agc list` banner line, and
+  `agc tui`. No job is placed on the pool during the backoff. Its length starts at `probe_after`
+  and doubles each time a job placed after the previous backoff ended times out, up to 30 minutes
+  or `probe_after` when that is longer; jobs that time out together grow it once. A `running`
+  report from a job on the pool ends the backoff and resets the count, and `agc pool reset` clears
+  both. A job is never ended for waiting for a machine: once the provider accepted it, the broker
+  requeues it at the start wait however its executor ends (`123`, `143`, or killed). The Batch and
+  Cloud Run executors resend a failed `submitted` report, up to 12 times. Failures before the
+  provider accepted the job count toward the returns and `failure_threshold` as before. #497 — A
+  start-wait timeout no longer counts against the job and the pool as if the pool were broken.
 - Make a waiting client cost the host close to nothing however long the queue. A client whose
   job is queued (and a `--json` client or `agc wait`, for the job's whole life) now holds one
   blocking `agcoord-broker wait` process that reads only its own row (every quarter second near
@@ -123,6 +146,18 @@ versioning; dates use ISO 8601.
   could leave the job running that long. The SSH executor's one-second pause between `running`
   reports now ends at a stop in the same way. #491 — GCP overflow executors do not exit within
   10 seconds of SIGTERM in their stop tests on hosted CI.
+- Keep the test suite away from a live coordinator. A test whose client was given no state
+  directory, for example because `--state-dir` followed the job's `--` and so went to the job,
+  reached the user's default state directory and submitted its job to the coordinator serving
+  there; in-process clients did the same, and when the suite itself ran as an admitted job they
+  followed its `AGCOORD_STATE_DIR` to that job's coordinator. Each test now runs with a `HOME`
+  and XDG base directories of its own and without the admitted-run variables, and the default
+  state directory there is a regular file, so such a client fails inside the test, naming it.
+  The suite also fails any test that touches, or hands a child process, a state directory or
+  the user broker directory the session started with. `agc host install --user` and
+  `agc host config --user` now find `~/.local/libexec/agcoord` in the caller's home when they
+  run, instead of the home the client was imported with. #503 — Tests reach the user's live
+  coordinator when they forget an explicit state directory.
 
 - Make every stop of a Google Cloud overflow executor hand off its cleanup within the broker's
   two-second grace, however slowly the provider answers. The Batch and Cloud Run executors used
@@ -144,6 +179,27 @@ versioning; dates use ISO 8601.
   first could also raise again inside the handling, ending the executor with a traceback and no
   cleanup; only the first stop signal now raises, for every executor. #493 — a stop can kill a
   GCP overflow executor before it hands off cleanup when the remote state check is slow.
+
+- Keep an overflow job's remote cleanup alive when the broker's service stops. A stopped Google
+  Cloud or SSH overflow executor hands the deletion of its remote job and image to a detached
+  process, which outlives the broker's kill of the executor's process group. The service unit's
+  `KillMode=mixed`, though, kills every process left in the unit as soon as the broker exits. A
+  `systemctl --user stop` or `restart` while a job was placed could therefore kill that process
+  and leave the remote job running, and billing, until its provider's own limit ended it. Now,
+  before it exits after a stop or a completed drain, the managed service's broker waits up to 60
+  seconds for the other processes still in its own cgroup, where overflow executors and their
+  cleanup run; a local job with a `cgroup-v2` claim runs in a cgroup of its own and is not waited
+  for. The broker logs each process it waits for with its command, since each may be a remote
+  job's cleanup, and writes an `AGCoord: incident:` line that names any still running when the
+  wait ends. A broker that a client started does not wait, so `agc drain` followed by a host
+  install is unaffected. For example, a test-owned service with the installed unit's
+  `KillMode=mixed` that was stopped while its job's cleanup waited on a provider call used to
+  stop at once and kill the cleanup; it now stops once the cleanup has finished. A stop can
+  therefore take up to 60 seconds longer, but only while such a process is still running. A
+  crash, a `SIGKILL`, or a shorter stop timeout (a finite `TimeoutStopSec`, a reboot or a
+  logout) still ends the cleanup without that line; the coordinator guide says how to find a
+  remote job left running. #504 — stopping the broker service can kill an overflow job's remote
+  cleanup and leave the job running.
 
 ## 0.12.0 — 2026-12-08
 

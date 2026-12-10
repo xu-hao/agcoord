@@ -373,6 +373,13 @@ fn verify_service_cgroup(options: &PreflightOptions, cgroup_root: &Path) -> Resu
     Ok(controllers.into_iter().collect())
 }
 
+/// The directory of the managed service's supervisor subgroup, which a passing preflight has
+/// verified is the broker's own cgroup.
+pub fn service_group(options: &PreflightOptions) -> Result<PathBuf> {
+    let (cgroup_root, ..) = configured_host_paths(&options.state_dir)?;
+    Ok(fixture_path(options.fixture_root.as_deref(), &cgroup_root).join(SERVICE_SUBGROUP))
+}
+
 pub fn preflight(options: &PreflightOptions) -> Result<Value> {
     if options.fixture_root.is_some() && !cfg!(debug_assertions) {
         return Err(refusal(

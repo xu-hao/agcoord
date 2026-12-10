@@ -113,10 +113,9 @@ impl HostFixture {
         let controllers = physical_root.join("cgroup.controllers");
         write(&controllers, "cpu memory pids\n");
         write(&physical_root.join("cgroup.procs"), "\n");
-        write(
-            &physical_root.join("supervisor/cgroup.procs"),
-            &format!("{}\n", std::process::id()),
-        );
+        // The managed broker is the supervisor subgroup's only member: nothing else is left in
+        // it for the broker to wait for before it exits.
+        write(&physical_root.join("supervisor/cgroup.procs"), "\n");
 
         let profile = root.join("proc/self/attr/current");
         let restriction = root.join("proc/sys/kernel/apparmor_restrict_unprivileged_userns");
@@ -448,6 +447,106 @@ fn managed_service_uses_configured_capacity_and_has_no_idle_shutdown() {
         serde_json::from_slice::<Value>(&legacy.stdout).unwrap()["protocol"],
         4
     );
+}
+
+/// A child process that is killed and reaped when the test ends, however it ends.
+struct KilledOnDrop(std::process::Child);
+
+impl Drop for KilledOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn managed_service_waits_for_what_is_left_in_its_supervisor_subgroup_after_a_drain() {
+    let fixture = HostFixture::new();
+    let mut left = KilledOnDrop(
+        Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    write(
+        &fixture.service_root.join("supervisor/cgroup.procs"),
+        &format!("{}\n", left.0.id()),
+    );
+    let mut arguments = packaged_service_arguments(&fixture.state);
+    arguments.extend([
+        "--host-fixture-root".to_owned(),
+        fixture.root.to_string_lossy().into_owned(),
+        "--host-executable".to_owned(),
+        fixture.executable.to_string_lossy().into_owned(),
+    ]);
+    let stderr = fixture.root.with_file_name("broker-stderr");
+    // A managed broker never exits when idle: a failing test must still end it.
+    let mut broker = KilledOnDrop(
+        Command::new(BROKER)
+            .args(arguments)
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let wait_until = |done: &mut dyn FnMut() -> bool, failure: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{failure}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let lock = fixture.state.join("broker.lock");
+    wait_until(
+        &mut || fs::read_to_string(&lock).is_ok_and(|owner| owner.contains("protocol=5\n")),
+        "managed broker did not start",
+    );
+    let drained = Command::new(BROKER)
+        .args([
+            "drain",
+            "--state-dir",
+            fixture.state.to_str().unwrap(),
+            "--drain-id",
+            "drain-0123456789ab",
+            "--reason",
+            "host test",
+        ])
+        .output()
+        .unwrap();
+    assert!(drained.status.success());
+    wait_until(
+        &mut || {
+            fs::read_to_string(&stderr).is_ok_and(|text| text.contains("AGCoord: waiting up to "))
+        },
+        "the drained managed broker did not wait for what is left in its subgroup",
+    );
+    assert!(
+        broker.0.try_wait().unwrap().is_none(),
+        "the drained managed broker exited while a process was left in its subgroup"
+    );
+    let waiting = fs::read_to_string(&stderr).unwrap();
+    assert!(
+        waiting.contains(&format!(
+            "AGCoord: waiting up to 60 seconds before the broker exits for 1 process still in \
+             its cgroup; each may be a remote job's cleanup: {} (sleep 30)",
+            left.0.id()
+        )),
+        "{waiting}"
+    );
+
+    left.0.kill().unwrap();
+    left.0.wait().unwrap();
+    let mut status = None;
+    wait_until(
+        &mut || {
+            status = broker.0.try_wait().unwrap();
+            status.is_some()
+        },
+        "the managed broker did not exit once nothing was left in its subgroup",
+    );
+    assert!(status.unwrap().success());
+    assert!(!fs::read_to_string(&stderr).unwrap().contains("incident"));
 }
 
 #[test]

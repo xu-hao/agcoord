@@ -354,10 +354,14 @@ def provider_run_limit(max_start_wait: int, max_runtime: int) -> int:
 class StageReports:
     """Report a cloud job's stages to the broker as the executor observes them.
 
-    Each stage other than ``running`` is sent once, whatever the answer: only its display
-    depends on it.  ``running`` starts the broker's runtime bound, so a refused or failed
-    report is sent again at each later observation, and after ``attempts`` failures the job
-    ends without a verdict rather than run on until the start wait stops it.
+    ``image-pushed`` and ``scheduled`` are sent once, whatever the answer: only their
+    display depends on them.  ``submitted`` says the provider accepted the job, which the
+    broker uses to treat a start-wait timeout as a capacity shortage rather than a pre-start
+    failure, so it is sent only once the provider has accepted the job, and a refused or
+    failed report is sent again at each later observation, up to ``attempts`` reports.
+    ``running`` starts the broker's runtime bound, so it is retried the same way, and after
+    ``attempts`` failures the job ends without a verdict rather than run on until the start
+    wait stops it.
     """
 
     def __init__(
@@ -371,12 +375,21 @@ class StageReports:
         self._attempts = attempts
         self._sent: set[str] = set()
         self._running_failures = 0
+        self._submitted_reports = 0
+        self._submitted_accepted = False
         self.running_accepted = False
 
     def once(self, stage: str) -> None:
         if stage not in self._sent:
             self._sent.add(stage)
             self._report(stage, self._say)
+
+    def submitted(self) -> None:
+        """Report ``submitted`` until it is accepted, at most ``attempts`` times."""
+        if self._submitted_accepted or self._submitted_reports >= self._attempts:
+            return
+        self._submitted_reports += 1
+        self._submitted_accepted = self._report("submitted", self._say)
 
     def running(self) -> None:
         if self.running_accepted:

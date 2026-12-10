@@ -54,6 +54,23 @@ can tell an operator stop from a verdict and submit it again. A publishing land 
 merge is never interrupted; the owner waits for its authoritative result. A caller's own
 `agc cancel` during a stop still records `cancelled`.
 
+Once no job is running, and before it exits after a stop or a completed drain, the managed
+service's broker waits up to 60 seconds for the other processes still in its own cgroup, and
+keeps answering clients meanwhile. Overflow executors run in that cgroup, so such a process is
+usually the cleanup an executor handed off to delete the remote job of a run that was just
+stopped or finished (see the [stop budget](#stop-budget)). A local job that claims a resource
+bound to the `cgroup-v2` backend runs in a cgroup of its own, which the broker neither waits for
+nor reports; a process that another local job moved out of its process group stays in the
+broker's cgroup and is waited for too. The managed unit uses `KillMode=mixed`: as soon as the
+broker has exited, the service manager kills every process still in the unit, so exiting first
+would leave that remote job running until its provider's own limit ends it. Further stop
+signals do not shorten this wait. The broker writes the processes it waits for to the
+service's journal, each with its command, since each may be a remote job's cleanup. If any is
+still running after the 60 seconds, the broker writes an `AGCoord: incident:` line that names
+each one and exits without them. A broker that a client started never waits: no service
+manager ends what it leaves, so it exits at once and lets go of the state directory, as a host
+install after `agc drain` requires.
+
 A land worker reports its final overall status durably while its row is still running. After
 an unclean owner loss, a replacement preserves the live worker's lane and resources, never
 reruns its gate, waits for the exact process group to disappear, reclaims scratch, and then
@@ -612,14 +629,17 @@ begins.
 
 Executors separate pre-start failures from post-start losses:
 
-- **Exit status `123` (`EXIT_NOT_STARTED`):** nothing started remotely—for example, image build
-  or push failed, registry or cloud authentication failed, job submission failed, the remote job
-  ended before ever entering a running state, or the pool's `max_start_wait` stopped the
-  executor while still queued for a machine. Because user code never ran, the broker returns the job to `queued` at
-  its original `sequence` (preserving queue position), releases the pool placement and budget
-  reservation with zero CPU-seconds charged, and records one pre-start return on the job. Up to
-  `3` pre-start returns per job are allowed; a fourth pre-start failure ends the job `interrupted`
-  with exit status `125` and `failure_reason=overflow-not-started` so no job can loop forever.
+- **Exit status `123` (`EXIT_NOT_STARTED`):** nothing started remotely—for example, image build or
+  push failed, registry or cloud authentication failed, job submission failed, the remote job
+  ended before ever entering a running state, or the pool's `max_start_wait` stopped the executor
+  before the provider accepted the job (no `submitted` or `scheduled` stage was reported). A start
+  wait that runs out after the provider accepted the job is not a failure: see
+  [capacity backoff](#capacity-backoff). Because user code never ran, the broker returns the job
+  to `queued` at its original `sequence` (preserving queue position), releases the pool placement
+  and budget reservation with zero CPU-seconds charged, and records one pre-start return on the
+  job. Up to `3` pre-start returns per job are allowed; a fourth pre-start failure ends the job
+  `interrupted` with exit status `125` and `failure_reason=overflow-not-started` so no job can
+  loop forever.
 - **Exit status `125` (`EXIT_NO_VERDICT`):** either a static job-specific refusal (such as a
   required claim the target cannot enforce) or a failure after the remote job may already have
   started (such as a lost connection or preempted machine). The job ends `interrupted` with
@@ -641,6 +661,36 @@ or automatically after `probe_after` seconds (default `300`), when the broker al
 eligible job onto the pool as a probe. If that probe starts remotely, the pool returns to
 available and clears `unavailable_since` and `last_error`; if it fails before start again, the
 pool stays unavailable and updates `unavailable_since`, `last_error`, and the cooldown timer.
+
+### Capacity backoff
+
+A pool whose provider accepted a job but had no machine for it within the start wait is short of
+machines, not broken, and a job is never ended for waiting for a machine. When the broker stops an
+executor because the start wait ran out after a `submitted` (or `scheduled`) stage was reported
+and before any `running` report, then however the executor ends (`123`, `143`, or killed), the
+broker requeues the job at its original `sequence` with zero CPU-seconds charged, uses up none of
+its pre-start returns, and leaves the pool's `consecutive_prestart_failures` and availability
+unchanged. Instead the pool enters a capacity backoff, a state distinct from unavailable: until
+the backoff ends, the broker places no new job on the pool, so waiting jobs run locally or on
+another pool; jobs already placed there keep running. This requeue relies on the executor handing
+off its remote cleanup at once when stopped, before any call to the provider (see the
+[start wait](#start-wait-and-runtime) and [stop budget](#stop-budget)), so no round of a shortage
+leaves a paid remote job behind. The first consecutive start-wait timeout
+backs the pool off for `probe_after` seconds (default `300`), each further one doubles that, and
+the backoff never exceeds 1800 seconds (or `probe_after`, when that is longer), as the Kubernetes
+cluster autoscaler backs off a node group whose nodes do not arrive. Only a job placed after the
+previous backoff ended grows it: jobs placed before or during the current backoff belong to the
+same shortage, and their timeouts requeue them without changing the count or the end time, so jobs
+that time out together grow the backoff once. A `running` report from any job on the pool ends the
+backoff and resets the count, and `agc pool reset <pool>` clears both and reports the pool as
+reset. A failure before the provider accepted the job takes the pre-start path above unchanged.
+
+Each entry in `snapshot["overflow_pools"]` exposes `consecutive_start_wait_timeouts` and
+`capacity_backoff`, which is `null` unless a backoff is in force and otherwise
+`{"reason": "overflow-start-wait-exceeded", "until": <UTC timestamp>}`. `agc list` prints an
+`AGCoord: overflow pool <name> backing off until <timestamp> — no machine arrived within its
+start wait (<n> in a row)` banner line, and `agc tui` shows `backing off until <timestamp>` for
+the pool in its status bar.
 
 A `land` keeps its local worker for preflight
 and publication, and only its gate command goes through the executor. The claim is held by the
@@ -669,17 +719,34 @@ and ignore the repeats, and the two Google Cloud executors spend the time in thi
    check. The job is read before the cleanup can delete it.
 3. They release the cleanup and exit, `123` if the provider answered that nothing had started,
    and `128` plus the signal number otherwise. A check that fails or does not answer within the
-   1.75 seconds does not confirm that nothing started, so that run is not requeued.
+   1.75 seconds does not confirm that nothing started, so that run is not requeued unless the
+   provider had already accepted it (see [capacity backoff](#capacity-backoff)).
 
 A kill by the broker's group stop that still arrives before the executor releases the cleanup, for
 example from a machine too loaded to finish in time, therefore cannot leave the remote job or
 image behind: the cleanup runs when the executor's end releases it. Only the executor's verdict is
-lost, so the run ends as for any exit other than `123`. This does not hold when the broker service
-itself stops: the service manager then ends every process left in the broker's unit, the detached
-process included, so a run stopped as `broker-stopped` can still leave its remote job and image to
-the provider's own limits. A provider that answers the state check slower than 1.75 seconds is
-treated as not answering. A custom executor that touches a remote resource should likewise hand
-off its cleanup in the first moments of a stop, before any call that can be slow.
+lost, so the run ends as for any exit other than `123`. When the managed service itself stops,
+the service manager kills every process left in the broker's unit as soon as the broker has
+exited, so the broker first waits up to 60 seconds for the processes still in its cgroup, where
+the detached process runs (see [machine state and ownership](#machine-state-and-ownership)). A
+cleanup that ends within that wait leaves nothing behind. One still running when the wait ends is
+named on an `AGCoord: incident:` line, and its remote job and image are left to the provider's
+own limits.
+
+No line is written, and the cleanup can still be killed, when the broker does not reach the end
+of that wait: when it crashes or is killed with `SIGKILL`, or when a shorter stop timeout ends
+the unit first, such as a finite `TimeoutStopSec` in a drop-in, or the service manager's own stop
+timeout at a reboot or logout, which some distributions set as short as 5 seconds for user
+managers. After any of these, look for remote jobs left running. Each overflow run that ended
+`interrupted` with `broker-stopped`, or finished just before the stop, may have left one, named
+`agcoord-` followed by its run ID. List them with `gcloud batch jobs list` or
+`gcloud run jobs list` in the pool's project and region, or with
+`docker ps --all --filter name=agcoord-` (or the pool's container tool) on an SSH destination,
+and delete those whose run has ended, together with their images.
+
+A provider that answers the state check slower than 1.75 seconds is treated as not answering. A
+custom executor that touches a remote resource should likewise hand off its cleanup in the first
+moments of a stop, before any call that can be slow.
 
 #### Start wait and runtime
 
@@ -702,9 +769,11 @@ running, placed, and not being stopped. The stages are `image-pushed`, `submitte
 `scheduled`, and `running`; the broker records the time of the first report of each and
 ignores repeats. A report that arrives once the bound then in force has passed (the start wait
 before `running`, the runtime after it) is refused with `broker-overflow-stage-late`, even if
-the broker has not yet stopped the job, so a late report never extends a job. Only `running`
-changes what the broker does. The built-in executors report what they observe, each stage
-once:
+the broker has not yet stopped the job, so a late report never extends a job. Two stages change
+what the broker does: `running` starts the runtime bound, and `submitted` or `scheduled` decides
+whether a start-wait timeout is a [capacity backoff](#capacity-backoff) or a pre-start failure.
+An executor therefore reports `submitted` only once its provider has accepted the job. The
+built-in executors report what they observe:
 
 | Executor | `image-pushed` | `submitted` | `scheduled` | `running` |
 | --- | --- | --- | --- | --- |
@@ -712,14 +781,16 @@ once:
 | `overflow-gcp-run` | job image pushed | execution started | never | execution first seen with a running task, or succeeded |
 | `overflow-ssh` | job image built on the destination | never | never | just before the remote container is started |
 
-A report of any stage but `running` that fails is written to the job's log and not sent again.
-A `running` report that fails or is refused is retried: the Batch and Cloud Run executors send
-it again at each later state poll, and after 12 failed reports they end the job without a
+A failed `image-pushed` or `scheduled` report is written to the job's log and not sent again. The
+Batch and Cloud Run executors send a failed or refused `submitted` report again at each later
+state poll, up to 12 reports, so a lost report does not turn a wait for a machine into a pre-start
+failure. A `running` report that fails or is refused is retried: the Batch and Cloud Run executors
+send it again at each later state poll, and after 12 failed reports they end the job without a
 verdict (exit status 125, `failure_reason=overflow-executor-failed`) and delete the remote job.
-The SSH executor sends it up to three times, a second apart, before it starts the container,
-and if none is accepted it exits 123 without starting anything, so the job is requeued. An
-executor that never reports `running`, such as one written before this callback existed, is
-bounded by the start wait alone and is stopped when it runs out.
+The SSH executor sends it up to three times, a second apart, before it starts the container, and
+if none is accepted it exits 123 without starting anything, so the job is requeued. An executor
+that never reports `running`, such as one written before this callback existed, is bounded by the
+start wait alone and is stopped when it runs out.
 
 The broker always ends a job at its bound; a provider's own limit is only the backstop for a
 lost broker or executor. Batch's `maxRunDuration` and Cloud Run's task timeout count from the
@@ -735,16 +806,25 @@ limit, `max_runtime` from the container's start, ends after the broker's.
 
 When the start wait runs out before `running` is reported, the broker stops the executor like a
 cancelled job with `failure_reason=overflow-start-wait-exceeded`. An executor that then exits
-`123` has confirmed that nothing ran: the job takes the not-started path above, is requeued at
-its original position, and counts one pre-start return, so a job that never starts is placed at
-most four times and then ends `interrupted` with exit status 125 and
-`failure_reason=overflow-not-started`. Any other exit ends the job `interrupted` with exit status
-125 and `failure_reason=overflow-start-wait-exceeded`, because the broker cannot tell whether the
-command ran. A job that has run for `max_runtime` after its `running` report is stopped like a
-cancelled job and ends `failed` with exit status 124 and
+`123` has confirmed that nothing ran. If the provider had accepted the job (a `submitted` or
+`scheduled` stage was reported, and no `running`), the job is requeued with nothing charged and
+the pool enters a [capacity backoff](#capacity-backoff) whatever the executor's exit: `123`,
+`143`, or killed. No verdict can come from that attempt, because the broker refuses a `running`
+report after the start wait and the executor deletes the remote job, so requeueing is the only way
+to get one. The requeue therefore depends on one requirement of every executor that reports
+`submitted`: when stopped, it hands off its remote cleanup at once, before any call to the
+provider, so a kill that follows cannot leave a paid remote job behind. The Google Cloud executors
+meet it with the cleanup hand-off described under [stop budget](#stop-budget). Before the provider
+accepted the job, an exit `123` takes the not-started path above: the job is requeued at its
+original position and counts one pre-start return, so a job that never reaches its provider is
+placed at most four times and then ends `interrupted` with exit status 125 and
+`failure_reason=overflow-not-started`. Any other exit before acceptance ends the job `interrupted`
+with exit status 125 and `failure_reason=overflow-start-wait-exceeded`, because the broker cannot
+tell whether the command ran. A job that has run for `max_runtime` after its `running` report is
+stopped like a cancelled job and ends `failed` with exit status 124 and
 `failure_reason=overflow-runtime-exceeded`. The bounds are what bound a budget reservation, and
-they stop a forgotten remote machine from running on. An executor for a paid pool must also set
-a limit on the remote resource itself, counted from the command's start and longer than
+they stop a forgotten remote machine from running on. An executor for a paid pool must also set a
+limit on the remote resource itself, counted from the command's start and longer than
 `max_start_wait` plus `max_runtime`, so that a lost broker cannot leave it billing.
 
 `agc show --json` reports a placed job's stages in `overflow_stages`: `placed` (the placement
@@ -938,9 +1018,9 @@ grants under both CPU quotas (the lower of the two), or `null` without `cpu_quot
 A pool's `capacities.cpu` must not exceed the project's CPU quota. Google starts no job machine
 beyond it, and a job placed in the pool then waits for a machine while the broker counts it as
 running: it holds pool capacity and is not admitted locally while its start wait runs. When the
-start wait runs out the job is stopped and requeued; each such timeout counts as a pre-start
-failure toward the pool's `failure_threshold`, so at the default of 3 the pool becomes
-unavailable after three jobs in a row wait out their start wait. A new
+start wait runs out the job is stopped and requeued with nothing charged, and the pool enters a
+[capacity backoff](#capacity-backoff) that grows with each consecutive timeout; such timeouts
+never mark the pool unavailable and never end the job. A new
 project's all-regions quota is often 12 CPUs, one 8-CPU machine. Google decides each request,
 and may hold a new project ineligible for an increase until it has usage history; `gcloud beta
 quotas info describe CPUS-ALL-REGIONS-per-project --service=compute.googleapis.com
@@ -2792,7 +2872,15 @@ produce named errors rather than silently changing another row.
 
 A submitting client streams the job it accepted. A preempted check is followed across its
 attempts: the client prints the rest of the stopped attempt's output and the preemption line,
-reports that the job waits again, and continues with the next attempt. The stream ends with
+reports that the job waits again, and continues with the next attempt. Every line the
+coordinator writes about why a job ended or went back to the queue (a preemption, an overflow
+pool that did not start it), and the batch log a batched land's member receives from its leader,
+is in the job's log before its row changes, so a client that sees the change and prints the log
+to its end has printed them all. The row is authoritative: a log the coordinator cannot write
+does not hold up the change and is reported in its diagnostics, and a coordinator lost just
+before recording a change may leave a line about a change its replacement decides differently
+(see [broker-authored transitions](native_broker.md#broker-authored-transitions)). The stream
+ends with
 the job's own exit
 status, with 70 when a terminal row carries none, with 130 when the caller interrupted it
 (described below), and with 75 when the client lost contact with the coordinator
