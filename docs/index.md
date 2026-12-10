@@ -2,64 +2,56 @@
 
 ## Start
 
-- [Overview](overview.md) — the README: what AGCoord is for, the two-minute try-out, the
-  enforced host, and the command reference.
-- [Why AGCoord exists](why.md) — the problem coding agents create when they share one
-  machine, why the gate and the merge are one step, and what AGCoord deliberately does not do.
-- [Quickstart](quickstart.md) — the no-root try-out step by step: install, first job,
-  watching jobs queue, cleanup, enforcement, and a first landing.
-- [Installation, upgrades, and uninstallation](installation.md) — install, upgrade, or
-  uninstall AGCoord in user mode or on a managed host.
-- [Changelog](changelog.md) — published user-facing changes by version.
+Evaluate AGCoord and understand the model before changing a host or repository.
 
-## Integrate
+- [Overview](overview.md) — what AGCoord is for, the two-minute try-out, and commands.
+- [Why AGCoord exists](why.md) — coordinating coding agents on a shared machine and
+  making the gate and merge one operation.
+- [Concepts](concepts.md) — brokers, jobs, lanes, claims, bindings, receipts, and maintenance.
+- [Where AGCoord sits](comparison.md) — compare AGCoord with hosted merge queues, job
+  queues, session managers, sandboxes, and local CI runners.
 
-- [Using AGCoord from coding agents](agents.md) — the paragraph to paste into `CLAUDE.md`
-  or `AGENTS.md`, the rules behind it, every refusal and handback with the next action,
-  sizing claims, parallel tools, sandboxed shells, and orchestrators.
-- [Native Agent Skill](skills.md) — install the Codex, Claude Code, and Antigravity plugin
-  manifests and validate them without a global install.
-- [Where AGCoord sits](comparison.md) — hosted merge queues, local job queues, session
-  managers, Gas Town in depth, sandboxes, and local CI runners, by the reader's situation.
+## Guides
 
-## Understand
+Follow these in adoption order, from a first local job to shared overflow capacity.
 
-- [Concepts](concepts.md) — the broker and the spool, the three kinds of job, lanes and the one
-  barrier, claims, bindings, and receipts, the life of a job, and the maintenance words, in
-  plain sentences with a link to each exact rule.
-
-## Operate
-
-- [Troubleshooting](troubleshooting.md) — every refusal, handback, host probe failure, and
-  enforcement event an operator or agent meets, with the next action.
+1. [Quickstart](quickstart.md) — install without root, run a job, and watch jobs queue.
+2. [Install and enforce on a host](installation.md) — install, upgrade, and remove user-mode
+   or managed-host deployments; the [native host reference](native_host.md) defines enforcement.
+3. Wire up a repository and coding agents:
+   [repository configuration](repository.md) walks through `agcoord.toml` gates, claims,
+   scratch, and child CPU leases; [coding agents](agents.md) covers persistent instructions
+   and handbacks; [native skill installation](skills.md) connects supported agent hosts.
+4. [Prepare a repository for overflow](overflow.md) — declare the toolchain, make checks
+   portable, and choose runtime capabilities once for either backend.
+5. [Set up an SSH overflow pool](overflow_ssh.md) — prepare a remote host and SSH identity,
+   register a pool, verify placement and cleanup, and recover from common failures.
+6. [Set up a Google Cloud overflow pool](overflow_gcp.md) — provision Terraform and IAM,
+   configure Batch or Cloud Run, share a result cache, and maintain pool configuration.
+7. [Troubleshoot and recover](troubleshooting.md) — refusals, handbacks, host probe failures,
+   and enforcement events with the next action.
 
 ## Reference
 
-These are the canonical contracts. Every guarantee the other pages mention is defined here.
+Canonical contracts, schemas, and architecture. Guides link here for exact rules.
 
-- [Coordinator contract and operations](coordinator.md) — machine-local topology,
-  resource scheduling, repository lanes, atomic landing, cleanup, recovery, CLI, and
-  TUI.
-- [Native broker architecture](native_broker.md) — single-executable scope, trust model,
-  durable protocol, worker boundary, compatibility, and migration requirements.
+- [Coordinator contract and operations](coordinator.md) — scheduling, resource and pool
+  schemas, repository lanes, atomic landing, cleanup, CLI, and TUI contracts.
+- [Native broker architecture](native_broker.md) — executable scope, trust model, durable
+  protocol, worker boundary, and compatibility.
 - [Native host deployment](native_host.md) — supported host, package verification, managed
-  service, AppArmor boundary, enforced-host proof, upgrades, recovery, and rollback.
-- [Conformance](conformance.md) — the versioned native behavior contract, failure-injection
-  coverage, execution-mode opt-ins, and the executable release gate.
-- [Migrating a pre-native spool](native_migration.md) — how a spool left below protocol 5 by a
-  pre-0.6.0 release is refused and migrated through AGCoord 0.5.2.
+  service, AppArmor boundary, enforcement proof, and guarded maintenance.
+- [Conformance](conformance.md) — versioned behavior and the executable release gate.
+- [Migrating a pre-native spool](native_migration.md) — compatibility and migration contract.
 
 ## Project
 
-- [Contributor guardrails](guardrails.md) — the repository-wide rules in `AGENTS.md`.
-- [Contributor workflow](contributing.md) — issue tracking, isolated worktrees,
-  behavioral validation, coordinated checks, atomic landing, and cleanup.
-- [Packaging and release](releasing.md) — PyPI identity, build validation, direct manual
-  publication, optional adapters, and release posture.
-- [Session handoff format](session_handoff_format.md) — closing changed work with concise
-  status, open work, genuine decisions, and recommended options.
-- [Asset sources](assets/README.md) — canonical location and provenance requirements for
-  the AGCoord gourd mascot.
+- [Changelog](changelog.md) — published user-facing changes by version.
+- [Contributor guardrails](guardrails.md) — repository-wide rules in `AGENTS.md`.
+- [Contributor workflow](contributing.md) — tracking, isolation, validation, landing, and cleanup.
+- [Packaging and release](releasing.md) — distribution identity, validation, and publication.
+- [Session handoff format](session_handoff_format.md) — report changed work and open decisions.
+- [Asset sources](assets/README.md) — mascot provenance and reuse requirements.
 
 ```{toctree}
 :hidden:
@@ -67,31 +59,22 @@ These are the canonical contracts. Every guarantee the other pages mention is de
 
 overview
 why
-quickstart
-installation
-changelog
-```
-
-```{toctree}
-:hidden:
-:caption: Integrate
-
-agents
-skills
+concepts
 comparison
 ```
 
 ```{toctree}
 :hidden:
-:caption: Understand
+:caption: Guides
 
-concepts
-```
-
-```{toctree}
-:hidden:
-:caption: Operate
-
+quickstart
+installation
+repository
+agents
+skills
+overflow
+overflow_ssh
+overflow_gcp
 troubleshooting
 ```
 
@@ -110,6 +93,7 @@ native_migration
 :hidden:
 :caption: Project
 
+changelog
 guardrails
 contributing
 releasing

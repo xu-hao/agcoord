@@ -121,9 +121,9 @@ capacities and timeouts. Conversely, `agc host upgrade` validates and preserves 
 or updating a pool's capacities, `max_claim`, `budget`, or `"privileged": true`—therefore modify
 the existing owner-only `config.json` in place across a maintenance drain.
 
-When wiring a [Google Cloud overflow project](coordinator.md#gcp-project-for-overflow-executors)
+When wiring a [Google Cloud overflow project](overflow_gcp.md#gcp-project-for-overflow-executors)
 managed from an operator root such as `~/.config/agcoord/gcp-overflow`, map the module outputs from
-`terraform -chdir=~/.config/agcoord/gcp-overflow output -json overflow` and raw integer resource
+`terraform -chdir="$HOME/.config/agcoord/gcp-overflow" output -json overflow` and raw integer resource
 units into an [overflow pool](coordinator.md#overflow-pools) entry:
 
 - `project_id` → `--project`, `region` → `--region`, `registry` → `--registry`, and
@@ -133,7 +133,7 @@ units into an [overflow pool](coordinator.md#overflow-pools) entry:
   appear in the pool's `capacities`, and each `max_claim` entry must be no larger than the pool's
   capacity for that resource. `cpu` must be no larger than the module's `granted_cpu_quota`, or the
   project's CPU quota without it, as
-  [GCP project for overflow executors](coordinator.md#gcp-project-for-overflow-executors) explains;
+  [GCP project for overflow executors](overflow_gcp.md#gcp-project-for-overflow-executors) explains;
 - `"privileged": true` marks the pool's containers as privileged (supported by `agc overflow-ssh`
   and `agc overflow-gcp-batch`, refused by `agc overflow-gcp-run`) and automatically implies the
   `"userns"` capability without listing `"userns"` manually in `capabilities`;

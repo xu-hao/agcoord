@@ -133,7 +133,8 @@ Agents then land with `agc land <pr> --label "land #<pr> <short summary>"`, chec
 `agc run --label "<short plain-English summary>" -- <command>`, and pass `--resource` only to
 change a claim. `agc repo-config` shows what applies in a checkout. The
 [repository defaults contract](coordinator.md#repository-gate-and-resource-defaults) defines
-every key and merge rule.
+every key and merge rule. Follow [Wire up a repository](repository.md) for the
+step-by-step defaults, scratch, and child CPU lease walkthrough.
 
 ## The three rules, and why they exist
 

@@ -237,6 +237,11 @@ python -m pip uninstall -y agcoord
 
 ---
 
+## Next: wire up a repository
+
+With the local broker working, [configure repository gates and claims](repository.md),
+then [prepare portable checks](overflow.md) before adding an overflow pool.
+
 ## Related documentation
 
 - [Quickstart](quickstart.md) — Two-minute hands-on walkthrough.

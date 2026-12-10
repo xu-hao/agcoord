@@ -231,7 +231,11 @@ depth.
 
 - [agcoord.readthedocs.io](https://agcoord.readthedocs.io): these pages as a site, with search and
   a version switcher.
-- [Quickstart](docs/quickstart.md): the no-root try-out and the enforced host, step by step.
+- [Guides](docs/index.md#guides): progress from the [quickstart](docs/quickstart.md) to
+  [host installation](docs/installation.md), [repository wiring](docs/repository.md), and
+  [overflow preparation](docs/overflow.md).
+- [SSH overflow](docs/overflow_ssh.md) and [Google Cloud overflow](docs/overflow_gcp.md):
+  step-by-step pool setup, placement checks, and recovery.
 - [Coordinator contract](docs/coordinator.md): scheduling, lanes, resources, landing,
   recovery, CLI, and TUI.
 - [Native host runbook](docs/native_host.md) and

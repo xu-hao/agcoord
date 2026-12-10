@@ -5,6 +5,12 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Organize documentation into Start, Guides, Reference, and Project, with a progressive
+  path through repository configuration, shared overflow preparation, and step-by-step
+  SSH and Google Cloud pool setup. Move the cloud walkthrough out of the coordinator
+  contract while preserving its existing section links. #520 — Add user-journey guides
+  and an SSH overflow pool walkthrough.
+
 - Say when an overflow pool's daily budget or capacity backoff keeps a job from being placed. A
   queued job that a pool would place now but for the pool's remaining budget reports `budget:<pool>`
   in `blocked_by` (`agc show`, `agc list --json`, the TUI), and one kept out by a pool's capacity

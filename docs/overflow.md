@@ -1,0 +1,102 @@
+# Prepare a repository for overflow
+
+An overflow pool gives the broker another runtime when local capacity is busy or a job
+selects that runtime. The broker schedules the job locally; an executor carries its
+source and toolchain to a remote container. Prepare the repository once, then choose
+[SSH](overflow_ssh.md) for a machine you own or [Google Cloud](overflow_gcp.md) for
+machines or jobs created on demand.
+
+Start with a working [local submission](quickstart.md) and
+[repository defaults](repository.md). Install Docker or Podman on the machine running
+the broker and verify that the broker's user can run `docker info` or `podman info`.
+The executor selects Docker when present, otherwise Podman; its `--runtime podman`
+option selects Podman explicitly. This executor option differs from `agc run --runtime`,
+which selects a configured pool by name.
+
+## 1. Declare the toolchain
+
+This version opts a repository in with **`.agcoord/overflow.json`**, not an `[overflow]`
+table in `agcoord.toml`. The TOML file accepts only `[gate]` and `[run]` and controls
+submission defaults; an `[overflow]` table is rejected as an unknown key.
+
+At the repository root, create `.agcoord/overflow.json`:
+
+```json
+{"dockerfile": ".agcoord/Dockerfile"}
+```
+
+Create `.agcoord/Dockerfile` with the tools the command needs. A minimal Python smoke-test
+toolchain is:
+
+```dockerfile
+FROM python:3.12-slim
+WORKDIR /workspace
+```
+
+Add your compiler and pinned dependencies for real checks. Keep source compilation and
+tests in the submitted command: the executor adds source as a separate image layer.
+Leave the image able to execute `/bin/sh` and the supplied command (avoid an entrypoint
+that consumes or changes it). The image's `USER` controls the remote user; unset means
+container root.
+
+By default the toolchain build context is `.agcoord/`. If dependencies are locked at the
+repository root, opt into that context:
+
+```json
+{"dockerfile": ".agcoord/Dockerfile", "context": "."}
+```
+
+Then copy only the required files, for example `COPY requirements.txt /tmp/requirements.txt`,
+and install them in the Dockerfile. The toolchain build reads this context directly,
+honoring the container tool's ignore file; avoid `COPY .` and keep credentials outside
+it. Alternatively, `{"image": "registry.example/team/toolchain:2026-11"}` selects an
+existing image. For SSH it must be available to the local container tool for `save`;
+the remote host receives it over SSH without logging into a registry.
+
+The [repository opt-in and image contract](coordinator.md#repository-opt-in-and-the-job-image)
+defines valid paths, context, source selection, and image behavior.
+
+## 2. Make the command portable
+
+The remote command starts in `/workspace`. The source layer includes tracked files and
+untracked files not excluded by Git's ignore rules. It omits `.git`, ignored untracked
+files, and submodule contents. Do not rely on a local virtual environment, an absolute
+workstation path, Git history, or an ignored configuration file. Ensure secrets are
+untracked and ignored; a tracked secret is still source.
+
+Commit the declaration and toolchain with your repository. `full` and `land` require a
+clean checkout and ship the exact committed source. `run` can ship working changes.
+Keep host-bound checks local with `--no-overflow` and split them from portable tests.
+The remote container receives only environment variables the pool executor explicitly
+forwards with `--env NAME`, plus applied scratch variables. It has no local broker
+socket, so do not use local admission callbacks or child leases inside it. Bound tool
+worker counts explicitly for the CPU claim.
+
+## 3. Choose capabilities and defaults
+
+Ordinary Docker/Podman confinement does not supply the `userns` capability used by
+nested sandbox tools. For jobs that need it, request `--require-capability userns` or
+add `require_capabilities = ["userns"]` to the relevant `[run]` or `[gate]` table in
+`agcoord.toml`. The broker routes only to runtimes advertising that capability.
+
+For SSH or Batch, `"privileged": true` in the **operator's pool configuration** both
+enables privileged containers and advertises `userns`. Only use it on a remote host
+trusted for that code. A verified custom runtime may instead advertise explicit
+`capabilities`; merely adding a name does not enable the underlying feature. Cloud Run
+does not support privileged containers. See the
+[capability contract](coordinator.md#overflow-pools).
+
+Review `agc repo-config`. Remove `no_overflow = true` from the applicable table when
+portable jobs should overflow by default, or retain it and pass `--overflow` explicitly
+for selected jobs. `--overflow` requires a valid declaration and overrides that TOML
+default; it does not force remote placement. The local runtime remains preferred when
+allowed and suitable. Select a pool with `--runtime POOL_NAME` to test remote placement.
+
+## 4. Register a pool and validate a real job
+
+Continue with [Set up an SSH overflow pool](overflow_ssh.md) or
+[Set up a Google Cloud overflow pool](overflow_gcp.md). Both guides register a pool,
+route a smoke test, inspect the job's placement and output, and check cleanup. Every
+resource in the effective job claim must appear in the pool's capacities, including
+repository defaults and the implicit `jobs=1` claim. A missing declaration keeps default
+jobs local; an invalid declaration refuses submission unless `--no-overflow` skips it.

@@ -1,5 +1,9 @@
 # Portable overflow checks
 
+For initial setup, follow the [repository preparation guide](https://agcoord.readthedocs.io/en/latest/overflow.html),
+then the [SSH pool guide](https://agcoord.readthedocs.io/en/latest/overflow_ssh.html) or
+[Google Cloud pool guide](https://agcoord.readthedocs.io/en/latest/overflow_gcp.html).
+
 ## Eligibility and runtime requirements
 
 When a checkout contains `.agcoord/overflow.json`, `agc run` opts into overflow by default. The local machine is preferred when it can satisfy the claim and capabilities; otherwise an eligible configured pool may run the job. Use `--no-overflow` to keep a check local. `--overflow` explicitly requires a valid overflow declaration. Runtime capability flags are `--require-capability <name>` (repeatable) and `--runtime <name>` (repeatable; `local` or a configured pool name). A single allowed runtime must offer the complete resource claim and every required capability.
