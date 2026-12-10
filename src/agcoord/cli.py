@@ -11,7 +11,6 @@ import re
 import shlex
 import shutil
 import sys
-import time
 from typing import Callable, Iterable, TextIO
 
 from . import __version__
@@ -30,10 +29,14 @@ from .queue import (
     CoordinatorError,
     CoordinatorUnreachable,
     EXIT_COORDINATOR_UNREACHABLE,
+    EXIT_INTERRUPTED,
+    LogText,
     TmpfsClaimError,
     _report_interruption,
     broker_config,
+    cancel_interrupted,
     follow,
+    follow_log,
     format_batch_history,
     parse_name_selectors,
     parse_resource_claims,
@@ -970,6 +973,18 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                         f"since {since}{detail}",
                         file=out,
                     )
+                backoff = (
+                    pool_entry.get("capacity_backoff")
+                    if isinstance(pool_entry, dict)
+                    else None
+                )
+                if isinstance(backoff, dict):
+                    print(
+                        f"AGCoord: overflow pool {pool_entry['name']} backing off until "
+                        f"{backoff['until']} — no machine arrived within its start wait "
+                        f"({pool_entry.get('consecutive_start_wait_timeouts', 0)} in a row)",
+                        file=out,
+                    )
             color = (
                 getattr(out, "isatty", lambda: False)()
                 and "NO_COLOR" not in os.environ
@@ -1027,35 +1042,25 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
         if emit:
             emit(client.log(args.run_id, offset=0))
             return 0
-        if not args.follow and hasattr(client, "iter_log_pages"):
-            for page in client.iter_log_pages(args.run_id, offset=0):
-                if page["text"]:
-                    print(page["text"], end="", file=out)
+        if args.follow:
+            try:
+                follow_log(client, args.run_id, out=out)
+            except CoordinatorUnreachable as lost:
+                print(f"\nGate queue: {lost}", file=sys.stderr, flush=True)
+                return EXIT_COORDINATOR_UNREACHABLE
             return 0
-        offset = 0
-        while True:
-            page = client.log(args.run_id, offset=offset)
-            if page["text"]:
-                print(page["text"], end="", file=out, flush=args.follow)
-            next_offset = page["next_offset"]
-            if not page["eof"]:
-                if next_offset <= offset:
-                    raise CoordinatorError("gate log cursor did not advance")
-                offset = next_offset
-                continue
-            offset = next_offset
-            if not args.follow:
-                return 0
-            row = client.status(args.run_id)
-            if row["status"] not in {"queued", "running"}:
-                trailing = client.log(args.run_id, offset=offset)
-                if trailing["text"]:
-                    print(trailing["text"], end="", file=out, flush=True)
-                if trailing["eof"] or trailing["next_offset"] <= offset:
-                    return 0
-                offset = trailing["next_offset"]
-                continue
-            time.sleep(0.1)
+        # The pages' bytes are decoded as one stream, so a character a page ends inside prints
+        # whole with the page that completes it; an incomplete character where the log ends,
+        # for a running job where its output stands now, prints as U+FFFD.
+        text = LogText()
+        for page in client.iter_log_pages(args.run_id, offset=0):
+            decoded = text.decode(page)
+            if decoded:
+                print(decoded, end="", file=out)
+        remainder = text.finish()
+        if remainder:
+            print(remainder, end="", file=out)
+        return 0
 
     if not checkout.is_dir():
         raise CoordinatorError(f"checkout does not exist: {checkout}")
@@ -1150,6 +1155,11 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 file=sys.stderr,
             )
             return EXIT_COORDINATOR_UNREACHABLE
+        except KeyboardInterrupt:
+            # This client submitted the job, so an interrupt cancels it, as it does when
+            # the client streams the job instead.
+            print(json.dumps(cancel_interrupted(client, run_id), sort_keys=True), file=sys.stderr)
+            return EXIT_INTERRUPTED
         emit(final)
         return int(final["exit_status"] if final["exit_status"] is not None else 70)
     print(f"AGCoord: accepted {run_id}", file=out, flush=True)
@@ -1187,7 +1197,7 @@ def _wait_for_run(
             f"\nGate queue: stopped waiting for {run_id}; it was not cancelled",
             file=sys.stderr,
         )
-        return 130
+        return EXIT_INTERRUPTED
     exit_status = int(final["exit_status"] if final["exit_status"] is not None else 70)
     if emit:
         emit(final)

@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -70,6 +71,12 @@ class Stopped(Exception):
     """The broker asked this executor to stop."""
 
 
+#: How long after its first stop signal the broker kills an executor's process group
+#: (``CANCEL_GRACE`` in the broker).  It repeats the signal on every pass of its loop until
+#: then, about forty times a second, so an executor's whole stop has to fit inside it.
+BROKER_STOP_GRACE_SECONDS = 2.0
+
+
 class StopSignals:
     """The broker's stop signals, raised as :class:`Stopped` in the main thread.
 
@@ -78,18 +85,27 @@ class StopSignals:
     uninterrupted, so an executor waiting for its next check of a remote job would sleep
     through the whole poll interval however early it was stopped.  Every stop signal is
     therefore also written to a pipe, and :meth:`sleep` waits on that pipe.
+
+    Only the first stop signal raises.  The broker repeats its signal until the executor
+    ends, and a repeat that raised again inside the code handling the stop would end the
+    executor with a traceback before it had handed off its cleanup.
     """
 
     def __init__(self) -> None:
         self._readable, self._written = os.pipe()
         os.set_blocking(self._readable, False)
         os.set_blocking(self._written, False)
+        self._accepted = False
 
     def install(self) -> None:
         self._drain()
+        self._accepted = False
         signal.set_wakeup_fd(self._written, warn_on_full_buffer=False)
 
         def stop(_signal: int, _frame: object) -> None:
+            if self._accepted:
+                return
+            self._accepted = True
             raise Stopped()
 
         signal.signal(signal.SIGTERM, stop)
@@ -135,26 +151,56 @@ def stop_on_signals() -> StopSignals:
 
 
 def ignore_stop_signals() -> None:
-    """Let cleanup proceed once a stop has been accepted."""
+    """Let cleanup proceed once a stop has been accepted.
+
+    Processes started afterwards inherit the setting, so the broker's repeated signal to the
+    executor's whole process group does not end a call the stop still has to make.
+    """
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 
-def run_detached(commands: Sequence[Sequence[str]]) -> None:
-    """Run cleanup commands in order from a process that outlives this executor.
+class Handoff:
+    """Cleanup commands held by a process that outlives this executor.
 
-    A stopping broker kills the executor's whole process group shortly after signalling
-    it, which can be sooner than one round trip to another machine.  Cleanup that must
-    still happen is therefore handed to a process in its own session.
+    The process runs the commands in order once :meth:`release` is called or this executor
+    ends, whichever comes first, however it ends: the executor's end closes the pipe the
+    process waits on.  A kill of the executor's process group therefore cannot keep the cleanup
+    from running.  The process stays in the broker's cgroup, so a managed broker that is
+    stopping waits up to a fixed time for it before it exits and the service manager ends what
+    is left in the broker's service.
     """
-    script = "; ".join(f"{shlex.join(command)} >/dev/null 2>&1" for command in commands)
-    subprocess.Popen(
-        ["sh", "-c", script],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+
+    def __init__(self, commands: Sequence[Sequence[str]]) -> None:
+        script = "; ".join(f"{shlex.join(command)} >/dev/null 2>&1" for command in commands)
+        self._holder = subprocess.Popen(
+            ["sh", "-c", f"cat >/dev/null; {script}"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    def release(self) -> None:
+        """Let the cleanup run now."""
+        if self._holder.stdin is not None:
+            self._holder.stdin.close()
+
+
+def hand_off(commands: Sequence[Sequence[str]]) -> Handoff:
+    """Hand cleanup commands to a process in its own session, held until released.
+
+    A stopping broker kills the executor's whole process group a fixed time after its first
+    signal (:data:`BROKER_STOP_GRACE_SECONDS`), which can be sooner than one round trip to
+    another machine.  Cleanup that must still happen is therefore handed off before any
+    call that might be slow, and released once that call is done.
+    """
+    return Handoff(commands)
+
+
+def run_detached(commands: Sequence[Sequence[str]]) -> None:
+    """Run cleanup commands in order from a process that outlives this executor."""
+    hand_off(commands).release()
 
 
 @dataclass(frozen=True)
@@ -555,6 +601,19 @@ def placement(
         limits=container_limits(resources, contract, target),
         privileged=raw_privileged == "1",
     )
+
+
+def attempt_name(run_id: str) -> str:
+    """Return the name of this executor's attempt at a placed run: its run ID and a new token.
+
+    The broker places a run that did not start again under the same run ID as soon as its
+    executor exits, while the cleanup that executor handed to a detached process may still
+    be deleting what it created elsewhere.  An executor therefore names everything it
+    creates elsewhere after its attempt, never after the run alone, so that a new attempt
+    never meets a name an earlier one still holds and a cleanup reaches only its own
+    attempt's resources.
+    """
+    return f"{run_id}-{secrets.token_hex(4)}"
 
 
 def container_tool(preferred: str | None = None) -> str:

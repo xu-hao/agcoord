@@ -10,6 +10,9 @@ module opens no network listener and has no dependency on a product repository.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
+import codecs
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -17,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -56,7 +60,9 @@ DEFAULT_JOB_CAPACITY = 2
 FOLLOW_RETRY_SECONDS = 5.0
 FOLLOW_POLL_SECONDS = 0.1
 WAIT_POLL_MAX_SECONDS = 1.0
+WAIT_READ_SECONDS = 0.25
 EXIT_COORDINATOR_UNREACHABLE = 75
+EXIT_INTERRUPTED = 130
 MAX_LOG_BYTES = 64 * 1024
 CANCEL_GRACE_SECONDS = 5.0
 RUN_ID_ENV = "AGCOORD_RUN_ID"
@@ -2168,46 +2174,79 @@ class CoordinatorClient:
             raise CoordinatorError("native broker returned an invalid run status")
         return result
 
-    def _changed_or_lost(self, run_id: str, seen: Mapping[str, Any]) -> dict[str, Any]:
-        """With no broker owning the spool, return the run's row only if it changed.
+    def _changed_or_lost(
+        self,
+        run_id: str,
+        seen: Mapping[str, Any],
+        log_offset: int | None,
+    ) -> dict[str, Any]:
+        """With no broker owning the spool, return the run's row only if it moved on.
 
-        A run that finished as its broker left still reports its verdict; one that is
-        unchanged has no broker to move it, so the caller's bounded retry applies.
+        A run that finished as its broker left still reports its verdict, and output it printed
+        is still read; one that is unchanged has no broker to move it, so the caller's bounded
+        retry applies.
         """
         row = self._read_status(run_id)
-        if _run_changed(row, seen):
+        if _run_moved_on(row, seen, log_offset):
             return row
         raise BrokerLost(self.paths.state_dir)
 
-    def wait_for_change(self, run_id: str, seen: Mapping[str, Any]) -> dict[str, Any]:
+    def wait_for_change(
+        self,
+        run_id: str,
+        seen: Mapping[str, Any],
+        *,
+        log_offset: int | None = None,
+    ) -> dict[str, Any]:
         """Block until the run's status or attempt differs from ``seen``; return its row.
+
+        Given ``log_offset``, the log size its caller has read up to, the wait also returns once
+        the run's log is larger, so a client streaming a running job waits for new output instead
+        of polling for it. The broker compares the log size from its second read on, so a wait
+        that returns for output has lasted at least one read interval.
 
         One broker ``wait`` process holds the wait, reading only this run's row, so waiting
         starts no process per poll and sends the broker no request however long it lasts.
         Each call first reconnects as every command does, starting an unmanaged broker or
         asking systemd for a managed one. When no broker owns the spool, before or during the
-        wait, it reads the row once and returns it if it changed, so a run that finished as
-        its broker left reports its verdict; otherwise it raises ``BrokerLost``, which a
-        follower retries within its bounded window like any other unreachable coordinator. Against a broker without ``wait`` this polls
-        ``status`` once, after a delay that doubles up to ``WAIT_POLL_MAX_SECONDS``.
+        wait, it reads the row once and returns it if it changed or its log grew, so a run that
+        finished as its broker left reports its verdict; otherwise it raises ``BrokerLost``, which
+        a follower retries within its bounded window like any other unreachable coordinator.
+        With a broker that has ``wait``, given ``log_offset`` it first pauses ``WAIT_READ_SECONDS``
+        as that wait would, so following a job that prints on a spool no broker owns does not
+        read it in a loop.
+        Against a broker without ``wait`` this polls ``status`` once, after a delay that doubles
+        up to ``WAIT_POLL_MAX_SECONDS`` while neither the run nor its log changes.
         """
+        if log_offset is not None and (
+            not isinstance(log_offset, int) or isinstance(log_offset, bool) or log_offset < 0
+        ):
+            raise CoordinatorError("gate log offset must be a non-negative integer")
         if self._broker_waits:
             if not self._ensure_readable_spool():
                 # A durable drain or recovery is readable, but nothing will admit the run.
-                return self._changed_or_lost(run_id, seen)
+                if log_offset is not None:
+                    # No broker holds the wait, and a job left running may still print: read
+                    # it no more often than the broker's wait would, so a follower printing
+                    # its output does not read the spool as fast as processes start.
+                    time.sleep(WAIT_READ_SECONDS)
+                return self._changed_or_lost(run_id, seen, log_offset)
+            arguments = [
+                "--run-id",
+                run_id,
+                "--status",
+                str(seen["status"]),
+                "--attempts",
+                str(seen["attempts"]),
+            ]
+            if log_offset is not None:
+                arguments.extend(("--log-offset", str(log_offset)))
             started = time.monotonic()
             try:
                 result = self._native_command().invoke_blocking(
                     "wait",
                     state_dir=self.paths.state_dir,
-                    arguments=(
-                        "--run-id",
-                        run_id,
-                        "--status",
-                        str(seen["status"]),
-                        "--attempts",
-                        str(seen["attempts"]),
-                    ),
+                    arguments=arguments,
                 )
             except NativeClientError as exc:
                 # Only an older broker, which has no `wait` command, answers with the generic
@@ -2219,8 +2258,9 @@ class CoordinatorClient:
             else:
                 if not isinstance(result, dict) or result.get("run_id") != run_id:
                     raise CoordinatorError("native broker returned an invalid run status")
-                if not _run_changed(result, seen):
-                    # The wait returns an unchanged row only when no broker owns the spool.
+                if not _run_moved_on(result, seen, log_offset):
+                    # The wait returns a row that has not moved on only when no broker owns
+                    # the spool.
                     raise BrokerLost(
                         self.paths.state_dir, waited=time.monotonic() - started
                     )
@@ -2229,9 +2269,9 @@ class CoordinatorClient:
         time.sleep(interval)
         if not self._ensure_readable_spool():
             self._poll_intervals.pop(run_id, None)
-            return self._changed_or_lost(run_id, seen)
+            return self._changed_or_lost(run_id, seen, log_offset)
         row = self._read_status(run_id)
-        if _run_changed(row, seen):
+        if _run_moved_on(row, seen, log_offset):
             self._poll_intervals.pop(run_id, None)
         else:
             self._poll_intervals[run_id] = min(interval * 2, WAIT_POLL_MAX_SECONDS)
@@ -2995,6 +3035,7 @@ class CoordinatorClient:
             raise CoordinatorError("gate log max_bytes must be a positive integer")
         self._ensure_readable_spool()
         current_offset = offset
+        text = LogText()
         pages: list[str] = []
         eof = False
         truncated = False
@@ -3009,7 +3050,7 @@ class CoordinatorClient:
                 offset=current_offset,
                 limit=page_limit,
             )
-            pages.append(page["text"])
+            pages.append(text.decode(page))
             next_offset = page["next_offset"]
             eof = bool(page["eof"])
             if eof:
@@ -3020,6 +3061,13 @@ class CoordinatorClient:
             current_offset = next_offset
         else:
             truncated = True
+        if eof:
+            # Stopping at the log's end decodes all it holds.
+            pages.append(text.finish())
+        else:
+            # A read cut short by ``max_bytes`` leaves out a character it ends inside, and
+            # ``next_offset`` is that character's first byte, so a read resuming there prints it.
+            current_offset -= text.pending()
         return {
             "run_id": run_id,
             "offset": offset,
@@ -3207,8 +3255,64 @@ def _following_call(operation, run_id: str, state: dict[str, float | None]):
         return result
 
 
+class LogText:
+    """Decode a run's log pages as one UTF-8 stream, however the pages split its characters.
+
+    A page holds a fixed number of bytes, and a follower reads up to whatever the job has
+    written, so a page can end inside a multi-byte character. Each page's exact bytes, its
+    ``data``, are decoded together with the incomplete character the previous page ended in;
+    the bytes of that character are printed with the page that completes it. A byte sequence
+    that is not UTF-8 decodes as U+FFFD, so any log prints. ``finish`` decodes what is left
+    when the reader stops at the log's end; a follower stops only once its run has ended.
+    """
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def decode(self, page: Mapping[str, Any]) -> str:
+        """Return the text that ``page`` completes, keeping an incomplete trailing character."""
+        return self._decoder.decode(_log_page_bytes(page))
+
+    def pending(self) -> int:
+        """Return how many bytes of an incomplete character the last page ended with."""
+        return len(self._decoder.getstate()[0])
+
+    def finish(self) -> str:
+        """Return what is left of an incomplete character at the end of the log, replaced."""
+        return self._decoder.decode(b"", final=True)
+
+
+def _log_page_bytes(page: Mapping[str, Any]) -> bytes:
+    """Return the exact bytes one broker log page carries, refusing a malformed page."""
+    data = page.get("data")
+    offset = page.get("offset")
+    next_offset = page.get("next_offset")
+    if (
+        not isinstance(data, str)
+        or not isinstance(offset, int)
+        or not isinstance(next_offset, int)
+    ):
+        raise CoordinatorError("native broker returned an invalid log page")
+    try:
+        content = base64.b64decode(data, validate=True)
+    except binascii.Error:
+        raise CoordinatorError("native broker returned an invalid log page") from None
+    if len(content) != next_offset - offset:
+        raise CoordinatorError("native broker returned an invalid log page")
+    return content
+
+
 def _run_changed(row: Mapping[str, Any], seen: Mapping[str, Any]) -> bool:
     return row["status"] != seen["status"] or row["attempts"] != seen["attempts"]
+
+
+def _run_moved_on(
+    row: Mapping[str, Any],
+    seen: Mapping[str, Any],
+    log_offset: int | None,
+) -> bool:
+    """Whether the run changed since ``seen`` or, given ``log_offset``, its log grew past it."""
+    return _run_changed(row, seen) or (log_offset is not None and row["log_bytes"] > log_offset)
 
 
 def _report_interruption(row: Mapping[str, Any], err) -> None:
@@ -3226,6 +3330,66 @@ def _report_interruption(row: Mapping[str, Any], err) -> None:
         file=err,
         flush=True,
     )
+
+
+def _print_text(text: str, out) -> None:
+    if text:
+        print(text, end="", file=out, flush=True)
+
+
+def _print_log(
+    client: CoordinatorClient,
+    run_id: str,
+    offset: int,
+    text: LogText,
+    retry: dict[str, float | None],
+    out,
+) -> int:
+    """Print the run's log from ``offset`` to its current end and return the end's offset.
+
+    ``text`` decodes the run's whole log as one stream, so a character the end falls inside
+    is printed by a later call, with the bytes that complete it.
+    """
+    while True:
+        page = _following_call(lambda: client.log(run_id, offset=offset), run_id, retry)
+        _print_text(text.decode(page), out)
+        next_offset = page["next_offset"]
+        if page["eof"] or next_offset <= offset:
+            return next_offset
+        offset = next_offset
+
+
+def cancel_interrupted(client: CoordinatorClient, run_id: str) -> dict[str, Any]:
+    """Cancel the job an interrupted submitting client submitted, and say what came of it.
+
+    Returns the object a ``--json`` client prints: ``code`` is ``cancellation-requested`` or,
+    when the request was refused or could not be sent, ``cancellation-failed`` with ``reason``,
+    that error's own code (``None`` when it carries none). A further ``SIGINT`` is ignored while
+    the request is in flight, so a second interrupt cannot end the client before it knows
+    whether the broker committed the cancellation.
+    """
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        client.cancel(run_id)
+    except CoordinatorError as exc:
+        message = f"could not cancel {run_id}: {exc}"
+        if exc.code == "broker-publication-authoritative":
+            message += (
+                f"; its publication continues: wait for its result with `agc wait {run_id}`"
+            )
+        return {
+            "code": "cancellation-failed",
+            "message": message,
+            "reason": exc.code,
+            "run_id": run_id,
+        }
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    return {
+        "code": "cancellation-requested",
+        "message": f"cancellation requested for {run_id}",
+        "run_id": run_id,
+    }
 
 
 def follow(
@@ -3246,6 +3410,7 @@ def follow(
     out = sys.stdout if out is None else out
     err = sys.stderr if err is None else err
     offset = 0
+    text = LogText()
     previous_status = ""
     retry: dict[str, float | None] = {"deadline": None}
     try:
@@ -3257,15 +3422,7 @@ def follow(
                     # A preempted job returns to the queue. The rest of its stopped
                     # attempt's output and the preemption notice are printed before the
                     # caller is told that it waits again.
-                    while True:
-                        page = _following_call(
-                            lambda: client.log(run_id, offset=offset), run_id, retry
-                        )
-                        if page["text"]:
-                            print(page["text"], end="", file=out, flush=True)
-                        offset = page["next_offset"]
-                        if page["eof"]:
-                            break
+                    offset = _print_log(client, run_id, offset, text, retry, out)
                 if status == "queued":
                     print(
                         f"Gate queue: {run_id} waiting at position {row['position']} "
@@ -3289,33 +3446,49 @@ def follow(
                     lambda: client.wait_for_change(run_id, seen), run_id, retry
                 )
                 continue
-            while True:
-                page = _following_call(
-                    lambda: client.log(run_id, offset=offset), run_id, retry
-                )
-                if page["text"]:
-                    print(page["text"], end="", file=out, flush=True)
-                next_offset = page["next_offset"]
-                if page["eof"] or next_offset <= offset:
-                    offset = next_offset
-                    break
-                offset = next_offset
-            if status in TERMINAL_STATUSES and page["eof"]:
+            offset = _print_log(client, run_id, offset, text, retry, out)
+            if status in TERMINAL_STATUSES:
+                _print_text(text.finish(), out)
                 if status == "interrupted":
                     _report_interruption(row, err)
                 return int(row["exit_status"] if row["exit_status"] is not None else 70)
-            time.sleep(FOLLOW_POLL_SECONDS)
-            row = _following_call(lambda: client.status(run_id), run_id, retry)
+            # The job runs: block until it changes or prints more, so a job that prints
+            # nothing costs the host nothing while it is followed.
+            seen = row
+            row = _following_call(
+                lambda: client.wait_for_change(run_id, seen, log_offset=offset), run_id, retry
+            )
     except CoordinatorUnreachable as lost:
         print(f"\nGate queue: {lost}", file=err, flush=True)
         return EXIT_COORDINATOR_UNREACHABLE
     except KeyboardInterrupt:
-        try:
-            client.cancel(run_id)
-            print(f"\nGate queue: cancellation requested for {run_id}", file=err)
-        except CoordinatorError as exc:
-            print(f"\nGate queue: could not cancel {run_id}: {exc}", file=err)
-        return 130
+        outcome = cancel_interrupted(client, run_id)
+        print(f"\nGate queue: {outcome['message']}", file=err)
+        return EXIT_INTERRUPTED
+
+
+def follow_log(client: CoordinatorClient, run_id: str, *, out=None) -> None:
+    """Print any run's log, and what the run adds to it, until the run has finished.
+
+    Between reads the client holds one blocking ``wait_for_change`` that returns when the run
+    changes or its log grows, so a run that prints nothing costs the host nothing while it is
+    followed. The first read is not retried, so an unknown run is refused at once. Raises
+    ``CoordinatorUnreachable`` when the coordinator stays unreachable; the run continues.
+    """
+    out = sys.stdout if out is None else out
+    retry: dict[str, float | None] = {"deadline": None}
+    offset = 0
+    text = LogText()
+    row = client.status(run_id)
+    while True:
+        offset = _print_log(client, run_id, offset, text, retry, out)
+        if row["status"] in TERMINAL_STATUSES:
+            _print_text(text.finish(), out)
+            return
+        seen = row
+        row = _following_call(
+            lambda: client.wait_for_change(run_id, seen, log_offset=offset), run_id, retry
+        )
 
 
 def wait(client: CoordinatorClient, run_id: str) -> dict[str, Any]:

@@ -37,11 +37,15 @@ pub const BUDGET_RESOURCE: &str = "cpu";
 pub const RUNTIME_EXCEEDED: &str = "overflow-runtime-exceeded";
 pub const RUNTIME_EXCEEDED_EXIT: i64 = 124;
 /// The stop reason of a placed run whose command was not reported running within the pool's
-/// start wait.  An executor that then confirms nothing started requeues the run; any other
-/// exit ends it without a verdict under this reason.
+/// start wait.  An executor that then confirms nothing started requeues the run (with a
+/// capacity backoff instead of a pre-start failure when the provider had accepted it); any
+/// other exit ends it without a verdict under this reason.
 pub const START_WAIT_EXCEEDED: &str = "overflow-start-wait-exceeded";
 /// The stages an executor may report, in order, with the placement column each one fills.
-/// `running` is the one the broker acts on: the runtime bound counts from it.
+/// Two decide what the broker does: `running` starts the runtime bound, and `submitted` or
+/// `scheduled` says the provider accepted the job, so a start-wait timeout after either is a
+/// capacity shortage rather than a pre-start failure.  An executor therefore reports
+/// `submitted` only once its provider has accepted the job.
 pub const STAGES: [(&str, &str); 4] = [
     ("image-pushed", "image_pushed_at"),
     ("submitted", "submitted_at"),
@@ -65,6 +69,11 @@ pub const DEFAULT_FAILURE_THRESHOLD: u64 = 3;
 pub const DEFAULT_START_ALLOWANCE: u64 = 900;
 /// Default cooldown in whole seconds before an unavailable pool admits one probe job.
 pub const DEFAULT_PROBE_AFTER: u64 = 300;
+/// The longest capacity backoff, in whole seconds, unless the pool's `probe_after` is
+/// longer.  A pool's first start-wait timeout after its provider accepted a job backs it off
+/// for `probe_after`, and each consecutive one doubles that up to this bound, as the
+/// Kubernetes cluster autoscaler backs off a node group whose nodes do not arrive.
+pub const MAX_CAPACITY_BACKOFF: u64 = 1800;
 /// Maximum pre-start returns per run before it ends interrupted instead of looping.
 pub const MAX_UNSTARTED_RETURNS: u64 = 3;
 /// The exit status with which an executor reports that it could not obtain a verdict,
@@ -102,9 +111,26 @@ CREATE TABLE IF NOT EXISTS overflow_pool_state (
     unavailable_since TEXT,
     last_failure_at TEXT,
     last_error TEXT,
-    probe_run_id TEXT
+    probe_run_id TEXT,
+    start_wait_timeouts INTEGER NOT NULL DEFAULT 0 CHECK (start_wait_timeouts >= 0),
+    backoff_until TEXT
 );
 ";
+
+/// Columns added after their table was first released, with their definitions, so that a
+/// spool an earlier broker wrote gains them when it is next opened.
+const ADDED_COLUMNS: [(&str, &str, &str); 6] = [
+    ("overflow_placements", "image_pushed_at", "TEXT"),
+    ("overflow_placements", "submitted_at", "TEXT"),
+    ("overflow_placements", "scheduled_at", "TEXT"),
+    ("overflow_placements", "running_at", "TEXT"),
+    (
+        "overflow_pool_state",
+        "start_wait_timeouts",
+        "INTEGER NOT NULL DEFAULT 0 CHECK (start_wait_timeouts >= 0)",
+    ),
+    ("overflow_pool_state", "backoff_until", "TEXT"),
+];
 
 /// How many budget days of settled placements are kept as accounting history.
 const RETAINED_DAYS: i64 = 3;
@@ -895,6 +921,29 @@ pub fn executor_not_started(run: &RunRecord, exit_status: i64) -> bool {
     }
 }
 
+/// Whether the broker stopped a placed run at its start wait after the provider accepted it
+/// (`submitted` or `scheduled` reported) and before any `running` report.  No verdict can come
+/// from that attempt: a late `running` report is refused and the executor deletes the remote
+/// job, so the run is requeued with a capacity backoff whatever the executor's exit.
+pub fn stopped_waiting_for_capacity(connection: &Connection, run: &RunRecord) -> Result<bool> {
+    if !run.cancel_requested
+        || run.failure_reason.as_deref() != Some(START_WAIT_EXCEEDED)
+        || !schema_present(connection)?
+    {
+        return Ok(false);
+    }
+    Ok(connection
+        .query_row(
+            "SELECT (submitted_at IS NOT NULL OR scheduled_at IS NOT NULL) AND running_at IS NULL
+               FROM overflow_placements WHERE run_id = ?1 AND settled = 0",
+            params![run.run_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(map_database_error)?
+        .unwrap_or(false))
+}
+
 /// Whether a placed run's executor reported that it could not obtain a verdict.  A land
 /// reports its gate's status; every other kind reports the executor's own exit status.
 pub fn executor_failed(run: &RunRecord, exit_status: i64) -> bool {
@@ -929,18 +978,23 @@ pub fn ensure_stage_columns(connection: &Connection) -> Result<()> {
     add_missing_stage_columns(connection)
 }
 
-fn missing_stage_columns(connection: &Connection) -> Result<Vec<&'static str>> {
+fn missing_stage_columns(
+    connection: &Connection,
+) -> Result<Vec<(&'static str, &'static str, &'static str)>> {
     let mut missing = Vec::new();
-    for (_stage, column) in STAGES {
+    for (table, column, definition) in ADDED_COLUMNS {
+        if !table_present(connection, table)? {
+            continue;
+        }
         let present: i64 = connection
             .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('overflow_placements') WHERE name = ?1",
-                params![column],
+                "SELECT COUNT(*) FROM pragma_table_info(?2) WHERE name = ?1",
+                params![column, table],
                 |row| row.get(0),
             )
             .map_err(map_database_error)?;
         if present == 0 {
-            missing.push(column);
+            missing.push((table, column, definition));
         }
     }
     Ok(missing)
@@ -957,10 +1011,10 @@ fn add_missing_stage_columns(connection: &Connection) -> Result<()> {
             .map_err(map_database_error)?;
     }
     let added = (|| {
-        for column in missing_stage_columns(connection)? {
+        for (table, column, definition) in missing_stage_columns(connection)? {
             connection
                 .execute_batch(&format!(
-                    "ALTER TABLE overflow_placements ADD COLUMN {column} TEXT;"
+                    "ALTER TABLE {table} ADD COLUMN {column} {definition};"
                 ))
                 .map_err(map_database_error)?;
         }
@@ -1164,6 +1218,142 @@ pub fn budget_allows(
     Ok(used.saturating_add(pool.reservation(resources)) <= budget.cpu_seconds)
 }
 
+/// What one pool can do now for a queued row that is eligible to leave this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolOffer {
+    /// The pool cannot take the row now for a reason other than its budget or capacity
+    /// backoff: the row may not run there, has not waited the pool's threshold, does not
+    /// fit beside the pool's running rows, or the pool is unavailable.
+    Unavailable,
+    /// The pool has room for the row, but is in capacity backoff after a start-wait timeout
+    /// and accepts no new placements until that backoff ends.
+    BackingOff,
+    /// The pool would place the row now but for its remaining daily budget.
+    BudgetShort,
+    /// The pool places the row now.
+    Places,
+}
+
+/// Decide what `pool` can do now for a row whose local blockers allow it to overflow,
+/// measured against the overflow clock `now`, together with the earliest time threshold
+/// (in seconds) that could change the answer without a spool change.
+/// The scheduler places by this answer and a queued row reports `budget:<pool>` and
+/// `backoff:<pool>` by it, so the two never disagree.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_offer_wait(
+    connection: &Connection,
+    pool: &Pool,
+    resources: &BTreeMap<String, u64>,
+    allowed_runtimes: Option<&BTreeSet<String>>,
+    required_capabilities: &BTreeSet<String>,
+    waited: f64,
+    active: &[RunRecord],
+    placed: &BTreeMap<String, String>,
+    now: &str,
+) -> Result<(PoolOffer, Option<f64>)> {
+    if allowed_runtimes.is_some_and(|allowed| !allowed.contains(&pool.name))
+        || !required_capabilities.is_subset(&pool.capabilities)
+    {
+        return Ok((PoolOffer::Unavailable, None));
+    }
+    let threshold = pool.wait_threshold as f64;
+    if waited < threshold {
+        return Ok((PoolOffer::Unavailable, Some(threshold - waited)));
+    }
+    let pool_used = pool_allocations(active, placed, &pool.name);
+    if !pool.fits(resources, &pool_used) {
+        return Ok((PoolOffer::Unavailable, None));
+    }
+    if let Some(remaining) = capacity_backoff_remaining(connection, &pool.name, now)? {
+        return Ok((PoolOffer::BackingOff, Some(remaining)));
+    }
+    let Some(opens_in) = unavailable_wait(connection, pool, &pool_used)? else {
+        return Ok((PoolOffer::Unavailable, None));
+    };
+    if opens_in > 0.0 {
+        return Ok((PoolOffer::Unavailable, Some(opens_in)));
+    }
+    if budget_allows(connection, pool, resources)? {
+        Ok((PoolOffer::Places, None))
+    } else {
+        Ok((
+            PoolOffer::BudgetShort,
+            Some(budget_rollover_in(connection, pool)?),
+        ))
+    }
+}
+
+/// Decide what `pool` can do now for a row whose local blockers allow it to overflow,
+/// measured against the overflow clock `now`.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_offer(
+    connection: &Connection,
+    pool: &Pool,
+    resources: &BTreeMap<String, u64>,
+    allowed_runtimes: Option<&BTreeSet<String>>,
+    required_capabilities: &BTreeSet<String>,
+    waited: f64,
+    active: &[RunRecord],
+    placed: &BTreeMap<String, String>,
+    now: &str,
+) -> Result<PoolOffer> {
+    Ok(pool_offer_wait(
+        connection,
+        pool,
+        resources,
+        allowed_runtimes,
+        required_capabilities,
+        waited,
+        active,
+        placed,
+        now,
+    )?
+    .0)
+}
+
+/// The refusal for a claim whose worst-case reservation is larger than the pool's whole
+/// daily budget, so that no budget day can ever place it there; `None` when a day can.
+pub fn budget_never_covers(pool: &Pool, resources: &BTreeMap<String, u64>) -> Option<String> {
+    let budget = pool.budget.as_ref()?;
+    let reservation = pool.reservation(resources);
+    (reservation > budget.cpu_seconds).then(|| {
+        format!(
+            "overflow pool {} can never hold this claim: it reserves {} CPU-hours \
+             ({} CPUs for the {}-second start wait plus the {}-second runtime), more than \
+             the pool's daily budget of {} CPU-hours",
+            pool.name,
+            hours_text(reservation),
+            resources.get(BUDGET_RESOURCE).copied().unwrap_or(0),
+            pool.max_start_wait,
+            pool.max_runtime,
+            hours_text(budget.cpu_seconds),
+        )
+    })
+}
+
+/// CPU-seconds as hours with at most two decimals and no trailing zeros.
+fn hours_text(seconds: u64) -> String {
+    let text = format!("{:.2}", seconds as f64 / 3600.0);
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// Seconds until the pool's budget day rolls over and its allowance is whole again.
+pub fn budget_rollover_in(connection: &Connection, pool: &Pool) -> Result<f64> {
+    let minutes = pool
+        .budget
+        .as_ref()
+        .map_or(0, |budget| budget.rollover_minutes);
+    let shift = format!("-{minutes} minutes");
+    let seconds: f64 = connection
+        .query_row(
+            "SELECT (julianday(date('now', ?1, '+1 day')) - julianday('now', ?1)) * 86400.0",
+            params![shift],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    Ok(seconds.max(0.0))
+}
+
 /// Seconds, with their fraction, a row has waited since the stored instant `since`: its
 /// submission, or the moment it last entered the queue.
 pub fn waited(connection: &Connection, since: &str) -> Result<f64> {
@@ -1175,11 +1365,6 @@ pub fn waited(connection: &Connection, since: &str) -> Result<f64> {
         )
         .map_err(map_database_error)?;
     Ok(waited.unwrap_or(0.0).max(0.0))
-}
-
-/// Whole seconds a row has waited since `since`.
-pub fn waited_seconds(connection: &Connection, since: &str) -> Result<u64> {
-    Ok(waited(connection, since)? as u64)
 }
 
 /// Record a placement, its worst-case reservation, and the pre-placement row state needed
@@ -1299,15 +1484,40 @@ pub fn forget_cleared(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Whether `pool` may accept a new placement right now: either it is available, or its
-/// cooldown has elapsed and no probe or running placement is already active on it.
-pub fn pool_allows_placement(
+/// Remaining seconds of a pool's active capacity backoff, measured on the overflow clock
+/// `now`, or `None` when no capacity backoff is in force.
+fn capacity_backoff_remaining(
+    connection: &Connection,
+    pool_name: &str,
+    now: &str,
+) -> Result<Option<f64>> {
+    if !table_present(connection, "overflow_pool_state")? {
+        return Ok(None);
+    }
+    let Some(until) = backoff_until(connection, pool_name, now)? else {
+        return Ok(None);
+    };
+    let remaining: f64 = connection
+        .query_row(
+            "SELECT (julianday(?1) - julianday(?2)) * 86400.0",
+            params![until, now],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    Ok(Some(remaining.max(0.0)))
+}
+
+/// Seconds until an unavailable pool may accept a probe if nothing else changes: zero when
+/// it is available or its cooldown has expired, the rest of its `probe_after` cooldown when
+/// only that keeps it closed, and `None` while a probe or a running placement on an
+/// unavailable pool does.
+fn unavailable_wait(
     connection: &Connection,
     pool: &Pool,
     pool_used: &BTreeMap<String, u64>,
-) -> Result<bool> {
+) -> Result<Option<f64>> {
     if !table_present(connection, "overflow_pool_state")? {
-        return Ok(true);
+        return Ok(Some(0.0));
     }
     let state: Option<(Option<String>, Option<String>, Option<String>)> = connection
         .query_row(
@@ -1319,13 +1529,28 @@ pub fn pool_allows_placement(
         .optional()
         .map_err(map_database_error)?;
     let Some((Some(since), last_failure_at, probe_run_id)) = state else {
-        return Ok(true);
+        return Ok(Some(0.0));
     };
     if probe_run_id.is_some() || !pool_used.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let anchor = last_failure_at.as_deref().unwrap_or(since.as_str());
-    Ok(waited(connection, anchor)? >= pool.probe_after as f64)
+    Ok(Some(
+        (pool.probe_after as f64 - waited(connection, anchor)?).max(0.0),
+    ))
+}
+
+/// The end of a pool's capacity backoff, while it is in force at the overflow clock `now`.
+fn backoff_until(connection: &Connection, pool_name: &str, now: &str) -> Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT backoff_until FROM overflow_pool_state
+              WHERE pool = ?1 AND julianday(backoff_until) > julianday(?2)",
+            params![pool_name, now],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_database_error)
 }
 
 /// Extract the last non-empty diagnostic line emitted by a placed attempt's executor.
@@ -1351,17 +1576,35 @@ pub fn last_executor_error_line(log_path: &Path, log_offset: u64) -> Option<Stri
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UnstartedOutcome {
-    Requeued { pool: String, returns: u64 },
-    Exhausted { pool: String, returns: u64 },
+    Requeued {
+        pool: String,
+        returns: u64,
+    },
+    Exhausted {
+        pool: String,
+        returns: u64,
+    },
+    /// The start wait ran out after the provider accepted the job: the pool is short of
+    /// machines, not broken.  The run is requeued with nothing charged and the pool backs
+    /// off until `until`.
+    BackedOff {
+        pool: String,
+        timeouts: u64,
+        until: String,
+    },
 }
 
 /// Record a pre-start executor failure against its pool and either return the run to its
-/// original queue position or indicate that the per-run return bound is exhausted.
+/// original queue position or indicate that the per-run return bound is exhausted.  A run
+/// stopped at the start wait after its provider accepted it (`submitted` or a later stage)
+/// did not fail: it is requeued without using a return, and the pool backs off instead of
+/// counting a failure.  `now` is the overflow clock.
 pub fn handle_unstarted_exit(
     connection: &Connection,
     run: &RunRecord,
     pools: &[Pool],
     log_dir: &Path,
+    now: &str,
 ) -> Result<Option<UnstartedOutcome>> {
     ensure_schema(connection)?;
     let Some(pool_name) = connection
@@ -1375,10 +1618,17 @@ pub fn handle_unstarted_exit(
     else {
         return Ok(None);
     };
-    let threshold = pools
-        .iter()
-        .find(|pool| pool.name == pool_name)
-        .map_or(DEFAULT_FAILURE_THRESHOLD, |pool| pool.failure_threshold);
+    let configured = pools.iter().find(|pool| pool.name == pool_name);
+    let threshold = configured.map_or(DEFAULT_FAILURE_THRESHOLD, |pool| pool.failure_threshold);
+    let accepted: bool = connection
+        .query_row(
+            "SELECT submitted_at IS NOT NULL OR scheduled_at IS NOT NULL
+               FROM overflow_placements WHERE run_id = ?1 AND settled = 0",
+            params![run.run_id],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    let capacity_timeout = accepted && run.failure_reason.as_deref() == Some(START_WAIT_EXCEEDED);
     let attempt: Option<(i64, Option<String>, Option<String>, i64)> = connection
         .query_row(
             "SELECT returns, original_checkout, environment_json, log_offset
@@ -1392,20 +1642,36 @@ pub fn handle_unstarted_exit(
         attempt.unwrap_or((0, None, None, 0));
     let returns = returns_raw.max(0) as u64;
     let log_offset = log_offset_raw.max(0) as u64;
-    let error_line =
-        last_executor_error_line(&log_dir.join(format!("{}.log", run.run_id)), log_offset);
-    record_pool_prestart_failure(
-        connection,
-        &pool_name,
-        threshold,
-        &run.run_id,
-        error_line.as_deref(),
-    )?;
+    let backoff = if capacity_timeout {
+        let probe_after = configured.map_or(DEFAULT_PROBE_AFTER, |pool| pool.probe_after);
+        Some(record_capacity_timeout(
+            connection,
+            &pool_name,
+            probe_after,
+            &run.run_id,
+            now,
+        )?)
+    } else {
+        let error_line =
+            last_executor_error_line(&log_dir.join(format!("{}.log", run.run_id)), log_offset);
+        record_pool_prestart_failure(
+            connection,
+            &pool_name,
+            threshold,
+            &run.run_id,
+            error_line.as_deref(),
+        )?;
+        None
+    };
 
-    if returns < MAX_UNSTARTED_RETURNS
+    if (backoff.is_some() || returns < MAX_UNSTARTED_RETURNS)
         && let (Some(orig_checkout), Some(orig_env)) = (original_checkout, environment_json)
     {
-        let next_returns = returns + 1;
+        let next_returns = if backoff.is_some() {
+            returns
+        } else {
+            returns + 1
+        };
         connection
             .execute(
                 "DELETE FROM overflow_placements WHERE run_id = ?1",
@@ -1446,9 +1712,16 @@ pub fn handle_unstarted_exit(
                 params![orig_checkout, fresh_receipt, orig_env, run.run_id],
             )
             .map_err(map_database_error)?;
-        return Ok(Some(UnstartedOutcome::Requeued {
-            pool: pool_name,
-            returns: next_returns,
+        return Ok(Some(match backoff {
+            Some((timeouts, until)) => UnstartedOutcome::BackedOff {
+                pool: pool_name,
+                timeouts,
+                until,
+            },
+            None => UnstartedOutcome::Requeued {
+                pool: pool_name,
+                returns: next_returns,
+            },
         }));
     }
 
@@ -1470,6 +1743,83 @@ pub fn handle_unstarted_exit(
         pool: pool_name,
         returns,
     }))
+}
+
+/// Record a start-wait timeout on a pool whose provider accepted the job, leaving the
+/// pre-start failure count and availability alone, and return the consecutive timeouts and
+/// the end of the pool's backoff.  A timeout of a job placed after the previous backoff
+/// ended (or with none since the last `running` report) is a new round of the shortage: it
+/// counts one more timeout and backs the pool off from `now` for `probe_after` doubled once
+/// per earlier one, at most `MAX_CAPACITY_BACKOFF` (or `probe_after` when that is longer).
+/// A job placed before or during the current backoff belongs to the same shortage and
+/// changes nothing, so jobs that time out together grow the backoff once.
+fn record_capacity_timeout(
+    connection: &Connection,
+    pool_name: &str,
+    probe_after: u64,
+    run_id: &str,
+    now: &str,
+) -> Result<(u64, String)> {
+    let previous: Option<(i64, Option<String>, bool)> = connection
+        .query_row(
+            "SELECT s.start_wait_timeouts, s.backoff_until,
+                    s.backoff_until IS NOT NULL
+                      AND julianday(p.placed_at) < julianday(s.backoff_until)
+               FROM overflow_pool_state s
+               JOIN overflow_placements p ON p.run_id = ?2 AND p.settled = 0
+              WHERE s.pool = ?1",
+            params![pool_name, run_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(map_database_error)?;
+    if let Some((timeouts, Some(until), true)) = &previous {
+        connection
+            .execute(
+                "UPDATE overflow_pool_state SET probe_run_id = NULL
+                  WHERE pool = ?1 AND probe_run_id = ?2",
+                params![pool_name, run_id],
+            )
+            .map_err(map_database_error)?;
+        return Ok(((*timeouts).max(0) as u64, until.clone()));
+    }
+    let previous = previous.map_or(0, |(timeouts, _, _)| timeouts);
+    let timeouts = (previous.max(0) as u64).saturating_add(1);
+    let delay = capacity_backoff(probe_after, timeouts);
+    let until: String = connection
+        .query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?2)",
+            params![now, format!("+{delay} seconds")],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    connection
+        .execute(
+            "INSERT INTO overflow_pool_state (pool, start_wait_timeouts, backoff_until)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(pool) DO UPDATE SET
+                 start_wait_timeouts = excluded.start_wait_timeouts,
+                 backoff_until = excluded.backoff_until,
+                 probe_run_id = CASE WHEN probe_run_id = ?4 THEN NULL ELSE probe_run_id END",
+            params![
+                pool_name,
+                timeouts.min(i64::MAX as u64) as i64,
+                until,
+                run_id
+            ],
+        )
+        .map_err(map_database_error)?;
+    Ok((timeouts, until))
+}
+
+/// The backoff, in whole seconds, after a pool's `timeouts`-th consecutive start-wait
+/// timeout.
+pub fn capacity_backoff(probe_after: u64, timeouts: u64) -> u64 {
+    let cap = MAX_CAPACITY_BACKOFF.max(probe_after);
+    let doublings = u32::try_from(timeouts.saturating_sub(1))
+        .unwrap_or(u32::MAX)
+        .min(63);
+    probe_after.saturating_mul(1_u64 << doublings).min(cap)
 }
 
 #[derive(Default)]
@@ -1616,15 +1966,19 @@ pub fn settle(
     Ok(())
 }
 
-/// Clear pre-start failure state for a configured pool and return whether it was unavailable.
-pub fn reset_pool_state(connection: &Connection, pool_name: &str) -> Result<bool> {
+/// Clear pre-start failure and capacity backoff state for a configured pool and return
+/// whether it was unavailable or backing off at the overflow clock `now`.
+pub fn reset_pool_state(connection: &Connection, pool_name: &str, now: &str) -> Result<bool> {
     if !table_present(connection, "overflow_pool_state")? {
         return Ok(false);
     }
+    ensure_stage_columns(connection)?;
     let was_unavailable: bool = connection
         .query_row(
-            "SELECT unavailable_since IS NOT NULL FROM overflow_pool_state WHERE pool = ?1",
-            params![pool_name],
+            "SELECT unavailable_since IS NOT NULL
+                    OR julianday(backoff_until) > julianday(?2)
+               FROM overflow_pool_state WHERE pool = ?1",
+            params![pool_name, now],
             |row| row.get(0),
         )
         .optional()
@@ -1760,6 +2114,14 @@ pub fn record_stage(
                 ],
             )
             .map_err(map_database_error)?;
+        // A machine arrived: the pool is no longer short of capacity.
+        connection
+            .execute(
+                "UPDATE overflow_pool_state SET start_wait_timeouts = 0, backoff_until = NULL
+                  WHERE pool = ?1",
+                params![pool.name],
+            )
+            .map_err(map_database_error)?;
     }
     connection
         .query_row(
@@ -1806,6 +2168,7 @@ pub fn public_pools(
     pools: &[Pool],
     active: &[RunRecord],
     placed: &BTreeMap<String, String>,
+    now: &str,
 ) -> Result<Value> {
     let has_state_table = table_present(connection, "overflow_pool_state")?;
     let mut selected = Vec::new();
@@ -1836,8 +2199,36 @@ pub fn public_pools(
             Some((failures, None, _)) => (failures.max(0) as u64, None, None),
             None => (0_u64, None, None),
         };
+        let (start_wait_timeouts, backoff) = if has_state_table {
+            let timeouts: i64 = connection
+                .query_row(
+                    "SELECT start_wait_timeouts FROM overflow_pool_state WHERE pool = ?1",
+                    params![pool.name],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_database_error)?
+                .unwrap_or(0);
+            (
+                timeouts.max(0) as u64,
+                backoff_until(connection, &pool.name, now)?,
+            )
+        } else {
+            (0, None)
+        };
         let mut value = pool.to_value();
         let object = value.as_object_mut().unwrap();
+        object.insert(
+            "capacity_backoff".to_owned(),
+            backoff.map_or(
+                Value::Null,
+                |until| json!({"reason": START_WAIT_EXCEEDED, "until": until}),
+            ),
+        );
+        object.insert(
+            "consecutive_start_wait_timeouts".to_owned(),
+            json!(start_wait_timeouts),
+        );
         object.insert("allocations".to_owned(), json!(allocations));
         object.insert("available".to_owned(), json!(unavailable_since.is_none()));
         object.insert("unavailable_since".to_owned(), json!(unavailable_since));

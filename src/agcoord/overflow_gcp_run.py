@@ -44,12 +44,12 @@ from agcoord.overflow_gcp import (
     LogRelay,
     Registry,
     LOST_CONTACT_CHECKS,
-    STOP_STATE_CHECK_TIMEOUT_SECONDS,
     StageReports,
     follow_job,
     provider_run_limit,
     publish_job_image,
     resource_name,
+    stop_remote_job,
 )
 from agcoord.overflow_gcp_executor_key import (
     CREATE_EXECUTOR_KEY_COMMAND,
@@ -71,6 +71,7 @@ from agcoord.overflow_image import (
     Placement,
     PlacementRefused,
     Stopped,
+    attempt_name,
     build_toolchain,
     command_line,
     container_command,
@@ -430,15 +431,16 @@ def main(arguments: Sequence[str] | None = None) -> int:
             poll_interval=max(args.poll_interval, 0.01),
         )
 
+        attempt = attempt_name(placed.run_id)
         toolchain = build_toolchain(tool, root, config)
         reference, count = publish_job_image(
-            registry, root, config, toolchain, placed.run_id, cleanup
+            registry, root, config, toolchain, attempt, cleanup
         )
         _say(f"pushed the job image, built from {count} source files")
         stages = StageReports(report_stage, _say, LOST_CONTACT_CHECKS)
         stages.once("image-pushed")
 
-        job = RunJob(gcloud, args.region, resource_name("agcoord", placed.run_id, NAME_LIMIT))
+        job = RunJob(gcloud, args.region, resource_name("agcoord", attempt, NAME_LIMIT))
         cleanup.append(job.delete_command())
         job.create(
             job_spec(
@@ -456,10 +458,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
             f"started Cloud Run execution {job.execution} "
             f"with {size.cpus} CPUs and {size.memory_mib} MiB"
         )
-        stages.once("submitted")
+        stages.submitted()
 
         def note_state(observed: str) -> None:
             nonlocal started
+            stages.submitted()
             if observed in {"RUNNING", "SUCCEEDED"}:
                 started = True
                 stages.running()
@@ -483,17 +486,17 @@ def main(arguments: Sequence[str] | None = None) -> int:
             raise ExecutorError(f"the Cloud Run job ended as {state} without a verdict")
     except Stopped:
         ignore_stop_signals()
-        confirmed_not_started = not started
-        if confirmed_not_started and job is not None and job.execution:
-            try:
-                confirmed_not_started = (
-                    job.state(timeout=STOP_STATE_CHECK_TIMEOUT_SECONDS) == "PENDING"
-                )
-            except ExecutorError:
-                confirmed_not_started = False
         # The execution is cancelled first: that is what stops the container.
         stopping = [job.cancel_command()] if job is not None and job.execution else []
-        run_detached([*stopping, *reversed(cleanup)])
+        confirmed_not_started = stop_remote_job(
+            [*stopping, *reversed(cleanup)],
+            started=started,
+            unstarted_at_provider=(
+                (lambda timeout: job.state(timeout=timeout) == "PENDING")
+                if job is not None and job.execution
+                else None
+            ),
+        )
         if confirmed_not_started:
             _say("stopped before the Cloud Run execution started")
             return EXIT_NOT_STARTED

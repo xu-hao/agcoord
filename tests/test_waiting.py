@@ -1,4 +1,5 @@
-"""Clients waiting for queued work hold one blocking broker wait instead of polling.
+"""Clients waiting for queued work, or following a running job that prints nothing, hold one
+blocking broker wait instead of polling.
 
 Every test owns one native broker and a wrapper around its executable that records each
 broker process a client starts, so the cost of waiting is observable at the process table:
@@ -7,6 +8,7 @@ the boundary the host pays for.
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -254,6 +256,90 @@ def _collect(process: subprocess.Popen[str]) -> tuple[list[str], threading.Threa
     reader = threading.Thread(target=lambda: lines.extend(process.stdout), daemon=True)
     reader.start()
     return lines, reader
+
+
+def _quiet_until_told(hold: Path) -> list[str]:
+    """A job that prints `started`, then nothing until `<hold>.more` exists, prints `more`, and
+    ends once the test removes ``hold``; each wait is bounded so the job never outlives the test.
+    """
+    hold.touch()
+    return [
+        "sh",
+        "-c",
+        'echo started; i=0; while [ ! -e "$0.more" ] && [ "$i" -lt 600 ]; do sleep 0.05; '
+        "i=$((i + 1)); done; echo more; "
+        'i=0; while [ -e "$0" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done; '
+        "echo finished",
+        str(hold),
+    ]
+
+
+def _eventually(observe, *, timeout: float) -> bool:
+    """Whether ``observe`` becomes true within ``timeout`` seconds, without failing the test."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if observe():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+@pytest.mark.parametrize("follower", ["agc run", "agc log --follow"])
+def test_a_client_following_a_running_job_sends_no_request_while_the_job_prints_nothing(
+    waiting: Waiting,
+    tmp_path: Path,
+    follower: str,
+):
+    """Requests from a client streaming a running job do not grow with the time it prints nothing.
+
+    The broker socket is removed once the client has streamed the job's first line, so any
+    request it makes becomes a visible process, as it does when a busy broker cannot accept it.
+    """
+    waiting.release.touch()
+    wait_for(
+        lambda: waiting.client.status(waiting.blocker)["status"] == "passed",
+        "the blocker never finished",
+        timeout=30,
+    )
+    hold = tmp_path / "hold"
+    command = _quiet_until_told(hold)
+    if follower == "agc run":
+        client = waiting.start_agc("run", "--label", "followed", "--", *command)
+    else:
+        run_id = waiting.client.submit(
+            command, checkout=str(waiting.checkout), label="followed", resources={"jobs": 1},
+            environment=caller_environment(),
+        )
+        client = waiting.start_agc("log", run_id, "--follow")
+    lines, reader = _collect(client)
+    wait_for(
+        lambda: "started\n" in lines, f"{follower} never streamed the job's first line", timeout=60
+    )
+    (waiting.state / "broker.sock").unlink()
+    holding = _eventually(lambda: _children_waiting({client.pid}), timeout=10)
+
+    before = len(waiting.counted())
+    time.sleep(2)
+    started = waiting.counted()[before:]
+
+    assert holding and started == [], (
+        f"while its job printed nothing for two seconds, {follower} started these broker "
+        f"processes: {dict(Counter(started))}"
+        + ("" if holding else "; it never held a blocking broker wait")
+    )
+    Path(f"{hold}.more").touch()
+    wait_for(
+        lambda: "more\n" in lines,
+        f"{follower} never streamed what the running job printed later",
+        timeout=30,
+    )
+    assert client.poll() is None
+    hold.unlink()
+    assert client.wait(timeout=30) == 0
+    reader.join(timeout=10)
+    text = "".join(lines)
+    assert [text.count(line) for line in ("started\n", "more\n", "finished\n")] == [1, 1, 1]
+    assert text.index("started\n") < text.index("more\n") < text.index("finished\n")
 
 
 def _wait_in_thread(
@@ -522,6 +608,55 @@ def test_a_drain_with_no_broker_ends_the_wait_at_the_bound_without_cancelling(
     assert row["cancel_requested"] is False
 
 
+def test_a_follower_reads_a_job_printing_with_no_broker_at_most_every_quarter_second(
+    waiting: Waiting,
+    monkeypatch,
+):
+    """With no broker to hold the wait, a follower paces its own reads of a job that prints.
+
+    The blocker stands in for a job that keeps printing after its broker died during a drain:
+    it prints while the client pauses for a quarter second, so a client that read before
+    pausing finds nothing new.
+    """
+    client = waiting.waiting_client()
+    assert client.drain(reason="maintenance", wait=False)["state"] == "draining"
+    waiting.running.kill()
+    seen = client.status(waiting.blocker)
+    log = waiting.state / "logs" / f"{waiting.blocker}.log"
+    test_thread = threading.get_ident()
+    pauses: list[float] = []
+
+    class PrintingClock:
+        """The clock as the client module sees it, on this test's thread only.
+
+        Every other pause, and every other thread, keeps the real clock, so nothing else that
+        runs in this process can print for the job.
+        """
+
+        def __getattr__(self, name: str):
+            return getattr(time, name)
+
+        def sleep(self, seconds: float) -> None:
+            if threading.get_ident() != test_thread or seconds != 0.25:
+                time.sleep(seconds)
+                return
+            pauses.append(seconds)
+            with log.open("a", encoding="utf-8") as output:
+                output.write("printed\n")
+
+    before = len(waiting.counted())
+    monkeypatch.setattr(queue_module, "time", PrintingClock())
+    for _ in range(3):
+        row = client.wait_for_change(waiting.blocker, seen, log_offset=seen["log_bytes"])
+        assert row["status"] == "running"
+        assert row["log_bytes"] == seen["log_bytes"] + len("printed\n"), pauses
+        seen = row
+    monkeypatch.undo()
+
+    assert pauses == [0.25, 0.25, 0.25]
+    assert "wait" not in waiting.counted()[before:]
+
+
 def test_the_polling_fallback_doubles_its_delay_to_one_second(tmp_path: Path, monkeypatch):
     waiting = Waiting(tmp_path, refuse_wait=True)
     try:
@@ -568,18 +703,24 @@ def test_a_refused_wait_argument_is_reported_not_read_as_an_older_broker(waiting
     assert waiting.counted().count("wait") == 2
 
 
-def test_sigint_on_a_json_submission_ends_it_without_cancelling(waiting: Waiting):
-    """The documented exception: a `--json` client handles no interrupt, as before."""
+def test_sigint_on_a_json_submission_cancels_its_job_and_reports_a_coded_object(
+    waiting: Waiting,
+):
+    """A `--json` client submitted its job, so an interrupt cancels it as a streaming one does."""
     client_process = waiting.start_agc("--json", "run", "--label", "json", "--", "true")
     wait_for(lambda: waiting.queued() == 1, "the run was not queued", timeout=60)
     run_id = waiting.client.snapshot()["queued"][0]["run_id"]
     wait_for(lambda: _broker_waits_for(run_id), "the client never waited", timeout=30)
     client_process.send_signal(signal.SIGINT)
-    client_process.wait(timeout=10)
 
+    assert client_process.wait(timeout=10) == 130
+    assert client_process.stdout.read() == ""
+    reported = json.loads(client_process.stderr.read())
+    assert (reported["code"], reported["run_id"]) == ("cancellation-requested", run_id)
+    assert run_id in reported["message"]
     row = waiting.client.status(run_id)
-    assert row["status"] == "queued"
-    assert row["cancel_requested"] is False
+    assert row["status"] == "cancelled"
+    assert row["cancel_requested"] is True
 
 
 def test_a_run_that_finishes_as_its_broker_leaves_returns_its_verdict(waiting: Waiting):

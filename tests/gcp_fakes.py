@@ -9,9 +9,11 @@ running a real job is a benchmark, not a test.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -24,7 +26,7 @@ import agcoord
 
 FAKE_GCLOUD = """\
 #!{python}
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 
 state = Path(os.environ["FAKE_STATE"])
@@ -32,6 +34,10 @@ argv = sys.argv[1:]
 stdin = sys.stdin.read() if "--config=-" in argv else ""
 with open(state / "gcloud.log", "a", encoding="utf-8") as log:
     log.write(json.dumps({{"argv": argv, "stdin": stdin}}) + "\\n")
+# The jobs that exist, one file each, and the image tags in the registry.
+jobs = state / "jobs"
+jobs.mkdir(exist_ok=True)
+registry = state / "registry.json"
 
 
 def next_of(name, default):
@@ -50,6 +56,32 @@ PRIVATE_KEY = {private_key!r}
 def fail():
     sys.stderr.write("ERROR: (gcloud) fake gcloud failure\\n")
     raise SystemExit(1)
+
+
+def refuse(message):
+    sys.stderr.write(f"ERROR: (gcloud) {{message}}\\n")
+    raise SystemExit(1)
+
+
+def ask_for_job(name):
+    with open(state / "job-names.log", "a", encoding="utf-8") as log:
+        log.write(name + "\\n")
+
+
+def delete_job(name):
+    # Deleting a job takes a while; while the test holds deletions, the job still exists.
+    deadline = time.monotonic() + 20
+    while (state / "hold-job-deletion").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    (jobs / name).unlink(missing_ok=True)
+
+
+def tags():
+    return json.loads(registry.read_text()) if registry.exists() else {{}}
+
+
+def package(reference):
+    return reference.split("@", 1)[0] if "@" in reference else reference.rsplit(":", 1)[0]
 
 
 if (state / "gcloud-fails").exists() and (state / "gcloud-fails").read_text() in argv:
@@ -100,6 +132,13 @@ def simulate_submitted_command(cmd, *, project, log_name_base, chunk_lines):
     batches.append([])
     (state / "logs.json").write_text(json.dumps(batches))
     return proc.returncode, len(chunks)
+
+
+def answer_slowly():
+    # The provider takes this many seconds to answer a check of a job's state.
+    delay = state / "describe-delay"
+    if delay.exists():
+        time.sleep(float(delay.read_text()))
 
 
 verb = argv[:3]
@@ -158,8 +197,36 @@ elif argv[:4] == ["iam", "service-accounts", "keys", "create"]:
         f"created key [{{key_id}}] of type [json] as [{{argv[4]}}] for [{{account}}]\\n"
     )
 
+# --- Artifact Registry: deleting an image by tag deletes it only with its only tag, unless
+# --delete-tags also takes every other tag of that image, as the real gcloud documents.
+elif argv[:4] == ["artifacts", "docker", "images", "delete"]:
+    current = tags()
+    reference = argv[4]
+    digest = reference.split("@", 1)[1] if "@" in reference else current.get(reference)
+    if digest is None:
+        refuse(f"NOT_FOUND: image {{reference}} does not exist")
+    holders = [
+        tag for tag, value in current.items()
+        if value == digest and package(tag) == package(reference)
+    ]
+    if "--delete-tags" not in argv and set(holders) - {{reference}}:
+        refuse(f"FAILED_PRECONDITION: image {{reference}} has other tags")
+    for tag in holders:
+        del current[tag]
+    registry.write_text(json.dumps(current))
+elif argv[:4] == ["artifacts", "docker", "tags", "delete"]:
+    current = tags()
+    if argv[4] not in current:
+        refuse(f"NOT_FOUND: tag {{argv[4]}} does not exist")
+    del current[argv[4]]
+    registry.write_text(json.dumps(current))
+
 # --- Batch
 elif verb == ["batch", "jobs", "submit"]:
+    ask_for_job(argv[3])
+    if (jobs / argv[3]).exists():
+        refuse(f"ALREADY_EXISTS: Job {{argv[3]}} already exists")
+    (jobs / argv[3]).touch()
     (state / "job.json").write_text(stdin)
     if (state / "simulate-chunked-logs.json").exists():
         cfg = json.loads((state / "simulate-chunked-logs.json").read_text())
@@ -178,6 +245,7 @@ elif verb == ["batch", "jobs", "submit"]:
         )
     print(json.dumps({{"uid": "job-uid-1", "createTime": "2026-11-11T00:00:00Z"}}))
 elif verb == ["batch", "jobs", "describe"]:
+    answer_slowly()
     state_name = next_of("states", ["QUEUED", "RUNNING", "SUCCEEDED"])
     print(json.dumps({{"status": {{"state": state_name}}}}))
 elif verb == ["batch", "tasks", "describe"]:
@@ -186,12 +254,21 @@ elif verb == ["batch", "tasks", "describe"]:
         code = int((state / "exit-code").read_text())
         events.append({{"taskExecution": {{"exitCode": code}}}})
     print(json.dumps({{"status": {{"statusEvents": events}}}}))
+elif verb == ["batch", "jobs", "delete"]:
+    delete_job(argv[3].rsplit("/", 1)[-1])
 
 # --- Cloud Run jobs
 elif verb == ["run", "jobs", "replace"]:
     # The definition is a file that exists only while this command runs.
     (state / "job.json").write_text(Path(argv[3]).read_text())
     (state / "job-file").write_text(argv[3])
+    # Replacing creates the job, or changes the one that has its name.
+    name = json.loads(Path(argv[3]).read_text())["metadata"]["name"]
+    ask_for_job(name)
+    (jobs / name).touch()
+elif verb == ["run", "jobs", "delete"]:
+    # Deleting a job deletes its executions.
+    delete_job(argv[3])
 elif verb == ["run", "jobs", "describe"]:
     job = json.loads((state / "job.json").read_text())
     task = job["spec"]["template"]["spec"]["template"]["spec"]
@@ -221,6 +298,9 @@ elif verb == ["run", "jobs", "execute"]:
     metadata = {{"name": argv[3] + "-x7k2p", "creationTimestamp": "2026-11-11T00:00:00Z"}}
     print(json.dumps({{"metadata": metadata, "status": {{}}}}))
 elif argv[:4] == ["run", "jobs", "executions", "describe"]:
+    answer_slowly()
+    if not (jobs / argv[4].rsplit("-", 1)[0]).exists():
+        refuse(f"NOT_FOUND: execution {{argv[4]}} does not exist")
     name = next_of("states", ["PENDING", "RUNNING", "SUCCEEDED"])
     status = {{
         "PENDING": {{}},
@@ -281,6 +361,13 @@ elif argv[0] == "build":
 elif argv[:2] == ["image", "inspect"]:
     repository = argv[-1].rsplit(":", 1)[0]
     print(json.dumps([repository + "@sha256:" + "12" * 32]))
+elif argv[0] == "push":
+    # Identical sources build identical images, so every push is the image above, whatever
+    # its tag, as one image held under several tags in the registry.
+    registry = state / "registry.json"
+    tags = json.loads(registry.read_text()) if registry.exists() else {{}}
+    tags[argv[-1]] = "sha256:" + "12" * 32
+    registry.write_text(json.dumps(tags))
 """
 
 PROJECT = "example-project"
@@ -288,7 +375,8 @@ REGION = "us-central1"
 REGISTRY = f"{REGION}-docker.pkg.dev/{PROJECT}/agcoord-overflow"
 RUNNER = f"runner@{PROJECT}.iam.gserviceaccount.com"
 RUN_ID = "check-0123456789ab"
-JOB_IMAGE = f"{REGISTRY}/run:{RUN_ID}"
+#: The name of one executor's attempt at the run: the run ID and a token of its own.
+ATTEMPT = re.compile(rf"{RUN_ID}-[0-9a-f]{{8}}")
 JOB_IMAGE_DIGEST = f"{REGISTRY}/run@sha256:" + "12" * 32
 TOOLCHAIN_IMAGE = f"{REGISTRY}/toolchain:" + ("ab" * 32)[:24]
 MEMORY = 3 * 1024**3
@@ -314,6 +402,23 @@ CONTRACT = {
     "memory": {"backend": "cgroup-v2", "kind": "memory", "mode": "required", "unit": "bytes"},
 }
 RESOURCES = {"jobs": 1, "cpu": 4, "memory": MEMORY}
+
+
+#: How the broker ends a worker it stops: it signals the worker's process group with SIGTERM on
+#: every pass of its loop, and with SIGKILL once this long has passed since the first signal.
+BROKER_STOP_PASS_SECONDS = 0.025
+BROKER_STOP_GRACE_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class Stop:
+    """How an executor ended when the broker stopped it."""
+
+    returncode: int
+    #: Seconds from the broker's first signal until the executor itself ended.
+    seconds: float
+    #: Whether the broker's SIGKILL reached the executor while it was still running.
+    killed: bool
 
 
 def entry(identity: str, text: str, log: str = "batch_task_logs") -> dict[str, str]:
@@ -387,19 +492,96 @@ class Cloud:
         """
         self.state.joinpath("stop-signal-off-main-thread").touch()
 
-    def wait_until_waiting_between_polls(self, process: subprocess.Popen[str]) -> None:
+    def hold_job_deletions(self) -> None:
+        """Keep every later deletion of a job in progress, with the job still there.
+
+        Deleting a Batch job can take minutes, and the provider keeps the job, and its name,
+        until it is done.  The deletion goes on, for at most 20 seconds, until
+        :meth:`release_job_deletions`.
+        """
+        self.state.joinpath("hold-job-deletion").touch()
+
+    def release_job_deletions(self) -> None:
+        """Let held deletions of jobs finish."""
+        self.state.joinpath("hold-job-deletion").unlink(missing_ok=True)
+
+    def jobs(self) -> set[str]:
+        """Return the names of the jobs that exist."""
+        jobs = self.state / "jobs"
+        return {path.name for path in jobs.iterdir()} if jobs.exists() else set()
+
+    def job_tags(self) -> set[str]:
+        """Return the job image tags the registry holds."""
+        registry = self.state / "registry.json"
+        tags = json.loads(registry.read_text()) if registry.exists() else {}
+        return {tag for tag in tags if tag.startswith(f"{REGISTRY}/run:")}
+
+    def job_images(self) -> list[str]:
+        """Return the job image each attempt pushed, in order."""
+        return [
+            record["argv"][-1]
+            for record in self.docker()
+            if record["argv"][0] == "push" and record["argv"][-1].startswith(f"{REGISTRY}/run:")
+        ]
+
+    def job_image(self) -> str:
+        """Return the job image of the one attempt a test ran."""
+        (image,) = self.job_images()
+        return image
+
+    def job_names(self) -> list[str]:
+        """Return the name of the job each attempt asked the provider for, in order."""
+        names = self.state / "job-names.log"
+        return names.read_text().splitlines() if names.exists() else []
+
+    def job_name(self) -> str:
+        """Return the job name of the one attempt a test ran."""
+        (name,) = self.job_names()
+        return name
+
+    def wait_for_cleanup(self, image: str) -> None:
+        """Return once the cleanup of the attempt that pushed ``image`` has finished.
+
+        Removing the local copy of the attempt's image is its last step.
+        """
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if any(record["argv"] == ["rmi", "-f", image] for record in self.docker()):
+                return
+            time.sleep(0.02)
+        pytest.fail(f"the cleanup of {image} never finished")
+
+    def provider_answers_state_checks_after(self, seconds: float) -> None:
+        """Make every later check of the job's state take this long to be answered."""
+        self.state.joinpath("describe-delay").write_text(str(seconds))
+
+    def repeat_the_stop_before_it_is_ignored(self) -> None:
+        """Make the broker's next stop signal arrive just as the executor accepts the first.
+
+        The executor ignores stop signals as the first step of handling a stop.  The signal
+        that arrives in the few instructions before that cannot be sent on purpose, so the
+        stage stand-in sends it from the step itself, which is the same moment made certain.
+        """
+        self.state.joinpath("repeat-stop-before-ignoring").touch()
+
+    def wait_until_waiting_between_polls(
+        self, process: subprocess.Popen[str], *, submissions: int = 1
+    ) -> None:
         """Return once the executor has reported its job submitted and sleeps until its next poll.
 
         After the ``submitted`` report, the executor's main thread does nothing that blocks
         until it waits for its next check of the job, so a main thread asleep after that
-        report is in that wait.
+        report is in that wait.  ``submissions`` counts the ``submitted`` reports of every
+        attempt of the run so far, this one's included.
         """
         stages = self.state / "stages.log"
         main_thread = Path(f"/proc/{process.pid}/task/{process.pid}/stat")
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             assert process.poll() is None, process.communicate()
-            submitted = stages.exists() and "submitted" in stages.read_text().split()
+            submitted = (
+                stages.exists() and stages.read_text().split().count("submitted") >= submissions
+            )
             # The state follows the command name, which may itself contain parentheses.
             if submitted and main_thread.read_text().rsplit(")", 1)[1].split()[0] == "S":
                 return
@@ -449,8 +631,11 @@ class Cloud:
         self,
         *command: str,
         options: tuple[str, ...] = (),
+        leader: bool = False,
         **overrides: str,
     ) -> subprocess.Popen[str]:
+        """Start the executor; ``leader`` makes it lead its own process group, as it does
+        under the broker, so that :meth:`stop_as_the_broker_does` can signal the group."""
         return subprocess.Popen(
             self.command(*command, options=options),
             cwd=self.repository,
@@ -458,7 +643,50 @@ class Cloud:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=leader,
         )
+
+    def stop_as_the_broker_does(
+        self,
+        process: subprocess.Popen[str],
+        *,
+        grace: float = BROKER_STOP_GRACE_SECONDS,
+    ) -> Stop:
+        """Replay the broker's stop of an executor that leads its own process group.
+
+        The group is signalled with SIGTERM every pass, and with SIGKILL from ``grace``
+        seconds after the first signal, until nothing of the group is left.  The group's
+        remaining members are then gone too, like the broker's drain of a finished worker.
+        """
+        group = process.pid
+        first = time.monotonic()
+        ended: float | None = None
+        killed = False
+        while True:
+            elapsed = time.monotonic() - first
+            if ended is None and process.poll() is not None:
+                ended = elapsed
+            try:
+                if elapsed >= grace:
+                    killed = killed or ended is None
+                    os.killpg(group, signal.SIGKILL)
+                else:
+                    os.killpg(group, signal.SIGTERM)
+            except ProcessLookupError:
+                break
+            time.sleep(BROKER_STOP_PASS_SECONDS)
+        assert process.returncode is not None or process.poll() is not None
+        return Stop(process.returncode, elapsed if ended is None else ended, killed)
+
+    def reap(self, process: subprocess.Popen[str]) -> None:
+        """End an executor and everything it started, whatever the test reached."""
+        if process.poll() is None:
+            process.kill()
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        process.communicate()
 
     def run(
         self,

@@ -54,6 +54,23 @@ can tell an operator stop from a verdict and submit it again. A publishing land 
 merge is never interrupted; the owner waits for its authoritative result. A caller's own
 `agc cancel` during a stop still records `cancelled`.
 
+Once no job is running, and before it exits after a stop or a completed drain, the managed
+service's broker waits up to 60 seconds for the other processes still in its own cgroup, and
+keeps answering clients meanwhile. Overflow executors run in that cgroup, so such a process is
+usually the cleanup an executor handed off to delete the remote job of a run that was just
+stopped or finished (see the [stop budget](#stop-budget)). A local job that claims a resource
+bound to the `cgroup-v2` backend runs in a cgroup of its own, which the broker neither waits for
+nor reports; a process that another local job moved out of its process group stays in the
+broker's cgroup and is waited for too. The managed unit uses `KillMode=mixed`: as soon as the
+broker has exited, the service manager kills every process still in the unit, so exiting first
+would leave that remote job running until its provider's own limit ends it. Further stop
+signals do not shorten this wait. The broker writes the processes it waits for to the
+service's journal, each with its command, since each may be a remote job's cleanup. If any is
+still running after the 60 seconds, the broker writes an `AGCoord: incident:` line that names
+each one and exits without them. A broker that a client started never waits: no service
+manager ends what it leaves, so it exits at once and lets go of the state directory, as a host
+install after `agc drain` requires.
+
 A land worker reports its final overall status durably while its row is still running. After
 an unclean owner loss, a replacement preserves the live worker's lane and resources, never
 reruns its gate, waits for the exact process group to disappear, reclaims scratch, and then
@@ -303,9 +320,26 @@ partition, and a job that is short of one resource leaves the others in use by l
 `jobs` remains an independent concurrency ceiling and does not replace CPU, memory,
 temporary-storage, or disk claims. A queued job reports what blocks it in `blocked_by`:
 `repository:*` and `gate-tree:*` for its lane, `runtime:local` or `capability:<name>` for an
-exclusion from this machine, and `resource:<name>` for each claimed resource that is short.
+exclusion from this machine, `resource:<name>` for each claimed resource that is short,
+`backoff:<pool>` for each [overflow pool](#overflow-pools) that has room for it but is in
+[capacity backoff](#capacity-backoff), and `budget:<pool>` for each pool whose remaining daily
+budget alone keeps it from being placed there.
 These blockers appear in `agc list --json`, `agc show`, and the TUI's selection and detail
 views.
+
+The broker observes running jobs on every tick, but walks the queue again only when that could
+start, place, or preempt something: after any committed change to the spool from any process (a
+submission, a cancellation, a job ending or being requeued, a child CPU lease, a pool's state, a
+recovery), after the broker delivers a preemption stop, and when a time threshold that the
+last pass found pending comes due (`preempt_after`, an overflow pool's `wait_threshold` or
+`probe_after` cooldown, its budget day rollover, or a preemption's stop bound). Those thresholds
+are measured on the wall clock, so the broker also walks the queue at least once a minute: a
+threshold that came due while the machine was suspended acts within a minute of its resuming.
+A pass that started nothing is otherwise not repeated, so an idle broker costs the same however
+many jobs wait. The exception is a guarded recovery: while one is active the broker walks the
+queue on every tick, because the proof helper on disk also decides admission, and an idle
+broker's cost then grows with the queue. Each pass applies the rules here unchanged, so this
+changes when the queue is walked, not which job starts.
 
 First fit keeps the machine busy, but by itself it lets one job wait indefinitely: a job that
 needs a large share of one resource stays short while later, smaller jobs keep fitting.
@@ -553,8 +587,13 @@ per-job privilege selector exists: jobs request capabilities or runtimes, and po
 remains the single source of truth for container privilege. Submission fails closed before
 queuing when an identifier or runtime is unknown, when selecting only overflow runtimes
 conflicts with `--no-overflow` or lacks a valid `.agcoord/overflow.json`, or when no single
-allowed runtime offers every requested resource and capability together. A retained `merge`
-never overflows.
+allowed runtime offers every requested resource and capability together. A pool with a `budget`
+counts as such a runtime only when the claim's worst-case reservation (below) fits the pool's
+whole daily budget, since no budget day could place it otherwise; when only such pools would
+offer the claim, the refusal names each of them with the reservation and the budget, for
+example, for a pool with a 24 CPU-hour budget, `overflow pool cloud can never hold this claim: it reserves 25 CPU-hours (20 CPUs for
+the 900-second start wait plus the 3600-second runtime), more than the pool's daily budget of
+24 CPU-hours`. A retained `merge` never overflows.
 
 This machine is always preferred when `local` is an allowed runtime and holds every required
 capability. In each scheduling pass the broker first admits everything that fits locally. Rows
@@ -598,19 +637,31 @@ begins.
 
 Executors separate pre-start failures from post-start losses:
 
-- **Exit status `123` (`EXIT_NOT_STARTED`):** nothing started remotely—for example, image build
-  or push failed, registry or cloud authentication failed, job submission failed, the remote job
-  ended before ever entering a running state, or the pool's `max_start_wait` stopped the
-  executor while still queued for a machine. Because user code never ran, the broker returns the job to `queued` at
-  its original `sequence` (preserving queue position), releases the pool placement and budget
-  reservation with zero CPU-seconds charged, and records one pre-start return on the job. Up to
-  `3` pre-start returns per job are allowed; a fourth pre-start failure ends the job `interrupted`
-  with exit status `125` and `failure_reason=overflow-not-started` so no job can loop forever.
+- **Exit status `123` (`EXIT_NOT_STARTED`):** nothing started remotely—for example, image build or
+  push failed, registry or cloud authentication failed, job submission failed, the remote job
+  ended before ever entering a running state, or the pool's `max_start_wait` stopped the executor
+  before the provider accepted the job (no `submitted` or `scheduled` stage was reported). A start
+  wait that runs out after the provider accepted the job is not a failure: see
+  [capacity backoff](#capacity-backoff). Because user code never ran, the broker returns the job
+  to `queued` at its original `sequence` (preserving queue position), releases the pool placement
+  and budget reservation with zero CPU-seconds charged, and records one pre-start return on the
+  job. Up to `3` pre-start returns per job are allowed; a fourth pre-start failure ends the job
+  `interrupted` with exit status `125` and `failure_reason=overflow-not-started` so no job can
+  loop forever.
 - **Exit status `125` (`EXIT_NO_VERDICT`):** either a static job-specific refusal (such as a
   required claim the target cannot enforce) or a failure after the remote job may already have
   started (such as a lost connection or preempted machine). The job ends `interrupted` with
   `failure_reason=overflow-executor-failed` rather than `failed`, and for a `land` nothing is
   published and no gate verdict is claimed.
+
+A requeued job is placed again under the same run ID as soon as its executor has exited, without
+waiting for the cleanup that executor handed to a detached process, which may still be deleting
+the remote job and image. Each placement starts a new attempt, and the built-in executors name
+everything they create elsewhere after the attempt, never after the run alone:
+`RUN_ID-TOKEN`, where `TOKEN` is eight random hexadecimal digits the executor draws when it
+starts. A new attempt therefore never meets a name an earlier attempt still holds, and a cleanup
+removes only its own attempt's resources. A custom executor that creates remote resources should
+name them the same way.
 
 The broker also tracks consecutive `123` pre-start failures per pool. Any job that starts
 remotely on a pool resets that pool's consecutive counter to `0`. After `failure_threshold`
@@ -628,6 +679,38 @@ eligible job onto the pool as a probe. If that probe starts remotely, the pool r
 available and clears `unavailable_since` and `last_error`; if it fails before start again, the
 pool stays unavailable and updates `unavailable_since`, `last_error`, and the cooldown timer.
 
+### Capacity backoff
+
+A pool whose provider accepted a job but had no machine for it within the start wait is short of
+machines, not broken, and a job is never ended for waiting for a machine. When the broker stops an
+executor because the start wait ran out after a `submitted` (or `scheduled`) stage was reported
+and before any `running` report, then however the executor ends (`123`, `143`, or killed), the
+broker requeues the job at its original `sequence` with zero CPU-seconds charged, uses up none of
+its pre-start returns, and leaves the pool's `consecutive_prestart_failures` and availability
+unchanged. Instead the pool enters a capacity backoff, a state distinct from unavailable: until
+the backoff ends, the broker places no new job on the pool, so waiting jobs run locally or on
+another pool; jobs already placed there keep running. This requeue relies on the executor handing
+off its remote cleanup at once when stopped, before any call to the provider (see the
+[start wait](#start-wait-and-runtime) and [stop budget](#stop-budget)), so no round of a shortage
+leaves a paid remote job behind. The first consecutive start-wait timeout
+backs the pool off for `probe_after` seconds (default `300`), each further one doubles that, and
+the backoff never exceeds 1800 seconds (or `probe_after`, when that is longer), as the Kubernetes
+cluster autoscaler backs off a node group whose nodes do not arrive. Only a job placed after the
+previous backoff ended grows it: jobs placed before or during the current backoff belong to the
+same shortage, and their timeouts requeue them without changing the count or the end time, so jobs
+that time out together grow the backoff once. A `running` report from any job on the pool ends the
+backoff and resets the count, and `agc pool reset <pool>` clears both and reports the pool as
+reset. A failure before the provider accepted the job takes the pre-start path above unchanged.
+
+Each entry in `snapshot["overflow_pools"]` exposes `consecutive_start_wait_timeouts` and
+`capacity_backoff`, which is `null` unless a backoff is in force and otherwise
+`{"reason": "overflow-start-wait-exceeded", "until": <UTC timestamp>}`. While the backoff is in
+force, an eligible queued job that the pool has room for reports `backoff:<pool>` in
+`blocked_by` (`agc show`, `agc list --json`, and the TUI). `agc list` prints an
+`AGCoord: overflow pool <name> backing off until <timestamp> — no machine arrived within its
+start wait (<n> in a row)` banner line, and `agc tui` shows `backing off until <timestamp>` for
+the pool in its status bar.
+
 A `land` keeps its local worker for preflight
 and publication, and only its gate command goes through the executor. The claim is held by the
 pool, not by this machine: it does not appear in `allocations`, and no local enforcement is
@@ -637,6 +720,52 @@ limits, and must exit 125 instead of running a claim it cannot enforce. Each enf
 `required` or best-effort, is recorded in the receipt as a `prepare` event with status
 `recorded` and code `overflow-delegated`, and `agc list` shows such a job's enforcement as
 `delegated`.
+
+#### Stop budget
+
+The broker sends the stop signal to the executor's process group on every pass of its loop
+(every 25 milliseconds) and kills the group two seconds after the first signal. An executor's
+whole stop has to fit in those two seconds, so the built-in executors accept the first signal
+and ignore the repeats, and the two Google Cloud executors spend the time in this order:
+
+1. At once, before any call to the provider, they hand their cleanup to a detached process in its
+   own session: for Batch, deleting the job; for Cloud Run, cancelling the execution and deleting
+   the job; for both, deleting the pushed image. The process holds the cleanup until the executor
+   releases it, or until the executor ends, however the executor ends while the broker keeps
+   running.
+2. If they never saw the job start, they ask the provider once for its state, for at most 1.75
+   seconds (the grace less a quarter second to exit), because it may have started since the last
+   check. The job is read before the cleanup can delete it.
+3. They release the cleanup and exit, `123` if the provider answered that nothing had started,
+   and `128` plus the signal number otherwise. A check that fails or does not answer within the
+   1.75 seconds does not confirm that nothing started, so that run is not requeued unless the
+   provider had already accepted it (see [capacity backoff](#capacity-backoff)).
+
+A kill by the broker's group stop that still arrives before the executor releases the cleanup, for
+example from a machine too loaded to finish in time, therefore cannot leave the remote job or
+image behind: the cleanup runs when the executor's end releases it. Only the executor's verdict is
+lost, so the run ends as for any exit other than `123`. When the managed service itself stops,
+the service manager kills every process left in the broker's unit as soon as the broker has
+exited, so the broker first waits up to 60 seconds for the processes still in its cgroup, where
+the detached process runs (see [machine state and ownership](#machine-state-and-ownership)). A
+cleanup that ends within that wait leaves nothing behind. One still running when the wait ends is
+named on an `AGCoord: incident:` line, and its remote job and image are left to the provider's
+own limits.
+
+No line is written, and the cleanup can still be killed, when the broker does not reach the end
+of that wait: when it crashes or is killed with `SIGKILL`, or when a shorter stop timeout ends
+the unit first, such as a finite `TimeoutStopSec` in a drop-in, or the service manager's own stop
+timeout at a reboot or logout, which some distributions set as short as 5 seconds for user
+managers. After any of these, look for remote jobs left running. Each overflow run that ended
+`interrupted` with `broker-stopped`, or finished just before the stop, may have left one, named
+`agcoord-` followed by its run ID. List them with `gcloud batch jobs list` or
+`gcloud run jobs list` in the pool's project and region, or with
+`docker ps --all --filter name=agcoord-` (or the pool's container tool) on an SSH destination,
+and delete those whose run has ended, together with their images.
+
+A provider that answers the state check slower than 1.75 seconds is treated as not answering. A
+custom executor that touches a remote resource should likewise hand off its cleanup in the first
+moments of a stop, before any call that can be slow.
 
 #### Start wait and runtime
 
@@ -659,9 +788,11 @@ running, placed, and not being stopped. The stages are `image-pushed`, `submitte
 `scheduled`, and `running`; the broker records the time of the first report of each and
 ignores repeats. A report that arrives once the bound then in force has passed (the start wait
 before `running`, the runtime after it) is refused with `broker-overflow-stage-late`, even if
-the broker has not yet stopped the job, so a late report never extends a job. Only `running`
-changes what the broker does. The built-in executors report what they observe, each stage
-once:
+the broker has not yet stopped the job, so a late report never extends a job. Two stages change
+what the broker does: `running` starts the runtime bound, and `submitted` or `scheduled` decides
+whether a start-wait timeout is a [capacity backoff](#capacity-backoff) or a pre-start failure.
+An executor therefore reports `submitted` only once its provider has accepted the job. The
+built-in executors report what they observe:
 
 | Executor | `image-pushed` | `submitted` | `scheduled` | `running` |
 | --- | --- | --- | --- | --- |
@@ -669,14 +800,16 @@ once:
 | `overflow-gcp-run` | job image pushed | execution started | never | execution first seen with a running task, or succeeded |
 | `overflow-ssh` | job image built on the destination | never | never | just before the remote container is started |
 
-A report of any stage but `running` that fails is written to the job's log and not sent again.
-A `running` report that fails or is refused is retried: the Batch and Cloud Run executors send
-it again at each later state poll, and after 12 failed reports they end the job without a
+A failed `image-pushed` or `scheduled` report is written to the job's log and not sent again. The
+Batch and Cloud Run executors send a failed or refused `submitted` report again at each later
+state poll, up to 12 reports, so a lost report does not turn a wait for a machine into a pre-start
+failure. A `running` report that fails or is refused is retried: the Batch and Cloud Run executors
+send it again at each later state poll, and after 12 failed reports they end the job without a
 verdict (exit status 125, `failure_reason=overflow-executor-failed`) and delete the remote job.
-The SSH executor sends it up to three times, a second apart, before it starts the container,
-and if none is accepted it exits 123 without starting anything, so the job is requeued. An
-executor that never reports `running`, such as one written before this callback existed, is
-bounded by the start wait alone and is stopped when it runs out.
+The SSH executor sends it up to three times, a second apart, before it starts the container, and
+if none is accepted it exits 123 without starting anything, so the job is requeued. An executor
+that never reports `running`, such as one written before this callback existed, is bounded by the
+start wait alone and is stopped when it runs out.
 
 The broker always ends a job at its bound; a provider's own limit is only the backstop for a
 lost broker or executor. Batch's `maxRunDuration` and Cloud Run's task timeout count from the
@@ -692,16 +825,25 @@ limit, `max_runtime` from the container's start, ends after the broker's.
 
 When the start wait runs out before `running` is reported, the broker stops the executor like a
 cancelled job with `failure_reason=overflow-start-wait-exceeded`. An executor that then exits
-`123` has confirmed that nothing ran: the job takes the not-started path above, is requeued at
-its original position, and counts one pre-start return, so a job that never starts is placed at
-most four times and then ends `interrupted` with exit status 125 and
-`failure_reason=overflow-not-started`. Any other exit ends the job `interrupted` with exit status
-125 and `failure_reason=overflow-start-wait-exceeded`, because the broker cannot tell whether the
-command ran. A job that has run for `max_runtime` after its `running` report is stopped like a
-cancelled job and ends `failed` with exit status 124 and
+`123` has confirmed that nothing ran. If the provider had accepted the job (a `submitted` or
+`scheduled` stage was reported, and no `running`), the job is requeued with nothing charged and
+the pool enters a [capacity backoff](#capacity-backoff) whatever the executor's exit: `123`,
+`143`, or killed. No verdict can come from that attempt, because the broker refuses a `running`
+report after the start wait and the executor deletes the remote job, so requeueing is the only way
+to get one. The requeue therefore depends on one requirement of every executor that reports
+`submitted`: when stopped, it hands off its remote cleanup at once, before any call to the
+provider, so a kill that follows cannot leave a paid remote job behind. The Google Cloud executors
+meet it with the cleanup hand-off described under [stop budget](#stop-budget). Before the provider
+accepted the job, an exit `123` takes the not-started path above: the job is requeued at its
+original position and counts one pre-start return, so a job that never reaches its provider is
+placed at most four times and then ends `interrupted` with exit status 125 and
+`failure_reason=overflow-not-started`. Any other exit before acceptance ends the job `interrupted`
+with exit status 125 and `failure_reason=overflow-start-wait-exceeded`, because the broker cannot
+tell whether the command ran. A job that has run for `max_runtime` after its `running` report is
+stopped like a cancelled job and ends `failed` with exit status 124 and
 `failure_reason=overflow-runtime-exceeded`. The bounds are what bound a budget reservation, and
-they stop a forgotten remote machine from running on. An executor for a paid pool must also set
-a limit on the remote resource itself, counted from the command's start and longer than
+they stop a forgotten remote machine from running on. An executor for a paid pool must also set a
+limit on the remote resource itself, counted from the command's start and longer than
 `max_start_wait` plus `max_runtime`, so that a lost broker cannot leave it billing.
 
 `agc show --json` reports a placed job's stages in `overflow_stages`: `placed` (the placement
@@ -727,7 +869,9 @@ transaction, to the claimed CPUs for the time from placement to `running`, count
 seconds exactly as the final charge counts them (rounded down, plus one), plus `max_runtime`.
 When the run ends the charge becomes the claimed CPUs for the time it actually held the pool, from placement to its end, and the rest is returned. A job
 whose reservation does not fit today's remaining budget is not placed and keeps waiting for
-local capacity. The budget counts claimed CPU time, not a provider's bill; use the provider's
+local capacity. While that pool would otherwise place it now (the job is allowed there, holds its
+capabilities, has waited its `wait_threshold`, and fits beside the pool's running jobs, and the
+pool is available), the job reports `budget:<pool>` in `blocked_by` next to its local blockers. The budget counts claimed CPU time, not a provider's bill; use the provider's
 own billing alert as the backstop. `agc clear` does not reset a budget day.
 
 #### Repository opt-in and the job image
@@ -819,9 +963,10 @@ for a `"privileged": true` pool), and `--env NAME` passes one environment variab
 container; by default the container receives none of the submitter's environment.
 
 For each job the executor sends the toolchain image over SSH unless the destination already
-holds it, streams the source and builds the job's image there, and runs the command in a
-container named `agcoord-RUN_ID` with the limits above. The destination itself stops the
-container after the pool's `max_runtime`, so a lost connection or broker cannot leave it
+holds it, streams the source and builds the job's image there as `agcoord-run:RUN_ID-TOKEN`,
+and runs the command in a container named `agcoord-RUN_ID-TOKEN` with the limits above, where
+`RUN_ID-TOKEN` names this [attempt](#overflow-pools) at the job. The destination itself stops
+the container after the pool's `max_runtime`, so a lost connection or broker cannot leave it
 running. When the job ends or is stopped, the container and the job's image are removed; the
 toolchain image stays on both machines as a cache. The executor exits with the command's
 status, 123 when SSH or image preparation failed or was stopped before the remote container
@@ -895,9 +1040,9 @@ grants under both CPU quotas (the lower of the two), or `null` without `cpu_quot
 A pool's `capacities.cpu` must not exceed the project's CPU quota. Google starts no job machine
 beyond it, and a job placed in the pool then waits for a machine while the broker counts it as
 running: it holds pool capacity and is not admitted locally while its start wait runs. When the
-start wait runs out the job is stopped and requeued; each such timeout counts as a pre-start
-failure toward the pool's `failure_threshold`, so at the default of 3 the pool becomes
-unavailable after three jobs in a row wait out their start wait. A new
+start wait runs out the job is stopped and requeued with nothing charged, and the pool enters a
+[capacity backoff](#capacity-backoff) that grows with each consecutive timeout; such timeouts
+never mark the pool unavailable and never end the job. A new
 project's all-regions quota is often 12 CPUs, one 8-CPU machine. Google decides each request,
 and may hold a new project ineligible for an increase until it has usage history; `gcloud beta
 quotas info describe CPUS-ALL-REGIONS-per-project --service=compute.googleapis.com
@@ -1464,11 +1609,12 @@ for jobs that run on this machine, as described under [GCP result cache](#gcp-re
 does nothing for a placed job.
 
 For each job the executor builds the job's image on this machine, pushes the repository's
-toolchain image as `toolchain` and the job's image as `run` in the registry, and submits one
-Batch job named `agcoord-RUN_ID` with a single task that runs the command in that image by
-digest. The registry login uses a short-lived access token in a private temporary directory, so
-the operator's own container configuration is neither read nor changed. Because the toolchain
-stays in the registry, later jobs upload only their source layer.
+toolchain image as `toolchain` and the job's image as `run:RUN_ID-TOKEN` in the registry, and
+submits one Batch job named `agcoord-RUN_ID-TOKEN` with a single task that runs the command in
+that image by digest, where `RUN_ID-TOKEN` names this [attempt](#overflow-pools) at the job.
+The registry login uses a short-lived access token in a private temporary directory, so the
+operator's own container configuration is neither read nor changed. Because the toolchain stays
+in the registry, later jobs upload only their source layer.
 
 The machine is sized to the job: its CPU and memory requirements are the job's enforced `cpu` and
 `memory` claims, or, for a job whose claims are only admission units, the claims named `cpu` and
@@ -1494,8 +1640,12 @@ cancellation, or the pool's start wait running out while the job is still `QUEUE
 toward the pool's pre-start circuit breaker. After the job starts running, a task stopped by
 Batch at the runtime limit exits 124, and any other failure that is Batch's rather than the
 command's, such as a preempted Spot machine or lost contact, exits 125 so the run ends without
-a verdict. When the job ends or is stopped, the Batch job, the pushed job image, and the local
-job image are deleted; deleting the Batch job is what stops its machine.
+a verdict. When the job ends or is stopped, the Batch job and the attempt's tag of the job
+image, in the registry and on this machine, are deleted; deleting the Batch job is what stops
+its machine. Identical sources build identical images, so another attempt, or another job of the
+same source, can hold the very same image under its own tag. The image is therefore deleted with
+the attempt's tag only when no other tag holds it, which Artifact Registry checks itself;
+otherwise only the tag is removed, and the image goes with the last tag that holds it.
 
 The executors' standard error is the job's log, so the progress reports `gcloud` prints there,
 such as "Creating job... Done." and console links that name the project, are kept out of it.
@@ -1570,9 +1720,11 @@ execution enters `RUNNING` (such as registry login, image push, job creation, `m
 refusal, or `PENDING` failure/cancellation/stop) exit 123 so the job is requeued and counts
 toward the pool's pre-start circuit breaker. Once the execution has started, when Cloud Run ends
 the job without an exit status from the command, for example at a memory limit, the executor
-exits 125 and the run ends without a verdict. When the job ends, the Cloud Run job
-and both copies of the job's image are deleted; when it is stopped, its execution is cancelled
-first.
+exits 125 and the run ends without a verdict. As with Batch, the Cloud Run job is named
+`agcoord-RUN_ID-TOKEN` and the job's image `run:RUN_ID-TOKEN` after the
+[attempt](#overflow-pools). When the job ends, the Cloud Run job and the attempt's tag of both
+copies of the job's image are deleted, the image itself only when no other tag holds it; when it
+is stopped, its execution is cancelled first.
 
 ### Delegated cgroup v2 lifecycle
 
@@ -2047,8 +2199,9 @@ controller-limit event; the broker validates the resource and code, records each
 once, and never exposes a raw controller file or exception. Backend handles and host paths remain
 private spool state and never enter the public row;
 `blocked_by` identifies repository predecessors, resource shortages, an in-flight preemption
-(`preemption:<run_id>`), and local runtime or capability exclusions (`runtime:local`,
-`capability:<name>`) currently preventing admission. `pool` is the
+(`preemption:<run_id>`), local runtime or capability exclusions (`runtime:local`,
+`capability:<name>`), and overflow pools whose remaining daily budget alone refuses the row
+(`budget:<pool>`) currently preventing admission. `pool` is the
 name of the overflow pool the job was placed in, or null for a job that ran or will run on this
 machine. `attempts` is the number of the row's current or next attempt: `1` until a
 [preemption](#first-fit-admission-and-preemption) requeues the row, and one more after
@@ -2733,6 +2886,14 @@ Optional `--repository`, `--agent`, `--kind`, `--pool`, and `--limit` filter fla
 matching runs across the durable spool rather than limiting matches to the global default window.
 `--pool local` selects runs without an overflow placement, including queued runs.
 
+`agc log` and a client streaming its job print the job's log exactly as the job wrote it. The
+coordinator reads a log in [pages of bytes](native_broker.md#reading-a-runs-log), and a page can
+end inside a multi-byte UTF-8 character: the client prints that character whole, with the page
+that completes it. Bytes that are not UTF-8 print as the replacement character U+FFFD, and so
+does an incomplete character where the printed log ends: at the end of a finished job's output,
+or where a running job's output stood when `agc log` without `--follow` read it. `agc --json log`
+prints the log's first page as the broker returns it, with its exact bytes in `data`.
+
 Queued work is cancellable. Running checks and full gates, plus land preflight and gating,
 receive process-group cancellation and become terminal only after every descendant is gone.
 Cancelling a check that a preemption is already stopping ends it `cancelled` instead of
@@ -2741,10 +2902,18 @@ produce named errors rather than silently changing another row.
 
 A submitting client streams the job it accepted. A preempted check is followed across its
 attempts: the client prints the rest of the stopped attempt's output and the preemption line,
-reports that the job waits again, and continues with the next attempt. The stream ends with
+reports that the job waits again, and continues with the next attempt. Every line the
+coordinator writes about why a job ended or went back to the queue (a preemption, an overflow
+pool that did not start it), and the batch log a batched land's member receives from its leader,
+is in the job's log before its row changes, so a client that sees the change and prints the log
+to its end has printed them all. The row is authoritative: a log the coordinator cannot write
+does not hold up the change and is reported in its diagnostics, and a coordinator lost just
+before recording a change may leave a line about a change its replacement decides differently
+(see [broker-authored transitions](native_broker.md#broker-authored-transitions)). The stream
+ends with
 the job's own exit
-status, with 70 when a terminal row carries none, with 130 when the caller interrupted it and
-cancellation was requested, and with 75 when the client lost contact with the coordinator
+status, with 70 when a terminal row carries none, with 130 when the caller interrupted it
+(described below), and with 75 when the client lost contact with the coordinator
 after acceptance. In that last case the client first retries a transient error for five
 seconds, then prints that the job was not cancelled and is still queued or running, how to wait
 for its result (`agc wait <id>`) and read its output (`agc log <id>`), and claims no verdict;
@@ -2763,21 +2932,47 @@ so the client starts no process per poll and sends the broker no request. A job 
 the first eight in the queue is read every quarter of a second, so its client learns within
 about a second that it started, finished, or was cancelled; a job further back is read less
 often, at an interval that grows with its position up to two seconds and shrinks again as it
-moves forward, so a deep queue's many waiters together cost the host little. The
-client then streams the admitted job's log every tenth of a second. A `--json` client and
-`agc wait`, which stream nothing, hold the same blocking wait for the job's whole life.
+moves forward, so a deep queue's many waiters together cost the host little. A `--json` client
+and `agc wait`, which stream nothing, hold the same blocking wait for the job's whole life.
+
+Following a running job costs as little. The client prints the job's log to its end and then
+holds the same wait, which also returns once the log grows past what was printed, so a job that
+prints nothing for an hour costs its client one held process and the broker no request. The wait
+compares the log from its second read on, so new output appears within about a quarter of a
+second, and a client following a job that prints continuously starts at most one wait per quarter
+second and reads only what was added. `agc log <run-id> --follow` follows any job the same way;
+like `agc wait`, it exits 75 without cancelling the job when the coordinator stays unreachable.
 
 The wait also returns when no broker owns the spool. The client then reconnects exactly as any
 command does — an unmanaged client starts its broker again, a managed one asks systemd — and
 keeps waiting, so a broker restart is invisible to it. A spool with no broker is unreachable
 even when it is readable: a drain or host recovery that left no broker running admits nothing,
-so the client does not start a wait against it. A broker that stays unreachable through the
+so the client does not start a wait against it. A follower whose job still prints on such a
+spool reads the job's row and log itself, no more often than every quarter of a second, and
+prints what was added. A broker that stays unreachable through the
 five-second retry window ends the wait with exit 75 as described above; the job keeps its place
-in the queue and is not cancelled. `SIGINT` on a streaming submitting client still requests
-cancellation and exits 130. A `--json` submitting client (`agc --json run`, `full`, or `land`)
-is the exception: it handles no interrupt, so `SIGINT` ends it without cancelling the job, as
-every other way of ending a client does, `SIGTERM` included; use `agc cancel <run-id>`. A client whose installed broker predates the `wait` command polls
-the job's row instead, at an interval that doubles from a tenth of a second to one second.
+in the queue and is not cancelled. A client whose installed broker predates the `wait` command polls
+the job's row instead, and reads a running job's log after each poll, at an interval that doubles
+from a tenth of a second to one second while neither the job nor its log changes.
+
+`SIGINT` on a submitting client (`agc run`, `full`, or `land`, with or without `--json`) requests
+cancellation of the job it submitted and exits 130, whether or not the broker accepts the
+cancellation; a land that is already publishing, for example, cannot be cancelled, and its
+publication continues. The client ignores a further `SIGINT` until the broker has answered that
+request, so a second interrupt cannot end it before it knows whether the cancellation was
+committed. A streaming client prints the outcome. A `--json` client prints no final row and
+instead writes one object to standard error:
+`{"code": "cancellation-requested", "message": …, "run_id": …}`, or
+`{"code": "cancellation-failed", "message": …, "reason": …, "run_id": …}`. `reason` is the code
+of the error that refused or prevented the cancellation, or `null` when that error carries none:
+`broker-run-terminal` when the job had already finished, so its row holds the verdict, and
+`broker-publication-authoritative` when a land is publishing, so wait for its result with
+`agc wait <run-id>`. An interrupt that arrives before the client has its job's id, while it reads
+the repository's configuration, reaches the broker, or submits, ends the client as it ends any
+Python program, with a traceback and killed by the signal, and cancels nothing. If the broker had
+already accepted the submission, that job stays queued with no client: find it with `agc list`
+and cancel it with `agc cancel <run-id>`. Every other way of ending a client, `SIGTERM`
+included, leaves the job queued or running; use `agc cancel <run-id>`.
 
 To submit without keeping a client, pass `--detach` to `agc run`, `agc full`, or `agc land`: the
 command prints `AGCoord: accepted <run-id>` (with `--json`, `{"run_id": …}`) once the job is

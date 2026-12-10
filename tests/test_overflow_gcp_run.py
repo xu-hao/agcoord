@@ -18,12 +18,14 @@ from agcoord.overflow_gcp_run import GIB, MIB, run_size
 from agcoord.overflow_image import ContainerLimits, ExecutorError, Placement
 from gcp_fakes import (
     ADMISSION_ONLY,
+    ATTEMPT,
+    BROKER_STOP_GRACE_SECONDS,
     CONTRACT,
     GCLOUD_PROGRESS,
-    JOB_IMAGE,
     JOB_IMAGE_DIGEST,
     PROJECT,
     REGION,
+    REGISTRY,
     RESOURCES,
     RUN_ID,
     RUNNER,
@@ -33,8 +35,11 @@ from gcp_fakes import (
 )
 
 
-JOB = f"agcoord-{RUN_ID}"
-EXECUTION = f"{JOB}-x7k2p"
+def execution(cloud: Cloud) -> str:
+    """Return the execution of the one attempt a test ran."""
+    return f"{cloud.job_name()}-x7k2p"
+
+
 STDOUT = "run.googleapis.com%2Fstdout"
 STDERR = "run.googleapis.com%2Fstderr"
 SYSTEM = "run.googleapis.com%2Fvarlog%2Fsystem"
@@ -73,7 +78,10 @@ def test_the_command_runs_once_as_one_cloud_run_job_sized_to_the_claim(cloud: Cl
     job = cloud.job()
     assert job["apiVersion"] == "run.googleapis.com/v1"
     assert job["kind"] == "Job"
-    assert job["metadata"]["name"] == JOB
+    # The job and its image are named after this attempt at the run: the run ID and a
+    # token of the attempt's own.
+    attempt = job["metadata"]["name"].removeprefix("agcoord-")
+    assert ATTEMPT.fullmatch(attempt), job["metadata"]["name"]
     import re
 
     from agcoord.overflow_image import container_command
@@ -106,18 +114,22 @@ def test_the_command_runs_once_as_one_cloud_run_job_sized_to_the_claim(cloud: Cl
     # The definition file is temporary and holds nothing after the job is created.
     assert not Path(replace[3]).exists()
     (execute,) = cloud.called("run", "jobs", "execute")
-    assert execute[3] == JOB and "--async" in execute
+    assert execute[3] == f"agcoord-{attempt}" and "--async" in execute
     read = cloud.called("logging", "read")[0][2]
     assert 'resource.type="cloud_run_job"' in read
-    assert f'labels."run.googleapis.com/execution_name"="{EXECUTION}"' in read
+    assert f'labels."run.googleapis.com/execution_name"="{execution(cloud)}"' in read
     assert f'resource.labels.location="{REGION}"' in read
 
     pushes = [record for record in cloud.docker() if record["argv"][0] == "push"]
-    assert [record["argv"][-1] for record in pushes] == [TOOLCHAIN_IMAGE, JOB_IMAGE]
+    image = f"{REGISTRY}/run:{attempt}"
+    assert [record["argv"][-1] for record in pushes] == [TOOLCHAIN_IMAGE, image]
 
     # Nothing of the job is left behind, and a finished execution is not cancelled.
-    assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == JOB
-    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == JOB_IMAGE
+    assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == f"agcoord-{attempt}"
+    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == image
+    cloud.wait_for_cleanup(image)
+    assert cloud.jobs() == set()
+    assert cloud.job_tags() == set()
     assert cloud.called("run", "jobs", "executions", "cancel") == []
 
 
@@ -131,7 +143,7 @@ def test_a_failing_command_exit_status_is_the_executor_exit_status(cloud: Cloud)
 
     assert completed.returncode == 3, completed.stderr
     (tasks,) = cloud.called("run", "jobs", "executions", "tasks", "list")
-    assert f"--execution={EXECUTION}" in tasks
+    assert f"--execution={execution(cloud)}" in tasks
 
 
 @pytest.mark.parametrize(
@@ -360,8 +372,8 @@ def test_a_job_cloud_run_would_retry_is_never_executed(cloud: Cloud):
     assert completed.returncode == 123
     assert "Cloud Run would retry the job 3 times" in completed.stderr
     assert cloud.called("run", "jobs", "execute") == []
-    assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == JOB
-    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == JOB_IMAGE
+    assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == cloud.job_name()
+    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == cloud.job_image()
 
 
 def test_a_line_the_command_printed_as_json_is_relayed_as_json(cloud: Cloud):
@@ -429,7 +441,7 @@ def test_a_job_that_cannot_be_created_is_not_started_and_leaves_no_image(cloud: 
     assert completed.returncode == 123
     assert "run jobs replace failed: ERROR: (gcloud) fake gcloud failure" in completed.stderr
     assert cloud.called("run", "jobs", "execute") == []
-    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == JOB_IMAGE
+    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == cloud.job_image()
 
 
 @pytest.mark.parametrize("terminal_state", ["FAILED", "CANCELLED"])
@@ -442,8 +454,8 @@ def test_a_cloud_run_execution_that_ends_before_running_reports_not_started(
     completed = cloud.run("true")
 
     assert completed.returncode == 123
-    assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == JOB
-    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == JOB_IMAGE
+    assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == cloud.job_name()
+    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == cloud.job_image()
 
 
 def test_stopping_the_executor_cancels_the_execution_and_deletes_the_job(cloud: Cloud):
@@ -457,9 +469,9 @@ def test_stopping_the_executor_cancels_the_execution_and_deletes_the_job(cloud: 
 
         assert process.wait(timeout=10) == 128 + signal.SIGTERM
         # Cancelling the execution is what stops the container.
-        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == EXECUTION
-        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == JOB
-        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == JOB_IMAGE
+        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == execution(cloud)
+        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == cloud.job_name()
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == cloud.job_image()
         calls = cloud.gcloud()
         cancel = calls.index(cloud.called("run", "jobs", "executions", "cancel")[0])
         delete = calls.index(cloud.called("run", "jobs", "delete")[0])
@@ -480,9 +492,9 @@ def test_stopping_the_executor_before_cloud_run_starts_reports_not_started(cloud
         process.send_signal(signal.SIGTERM)
 
         assert process.wait(timeout=10) == 123
-        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == EXECUTION
-        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == JOB
-        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == JOB_IMAGE
+        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == execution(cloud)
+        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == cloud.job_name()
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == cloud.job_image()
     finally:
         if process.poll() is None:
             process.kill()
@@ -498,9 +510,9 @@ def test_stopping_during_poll_sleep_checks_remote_state_before_reporting_not_sta
         process.send_signal(signal.SIGTERM)
 
         assert process.wait(timeout=10) == 128 + signal.SIGTERM
-        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == EXECUTION
-        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == JOB
-        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == JOB_IMAGE
+        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == execution(cloud)
+        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == cloud.job_name()
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == cloud.job_image()
     finally:
         if process.poll() is None:
             process.kill()
@@ -520,9 +532,9 @@ def test_a_stop_signal_that_leaves_the_wait_between_polls_running_still_ends_it(
 
         assert process.wait(timeout=10) == 123
         assert "stopped before the Cloud Run execution started" in process.stderr.read()
-        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == EXECUTION
-        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == JOB
-        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == JOB_IMAGE
+        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == execution(cloud)
+        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == cloud.job_name()
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == cloud.job_image()
     finally:
         if process.poll() is None:
             process.kill()
@@ -538,13 +550,99 @@ def test_stopping_fails_closed_when_final_prestart_state_check_fails(cloud: Clou
         process.send_signal(signal.SIGTERM)
 
         assert process.wait(timeout=10) == 128 + signal.SIGTERM
-        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == EXECUTION
-        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == JOB
-        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == JOB_IMAGE
+        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == execution(cloud)
+        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == cloud.job_name()
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == cloud.job_image()
     finally:
         if process.poll() is None:
             process.kill()
         process.communicate()
+
+
+def _run_cleanup_was_requested(cloud: Cloud) -> None:
+    assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == execution(cloud)
+    assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == cloud.job_name()
+    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == cloud.job_image()
+
+
+def test_a_stop_whose_state_check_never_answers_hands_off_the_cleanup_within_the_grace(
+    cloud: Cloud,
+):
+    cloud.answer("states", ["PENDING"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",), leader=True)
+    try:
+        cloud.wait_until_waiting_between_polls(process)
+        cloud.provider_answers_state_checks_after(600)
+
+        stop = cloud.stop_as_the_broker_does(process)
+
+        # The executor gives up on the check in time to end by itself, failing closed: it
+        # cannot say that nothing started, so the run is not requeued.
+        assert not stop.killed
+        assert stop.returncode == 128 + signal.SIGTERM
+        assert stop.seconds < BROKER_STOP_GRACE_SECONDS
+        _run_cleanup_was_requested(cloud)
+    finally:
+        cloud.reap(process)
+
+
+def test_a_kill_during_the_state_check_does_not_leave_the_execution_behind(cloud: Cloud):
+    cloud.answer("states", ["PENDING"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",), leader=True)
+    try:
+        cloud.wait_until_waiting_between_polls(process)
+        cloud.provider_answers_state_checks_after(600)
+
+        # A broker that kills sooner than the executor's own bound ends it mid-check.
+        stop = cloud.stop_as_the_broker_does(process, grace=0.3)
+
+        assert stop.killed
+        assert stop.returncode == -signal.SIGKILL
+        _run_cleanup_was_requested(cloud)
+    finally:
+        cloud.reap(process)
+
+
+def test_a_state_check_answered_within_the_stop_budget_keeps_the_not_started_verdict(
+    cloud: Cloud,
+):
+    cloud.answer("states", ["PENDING"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",), leader=True)
+    try:
+        cloud.wait_until_waiting_between_polls(process)
+        # Slower than a second, as a `gcloud` that is slow to start can be, and still in time.
+        cloud.provider_answers_state_checks_after(1.3)
+
+        stop = cloud.stop_as_the_broker_does(process)
+
+        assert not stop.killed
+        assert stop.returncode == 123
+        _run_cleanup_was_requested(cloud)
+        # The execution is read before it is cancelled: its state is gone afterwards.
+        calls = cloud.gcloud()
+        assert max(
+            calls.index(call) for call in cloud.called("run", "jobs", "executions", "describe")
+        ) < calls.index(cloud.called("run", "jobs", "executions", "cancel")[0])
+    finally:
+        cloud.reap(process)
+
+
+def test_a_repeated_stop_signal_cannot_end_the_executor_before_it_hands_off_cleanup(
+    cloud: Cloud,
+):
+    cloud.repeat_the_stop_before_it_is_ignored()
+    cloud.answer("states", ["RUNNING"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",))
+    try:
+        cloud.wait_until_waiting_between_polls(process)
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 128 + signal.SIGTERM
+        assert "Traceback" not in process.stderr.read()
+        _run_cleanup_was_requested(cloud)
+    finally:
+        cloud.reap(process)
 
 
 def test_the_project_is_named_on_every_cloud_call(cloud: Cloud):
@@ -673,3 +771,45 @@ def test_cloud_run_reports_each_stage_once_and_running_until_accepted(
 
     # Cloud Run has no scheduling stage to observe.
     assert reports == ["image-pushed", "submitted", "running", "running"]
+
+
+def test_a_requeued_attempt_runs_while_the_cleanup_of_the_attempt_before_it_still_runs(
+    cloud: Cloud,
+):
+    # The broker places a job that did not start again under the same run ID as soon as its
+    # executor exits.  The first attempt is stopped while its execution is pending, and its
+    # cleanup is held in the job's deletion.
+    cloud.answer("states", ["PENDING"])
+    first = cloud.start("true")
+    second = None
+    try:
+        cloud.wait_until_waiting_between_polls(first)
+        cloud.hold_job_deletions()
+        first.send_signal(signal.SIGTERM)
+        assert first.wait(timeout=10) == 123
+        cloud.wait_for_gcloud("run", "jobs", "delete")
+
+        second = cloud.start("true")
+        cloud.wait_until_waiting_between_polls(second, submissions=2)
+        _first_job, second_job = cloud.job_names()
+        first_image, second_image = cloud.job_images()
+
+        cloud.release_job_deletions()
+        cloud.wait_for_cleanup(first_image)
+        # The first attempt's cleanup removed its own job and image tag and nothing else,
+        # although the two attempts' images are one image in the registry.
+        assert cloud.jobs() == {second_job}
+        assert cloud.job_tags() == {second_image}
+
+        cloud.answer("states", ["RUNNING", "SUCCEEDED"])
+        assert second.wait(timeout=10) == 0, second.communicate()
+        cloud.wait_for_cleanup(second_image)
+        assert cloud.jobs() == set()
+        assert cloud.job_tags() == set()
+    finally:
+        cloud.release_job_deletions()
+        for process in (first, second):
+            if process is not None:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate()

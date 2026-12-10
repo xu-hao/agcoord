@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -53,6 +54,9 @@ elif argv[0] == "load":
     (state / "remote-has-toolchain").touch()
 elif argv[0] == "build" and argv[-1] == "-":
     (state / "context.tar").write_bytes(sys.stdin.buffer.read())
+    deadline = time.monotonic() + 20
+    while remote and (state / "build-blocks").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
     print("sha256:" + "cd" * 32)
 elif argv[0] == "build":
     print("sha256:" + "ab" * 32)
@@ -73,6 +77,9 @@ CONTRACT = {
     "memory": {"backend": "cgroup-v2", "kind": "memory", "mode": "required", "unit": "bytes"},
 }
 RESOURCES = {"jobs": 1, "cpu": 2, "memory": MEMORY}
+RUN_ID = "check-0123456789ab"
+#: The name of one executor's attempt at the run: the run ID and a token of its own.
+ATTEMPT = re.compile(rf"{RUN_ID}-[0-9a-f]{{8}}")
 
 
 class Destination:
@@ -121,7 +128,7 @@ class Destination:
                 ]
             ),
             "FAKE_STATE": str(self.state),
-            "AGCOORD_RUN_ID": "check-0123456789ab",
+            "AGCOORD_RUN_ID": RUN_ID,
             "AGCOORD_OVERFLOW_POOL": "workstation",
             "AGCOORD_OVERFLOW_MAX_RUNTIME": "60",
             "AGCOORD_OVERFLOW_MAX_START_WAIT": "60",
@@ -211,15 +218,19 @@ def test_the_command_runs_in_a_container_sized_to_the_claim(destination: Destina
 
     remote = destination.calls(remote=True)
     (run,) = [call for call in remote if call[0] == "run"]
+    # The container and its image are named after this attempt at the run: the run ID and a
+    # token of the attempt's own.
+    attempt = run[2].removeprefix("--name=agcoord-")
+    assert ATTEMPT.fullmatch(attempt), run[2]
     assert run == [
         "run",
         "--rm",
-        "--name=agcoord-check-0123456789ab",
+        f"--name=agcoord-{attempt}",
         "--security-opt=no-new-privileges",
         "--cpus=2",
         f"--memory={MEMORY}",
         f"--memory-swap={MEMORY}",
-        "agcoord-run:check-0123456789ab",
+        f"agcoord-run:{attempt}",
         "/bin/sh",
         "-c",
         'umask 0077 && exec 2>&1 && exec "$@"',
@@ -230,8 +241,8 @@ def test_the_command_runs_in_a_container_sized_to_the_claim(destination: Destina
         "-q",
     ]
     # Nothing of the job is left on the destination.
-    assert ["rm", "-f", "agcoord-check-0123456789ab"] in remote
-    assert ["rmi", "-f", "agcoord-run:check-0123456789ab"] in remote
+    assert ["rm", "-f", f"agcoord-{attempt}"] in remote
+    assert ["rmi", "-f", f"agcoord-run:{attempt}"] in remote
 
 
 def test_a_toolchain_the_destination_already_holds_is_not_sent_again(destination: Destination):
@@ -352,7 +363,9 @@ def test_stopping_the_executor_removes_the_remote_container(destination: Destina
 
         assert process.wait(timeout=10) == 128 + signal.SIGTERM
         destination.wait_for_call("rm")
-        assert ["rm", "-f", "agcoord-check-0123456789ab"] in destination.calls(remote=True)
+        remote = destination.calls(remote=True)
+        (run,) = [call for call in remote if call[0] == "run"]
+        assert ["rm", "-f", run[2].removeprefix("--name=")] in remote
     finally:
         # Let the fake container the stopped executor left behind finish.
         destination.state.joinpath("run-blocks").unlink()
@@ -401,7 +414,7 @@ def test_privileged_placement_or_flag_adds_privileged_to_remote_container_run(
 
     assert completed.returncode == 0, completed.stderr
     (run_call,) = [call for call in destination.calls(remote=True) if call[0] == "run"]
-    image_index = run_call.index("agcoord-run:check-0123456789ab")
+    image_index = run_call.index(f"agcoord-run:{run_call[2].removeprefix('--name=agcoord-')}")
     run_flags = run_call[1:image_index]
     if expect_privileged:
         assert "--privileged" in run_flags
@@ -471,3 +484,37 @@ def test_a_running_report_never_accepted_ends_as_not_started_without_running_any
     assert reports.count("running") == RUNNING_REPORT_ATTEMPTS
     assert "the broker did not accept that the job is running" in capsys.readouterr().err
     assert not any(call[0] == "run" for call in destination.calls(remote=True))
+
+
+def test_a_requeued_attempt_never_shares_a_remote_name_with_the_attempt_before_it(
+    destination: Destination,
+):
+    # The first attempt is stopped while the destination builds its image, before anything
+    # ran, so it hands its cleanup to a detached process and the broker places the job
+    # again under the same run ID without waiting for that cleanup.
+    destination.state.joinpath("build-blocks").touch()
+    first = destination.start("true")
+    try:
+        destination.wait_for_call("build")
+        first.send_signal(signal.SIGTERM)
+        assert first.wait(timeout=10) == 123
+    finally:
+        destination.state.joinpath("build-blocks").unlink()
+        if first.poll() is None:
+            first.kill()
+        first.communicate()
+    destination.wait_for_call("rmi")
+    first_cleanup = [call for call in destination.calls(remote=True) if call[0] in {"rm", "rmi"}]
+
+    second = destination.run("true")
+
+    assert second.returncode == 0, second.stderr
+    (run,) = [call for call in destination.calls(remote=True) if call[0] == "run"]
+    attempt = run[2].removeprefix("--name=agcoord-")
+    # What the first attempt's cleanup removes, whenever it arrives, is never the second
+    # attempt's container or image.
+    assert len(first_cleanup) == 2
+    assert not {name for call in first_cleanup for name in call[2:]} & {
+        f"agcoord-{attempt}",
+        f"agcoord-run:{attempt}",
+    }
