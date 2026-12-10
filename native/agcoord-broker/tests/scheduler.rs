@@ -11155,6 +11155,17 @@ fn an_overflow_budget_bounds_concurrent_reservations() {
     let waiting = status(&state, "check-second");
     assert_eq!(waiting["status"], "queued");
     assert_eq!(waiting["pool"], Value::Null);
+    // The pool has room for the claim, so its budget alone keeps the row off it, and the
+    // row says so wherever its state is read.
+    assert_eq!(
+        waiting["blocked_by"],
+        json!(["resource:cpu", "budget:paid"])
+    );
+    let listed = snapshot(&state).unwrap();
+    assert_eq!(
+        listed["queued"][0]["blocked_by"],
+        json!(["resource:cpu", "budget:paid"])
+    );
     assert!(!second.exists());
 
     // Finishing the first run returns its unused reservation, which admits the second.
@@ -11163,6 +11174,103 @@ fn an_overflow_budget_bounds_concurrent_reservations() {
     let placed = wait_status(&state, "check-second", "passed");
     assert_eq!(placed["pool"], "paid");
     assert!(second.exists());
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_claim_no_pool_budget_can_ever_cover_is_refused_at_submission() {
+    let temporary = TestDirectory::new("overflow-budget-refusal");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let executor = write_overflow_executor(temporary.path());
+    // Each claimed CPU reserves 2/3 CPU-hour for the 600-second start wait and the
+    // 1800-second runtime, so the pool's whole day covers a claim of at most two CPUs.
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "paid",
+            "capacities": {"jobs": 4, "cpu": 8},
+            "executor": [executor.to_str().unwrap()],
+            "max_start_wait": 600,
+            "max_runtime": 1800,
+            "budget": {"cpu_hours_per_day": 1.5},
+        }),
+    );
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 4)]);
+    let submission = |run_id| Submission {
+        run_id,
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: vec!["/bin/true".to_owned()],
+        gate_run_id: None,
+    };
+
+    // This machine is too small and the pool's budget is too small: nothing can ever run it.
+    let refused = submit_in_worktree(
+        &state,
+        &submission("check-never"),
+        &[("cpu", 5)],
+        &[("_AGCOORD_OVERFLOW", "1")],
+        None,
+    );
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("broker-resource-unavailable"), "{message}");
+    assert!(
+        message.contains("overflow pool paid")
+            && message.contains("reserves 3.33 CPU-hours")
+            && message.contains("daily budget of 1.5 CPU-hours"),
+        "{message}"
+    );
+    let unknown = run(&[
+        "status",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "check-never",
+    ]);
+    assert!(!unknown.status.success(), "the refused row was not queued");
+
+    // Restricted to the pool, the same refusal applies even to a claim this machine holds.
+    let pool_only = submit_in_worktree(
+        &state,
+        &submission("check-pool-only"),
+        &[("cpu", 3)],
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_RUNTIMES", r#"["paid"]"#),
+        ],
+        None,
+    );
+    assert!(!pool_only.status.success());
+    let message = String::from_utf8_lossy(&pool_only.stderr);
+    assert!(
+        message.contains("overflow pool paid") && message.contains("reserves 2 CPU-hours"),
+        "{message}"
+    );
+
+    // A claim this machine can hold, or one the budget can cover, is still accepted.
+    submit_overflow_ok(&state, &submission("check-local"), &[("cpu", 3)]);
+    assert_submitted(
+        &submission("check-covered"),
+        submit_in_worktree(
+            &state,
+            &submission("check-covered"),
+            &[("cpu", 1)],
+            &[
+                ("_AGCOORD_OVERFLOW", "1"),
+                ("_AGCOORD_RUNTIMES", r#"["paid"]"#),
+            ],
+            None,
+        ),
+    );
+    wait_status(&state, "check-local", "passed");
+    assert_eq!(
+        wait_status(&state, "check-covered", "passed")["pool"],
+        "paid"
+    );
     assert!(broker.terminate().success());
 }
 
@@ -11522,6 +11630,124 @@ fn a_start_wait_timeout_after_submission_backs_the_pool_off_without_charging_any
     assert_eq!(passed["pool"], "short");
     let log = run_log(&state, "check-waiting");
     assert!(!log.contains("(return 1/3)"), "{log}");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_queued_row_reports_backoff_when_an_overflow_pool_is_in_capacity_backoff() {
+    let temporary = TestDirectory::new("overflow-backoff-blocker");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let go = temporary.path().join("go");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_submitting_executor(temporary.path(), &go, &attempts, "exit 123");
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "short",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_start_wait": 600,
+            "max_runtime": 3600,
+            "probe_after": 300,
+            "budget": {"cpu_hours_per_day": 100},
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    let holder_entered = temporary.path().join("holder-entered");
+    let holder_release = temporary.path().join("holder-release");
+    let ran = temporary.path().join("ran");
+    let release = temporary.path().join("release");
+
+    submit_ok_in_worktree(
+        &state,
+        &Submission {
+            run_id: "check-local-holder",
+            kind: "check",
+            repository: "repo-b",
+            checkout: &checkout,
+            command: blocking_command(&holder_entered, &holder_release, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 1)],
+        None,
+    );
+    wait_for(Duration::from_secs(5), || holder_entered.exists());
+
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-waiting",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: blocking_command(&ran, &release, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+    wait_for(Duration::from_secs(5), || {
+        line_count(&attempts) == 1
+            && status(&state, "check-waiting")["overflow_stages"]["submitted"].is_string()
+    });
+
+    // Advance past the start wait so the pool enters capacity backoff and requeues the row.
+    set_overflow_clock(&state, 601);
+    wait_for(Duration::from_secs(5), || {
+        status(&state, "check-waiting")["status"] == "queued"
+    });
+
+    // A local-only row waiting for CPU must not blame the pool's backoff.
+    submit_ok_in_worktree(
+        &state,
+        &Submission {
+            run_id: "check-local-only",
+            kind: "check",
+            repository: "repo-c",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+        &[("cpu", 1)],
+        None,
+    );
+
+    let waiting = status(&state, "check-waiting");
+    assert_eq!(
+        waiting["blocked_by"],
+        json!(["resource:cpu", "backoff:short"])
+    );
+    assert_eq!(
+        status(&state, "check-local-only")["blocked_by"],
+        json!(["resource:cpu"])
+    );
+    let listed = snapshot(&state).unwrap();
+    assert_eq!(
+        listed["overflow_pools"][0]["capacity_backoff"]["reason"],
+        "overflow-start-wait-exceeded"
+    );
+    let queued_waiting = listed["queued"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["run_id"] == "check-waiting")
+        .unwrap();
+    assert_eq!(
+        queued_waiting["blocked_by"],
+        json!(["resource:cpu", "backoff:short"])
+    );
+
+    // Once the backoff ends on the shared overflow clock, the pool places the row again.
+    fs::write(&go, "go").unwrap();
+    fs::write(&release, "release").unwrap();
+    fs::write(&holder_release, "release").unwrap();
+    set_overflow_clock(&state, 601 + 301);
+    let passed = wait_status(&state, "check-waiting", "passed");
+    assert_eq!(passed["pool"], "short");
+    wait_status(&state, "check-local-only", "passed");
+    wait_status(&state, "check-local-holder", "passed");
     assert!(broker.terminate().success());
 }
 

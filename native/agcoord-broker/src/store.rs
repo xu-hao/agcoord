@@ -2489,6 +2489,100 @@ pub fn blocked_by(
     local_blockers(run, active, queued, local_runtime, &used, hold)
 }
 
+/// The placement constraints of a queued row that may leave this machine now: its submitter
+/// allowed overflow and nothing but this machine's capacity, runtime, or capabilities, or an
+/// in-flight preemption, keeps it here.  `None` for any other row.
+pub(crate) fn overflow_constraints(
+    run: &RunRecord,
+    local_reasons: &[String],
+) -> Option<(Option<BTreeSet<String>>, BTreeSet<String>)> {
+    if !overflow_candidate(&run.kind, &run.environment)
+        || local_reasons.is_empty()
+        || local_reasons.iter().any(|reason| {
+            !reason.starts_with("resource:")
+                && !reason.starts_with("preemption:")
+                && !reason.starts_with("runtime:")
+                && !reason.starts_with("capability:")
+        })
+    {
+        return None;
+    }
+    crate::overflow::parse_placement_constraints(&run.environment).ok()
+}
+
+/// `backoff:<pool>` and `budget:<pool>` for each pool that has room for this row now but
+/// keeps it out due to an active capacity backoff or its remaining daily budget, given the
+/// row's local blockers.
+#[allow(clippy::too_many_arguments)]
+pub fn overflow_blockers(
+    connection: &Connection,
+    run: &RunRecord,
+    local_reasons: &[String],
+    pools: &[Pool],
+    active: &[RunRecord],
+    placed: &BTreeMap<String, String>,
+    now: &str,
+) -> Result<Vec<String>> {
+    let Some((allowed_runtimes, required_capabilities)) = overflow_constraints(run, local_reasons)
+    else {
+        return Ok(Vec::new());
+    };
+    let waited = crate::overflow::waited(connection, &run.created_at)?;
+    let mut reasons = Vec::new();
+    for pool in pools {
+        match crate::overflow::pool_offer(
+            connection,
+            pool,
+            &run.resources,
+            allowed_runtimes.as_ref(),
+            &required_capabilities,
+            waited,
+            active,
+            placed,
+            now,
+        )? {
+            crate::overflow::PoolOffer::BackingOff => {
+                reasons.push(format!("backoff:{}", pool.name))
+            }
+            crate::overflow::PoolOffer::BudgetShort => {
+                reasons.push(format!("budget:{}", pool.name))
+            }
+            crate::overflow::PoolOffer::Unavailable | crate::overflow::PoolOffer::Places => {}
+        }
+    }
+    Ok(reasons)
+}
+
+/// Everything that keeps a queued row from starting now, here or in a pool: its local
+/// blockers and, when it may overflow, each pool whose capacity backoff or remaining daily
+/// budget keeps it from being placed there.
+#[allow(clippy::too_many_arguments)]
+fn reported_blockers(
+    connection: &Connection,
+    run: &RunRecord,
+    active: &[RunRecord],
+    queued: &[RunRecord],
+    local_runtime: &crate::overflow::Runtime,
+    pools: &[Pool],
+    placed: &BTreeMap<String, String>,
+    batch_followers: &BTreeMap<String, String>,
+    hold: Option<&crate::preempt::Hold>,
+    now: &str,
+) -> Result<Vec<String>> {
+    let mut reasons = blocked_by(
+        run,
+        active,
+        queued,
+        local_runtime,
+        placed,
+        batch_followers,
+        hold,
+    );
+    let overflow = overflow_blockers(connection, run, &reasons, pools, active, placed, now)?;
+    reasons.extend(overflow);
+    Ok(reasons)
+}
+
 /// `blocked_by` against local allocations the caller already summed.
 ///
 /// Admission is first fit: a row is blocked by its repository, by a runtime or capability
@@ -2982,6 +3076,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             attempts.get(&run.run_id),
         ));
     }
+    let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
     let mut queued_public = Vec::with_capacity(queued.len());
     for (index, run) in queued.iter().enumerate() {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
@@ -2989,15 +3084,18 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             paths,
             run,
             Some(index + 1),
-            blocked_by(
+            reported_blockers(
+                &connection,
                 run,
                 &all_active,
                 &all_queued,
                 &local_runtime,
+                &overflow_pools,
                 &live_placed,
                 &batch_followers,
                 hold.as_ref(),
-            ),
+                &overflow_clock,
+            )?,
             &placed,
             batch,
             attempts.get(&run.run_id),
@@ -3029,7 +3127,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &overflow_pools,
             &all_active,
             &live_placed,
-            &crate::overflow::clock(&connection, &paths.state_dir)?,
+            &overflow_clock,
         )?,
         "maintenance": maintenance.as_ref().map(|record| maintenance_value(
             record,
@@ -3072,6 +3170,10 @@ pub fn status(paths: &Paths, run_id: &str) -> Result<Value> {
     let live_owner = live_owner_metadata(&paths.state_dir)?
         .map(|_| owner_info(paths))
         .transpose()?;
+    let overflow_pools = match &live_owner {
+        Some(owner) => owner.overflow_pools.clone(),
+        None => crate::overflow::load_pools(&paths.state_dir)?,
+    };
     let local_runtime = match live_owner {
         Some(owner) => owner.local_runtime,
         None => {
@@ -3092,19 +3194,23 @@ pub fn status(paths: &Paths, run_id: &str) -> Result<Value> {
     let hold = crate::preempt::live(&connection)?.hold(&queued);
     let mut batch_cache = BTreeMap::new();
     let batch = batch_for_run_cached(&connection, &run, &mut batch_cache)?;
+    let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
     let mut result = public_run(
         paths,
         &run,
         position,
-        blocked_by(
+        reported_blockers(
+            &connection,
             &run,
             &active,
             &queued,
             &local_runtime,
+            &overflow_pools,
             &live_placed,
             &batch_followers,
             hold.as_ref(),
-        ),
+            &overflow_clock,
+        )?,
         &placed,
         batch,
         Some(&attempts),
@@ -4132,13 +4238,24 @@ pub(crate) fn validate_submit(request: &SubmitRequest, owner: &OwnerInfo) -> Res
     {
         permitted_runtimes.push(owner.local_runtime.clone());
     }
+    // A pool whose whole daily budget is smaller than the claim's worst-case reservation
+    // can never place it, so it does not count as a runtime that may hold the claim.
+    let mut budget_refusals = Vec::new();
     if overflow_candidate(&request.kind, &request.environment) {
         for pool in &owner.overflow_pools {
             if allowed_runtimes
                 .as_ref()
                 .is_none_or(|allowed| allowed.contains(&pool.name))
             {
-                permitted_runtimes.push(pool.runtime());
+                let runtime = pool.runtime();
+                match crate::overflow::budget_never_covers(pool, &request.resources) {
+                    Some(refusal) => {
+                        if runtime.satisfies(&request.resources, &required_capabilities) {
+                            budget_refusals.push(refusal);
+                        }
+                    }
+                    None => permitted_runtimes.push(runtime),
+                }
             }
         }
     }
@@ -4146,6 +4263,12 @@ pub(crate) fn validate_submit(request: &SubmitRequest, owner: &OwnerInfo) -> Res
         .iter()
         .any(|runtime| runtime.satisfies(&request.resources, &required_capabilities))
     {
+        if !budget_refusals.is_empty() {
+            return Err(AppError::new(
+                "broker-resource-unavailable",
+                budget_refusals.join("; "),
+            ));
+        }
         for (name, units) in &request.resources {
             let resource_fits_any = permitted_runtimes.iter().any(|runtime| {
                 runtime.capacities.get(name).is_some_and(|cap| units <= cap)

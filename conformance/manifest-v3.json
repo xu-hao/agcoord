@@ -230,14 +230,16 @@
     {
       "id": "resources.overflow-pools",
       "domain": "resources",
-      "description": "A job that allowed overflow and has waited past a pool's threshold runs through that pool's executor under the pool's capacities, single-job limit, start wait counted from placement, hard runtime counted from the executor's running report, and daily CPU-hour budget, with enforcement delegated to the executor; only the run's worker tree may report its stages, a run never reported running is requeued at the start wait, counting a pre-start return unless its provider had accepted it (submitted or scheduled), in which case, whatever the stopped executor's exit, nothing is charged and the pool enters a capacity backoff that takes no new placements and grows once per round of a shortage, a land sends only its gate, an executor without a verdict ends the run without one, and local allocations and jobs that did not allow overflow are unaffected.",
+      "description": "A job that allowed overflow and has waited past a pool's threshold runs through that pool's executor under the pool's capacities, single-job limit, start wait counted from placement, hard runtime counted from the executor's running report, and daily CPU-hour budget, with enforcement delegated to the executor; a queued job that a pool has room for reports backoff:<pool> in blocked_by while the pool is in capacity backoff and budget:<pool> when only the pool's remaining budget keeps it out, and a submission is refused, naming the pool, the reservation and the budget, when the only runtimes that could hold the claim are pools whose whole daily budget is smaller than its worst-case reservation; only the run's worker tree may report its stages, a run never reported running is requeued at the start wait, counting a pre-start return unless its provider had accepted it (submitted or scheduled), in which case, whatever the stopped executor's exit, nothing is charged and the pool enters a capacity backoff that takes no new placements and grows once per round of a shortage, a land sends only its gate, an executor without a verdict ends the run without one, and local allocations and jobs that did not allow overflow are unaffected.",
       "tests": {
         "rust_native": [
           "scheduler::an_eligible_row_overflows_to_a_pool_after_its_wait_threshold",
           "scheduler::an_overflow_budget_bounds_concurrent_reservations",
+          "scheduler::a_claim_no_pool_budget_can_ever_cover_is_refused_at_submission",
           "scheduler::a_slow_start_keeps_the_whole_runtime_counted_from_the_running_report",
           "scheduler::a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_started",
           "scheduler::a_start_wait_timeout_after_submission_backs_the_pool_off_without_charging_anything",
+          "scheduler::a_queued_row_reports_backoff_when_an_overflow_pool_is_in_capacity_backoff",
           "scheduler::start_wait_timeouts_of_jobs_placed_together_grow_the_capacity_backoff_once",
           "scheduler::an_executor_exiting_143_at_a_capacity_stop_still_requeues_the_job",
           "scheduler::an_executor_killed_at_a_capacity_stop_still_requeues_the_job",

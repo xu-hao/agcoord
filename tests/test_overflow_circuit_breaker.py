@@ -808,7 +808,12 @@ while :; do sleep 0.05; done
         assert pool["consecutive_start_wait_timeouts"] == 1
         assert pool["capacity_backoff"]["reason"] == "overflow-start-wait-exceeded"
         until = pool["capacity_backoff"]["until"]
-        assert client.status(waiting_id)["status"] == "queued"
+        waiting_status = client.status(waiting_id)
+        assert waiting_status["status"] == "queued"
+        assert waiting_status["blocked_by"] == ["resource:cpu", "backoff:short"]
+        shown = _run_agc(state_dir, "show", waiting_id)
+        assert shown.returncode == 0, shown.stderr
+        assert "Blocked by: resource:cpu, backoff:short" in shown.stdout
 
         listed_text = _run_agc(state_dir, "list")
         assert listed_text.returncode == 0, listed_text.stderr
@@ -816,6 +821,7 @@ while :; do sleep 0.05; done
         assert "unavailable" not in listed_text.stdout
         listed_json = json.loads(_run_agc(state_dir, "list", "--json").stdout)
         assert listed_json["overflow_pools"][0]["capacity_backoff"]["until"] == until
+        assert listed_json["queued"][0]["blocked_by"] == ["resource:cpu", "backoff:short"]
         summary = _overflow_pools_summary(client.snapshot())
         assert f"backing off until {until}" in summary
         assert "unavailable" not in summary

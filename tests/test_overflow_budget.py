@@ -1,0 +1,171 @@
+"""Behavioral tests for how an overflow pool's daily budget is reported to users."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from conftest import RunningCoordinator, caller_environment, wait_for
+
+
+def _make_git_checkout(root: Path) -> Path:
+    checkout = root / "checkout"
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    (checkout / ".agcoord").mkdir()
+    (checkout / ".agcoord" / "overflow.json").write_text(
+        json.dumps({"image": "example-toolchain:1"}), encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(checkout), "add", "."], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(checkout),
+            "-c",
+            "user.name=AGCoord test",
+            "-c",
+            "user.email=agcoord@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ],
+        check=True,
+    )
+    return checkout
+
+
+def _write_pool(state_dir: Path, executor: Path) -> None:
+    # Each claimed CPU reserves 2/3 CPU-hour for the 600-second start wait plus the
+    # 1800-second runtime, so the 1.5 CPU-hour day covers one two-CPU reservation.
+    state_dir.mkdir(parents=True, mode=0o700)
+    (state_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "overflow_pools": [
+                    {
+                        "name": "paid",
+                        "capacities": {"jobs": 4, "cpu": 8},
+                        "executor": [str(executor)],
+                        "max_start_wait": 600,
+                        "max_runtime": 1800,
+                        "budget": {"cpu_hours_per_day": 1.5},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _write_executor(path: Path) -> Path:
+    path.write_text(
+        '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def _agc(
+    state_dir: Path, command: str, *arguments: str
+) -> subprocess.CompletedProcess[str]:
+    # The state directory precedes the arguments, which may end with a job's own command.
+    return subprocess.run(
+        [sys.executable, "-m", "agcoord", command, "--state-dir", str(state_dir), *arguments],
+        env=caller_environment(),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+
+def test_a_claim_the_pool_budget_can_never_cover_is_refused_by_agc_run(tmp_path: Path):
+    checkout = _make_git_checkout(tmp_path)
+    state_dir = tmp_path / "state"
+    _write_pool(state_dir, _write_executor(tmp_path / "executor"))
+    running = RunningCoordinator(state_dir, capacities={"jobs": 4, "cpu": 2})
+    client = running.start()
+    try:
+        refused = _agc(
+            state_dir,
+            "run",
+            "--checkout",
+            str(checkout),
+            "--label",
+            "too large for the budget",
+            "--resource",
+            "cpu=3",
+            "--",
+            "true",
+        )
+        assert refused.returncode != 0, (refused.stdout, refused.stderr)
+        assert "overflow pool paid can never hold this claim" in refused.stderr
+        assert "reserves 2 CPU-hours" in refused.stderr
+        assert "daily budget of 1.5 CPU-hours" in refused.stderr
+        snapshot = client.snapshot()
+        assert (snapshot["active"], snapshot["queued"], snapshot["recent"]) == ([], [], [])
+    finally:
+        running.stop()
+
+
+def test_agc_show_names_the_pool_whose_budget_keeps_a_job_waiting(tmp_path: Path):
+    checkout = _make_git_checkout(tmp_path)
+    state_dir = tmp_path / "state"
+    _write_pool(state_dir, _write_executor(tmp_path / "executor"))
+    running = RunningCoordinator(state_dir, capacities={"jobs": 4, "cpu": 1})
+    client = running.start()
+    entered = tmp_path / "entered"
+    release = tmp_path / "release"
+    hold = [
+        sys.executable,
+        "-c",
+        "import pathlib,sys,time\n"
+        "pathlib.Path(sys.argv[1]).touch()\n"
+        "while not pathlib.Path(sys.argv[2]).exists():\n"
+        "    time.sleep(0.02)\n",
+        str(entered),
+        str(release),
+    ]
+    try:
+        # The first two-CPU job takes the pool's whole remaining budget.
+        first = client.submit(
+            hold,
+            checkout=str(checkout),
+            label="uses the budget",
+            resources={"cpu": 2},
+            overflow=True,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
+        wait_for(entered.exists, "the first job did not start in the pool")
+        second = client.submit(
+            ["true"],
+            checkout=str(checkout),
+            label="waits for the budget",
+            resources={"cpu": 2},
+            overflow=True,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
+        wait_for(
+            lambda: client.status(second)["blocked_by"] == ["resource:cpu", "budget:paid"],
+            "the waiting job did not report the pool budget",
+        )
+        shown = _agc(state_dir, "show", second)
+        assert shown.returncode == 0, shown.stderr
+        assert "Blocked by: resource:cpu, budget:paid" in shown.stdout
+        release.touch()
+        wait_for(
+            lambda: client.status(second)["status"] == "passed",
+            "the waiting job did not run once the budget was returned",
+        )
+        assert client.status(second)["pool"] == "paid"
+        assert client.status(first)["status"] == "passed"
+    finally:
+        release.touch()
+        running.stop()

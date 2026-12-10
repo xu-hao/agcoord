@@ -1218,6 +1218,125 @@ pub fn budget_allows(
     Ok(used.saturating_add(pool.reservation(resources)) <= budget.cpu_seconds)
 }
 
+/// What one pool can do now for a queued row that is eligible to leave this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolOffer {
+    /// The pool cannot take the row now for a reason other than its budget or capacity
+    /// backoff: the row may not run there, has not waited the pool's threshold, does not
+    /// fit beside the pool's running rows, or the pool is unavailable.
+    Unavailable,
+    /// The pool has room for the row, but is in capacity backoff after a start-wait timeout
+    /// and accepts no new placements until that backoff ends.
+    BackingOff,
+    /// The pool would place the row now but for its remaining daily budget.
+    BudgetShort,
+    /// The pool places the row now.
+    Places,
+}
+
+/// Decide what `pool` can do now for a row whose local blockers allow it to overflow,
+/// measured against the overflow clock `now`, together with the earliest time threshold
+/// (in seconds) that could change the answer without a spool change.
+/// The scheduler places by this answer and a queued row reports `budget:<pool>` and
+/// `backoff:<pool>` by it, so the two never disagree.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_offer_wait(
+    connection: &Connection,
+    pool: &Pool,
+    resources: &BTreeMap<String, u64>,
+    allowed_runtimes: Option<&BTreeSet<String>>,
+    required_capabilities: &BTreeSet<String>,
+    waited: f64,
+    active: &[RunRecord],
+    placed: &BTreeMap<String, String>,
+    now: &str,
+) -> Result<(PoolOffer, Option<f64>)> {
+    if allowed_runtimes.is_some_and(|allowed| !allowed.contains(&pool.name))
+        || !required_capabilities.is_subset(&pool.capabilities)
+    {
+        return Ok((PoolOffer::Unavailable, None));
+    }
+    let threshold = pool.wait_threshold as f64;
+    if waited < threshold {
+        return Ok((PoolOffer::Unavailable, Some(threshold - waited)));
+    }
+    let pool_used = pool_allocations(active, placed, &pool.name);
+    if !pool.fits(resources, &pool_used) {
+        return Ok((PoolOffer::Unavailable, None));
+    }
+    if let Some(remaining) = capacity_backoff_remaining(connection, &pool.name, now)? {
+        return Ok((PoolOffer::BackingOff, Some(remaining)));
+    }
+    let Some(opens_in) = unavailable_wait(connection, pool, &pool_used)? else {
+        return Ok((PoolOffer::Unavailable, None));
+    };
+    if opens_in > 0.0 {
+        return Ok((PoolOffer::Unavailable, Some(opens_in)));
+    }
+    if budget_allows(connection, pool, resources)? {
+        Ok((PoolOffer::Places, None))
+    } else {
+        Ok((
+            PoolOffer::BudgetShort,
+            Some(budget_rollover_in(connection, pool)?),
+        ))
+    }
+}
+
+/// Decide what `pool` can do now for a row whose local blockers allow it to overflow,
+/// measured against the overflow clock `now`.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_offer(
+    connection: &Connection,
+    pool: &Pool,
+    resources: &BTreeMap<String, u64>,
+    allowed_runtimes: Option<&BTreeSet<String>>,
+    required_capabilities: &BTreeSet<String>,
+    waited: f64,
+    active: &[RunRecord],
+    placed: &BTreeMap<String, String>,
+    now: &str,
+) -> Result<PoolOffer> {
+    Ok(pool_offer_wait(
+        connection,
+        pool,
+        resources,
+        allowed_runtimes,
+        required_capabilities,
+        waited,
+        active,
+        placed,
+        now,
+    )?
+    .0)
+}
+
+/// The refusal for a claim whose worst-case reservation is larger than the pool's whole
+/// daily budget, so that no budget day can ever place it there; `None` when a day can.
+pub fn budget_never_covers(pool: &Pool, resources: &BTreeMap<String, u64>) -> Option<String> {
+    let budget = pool.budget.as_ref()?;
+    let reservation = pool.reservation(resources);
+    (reservation > budget.cpu_seconds).then(|| {
+        format!(
+            "overflow pool {} can never hold this claim: it reserves {} CPU-hours \
+             ({} CPUs for the {}-second start wait plus the {}-second runtime), more than \
+             the pool's daily budget of {} CPU-hours",
+            pool.name,
+            hours_text(reservation),
+            resources.get(BUDGET_RESOURCE).copied().unwrap_or(0),
+            pool.max_start_wait,
+            pool.max_runtime,
+            hours_text(budget.cpu_seconds),
+        )
+    })
+}
+
+/// CPU-seconds as hours with at most two decimals and no trailing zeros.
+fn hours_text(seconds: u64) -> String {
+    let text = format!("{:.2}", seconds as f64 / 3600.0);
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 /// Seconds until the pool's budget day rolls over and its allowance is whole again.
 pub fn budget_rollover_in(connection: &Connection, pool: &Pool) -> Result<f64> {
     let minutes = pool
@@ -1365,28 +1484,40 @@ pub fn forget_cleared(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Seconds until `pool` may accept a new placement if nothing else changes: zero when it
-/// may now, the rest of its capacity backoff (measured on the overflow clock `now`) or of its
-/// cooldown when only that keeps it closed, and `None` while a probe or a running placement
-/// on an unavailable pool does.
-pub fn pool_placement_wait(
+/// Remaining seconds of a pool's active capacity backoff, measured on the overflow clock
+/// `now`, or `None` when no capacity backoff is in force.
+fn capacity_backoff_remaining(
     connection: &Connection,
-    pool: &Pool,
-    pool_used: &BTreeMap<String, u64>,
+    pool_name: &str,
     now: &str,
 ) -> Result<Option<f64>> {
     if !table_present(connection, "overflow_pool_state")? {
-        return Ok(Some(0.0));
+        return Ok(None);
     }
-    if let Some(until) = backoff_until(connection, &pool.name, now)? {
-        let remaining: f64 = connection
-            .query_row(
-                "SELECT (julianday(?1) - julianday(?2)) * 86400.0",
-                params![until, now],
-                |row| row.get(0),
-            )
-            .map_err(map_database_error)?;
-        return Ok(Some(remaining.max(0.0)));
+    let Some(until) = backoff_until(connection, pool_name, now)? else {
+        return Ok(None);
+    };
+    let remaining: f64 = connection
+        .query_row(
+            "SELECT (julianday(?1) - julianday(?2)) * 86400.0",
+            params![until, now],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    Ok(Some(remaining.max(0.0)))
+}
+
+/// Seconds until an unavailable pool may accept a probe if nothing else changes: zero when
+/// it is available or its cooldown has expired, the rest of its `probe_after` cooldown when
+/// only that keeps it closed, and `None` while a probe or a running placement on an
+/// unavailable pool does.
+fn unavailable_wait(
+    connection: &Connection,
+    pool: &Pool,
+    pool_used: &BTreeMap<String, u64>,
+) -> Result<Option<f64>> {
+    if !table_present(connection, "overflow_pool_state")? {
+        return Ok(Some(0.0));
     }
     let state: Option<(Option<String>, Option<String>, Option<String>)> = connection
         .query_row(

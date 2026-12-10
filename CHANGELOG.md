@@ -5,6 +5,18 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Say when an overflow pool's daily budget or capacity backoff keeps a job from being placed. A
+  queued job that a pool would place now but for the pool's remaining budget reports `budget:<pool>`
+  in `blocked_by` (`agc show`, `agc list --json`, the TUI), and one kept out by a pool's capacity
+  backoff reports `backoff:<pool>`. A submission whose worst-case reservation exceeds a
+  pool's whole daily budget no longer counts that pool as a runtime that can hold it, so a claim
+  that nothing else can hold is refused at once, naming the pool, the reservation and the budget,
+  instead of waiting in the queue for good. Together with the C x (S + R) reservation below, a
+  claim an earlier release accepted may now be refused by `agc run` when nothing else can run it:
+  with `budget.cpu_hours_per_day` 24, `max_runtime` 3600 and the default start wait of 900
+  seconds, a 20-CPU claim that this machine cannot hold reserves 25 CPU-hours and is refused at
+  submission; lower `max_start_wait`, raise the budget, or claim fewer CPUs to keep it. #486 — Tell
+  users when an overflow pool's budget keeps a job from being placed.
 - Cancel the job when its `--json` submitting client (`agc --json run`, `full`, or `land`) is
   interrupted, as a streaming client already does. `SIGINT` used to end such a client with a
   Python traceback, killed by the signal, and leave its job queued or running. The client now

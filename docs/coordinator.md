@@ -320,7 +320,10 @@ partition, and a job that is short of one resource leaves the others in use by l
 `jobs` remains an independent concurrency ceiling and does not replace CPU, memory,
 temporary-storage, or disk claims. A queued job reports what blocks it in `blocked_by`:
 `repository:*` and `gate-tree:*` for its lane, `runtime:local` or `capability:<name>` for an
-exclusion from this machine, and `resource:<name>` for each claimed resource that is short.
+exclusion from this machine, `resource:<name>` for each claimed resource that is short,
+`backoff:<pool>` for each [overflow pool](#overflow-pools) that has room for it but is in
+[capacity backoff](#capacity-backoff), and `budget:<pool>` for each pool whose remaining daily
+budget alone keeps it from being placed there.
 These blockers appear in `agc list --json`, `agc show`, and the TUI's selection and detail
 views.
 
@@ -584,8 +587,13 @@ per-job privilege selector exists: jobs request capabilities or runtimes, and po
 remains the single source of truth for container privilege. Submission fails closed before
 queuing when an identifier or runtime is unknown, when selecting only overflow runtimes
 conflicts with `--no-overflow` or lacks a valid `.agcoord/overflow.json`, or when no single
-allowed runtime offers every requested resource and capability together. A retained `merge`
-never overflows.
+allowed runtime offers every requested resource and capability together. A pool with a `budget`
+counts as such a runtime only when the claim's worst-case reservation (below) fits the pool's
+whole daily budget, since no budget day could place it otherwise; when only such pools would
+offer the claim, the refusal names each of them with the reservation and the budget, for
+example, for a pool with a 24 CPU-hour budget, `overflow pool cloud can never hold this claim: it reserves 25 CPU-hours (20 CPUs for
+the 900-second start wait plus the 3600-second runtime), more than the pool's daily budget of
+24 CPU-hours`. A retained `merge` never overflows.
 
 This machine is always preferred when `local` is an allowed runtime and holds every required
 capability. In each scheduling pass the broker first admits everything that fits locally. Rows
@@ -696,7 +704,9 @@ reset. A failure before the provider accepted the job takes the pre-start path a
 
 Each entry in `snapshot["overflow_pools"]` exposes `consecutive_start_wait_timeouts` and
 `capacity_backoff`, which is `null` unless a backoff is in force and otherwise
-`{"reason": "overflow-start-wait-exceeded", "until": <UTC timestamp>}`. `agc list` prints an
+`{"reason": "overflow-start-wait-exceeded", "until": <UTC timestamp>}`. While the backoff is in
+force, an eligible queued job that the pool has room for reports `backoff:<pool>` in
+`blocked_by` (`agc show`, `agc list --json`, and the TUI). `agc list` prints an
 `AGCoord: overflow pool <name> backing off until <timestamp> — no machine arrived within its
 start wait (<n> in a row)` banner line, and `agc tui` shows `backing off until <timestamp>` for
 the pool in its status bar.
@@ -859,7 +869,9 @@ transaction, to the claimed CPUs for the time from placement to `running`, count
 seconds exactly as the final charge counts them (rounded down, plus one), plus `max_runtime`.
 When the run ends the charge becomes the claimed CPUs for the time it actually held the pool, from placement to its end, and the rest is returned. A job
 whose reservation does not fit today's remaining budget is not placed and keeps waiting for
-local capacity. The budget counts claimed CPU time, not a provider's bill; use the provider's
+local capacity. While that pool would otherwise place it now (the job is allowed there, holds its
+capabilities, has waited its `wait_threshold`, and fits beside the pool's running jobs, and the
+pool is available), the job reports `budget:<pool>` in `blocked_by` next to its local blockers. The budget counts claimed CPU time, not a provider's bill; use the provider's
 own billing alert as the backstop. `agc clear` does not reset a budget day.
 
 #### Repository opt-in and the job image
@@ -2187,8 +2199,9 @@ controller-limit event; the broker validates the resource and code, records each
 once, and never exposes a raw controller file or exception. Backend handles and host paths remain
 private spool state and never enter the public row;
 `blocked_by` identifies repository predecessors, resource shortages, an in-flight preemption
-(`preemption:<run_id>`), and local runtime or capability exclusions (`runtime:local`,
-`capability:<name>`) currently preventing admission. `pool` is the
+(`preemption:<run_id>`), local runtime or capability exclusions (`runtime:local`,
+`capability:<name>`), and overflow pools whose remaining daily budget alone refuses the row
+(`budget:<pool>`) currently preventing admission. `pool` is the
 name of the overflow pool the job was placed in, or null for a job that ran or will run on this
 machine. `attempts` is the number of the row's current or next attempt: `1` until a
 [preemption](#first-fit-admission-and-preemption) requeues the row, and one more after

@@ -9,7 +9,7 @@ use crate::store::{
     LiveSchedulerState, Paths, RunRecord, configured_preempt_after, configured_stop_grace, connect,
     initialize_native, load_live_runs, load_live_scheduler_state, load_run, load_running_state,
     load_runs, local_allocations, local_blockers, maintain_child_cpu_leases, maintenance_record,
-    map_database_error, mark_maintenance_drained, now, overflow_candidate, parse_land_options,
+    map_database_error, mark_maintenance_drained, now, parse_land_options,
     publication_failure_reason, reconcile_batch_on_leader_exit, select_land_batch_candidates,
     starving_row, validate_child_cpu_leases,
 };
@@ -1045,15 +1045,8 @@ impl Broker {
         if self.overflow_pools.is_empty() {
             return Ok(None);
         }
+        let clock = overflow::clock(connection, &self.paths.state_dir)?;
         for run in &state.queued {
-            if !overflow_candidate(&run.kind, &run.environment) {
-                continue;
-            }
-            let Ok((allowed_runtimes, required_capabilities)) =
-                overflow::parse_placement_constraints(&run.environment)
-            else {
-                continue;
-            };
             let blockers = local_blockers(
                 run,
                 &state.active,
@@ -1062,52 +1055,30 @@ impl Broker {
                 used,
                 hold,
             );
-            if blockers.is_empty()
-                || blockers.iter().any(|blocker| {
-                    !blocker.starts_with("resource:")
-                        && !blocker.starts_with("preemption:")
-                        && !blocker.starts_with("runtime:")
-                        && !blocker.starts_with("capability:")
-                })
-            {
+            let Some((allowed_runtimes, required_capabilities)) =
+                crate::store::overflow_constraints(run, &blockers)
+            else {
                 continue;
-            }
+            };
             let waited = overflow::waited(connection, &run.created_at)?;
-            let clock = overflow::clock(connection, &self.paths.state_dir)?;
             for pool in &self.overflow_pools {
-                if allowed_runtimes
-                    .as_ref()
-                    .is_some_and(|allowed| !allowed.contains(&pool.name))
-                {
-                    continue;
+                let (offer, retry_in) = overflow::pool_offer_wait(
+                    connection,
+                    pool,
+                    &run.resources,
+                    allowed_runtimes.as_ref(),
+                    &required_capabilities,
+                    waited,
+                    &state.active,
+                    &state.placed,
+                    &clock,
+                )?;
+                if offer == overflow::PoolOffer::Places {
+                    return Ok(Some((run.clone(), pool.clone())));
                 }
-                if !required_capabilities.is_subset(&pool.capabilities) {
-                    continue;
+                if let Some(seconds) = retry_in {
+                    wake.after(seconds);
                 }
-                let threshold = pool.wait_threshold as f64;
-                if waited < threshold {
-                    wake.after(threshold - waited);
-                    continue;
-                }
-                let pool_used =
-                    overflow::pool_allocations(&state.active, &state.placed, &pool.name);
-                let Some(opens_in) =
-                    overflow::pool_placement_wait(connection, pool, &pool_used, &clock)?
-                else {
-                    continue;
-                };
-                if opens_in > 0.0 {
-                    wake.after(opens_in);
-                    continue;
-                }
-                if !pool.fits(&run.resources, &pool_used) {
-                    continue;
-                }
-                if !overflow::budget_allows(connection, pool, &run.resources)? {
-                    wake.after(overflow::budget_rollover_in(connection, pool)?);
-                    continue;
-                }
-                return Ok(Some((run.clone(), pool.clone())));
             }
         }
         Ok(None)
