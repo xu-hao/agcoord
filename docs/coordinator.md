@@ -654,6 +654,15 @@ Executors separate pre-start failures from post-start losses:
   `failure_reason=overflow-executor-failed` rather than `failed`, and for a `land` nothing is
   published and no gate verdict is claimed.
 
+A requeued job is placed again under the same run ID as soon as its executor has exited, without
+waiting for the cleanup that executor handed to a detached process, which may still be deleting
+the remote job and image. Each placement starts a new attempt, and the built-in executors name
+everything they create elsewhere after the attempt, never after the run alone:
+`RUN_ID-TOKEN`, where `TOKEN` is eight random hexadecimal digits the executor draws when it
+starts. A new attempt therefore never meets a name an earlier attempt still holds, and a cleanup
+removes only its own attempt's resources. A custom executor that creates remote resources should
+name them the same way.
+
 The broker also tracks consecutive `123` pre-start failures per pool. Any job that starts
 remotely on a pool resets that pool's consecutive counter to `0`. After `failure_threshold`
 (default `3`) consecutive pre-start failures, the broker marks the pool unavailable, records
@@ -954,9 +963,10 @@ for a `"privileged": true` pool), and `--env NAME` passes one environment variab
 container; by default the container receives none of the submitter's environment.
 
 For each job the executor sends the toolchain image over SSH unless the destination already
-holds it, streams the source and builds the job's image there, and runs the command in a
-container named `agcoord-RUN_ID` with the limits above. The destination itself stops the
-container after the pool's `max_runtime`, so a lost connection or broker cannot leave it
+holds it, streams the source and builds the job's image there as `agcoord-run:RUN_ID-TOKEN`,
+and runs the command in a container named `agcoord-RUN_ID-TOKEN` with the limits above, where
+`RUN_ID-TOKEN` names this [attempt](#overflow-pools) at the job. The destination itself stops
+the container after the pool's `max_runtime`, so a lost connection or broker cannot leave it
 running. When the job ends or is stopped, the container and the job's image are removed; the
 toolchain image stays on both machines as a cache. The executor exits with the command's
 status, 123 when SSH or image preparation failed or was stopped before the remote container
@@ -1599,11 +1609,12 @@ for jobs that run on this machine, as described under [GCP result cache](#gcp-re
 does nothing for a placed job.
 
 For each job the executor builds the job's image on this machine, pushes the repository's
-toolchain image as `toolchain` and the job's image as `run` in the registry, and submits one
-Batch job named `agcoord-RUN_ID` with a single task that runs the command in that image by
-digest. The registry login uses a short-lived access token in a private temporary directory, so
-the operator's own container configuration is neither read nor changed. Because the toolchain
-stays in the registry, later jobs upload only their source layer.
+toolchain image as `toolchain` and the job's image as `run:RUN_ID-TOKEN` in the registry, and
+submits one Batch job named `agcoord-RUN_ID-TOKEN` with a single task that runs the command in
+that image by digest, where `RUN_ID-TOKEN` names this [attempt](#overflow-pools) at the job.
+The registry login uses a short-lived access token in a private temporary directory, so the
+operator's own container configuration is neither read nor changed. Because the toolchain stays
+in the registry, later jobs upload only their source layer.
 
 The machine is sized to the job: its CPU and memory requirements are the job's enforced `cpu` and
 `memory` claims, or, for a job whose claims are only admission units, the claims named `cpu` and
@@ -1629,8 +1640,12 @@ cancellation, or the pool's start wait running out while the job is still `QUEUE
 toward the pool's pre-start circuit breaker. After the job starts running, a task stopped by
 Batch at the runtime limit exits 124, and any other failure that is Batch's rather than the
 command's, such as a preempted Spot machine or lost contact, exits 125 so the run ends without
-a verdict. When the job ends or is stopped, the Batch job, the pushed job image, and the local
-job image are deleted; deleting the Batch job is what stops its machine.
+a verdict. When the job ends or is stopped, the Batch job and the attempt's tag of the job
+image, in the registry and on this machine, are deleted; deleting the Batch job is what stops
+its machine. Identical sources build identical images, so another attempt, or another job of the
+same source, can hold the very same image under its own tag. The image is therefore deleted with
+the attempt's tag only when no other tag holds it, which Artifact Registry checks itself;
+otherwise only the tag is removed, and the image goes with the last tag that holds it.
 
 The executors' standard error is the job's log, so the progress reports `gcloud` prints there,
 such as "Creating job... Done." and console links that name the project, are kept out of it.
@@ -1705,9 +1720,11 @@ execution enters `RUNNING` (such as registry login, image push, job creation, `m
 refusal, or `PENDING` failure/cancellation/stop) exit 123 so the job is requeued and counts
 toward the pool's pre-start circuit breaker. Once the execution has started, when Cloud Run ends
 the job without an exit status from the command, for example at a memory limit, the executor
-exits 125 and the run ends without a verdict. When the job ends, the Cloud Run job
-and both copies of the job's image are deleted; when it is stopped, its execution is cancelled
-first.
+exits 125 and the run ends without a verdict. As with Batch, the Cloud Run job is named
+`agcoord-RUN_ID-TOKEN` and the job's image `run:RUN_ID-TOKEN` after the
+[attempt](#overflow-pools). When the job ends, the Cloud Run job and the attempt's tag of both
+copies of the job's image are deleted, the image itself only when no other tag holds it; when it
+is stopped, its execution is cancelled first.
 
 ### Delegated cgroup v2 lifecycle
 
@@ -2895,8 +2912,8 @@ before recording a change may leave a line about a change its replacement decide
 (see [broker-authored transitions](native_broker.md#broker-authored-transitions)). The stream
 ends with
 the job's own exit
-status, with 70 when a terminal row carries none, with 130 when the caller interrupted it and
-cancellation was requested, and with 75 when the client lost contact with the coordinator
+status, with 70 when a terminal row carries none, with 130 when the caller interrupted it
+(described below), and with 75 when the client lost contact with the coordinator
 after acceptance. In that last case the client first retries a transient error for five
 seconds, then prints that the job was not cancelled and is still queued or running, how to wait
 for its result (`agc wait <id>`) and read its output (`agc log <id>`), and claims no verdict;
@@ -2934,12 +2951,28 @@ so the client does not start a wait against it. A follower whose job still print
 spool reads the job's row and log itself, no more often than every quarter of a second, and
 prints what was added. A broker that stays unreachable through the
 five-second retry window ends the wait with exit 75 as described above; the job keeps its place
-in the queue and is not cancelled. `SIGINT` on a streaming submitting client still requests
-cancellation and exits 130. A `--json` submitting client (`agc --json run`, `full`, or `land`)
-is the exception: it handles no interrupt, so `SIGINT` ends it without cancelling the job, as
-every other way of ending a client does, `SIGTERM` included; use `agc cancel <run-id>`. A client whose installed broker predates the `wait` command polls
+in the queue and is not cancelled. A client whose installed broker predates the `wait` command polls
 the job's row instead, and reads a running job's log after each poll, at an interval that doubles
 from a tenth of a second to one second while neither the job nor its log changes.
+
+`SIGINT` on a submitting client (`agc run`, `full`, or `land`, with or without `--json`) requests
+cancellation of the job it submitted and exits 130, whether or not the broker accepts the
+cancellation; a land that is already publishing, for example, cannot be cancelled, and its
+publication continues. The client ignores a further `SIGINT` until the broker has answered that
+request, so a second interrupt cannot end it before it knows whether the cancellation was
+committed. A streaming client prints the outcome. A `--json` client prints no final row and
+instead writes one object to standard error:
+`{"code": "cancellation-requested", "message": …, "run_id": …}`, or
+`{"code": "cancellation-failed", "message": …, "reason": …, "run_id": …}`. `reason` is the code
+of the error that refused or prevented the cancellation, or `null` when that error carries none:
+`broker-run-terminal` when the job had already finished, so its row holds the verdict, and
+`broker-publication-authoritative` when a land is publishing, so wait for its result with
+`agc wait <run-id>`. An interrupt that arrives before the client has its job's id, while it reads
+the repository's configuration, reaches the broker, or submits, ends the client as it ends any
+Python program, with a traceback and killed by the signal, and cancels nothing. If the broker had
+already accepted the submission, that job stays queued with no client: find it with `agc list`
+and cancel it with `agc cancel <run-id>`. Every other way of ending a client, `SIGTERM`
+included, leaves the job queued or running; use `agc cancel <run-id>`.
 
 To submit without keeping a client, pass `--detach` to `agc run`, `agc full`, or `agc land`: the
 command prints `AGCoord: accepted <run-id>` (with `--json`, `{"run_id": …}`) once the job is
