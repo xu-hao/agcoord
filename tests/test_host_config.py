@@ -106,7 +106,10 @@ def test_an_unmanaged_broker_is_configured_without_bindings_or_a_cgroup_root(
     assert "bindings" not in document
     assert "cgroup_root" not in document
     assert document["native_broker"]["managed_service"] is False
-    assert document["native_broker"]["path"].endswith("/.local/libexec/agcoord/agcoord-broker")
+    # The caller's home at the time of the call, not when the client was imported.
+    assert document["native_broker"]["path"] == str(
+        Path.home() / ".local" / "libexec" / "agcoord" / "agcoord-broker"
+    )
 
 
 def test_scratch_is_opt_in_and_declares_its_atomic_tmpfs_policy(capsys, tmp_path: Path):
