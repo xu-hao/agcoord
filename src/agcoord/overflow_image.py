@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -600,6 +601,19 @@ def placement(
         limits=container_limits(resources, contract, target),
         privileged=raw_privileged == "1",
     )
+
+
+def attempt_name(run_id: str) -> str:
+    """Return the name of this executor's attempt at a placed run: its run ID and a new token.
+
+    The broker places a run that did not start again under the same run ID as soon as its
+    executor exits, while the cleanup that executor handed to a detached process may still
+    be deleting what it created elsewhere.  An executor therefore names everything it
+    creates elsewhere after its attempt, never after the run alone, so that a new attempt
+    never meets a name an earlier one still holds and a cleanup reaches only its own
+    attempt's resources.
+    """
+    return f"{run_id}-{secrets.token_hex(4)}"
 
 
 def container_tool(preferred: str | None = None) -> str:

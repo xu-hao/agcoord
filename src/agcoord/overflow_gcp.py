@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -465,10 +466,14 @@ def follow_job(
     return current
 
 
-def resource_name(prefix: str, run_id: str, limit: int = 63) -> str:
-    """Return a name Google Cloud accepts for a job: lowercase, digits, and hyphens."""
-    name = re.sub(r"[^a-z0-9-]+", "-", f"{prefix}-{run_id}".lower())
-    return name[:limit].strip("-")
+def resource_name(prefix: str, name: str, limit: int = 63) -> str:
+    """Return a name Google Cloud accepts for a job: lowercase, digits, and hyphens.
+
+    A ``name`` too long for ``limit`` loses its start, never its end, which holds what
+    tells it apart: the random part of a run ID and the token of an attempt.
+    """
+    tail = re.sub(r"[^a-z0-9-]+", "-", name.lower())[-(limit - len(prefix) - 1) :]
+    return f"{prefix}-{tail.lstrip('-')}".rstrip("-")
 
 
 class Registry:
@@ -489,8 +494,9 @@ class Registry:
         tag = local_reference.rsplit(":", 1)[-1]
         return f"{self.prefix}/{TOOLCHAIN_PACKAGE}:{tag}"
 
-    def job_image(self, run_id: str) -> str:
-        tag = re.sub(r"[^A-Za-z0-9_.-]+", "-", run_id)[:128]
+    def job_image(self, attempt: str) -> str:
+        """Return the reference of one attempt's job image, tagged with the attempt's name."""
+        tag = re.sub(r"[^A-Za-z0-9_.-]+", "-", attempt)[-128:].lstrip(".-")
         return f"{self.prefix}/{JOB_PACKAGE}:{tag}"
 
     @contextmanager
@@ -559,9 +565,17 @@ class Registry:
         return image
 
     def remote_delete_command(self, image: str) -> list[str]:
-        return self.gcloud.command(
-            "artifacts", "docker", "images", "delete", image, "--delete-tags"
-        )
+        """Return the command that takes one attempt's tagged job image out of the registry.
+
+        Identical sources build identical images, so another attempt or another run of the
+        same source can hold the very same image under a tag of its own.  The image is
+        deleted with this tag only when no other tag holds it, which Artifact Registry
+        checks itself; otherwise only this tag is removed and the image stays for the job
+        that holds it.
+        """
+        delete_image = self.gcloud.command("artifacts", "docker", "images", "delete", image)
+        delete_tag = self.gcloud.command("artifacts", "docker", "tags", "delete", image)
+        return ["sh", "-c", f"{shlex.join(delete_image)} || {shlex.join(delete_tag)}"]
 
     def local_delete_command(self, images: Sequence[str]) -> list[str]:
         return [self.tool, "rmi", "-f", *images]
@@ -572,15 +586,16 @@ def publish_job_image(
     root: Path,
     config: RepositoryOverflow,
     toolchain: str,
-    run_id: str,
+    attempt: str,
     cleanup: list[list[str]],
 ) -> tuple[str, int]:
-    """Build a job's image, push it, and return its reference and source file count.
+    """Build an attempt's job image, push it, and return its reference and source file count.
 
     ``cleanup`` receives the commands that remove each copy of the job's image, as soon
     as that copy can exist, so that a failure or a stop part-way leaves nothing behind.
+    Each copy is the attempt's own tag, so its removal never reaches another attempt.
     """
-    image = registry.job_image(run_id)
+    image = registry.job_image(attempt)
     count = build_job_image(registry.tool, root, toolchain, image)
     cleanup.append(registry.local_delete_command([image]))
     with registry.login() as environment:
