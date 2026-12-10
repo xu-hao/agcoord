@@ -3,7 +3,10 @@
 All notable user-facing changes to AGCoord are recorded here. Versions follow semantic
 versioning; dates use ISO 8601.
 
-## Unreleased
+## 0.13.0 — 2026-12-10
+
+Upgrade the client and the host broker together. The 0.13 client requires a broker from
+the 0.13 release line.
 
 - Organize documentation into Start, Guides, Reference, and Project, with a progressive
   path through repository configuration, shared overflow preparation, and step-by-step
