@@ -1734,7 +1734,7 @@ fn an_idle_broker_does_not_pay_for_a_long_queue() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(10), || entered.exists());
+    wait_for(|| entered.exists());
     let first = Submission {
         run_id: "idle-first",
         kind: "check",
@@ -1812,7 +1812,7 @@ fn a_commit_from_another_process_wakes_an_idle_scheduler() {
         &[],
         Some("worktree-wake-running"),
     );
-    wait_for(Duration::from_secs(10), || entered.exists());
+    wait_for(|| entered.exists());
     for (run_id, kind, command) in [
         ("wake-queued-land", "land", touch_command(&ran)),
         ("wake-check", "check", touch_command(&ran)),
@@ -8731,9 +8731,7 @@ fn follower_log(state: &Path, run_id: &str) -> String {
 /// Wait until a broker started with `--stop-after` has stopped itself at its stop point while
 /// `reached` holds, so a stop the test already continued is never mistaken for the next one.
 fn wait_until_stopped(broker: &RunningBroker, mut reached: impl FnMut() -> bool) {
-    wait_for(Duration::from_secs(10), || {
-        process_state(u64::from(broker.pid())).as_deref() == Some("T") && reached()
-    });
+    wait_for(|| process_state(u64::from(broker.pid())).as_deref() == Some("T") && reached());
 }
 
 /// The time at which `preemptor` asked `victim` to stop, read from the line that marks the
@@ -8809,9 +8807,7 @@ fn a_requeue_repeated_by_a_replacement_owner_writes_its_notice_once() {
     // The replacement decides the same requeue again and commits it; the notice the earlier
     // owner wrote is the one the log keeps.
     let mut replacement = RunningBroker::start(&state, &capacities);
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("starving-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("starving-starts")) == 1);
     let requeued = status(&state, "check-victim");
     assert_eq!(requeued["status"], "queued");
     assert_eq!(requeued["attempts"], 2);
@@ -8867,9 +8863,7 @@ fn a_requeue_whose_notice_cannot_be_written_still_commits_and_is_reported() {
         attempt_command(&path("victim-starts"), &path("victim-release")),
         &[("cpu", 2)],
     );
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("victim-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("victim-starts")) == 1);
     // The running attempt keeps the file it has open, now under another name, and a
     // directory takes the log's place, so the broker cannot open the log.
     let log = state.join("logs").join("check-victim.log");
@@ -8878,9 +8872,7 @@ fn a_requeue_whose_notice_cannot_be_written_still_commits_and_is_reported() {
 
     // The victim is preempted; its requeue commits although its notice cannot be written.
     fs::write(path("holder-release"), "release").unwrap();
-    wait_for(Duration::from_secs(10), || {
-        attempts_started(&path("starving-starts")) == 1
-    });
+    wait_for(|| attempts_started(&path("starving-starts")) == 1);
     let requeued = status(&state, "check-victim");
     assert_eq!(requeued["status"], "queued");
     assert_eq!(requeued["attempts"], 2);
@@ -11496,15 +11488,13 @@ fn a_start_wait_timeout_after_submission_backs_the_pool_off_without_charging_any
     // More timeouts than the job's three pre-start returns; the backoff doubles from
     // probe_after and stops growing at 30 minutes.
     for (timeout, backoff) in [(1, 300), (2, 600), (3, 1200), (4, 1800), (5, 1800)] {
-        wait_for(Duration::from_secs(5), || {
+        wait_for(|| {
             line_count(&attempts) == timeout
                 && status(&state, "check-waiting")["overflow_stages"]["submitted"].is_string()
         });
         offset += 601;
         set_overflow_clock(&state, offset);
-        wait_for(Duration::from_secs(5), || {
-            status(&state, "check-waiting")["status"] != "running"
-        });
+        wait_for(|| status(&state, "check-waiting")["status"] != "running");
         let row = status(&state, "check-waiting");
         let record = pool();
         assert_eq!(record["consecutive_prestart_failures"], 0, "{record}");
@@ -11529,9 +11519,9 @@ fn a_start_wait_timeout_after_submission_backs_the_pool_off_without_charging_any
         complete_a_broker_pass(&state, &checkout, &format!("after-backoff-{timeout}"));
     }
     // A machine arrives: the job runs, and its running report ends the backoff.
-    wait_for(Duration::from_secs(5), || line_count(&attempts) == 6);
+    wait_for(|| line_count(&attempts) == 6);
     fs::write(&go, "go").unwrap();
-    wait_for(Duration::from_secs(5), || ran.exists());
+    wait_for(|| ran.exists());
     // While the job still runs, before its end settles the pool, the running report alone
     // has reset the count.
     assert_eq!(status(&state, "check-waiting")["status"], "running");
@@ -11587,7 +11577,7 @@ fn a_queued_row_reports_backoff_when_an_overflow_pool_is_in_capacity_backoff() {
         &[("cpu", 1)],
         None,
     );
-    wait_for(Duration::from_secs(5), || holder_entered.exists());
+    wait_for(|| holder_entered.exists());
 
     submit_overflow_ok(
         &state,
@@ -11601,16 +11591,14 @@ fn a_queued_row_reports_backoff_when_an_overflow_pool_is_in_capacity_backoff() {
         },
         &[("cpu", 2)],
     );
-    wait_for(Duration::from_secs(5), || {
+    wait_for(|| {
         line_count(&attempts) == 1
             && status(&state, "check-waiting")["overflow_stages"]["submitted"].is_string()
     });
 
     // Advance past the start wait so the pool enters capacity backoff and requeues the row.
     set_overflow_clock(&state, 601);
-    wait_for(Duration::from_secs(5), || {
-        status(&state, "check-waiting")["status"] == "queued"
-    });
+    wait_for(|| status(&state, "check-waiting")["status"] == "queued");
 
     // A local-only row waiting for CPU must not blame the pool's backoff.
     submit_ok_in_worktree(
@@ -11705,7 +11693,7 @@ fn start_wait_timeouts_of_jobs_placed_together_grow_the_capacity_backoff_once() 
     let mut offset = 0;
     // Two rounds of one shortage: both jobs time out together each time.
     for (round, timeouts, backoff) in [(1, 1, 300), (2, 2, 600)] {
-        wait_for(Duration::from_secs(5), || {
+        wait_for(|| {
             line_count(&attempts) == 2 * round
                 && jobs.iter().all(|run_id| {
                     status(&state, run_id)["overflow_stages"]["submitted"].is_string()
@@ -11713,7 +11701,7 @@ fn start_wait_timeouts_of_jobs_placed_together_grow_the_capacity_backoff_once() 
         });
         offset += 601;
         set_overflow_clock(&state, offset);
-        wait_for(Duration::from_secs(5), || {
+        wait_for(|| {
             jobs.iter()
                 .all(|run_id| status(&state, run_id)["status"] == "queued")
         });
@@ -11730,7 +11718,7 @@ fn start_wait_timeouts_of_jobs_placed_together_grow_the_capacity_backoff_once() 
         // test clock has passed it.
         complete_a_broker_pass(&state, &checkout, &format!("shortage-{round}"));
     }
-    wait_for(Duration::from_secs(5), || line_count(&attempts) == 6);
+    wait_for(|| line_count(&attempts) == 6);
     fs::write(&go, "go").unwrap();
     for run_id in jobs {
         wait_status(&state, run_id, "passed");
@@ -11774,13 +11762,9 @@ fn a_capacity_stop_requeues_whatever_the_executor_exit(name: &str, on_stop: &str
         },
         &[("cpu", 2)],
     );
-    wait_for(Duration::from_secs(5), || {
-        status(&state, "check-stopped")["overflow_stages"]["submitted"].is_string()
-    });
+    wait_for(|| status(&state, "check-stopped")["overflow_stages"]["submitted"].is_string());
     set_overflow_clock(&state, 601);
-    wait_for(Duration::from_secs(10), || {
-        status(&state, "check-stopped")["status"] != "running"
-    });
+    wait_for(|| status(&state, "check-stopped")["status"] != "running");
     let row = status(&state, "check-stopped");
     assert_eq!(row["status"], "queued", "{row}");
     let pool = &snapshot(&state).unwrap()["overflow_pools"][0];
@@ -11840,7 +11824,7 @@ fn a_follower_that_sees_a_capacity_backoff_requeue_finds_its_line_in_the_log() {
         },
         &[("cpu", 2)],
     );
-    wait_for(Duration::from_secs(5), || {
+    wait_for(|| {
         line_count(&attempts) == 1
             && status(&state, "check-backoff-log")["overflow_stages"]["submitted"].is_string()
     });
@@ -13286,7 +13270,7 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
             gate_run_id: None,
         },
     );
-    wait_for(Duration::from_secs(5), || entered_hold.exists());
+    wait_for(|| entered_hold.exists());
 
     // The leader's gate prints a line, then fails once it is released.
     let gate = vec![
@@ -13319,7 +13303,7 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
         status(&state, "hold-slot")["status"] == "passed"
     });
     signal_process(broker.pid(), "-CONT");
-    wait_for(Duration::from_secs(10), || entered_gate.exists());
+    wait_for(|| entered_gate.exists());
 
     let leader = status(&state, "land-1");
     let pid = leader["worker_pid"].as_u64().unwrap().to_string();
@@ -15298,19 +15282,19 @@ fn a_blocking_wait_given_a_log_offset_also_returns_once_the_log_grows_past_it() 
         },
     );
     let started = "started\n".len() as u64;
-    wait_for(Duration::from_secs(10), || {
-        status(&state, "check-printing")["log_bytes"] == json!(started)
-    });
+    wait_for(|| status(&state, "check-printing")["log_bytes"] == json!(started));
     let running = status(&state, "check-printing");
     assert_eq!(running["status"], "running");
 
     // Output already past the offset is compared only from the wait's second read, so a wait
     // that ends for new output has lasted a read interval however busy the run.
     let behind = Instant::now();
-    let caught_up = finished_within(
-        spawn_wait_with(&state, "check-printing", "running", &["--log-offset", "0"]),
-        Duration::from_secs(5),
-    );
+    let caught_up = wait_finished(spawn_wait_with(
+        &state,
+        "check-printing",
+        "running",
+        &["--log-offset", "0"],
+    ));
     assert!(behind.elapsed() >= Duration::from_millis(250));
     assert!(
         caught_up.status.success(),
@@ -15336,7 +15320,7 @@ fn a_blocking_wait_given_a_log_offset_also_returns_once_the_log_grows_past_it() 
     );
     // ...and returns the still running run once it prints more.
     fs::write(&more, "more").unwrap();
-    let grown = finished_within(quiet, Duration::from_secs(5));
+    let grown = wait_finished(quiet);
     assert!(
         grown.status.success(),
         "{}",
