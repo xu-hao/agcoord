@@ -433,6 +433,8 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
     let mut cgroup_fixture = None;
     let mut project_quota_fixture = None;
     let mut local_userns = None;
+    let mut cleanup_grace = None;
+    let mut cleanup_cgroup = None;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -493,6 +495,7 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
                         | "terminal-commit"
                         | "worker-cleanup"
                         | "preemption-request"
+                        | "finish-log"
                 ) {
                     return Err(AppError::usage("unknown broker crash point"));
                 }
@@ -503,7 +506,7 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
                     return Err(AppError::usage("unknown option: --stop-after"));
                 }
                 let point = option_value(arguments, &mut index, "--stop-after")?;
-                if point != "preemption-request" {
+                if !matches!(point.as_str(), "preemption-request" | "finish-commit") {
                     return Err(AppError::usage("unknown broker stop point"));
                 }
                 stop_after = Some(point);
@@ -536,6 +539,30 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
                     arguments,
                     &mut index,
                     "--project-quota-fixture",
+                )?));
+            }
+            "--cleanup-grace" => {
+                if !cfg!(debug_assertions) {
+                    return Err(AppError::usage("unknown option: --cleanup-grace"));
+                }
+                let value = option_value(arguments, &mut index, "--cleanup-grace")?;
+                let seconds = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                    .ok_or_else(|| {
+                        AppError::usage("--cleanup-grace must be a non-negative number")
+                    })?;
+                cleanup_grace = Some(Duration::from_secs_f64(seconds));
+            }
+            "--cleanup-cgroup" => {
+                if !cfg!(debug_assertions) {
+                    return Err(AppError::usage("unknown option: --cleanup-cgroup"));
+                }
+                cleanup_cgroup = Some(PathBuf::from(option_value(
+                    arguments,
+                    &mut index,
+                    "--cleanup-cgroup",
                 )?));
             }
             "--local-userns" => {
@@ -595,6 +622,8 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
         cgroup_fixture,
         project_quota_fixture,
         local_userns,
+        cleanup_grace,
+        cleanup_cgroup,
     })
 }
 
@@ -867,6 +896,7 @@ struct BatchArgs {
     gate_exit_status: Option<i64>,
     exit_status: Option<i64>,
     failure_reason: Option<String>,
+    crash_after_commit: bool,
 }
 
 fn parse_batch_args(arguments: &[String], allowed: &[&str]) -> Result<(Paths, BatchArgs)> {
@@ -937,6 +967,15 @@ fn parse_batch_args(arguments: &[String], allowed: &[&str]) -> Result<(Paths, Ba
                 );
             }
             "--failure-reason" => parsed.failure_reason = Some(value),
+            "--crash-after" => {
+                if !cfg!(debug_assertions) {
+                    return Err(AppError::usage("unknown option: --crash-after"));
+                }
+                if value != "finish-commit" {
+                    return Err(AppError::usage("unknown batch finish crash point"));
+                }
+                parsed.crash_after_commit = true;
+            }
             _ => unreachable!(),
         }
         index += 1;
@@ -1114,7 +1153,7 @@ fn parse_batch_reuse(arguments: &[String]) -> Result<(Paths, BatchMemberReuseReq
     ))
 }
 
-fn parse_batch_finish(arguments: &[String]) -> Result<(Paths, BatchMemberFinishRequest)> {
+fn parse_batch_finish(arguments: &[String]) -> Result<(Paths, BatchMemberFinishRequest, bool)> {
     let (paths, args) = parse_batch_args(
         arguments,
         &[
@@ -1122,6 +1161,7 @@ fn parse_batch_finish(arguments: &[String]) -> Result<(Paths, BatchMemberFinishR
             "--exit-status",
             "--failure-reason",
             "--gate-exit-status",
+            "--crash-after",
         ],
     )?;
     let (run_id, worker_pid, worker_start_token, checkout, head_sha) =
@@ -1143,6 +1183,7 @@ fn parse_batch_finish(arguments: &[String]) -> Result<(Paths, BatchMemberFinishR
             failure_reason: args.failure_reason,
             gate_exit_status: args.gate_exit_status,
         },
+        args.crash_after_commit,
     ))
 }
 
@@ -1672,8 +1713,8 @@ pub(crate) fn dispatch_rpc_command(command: &str, rest: &[String]) -> Result<Val
             store::reuse_batch_member_gate(&paths, &request)
         }
         "batch-finish" => {
-            let (paths, request) = parse_batch_finish(rest)?;
-            store::finish_batch_member(&paths, &request)
+            let (paths, request, crash_after_commit) = parse_batch_finish(rest)?;
+            store::finish_batch_member(&paths, &request, crash_after_commit)
         }
         "lease-request" => {
             let (paths, request) = parse_child_lease_request(rest)?;

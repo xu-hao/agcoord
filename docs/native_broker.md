@@ -509,6 +509,22 @@ transition and its durable evidence commit atomically. The pump retries only SQL
 locked results; semantic and structural failures are terminal or broker-fatal according to the
 coordinator contract.
 
+The broker writes the coordinator lines that explain an end or a return to the queue (an
+overflow pool's return or exhaustion, a preemption notice or incident) into the run's log, and
+makes a batch member it ends a copy of its leader's log, inside the transaction that records the
+change and before it commits. A reader that sees the new status and reads the log to its end
+therefore reads them, and `log_bytes` in that status covers them. A pass that reaches the same
+transition again, after its commit failed or when a replacement owner completes a preemption
+requeue, appends its lines only when the log does not already end with exactly those lines.
+
+The row is authoritative; the log describes what the broker decided. When the owner is lost
+between writing the lines and committing, the lines stay in the log although their transition
+never committed, and a replacement owner decides the row again from what is durable, possibly
+differently: an overflow check whose executor exit status was lost ends `interrupted` with
+`worker-result-lost` while its log says it was requeued. A log write or copy that fails does not
+hold up the transition: the broker commits it without the lines and reports each failure on
+standard error as an `AGCoord: incident:` line that names the run and the log's path.
+
 ### Stable refusal envelope
 
 Stored resource events keep the existing backend, resource, stage, status and code fields.

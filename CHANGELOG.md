@@ -5,6 +5,18 @@ versioning; dates use ISO 8601.
 
 ## Unreleased
 
+- Write the lines that explain why a job ended or went back to the queue before the job's row
+  changes. The coordinator's own lines (an overflow pool that did not start the job, a
+  preemption notice or incident) and the batch log a batched land's member receives from its
+  leader were written just after the change was recorded, so a client following the job
+  (`agc run`, `agc full`, `agc land`, `agc log --follow`) that saw it finished, printed its log
+  to the end and exited could miss them, and one that saw it requeued could report that it waited
+  again before printing why. They are now in the log before any client can see the change, and a
+  change the coordinator reaches again after a failed commit does not write them twice. The row
+  stays authoritative: a log that cannot be written no longer fails silently but is reported as
+  an `AGCoord: incident:` line in the broker's diagnostics, naming the run and the log's path, and
+  does not hold up the change. #508 — lines written after a run's terminal commit can be missed
+  by a follower.
 - Print a job's log exactly as the job wrote it. `agc run`, `agc full`, `agc land`, `agc log`
   (with or without `--follow`) and the TUI's log view read a log in pages of at most 64 KiB, or
   up to whatever the job has written so far, and decoded each page on its own, so a multi-byte
@@ -142,6 +154,27 @@ versioning; dates use ISO 8601.
   first could also raise again inside the handling, ending the executor with a traceback and no
   cleanup; only the first stop signal now raises, for every executor. #493 — a stop can kill a
   GCP overflow executor before it hands off cleanup when the remote state check is slow.
+
+- Keep an overflow job's remote cleanup alive when the broker's service stops. A stopped Google
+  Cloud or SSH overflow executor hands the deletion of its remote job and image to a detached
+  process, which outlives the broker's kill of the executor's process group. The service unit's
+  `KillMode=mixed`, though, kills every process left in the unit as soon as the broker exits. A
+  `systemctl --user stop` or `restart` while a job was placed could therefore kill that process
+  and leave the remote job running, and billing, until its provider's own limit ended it. Now,
+  before it exits after a stop or a completed drain, the managed service's broker waits up to 60
+  seconds for the other processes still in its own cgroup, where overflow executors and their
+  cleanup run; a local job with a `cgroup-v2` claim runs in a cgroup of its own and is not waited
+  for. The broker logs each process it waits for with its command, since each may be a remote
+  job's cleanup, and writes an `AGCoord: incident:` line that names any still running when the
+  wait ends. A broker that a client started does not wait, so `agc drain` followed by a host
+  install is unaffected. For example, a test-owned service with the installed unit's
+  `KillMode=mixed` that was stopped while its job's cleanup waited on a provider call used to
+  stop at once and kill the cleanup; it now stops once the cleanup has finished. A stop can
+  therefore take up to 60 seconds longer, but only while such a process is still running. A
+  crash, a `SIGKILL`, or a shorter stop timeout (a finite `TimeoutStopSec`, a reboot or a
+  logout) still ends the cleanup without that line; the coordinator guide says how to find a
+  remote job left running. #504 — stopping the broker service can kill an overflow job's remote
+  cleanup and leave the job running.
 
 ## 0.12.0 — 2026-12-08
 

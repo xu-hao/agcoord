@@ -54,6 +54,23 @@ can tell an operator stop from a verdict and submit it again. A publishing land 
 merge is never interrupted; the owner waits for its authoritative result. A caller's own
 `agc cancel` during a stop still records `cancelled`.
 
+Once no job is running, and before it exits after a stop or a completed drain, the managed
+service's broker waits up to 60 seconds for the other processes still in its own cgroup, and
+keeps answering clients meanwhile. Overflow executors run in that cgroup, so such a process is
+usually the cleanup an executor handed off to delete the remote job of a run that was just
+stopped or finished (see the [stop budget](#stop-budget)). A local job that claims a resource
+bound to the `cgroup-v2` backend runs in a cgroup of its own, which the broker neither waits for
+nor reports; a process that another local job moved out of its process group stays in the
+broker's cgroup and is waited for too. The managed unit uses `KillMode=mixed`: as soon as the
+broker has exited, the service manager kills every process still in the unit, so exiting first
+would leave that remote job running until its provider's own limit ends it. Further stop
+signals do not shorten this wait. The broker writes the processes it waits for to the
+service's journal, each with its command, since each may be a remote job's cleanup. If any is
+still running after the 60 seconds, the broker writes an `AGCoord: incident:` line that names
+each one and exits without them. A broker that a client started never waits: no service
+manager ends what it leaves, so it exits at once and lets go of the state directory, as a host
+install after `agc drain` requires.
+
 A land worker reports its final overall status durably while its row is still running. After
 an unclean owner loss, a replacement preserves the live worker's lane and resources, never
 reruns its gate, waits for the exact process group to disappear, reclaims scratch, and then
@@ -708,12 +725,28 @@ and ignore the repeats, and the two Google Cloud executors spend the time in thi
 A kill by the broker's group stop that still arrives before the executor releases the cleanup, for
 example from a machine too loaded to finish in time, therefore cannot leave the remote job or
 image behind: the cleanup runs when the executor's end releases it. Only the executor's verdict is
-lost, so the run ends as for any exit other than `123`. This does not hold when the broker service
-itself stops: the service manager then ends every process left in the broker's unit, the detached
-process included, so a run stopped as `broker-stopped` can still leave its remote job and image to
-the provider's own limits. A provider that answers the state check slower than 1.75 seconds is
-treated as not answering. A custom executor that touches a remote resource should likewise hand
-off its cleanup in the first moments of a stop, before any call that can be slow.
+lost, so the run ends as for any exit other than `123`. When the managed service itself stops,
+the service manager kills every process left in the broker's unit as soon as the broker has
+exited, so the broker first waits up to 60 seconds for the processes still in its cgroup, where
+the detached process runs (see [machine state and ownership](#machine-state-and-ownership)). A
+cleanup that ends within that wait leaves nothing behind. One still running when the wait ends is
+named on an `AGCoord: incident:` line, and its remote job and image are left to the provider's
+own limits.
+
+No line is written, and the cleanup can still be killed, when the broker does not reach the end
+of that wait: when it crashes or is killed with `SIGKILL`, or when a shorter stop timeout ends
+the unit first, such as a finite `TimeoutStopSec` in a drop-in, or the service manager's own stop
+timeout at a reboot or logout, which some distributions set as short as 5 seconds for user
+managers. After any of these, look for remote jobs left running. Each overflow run that ended
+`interrupted` with `broker-stopped`, or finished just before the stop, may have left one, named
+`agcoord-` followed by its run ID. List them with `gcloud batch jobs list` or
+`gcloud run jobs list` in the pool's project and region, or with
+`docker ps --all --filter name=agcoord-` (or the pool's container tool) on an SSH destination,
+and delete those whose run has ended, together with their images.
+
+A provider that answers the state check slower than 1.75 seconds is treated as not answering. A
+custom executor that touches a remote resource should likewise hand off its cleanup in the first
+moments of a stop, before any call that can be slow.
 
 #### Start wait and runtime
 
@@ -2839,7 +2872,15 @@ produce named errors rather than silently changing another row.
 
 A submitting client streams the job it accepted. A preempted check is followed across its
 attempts: the client prints the rest of the stopped attempt's output and the preemption line,
-reports that the job waits again, and continues with the next attempt. The stream ends with
+reports that the job waits again, and continues with the next attempt. Every line the
+coordinator writes about why a job ended or went back to the queue (a preemption, an overflow
+pool that did not start it), and the batch log a batched land's member receives from its leader,
+is in the job's log before its row changes, so a client that sees the change and prints the log
+to its end has printed them all. The row is authoritative: a log the coordinator cannot write
+does not hold up the change and is reported in its diagnostics, and a coordinator lost just
+before recording a change may leave a line about a change its replacement decides differently
+(see [broker-authored transitions](native_broker.md#broker-authored-transitions)). The stream
+ends with
 the job's own exit
 status, with 70 when a terminal row carries none, with 130 when the caller interrupted it and
 cancellation was requested, and with 75 when the client lost contact with the coordinator
