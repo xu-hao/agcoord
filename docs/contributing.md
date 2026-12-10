@@ -31,6 +31,41 @@ documentation. Register new canonical documents in
 [the changelog](changelog.md). Tests must own and stop every broker, worker,
 repository, and temporary state they start.
 
+### Keep tests away from a live coordinator
+
+Every test runs in a home of its own. `tests/conftest.py` points `HOME` and the XDG base
+directories at a fresh directory for each test, and removes `AGCOORD_STATE_DIR`,
+`AGCOORD_RUN_ID`, and `AGCOORD_RUN_KIND` from the test process, which inherits them when the
+suite itself runs as an admitted job. The default state directory in that home is a regular
+file, so a client that a test gives no state directory fails at once, naming it, instead of
+reaching the user's default state directory, where a live coordinator may be serving. Give
+every client the test's own state directory: `state_dir=` in Python, or `--state-dir` before
+`--` on a command line, because everything after `--` belongs to the job's command.
+
+While each test's setup, call, and teardown run, the suite also fails the test if it opens,
+lists, creates, removes, or connects to a path inside a directory the session started with:
+the default state directory and an admitted run's own, and the user broker directory
+`~/.local/libexec/agcoord`, where `agc host install --user` places the broker an unmanaged
+spool selects. It equally fails a test that names one of them to a child process, on its
+command line or in its environment, or starts a child whose environment would resolve the
+default state directory or the user broker directory there. A child whose environment has no
+`HOME`, such as one started with a scratch environment, `env -i`, or `sudo -u`, uses the home
+in the password database, so it is checked against that home. Paths are compared after
+resolving `..` and symbolic links. The check refuses the operation before it happens and never
+reads those directories. The suite's own checkout, working directory, and temporary directory
+stay usable even inside one, because `agc full` runs a gate from a checkout in its
+coordinator's state directory, but a path that leaves them is checked; only absolute paths
+count on a child's command line or in its environment.
+
+The check sees only operations Python audits (`open`, `os.mkdir`, `socket.connect`, and child
+process starts, for example), not every system call: `os.stat` and `os.mkfifo`, among others,
+pass unseen, so the per-test home remains the first defence. It also leaves `XDG_RUNTIME_DIR`
+and `DBUS_SESSION_BUS_ADDRESS` alone, so `systemctl --user` still reaches the user's service
+manager: the opt-in tests that drive a real transient unit need it, and a client reaches its
+service start only through a managed configuration in the default state directory, which in
+the per-test home is a regular file. Building the development broker keeps the session's Rust
+toolchain through `CARGO_HOME` and `RUSTUP_HOME`.
+
 ## Coordinate validation
 
 Once AGCoord is installed, submit every check through the local coordinator and declare
