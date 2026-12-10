@@ -19,6 +19,7 @@ import pytest
 
 from gcp_fakes import (
     ATTEMPT,
+    BROKER_STOP_GRACE_SECONDS,
     CONTRACT,
     GCLOUD_PROGRESS,
     JOB_IMAGE_DIGEST,
@@ -434,6 +435,91 @@ def test_stopping_fails_closed_when_final_prestart_state_check_fails(cloud: Clou
         process.communicate()
 
 
+def _batch_cleanup_was_requested(cloud: Cloud) -> None:
+    assert cloud.wait_for_gcloud("batch", "jobs", "delete")[3] == job_path(cloud)
+    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
+
+
+def test_a_stop_whose_state_check_never_answers_hands_off_the_cleanup_within_the_grace(
+    cloud: Cloud,
+):
+    cloud.answer("states", ["QUEUED"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",), leader=True)
+    try:
+        cloud.wait_until_waiting_between_polls(process)
+        cloud.provider_answers_state_checks_after(600)
+
+        stop = cloud.stop_as_the_broker_does(process)
+
+        # The executor gives up on the check in time to end by itself, failing closed: it
+        # cannot say that nothing started, so the run is not requeued.
+        assert not stop.killed
+        assert stop.returncode == 128 + signal.SIGTERM
+        assert stop.seconds < BROKER_STOP_GRACE_SECONDS
+        _batch_cleanup_was_requested(cloud)
+    finally:
+        cloud.reap(process)
+
+
+def test_a_kill_during_the_state_check_does_not_leave_the_batch_job_behind(cloud: Cloud):
+    cloud.answer("states", ["QUEUED"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",), leader=True)
+    try:
+        cloud.wait_until_waiting_between_polls(process)
+        cloud.provider_answers_state_checks_after(600)
+
+        # A broker that kills sooner than the executor's own bound ends it mid-check.
+        stop = cloud.stop_as_the_broker_does(process, grace=0.3)
+
+        assert stop.killed
+        assert stop.returncode == -signal.SIGKILL
+        _batch_cleanup_was_requested(cloud)
+    finally:
+        cloud.reap(process)
+
+
+def test_a_state_check_answered_within_the_stop_budget_keeps_the_not_started_verdict(
+    cloud: Cloud,
+):
+    cloud.answer("states", ["QUEUED"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",), leader=True)
+    try:
+        cloud.wait_until_waiting_between_polls(process)
+        # Slower than a second, as a `gcloud` that is slow to start can be, and still in time.
+        cloud.provider_answers_state_checks_after(1.3)
+
+        stop = cloud.stop_as_the_broker_does(process)
+
+        assert not stop.killed
+        assert stop.returncode == 123
+        _batch_cleanup_was_requested(cloud)
+        # The job is read before it is deleted: its state is gone afterwards.
+        calls = cloud.gcloud()
+        assert max(calls.index(call) for call in cloud.called("batch", "jobs", "describe")) < (
+            calls.index(cloud.called("batch", "jobs", "delete")[0])
+        )
+    finally:
+        cloud.reap(process)
+
+
+def test_a_repeated_stop_signal_cannot_end_the_executor_before_it_hands_off_cleanup(
+    cloud: Cloud,
+):
+    cloud.repeat_the_stop_before_it_is_ignored()
+    cloud.answer("states", ["RUNNING"])
+    process = cloud.start("sleep", "600", options=("--poll-interval=60",))
+    try:
+        cloud.wait_until_waiting_between_polls(process)
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 128 + signal.SIGTERM
+        assert "Traceback" not in process.stderr.read()
+        _batch_cleanup_was_requested(cloud)
+    finally:
+        cloud.reap(process)
+
+
 def test_it_refuses_a_registry_that_is_not_an_artifact_registry_path(cloud: Cloud):
     completed = subprocess.run(
         [
@@ -754,6 +840,48 @@ def test_the_provider_limit_ends_after_the_latest_end_the_broker_can_give_a_job(
     latest_report_after_start = start_wait
     latest_end_after_start = latest_report_after_start + runtime
     assert provider_run_limit(start_wait, runtime) >= latest_end_after_start + PROVIDER_LIMIT_SLACK
+
+
+@pytest.mark.parametrize("boundary", ["-", ".", ".-", "-."])
+def test_truncated_job_and_image_tag_names_strip_cut_boundary_punctuation_and_keep_the_attempt(
+    boundary: str,
+):
+    import re
+
+    from agcoord.overflow_gcp import Gcloud, Registry, resource_name
+    from agcoord.overflow_gcp_run import NAME_LIMIT
+
+    token = "0123456789ab-deadbeef"
+    registry = Registry(REGISTRY, "docker", Gcloud(PROJECT))
+
+    # Cloud Run job names fit within 49 characters ("agcoord-" leaves 41 for the tail).
+    run_tail_after_cut = "c" * (41 - len(boundary) - 1 - len(token)) + "-" + token
+    long_run_attempt = "dropped-run-prefix" + boundary + run_tail_after_cut
+    assert len(f"agcoord-{long_run_attempt}") > NAME_LIMIT
+    run_job_name = resource_name("agcoord", long_run_attempt, NAME_LIMIT)
+    assert len(run_job_name) <= NAME_LIMIT
+    assert run_job_name == f"agcoord-{run_tail_after_cut}"
+    assert re.fullmatch(r"[a-z](?:[a-z0-9-]*[a-z0-9])?", run_job_name)
+
+    # Batch job names fit within 63 characters ("agcoord-" leaves 55 for the tail).
+    batch_tail_after_cut = "b" * (55 - len(boundary) - 1 - len(token)) + "-" + token
+    long_batch_attempt = "dropped-batch-prefix" + boundary + batch_tail_after_cut
+    assert len(f"agcoord-{long_batch_attempt}") > 63
+    batch_job_name = resource_name("agcoord", long_batch_attempt)
+    assert len(batch_job_name) <= 63
+    assert batch_job_name == f"agcoord-{batch_tail_after_cut}"
+    assert re.fullmatch(r"[a-z](?:[a-z0-9-]*[a-z0-9])?", batch_job_name)
+
+    # Artifact Registry Docker tags fit within 128 characters and never start with "." or "-".
+    tag_tail_after_cut = "t" * (128 - len(boundary) - 1 - len(token)) + "-" + token
+    long_tag_attempt = "dropped-tag-prefix" + boundary + tag_tail_after_cut
+    assert len(long_tag_attempt) > 128
+    image = registry.job_image(long_tag_attempt)
+    prefix, tag = image.rsplit(":", 1)
+    assert prefix == f"{REGISTRY}/run"
+    assert len(tag) <= 128
+    assert tag == tag_tail_after_cut
+    assert re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", tag)
 
 
 def test_a_requeued_attempt_runs_while_the_cleanup_of_the_attempt_before_it_still_runs(

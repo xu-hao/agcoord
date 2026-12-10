@@ -258,12 +258,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
         # The broker counts the runtime from this report and the destination's own limit
         # from the container's start, which follows it, so the broker ends the job first.
         # Nothing has run yet, so a report the broker never accepts ends as not started.
-        for attempt in range(1, RUNNING_REPORT_ATTEMPTS + 1):
+        for report_attempt in range(1, RUNNING_REPORT_ATTEMPTS + 1):
             if report_stage("running", _say):
                 break
-            if attempt == RUNNING_REPORT_ATTEMPTS:
+            if report_attempt == RUNNING_REPORT_ATTEMPTS:
                 raise ExecutorError(
-                    f"the broker did not accept that the job is running after {attempt} reports"
+                    f"the broker did not accept that the job is running after "
+                    f"{report_attempt} reports"
                 )
             stops.sleep(RUNNING_REPORT_PAUSE_SECONDS)
         started = True

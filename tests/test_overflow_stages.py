@@ -152,3 +152,27 @@ os.execvp(command[0], command)
         assert _show(state_dir, local_id)["overflow_stages"] is None
     finally:
         running.stop()
+
+
+def test_a_cloud_executor_resends_submitted_until_the_broker_accepts_it_within_a_bound():
+    from agcoord.overflow_gcp import StageReports
+
+    answers = iter([False, False, True])
+    sent: list[str] = []
+
+    def report(stage: str, _say) -> bool:
+        sent.append(stage)
+        return next(answers) if stage == "submitted" else True
+
+    stages = StageReports(report, lambda _line: None, attempts=4)
+    for _observation in range(5):
+        stages.submitted()
+    assert sent == ["submitted"] * 3
+
+    refused: list[str] = []
+    bounded = StageReports(
+        lambda stage, _say: refused.append(stage) is not None, lambda _line: None, attempts=2
+    )
+    for _observation in range(5):
+        bounded.submitted()
+    assert refused == ["submitted", "submitted"]

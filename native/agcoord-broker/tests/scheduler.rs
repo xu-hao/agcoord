@@ -1652,6 +1652,183 @@ fn scheduling_ticks_and_status_polls_do_not_pay_for_terminal_history() {
     assert!(broker.terminate().success());
 }
 
+/// Queue `copies` more rows exactly like `template`, behind it, in one external commit.
+fn queue_copies(state: &Path, template: &str, prefix: &str, copies: i64) {
+    let writer = lock_queue_writes(state);
+    let columns = writer
+        .prepare(
+            "SELECT name FROM pragma_table_info('runs')
+             WHERE name NOT IN ('sequence', 'run_id') ORDER BY cid",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join(", ");
+    writer
+        .execute(
+            &format!(
+                "WITH RECURSIVE copy(number) AS (
+                     SELECT 1 UNION ALL SELECT number + 1 FROM copy WHERE number < ?2
+                 )
+                 INSERT INTO runs (run_id, {columns})
+                 SELECT ?1 || number, {columns} FROM runs, copy WHERE run_id = ?3"
+            ),
+            params![prefix, copies, template],
+        )
+        .unwrap();
+    writer.execute_batch("COMMIT").unwrap();
+}
+
+#[test]
+fn an_idle_broker_does_not_pay_for_a_long_queue() {
+    // Nothing can start while the only job slot is taken and nothing changes, so a pass
+    // that finds nothing to admit must not be repeated over every queued row each tick.
+    const QUEUED: i64 = 1_000;
+    const WINDOW: Duration = Duration::from_secs(2);
+    let temporary = TestDirectory::new("idle-long-queue");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let order = temporary.path().join("order");
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let _release = ReleaseFiles(vec![release.clone()]);
+    submit_ok(
+        &state,
+        &Submission {
+            run_id: "idle-blocker",
+            kind: "check",
+            repository: "live",
+            checkout: &checkout,
+            command: blocking_command(&entered, &release, None),
+            gate_run_id: None,
+        },
+    );
+    wait_for(Duration::from_secs(10), || entered.exists());
+    let first = Submission {
+        run_id: "idle-first",
+        kind: "check",
+        repository: "live",
+        checkout: &checkout,
+        command: append_command(&order, "first"),
+        gate_run_id: None,
+    };
+    submit_ok(&state, &first);
+    queue_copies(&state, "idle-first", "idle-copy-", QUEUED);
+    let last = Submission {
+        run_id: "idle-last",
+        kind: "check",
+        repository: "other",
+        checkout: &checkout,
+        command: append_command(&order, "last"),
+        gate_run_id: None,
+    };
+    submit_ok(&state, &last);
+
+    // Let the broker take in the submissions, then watch it while nothing changes.
+    thread::sleep(Duration::from_millis(500));
+    let broker_pid = broker.pid();
+    let before = process_cpu_seconds(broker_pid);
+    thread::sleep(WINDOW);
+    let broker_cpu = process_cpu_seconds(broker_pid) - before;
+    assert!(
+        broker_cpu < WINDOW.as_secs_f64() / 4.0,
+        "the broker spent {broker_cpu:.2} CPU seconds in a {WINDOW:?} window with \
+         {QUEUED} rows queued behind a running blocker and nothing changing"
+    );
+    assert_eq!(status(&state, "idle-last")["status"], "queued");
+
+    // Skipping idle passes changes when the queue is walked, not which row starts: with the
+    // copies gone, releasing the blocker starts the rest in submission order.
+    let writer = lock_queue_writes(&state);
+    writer
+        .execute("DELETE FROM runs WHERE run_id LIKE 'idle-copy-%'", [])
+        .unwrap();
+    writer.execute_batch("COMMIT").unwrap();
+    drop(writer);
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, "idle-first", "passed");
+    wait_status(&state, "idle-last", "passed");
+    assert_eq!(fs::read_to_string(&order).unwrap(), "first\nlast\n");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_commit_from_another_process_wakes_an_idle_scheduler() {
+    // The broker walks the queue again only after something changes.  A commit made by
+    // another process, with nothing ending or starting in the broker, is such a change.
+    let temporary = TestDirectory::new("foreign-commit-wakes");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4)]);
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let _release = ReleaseFiles(vec![release.clone()]);
+    let ran = temporary.path().join("ran");
+
+    // A running land holds the repository's barrier, so a later land waits behind it, and
+    // a check in that later land's worktree waits behind the queued land.
+    submit_ok_in_worktree(
+        &state,
+        &Submission {
+            run_id: "wake-running-land",
+            kind: "land",
+            repository: "repo-wake",
+            checkout: &checkout,
+            command: blocking_command(&entered, &release, None),
+            gate_run_id: None,
+        },
+        &[],
+        Some("worktree-wake-running"),
+    );
+    wait_for(Duration::from_secs(10), || entered.exists());
+    for (run_id, kind, command) in [
+        ("wake-queued-land", "land", touch_command(&ran)),
+        ("wake-check", "check", touch_command(&ran)),
+    ] {
+        submit_ok_in_worktree(
+            &state,
+            &Submission {
+                run_id,
+                kind,
+                repository: "repo-wake",
+                checkout: &checkout,
+                command,
+                gate_run_id: None,
+            },
+            &[],
+            Some("worktree-wake-queued"),
+        );
+    }
+    // Let the broker settle on a pass that starts nothing.
+    thread::sleep(Duration::from_millis(500));
+    let check = status(&state, "wake-check");
+    assert_eq!(check["status"], "queued");
+    assert_eq!(
+        check["blocked_by"],
+        json!(["repository:repo-wake:barrier:wake-queued-land"])
+    );
+
+    // Another process removes the queued land; the broker itself commits nothing.
+    let writer = lock_queue_writes(&state);
+    writer
+        .execute("DELETE FROM runs WHERE run_id = 'wake-queued-land'", [])
+        .unwrap();
+    writer.execute_batch("COMMIT").unwrap();
+    drop(writer);
+    wait_status(&state, "wake-check", "passed");
+    assert_eq!(status(&state, "wake-running-land")["status"], "running");
+
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, "wake-running-land", "passed");
+    assert!(broker.terminate().success());
+}
+
 #[test]
 fn snapshots_and_log_reads_do_not_pay_for_terminal_history() {
     // TUI refreshes and `agc list` call `snapshot` repeatedly, and pressing `l` reads `log`.
@@ -1811,6 +1988,7 @@ fn snapshots_and_log_reads_do_not_pay_for_terminal_history() {
     assert_eq!(repo_snap["recent"].as_array().unwrap().len(), 1);
     assert_eq!(repo_snap["recent"][0]["run_id"], "history-oldest");
     assert_eq!(log_page["text"], "oldest log line\n");
+    assert_eq!(log_page["data"], "b2xkZXN0IGxvZyBsaW5lCg==");
     assert!(
         snapshot_cpu < 0.08,
         "one unfiltered snapshot spent {snapshot_cpu:.3} CPU seconds beside {HISTORY} finished rows"
@@ -8532,6 +8710,39 @@ fn run_log(state: &Path, run_id: &str) -> String {
     fs::read_to_string(state.join("logs").join(format!("{run_id}.log"))).unwrap_or_default()
 }
 
+/// Read a run's log to its current end through the `log` command, page by page, as a client
+/// following the run does once its row has ended.
+fn follower_log(state: &Path, run_id: &str) -> String {
+    let mut text = String::new();
+    let mut offset = 0;
+    loop {
+        let page = json_output(&[
+            "log",
+            "--state-dir",
+            state_argument(state),
+            "--run-id",
+            run_id,
+            "--offset",
+            &offset.to_string(),
+            "--limit",
+            "65536",
+        ]);
+        text.push_str(page["text"].as_str().unwrap());
+        offset = page["next_offset"].as_u64().unwrap();
+        if page["eof"] == true {
+            return text;
+        }
+    }
+}
+
+/// Wait until a broker started with `--stop-after` has stopped itself at its stop point while
+/// `reached` holds, so a stop the test already continued is never mistaken for the next one.
+fn wait_until_stopped(broker: &RunningBroker, mut reached: impl FnMut() -> bool) {
+    wait_for(Duration::from_secs(10), || {
+        process_state(u64::from(broker.pid())).as_deref() == Some("T") && reached()
+    });
+}
+
 /// The time at which `preemptor` asked `victim` to stop, read from the line that marks the
 /// victim's first preemption in its log.
 fn first_preemption_requested_at(state: &Path, victim: &str, preemptor: &str) -> String {
@@ -8547,6 +8758,159 @@ fn first_preemption_requested_at(state: &Path, victim: &str, preemptor: &str) ->
         .strip_suffix(", attempt 1; requeued at its original position as attempt 2")
         .unwrap_or_else(|| panic!("unexpected preemption marker: {marker}"))
         .to_owned()
+}
+
+#[test]
+fn a_requeue_repeated_by_a_replacement_owner_writes_its_notice_once() {
+    let temporary = TestDirectory::new("preempt-notice-once");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    write_broker_config(&state, json!({"preempt_after": 0}));
+    let capacities = [("jobs", 8), ("cpu", 4)];
+    // This owner dies once it has written the lines of a run's end or requeue, before that
+    // commits.
+    let mut crashing =
+        RunningBroker::start_with_options(&state, &capacities, &["--crash-after", "finish-log"]);
+    let path = |name: &str| temporary.path().join(name);
+    let _releases = ReleaseFiles(vec![
+        path("holder-release"),
+        path("starving-release"),
+        path("victim-release"),
+    ]);
+    submit_check(
+        &state,
+        &checkout,
+        "check-holder",
+        "repo-a",
+        attempt_command(&path("holder-starts"), &path("holder-release")),
+        &[("cpu", 2)],
+    );
+    wait_status(&state, "check-holder", "running");
+    submit_check(
+        &state,
+        &checkout,
+        "check-starving",
+        "repo-a",
+        attempt_command(&path("starving-starts"), &path("starving-release")),
+        &[("cpu", 4)],
+    );
+    submit_check(
+        &state,
+        &checkout,
+        "check-victim",
+        "repo-b",
+        attempt_command(&path("victim-starts"), &path("victim-release")),
+        &[("cpu", 2)],
+    );
+    wait_status(&state, "check-victim", "running");
+
+    // The holder's end writes no line. The victim is then preempted, and its owner dies
+    // between writing the notice and committing the requeue.
+    fs::write(path("holder-release"), "release").unwrap();
+    assert_eq!(crashing.wait().code(), Some(86));
+    assert_eq!(status(&state, "check-victim")["status"], "running");
+    let notice = "AGCoord: preempted by check-starving at ";
+    assert_eq!(run_log(&state, "check-victim").matches(notice).count(), 1);
+
+    // The replacement decides the same requeue again and commits it; the notice the earlier
+    // owner wrote is the one the log keeps.
+    let mut replacement = RunningBroker::start(&state, &capacities);
+    wait_for(Duration::from_secs(10), || {
+        attempts_started(&path("starving-starts")) == 1
+    });
+    let requeued = status(&state, "check-victim");
+    assert_eq!(requeued["status"], "queued");
+    assert_eq!(requeued["attempts"], 2);
+    let log = follower_log(&state, "check-victim");
+    assert_eq!(log.matches(notice).count(), 1, "{log}");
+    assert!(
+        log.ends_with(", attempt 1; requeued at its original position as attempt 2\n"),
+        "{log}"
+    );
+
+    fs::write(path("starving-release"), "release").unwrap();
+    fs::write(path("victim-release"), "release").unwrap();
+    assert_eq!(wait_status(&state, "check-victim", "passed")["attempts"], 2);
+    assert!(replacement.terminate().success());
+}
+
+#[test]
+fn a_requeue_whose_notice_cannot_be_written_still_commits_and_is_reported() {
+    let temporary = TestDirectory::new("preempt-notice-unwritable");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    write_broker_config(&state, json!({"preempt_after": 0}));
+    let mut broker = RunningBroker::start(&state, &[("jobs", 8), ("cpu", 4)]);
+    let path = |name: &str| temporary.path().join(name);
+    let _releases = ReleaseFiles(vec![
+        path("holder-release"),
+        path("starving-release"),
+        path("victim-release"),
+    ]);
+    submit_check(
+        &state,
+        &checkout,
+        "check-holder",
+        "repo-a",
+        attempt_command(&path("holder-starts"), &path("holder-release")),
+        &[("cpu", 2)],
+    );
+    wait_status(&state, "check-holder", "running");
+    submit_check(
+        &state,
+        &checkout,
+        "check-starving",
+        "repo-a",
+        attempt_command(&path("starving-starts"), &path("starving-release")),
+        &[("cpu", 4)],
+    );
+    submit_check(
+        &state,
+        &checkout,
+        "check-victim",
+        "repo-b",
+        attempt_command(&path("victim-starts"), &path("victim-release")),
+        &[("cpu", 2)],
+    );
+    wait_for(Duration::from_secs(10), || {
+        attempts_started(&path("victim-starts")) == 1
+    });
+    // The running attempt keeps the file it has open, now under another name, and a
+    // directory takes the log's place, so the broker cannot open the log.
+    let log = state.join("logs").join("check-victim.log");
+    fs::rename(&log, path("first-attempt.log")).unwrap();
+    fs::create_dir(&log).unwrap();
+
+    // The victim is preempted; its requeue commits although its notice cannot be written.
+    fs::write(path("holder-release"), "release").unwrap();
+    wait_for(Duration::from_secs(10), || {
+        attempts_started(&path("starving-starts")) == 1
+    });
+    let requeued = status(&state, "check-victim");
+    assert_eq!(requeued["status"], "queued");
+    assert_eq!(requeued["attempts"], 2);
+    assert_eq!(requeued["preempted_by"], "check-starving");
+
+    // With its log writable again, the next attempt runs as usual.
+    fs::remove_dir(&log).unwrap();
+    fs::write(path("starving-release"), "release").unwrap();
+    fs::write(path("victim-release"), "release").unwrap();
+    assert_eq!(wait_status(&state, "check-victim", "passed")["attempts"], 2);
+    let (exit, stderr) = broker.terminate_with_stderr();
+    assert!(exit.success(), "{stderr}");
+    let reported = format!(
+        "AGCoord: incident: cannot open the log of check-victim at {}: ",
+        log.display()
+    );
+    assert!(stderr.contains(&reported), "{stderr}");
+    for written in [
+        fs::read_to_string(path("first-attempt.log")).unwrap(),
+        run_log(&state, "check-victim"),
+    ] {
+        assert!(!written.contains("AGCoord: preempted by"), "{written}");
+    }
 }
 
 #[test]
@@ -11018,7 +11382,430 @@ fn a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_
         log.contains("did not start check-unstarted after 3 requeues"),
         "{log}"
     );
+    // Failing before the provider accepted the job counts toward the pool's threshold and
+    // backs nothing off.
+    let pool = &snapshot(&state).unwrap()["overflow_pools"][0];
+    assert_eq!(pool["consecutive_prestart_failures"], 4, "{pool}");
+    assert_eq!(pool["capacity_backoff"], Value::Null, "{pool}");
+    assert_eq!(pool["consecutive_start_wait_timeouts"], 0, "{pool}");
     assert!(broker.terminate().success());
+}
+
+/// Write a test-owned executor that reports the carried command `submitted` through the
+/// broker's stage callback, as a provider that accepted the job but has no machine yet,
+/// then waits for `go` before it reports `running` and runs the command.  Stopped before
+/// `go`, it runs `on_stop`, such as `exit 123` (nothing started).  Each start appends a line
+/// to `attempts`.
+fn write_submitting_executor(
+    directory: &Path,
+    go: &Path,
+    attempts: &Path,
+    on_stop: &str,
+) -> PathBuf {
+    let executor = directory.join("agcoord-submitting-executor");
+    fs::write(
+        &executor,
+        format!(
+            "#!/bin/sh\n\
+             echo \"$AGCOORD_RUN_ID\" >>'{attempts}'\n\
+             trap '{on_stop}' TERM\n\
+             token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)\n\
+             report() {{ '{broker}' overflow-stage --state-dir \"$AGCOORD_STATE_DIR\" \
+             --run-id \"$AGCOORD_RUN_ID\" --stage \"$1\" --owner-pid $$ \
+             --owner-start-token \"$token\" >/dev/null || exit 125; }}\n\
+             report submitted\n\
+             while [ ! -e '{go}' ]; do sleep 0.02; done\n\
+             report running\n\
+             trap - TERM\n\
+             while [ \"$1\" != -- ]; do shift; done\n\
+             shift\n\
+             exec \"$@\"\n",
+            attempts = attempts.display(),
+            go = go.display(),
+            broker = BROKER,
+            on_stop = on_stop,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    executor
+}
+
+#[test]
+fn a_start_wait_timeout_after_submission_backs_the_pool_off_without_charging_anything() {
+    let temporary = TestDirectory::new("overflow-capacity-backoff");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let go = temporary.path().join("go");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_submitting_executor(temporary.path(), &go, &attempts, "exit 123");
+    // A threshold of one would mark the pool unavailable at its first counted failure.
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "short",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_start_wait": 600,
+            "max_runtime": 3600,
+            "failure_threshold": 1,
+            "probe_after": 300,
+            "budget": {"cpu_hours_per_day": 100},
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    let ran = temporary.path().join("ran");
+    let release = temporary.path().join("release");
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-waiting",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: blocking_command(&ran, &release, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+    let pool = || snapshot(&state).unwrap()["overflow_pools"][0].clone();
+    let mut offset = 0;
+    // More timeouts than the job's three pre-start returns; the backoff doubles from
+    // probe_after and stops growing at 30 minutes.
+    for (timeout, backoff) in [(1, 300), (2, 600), (3, 1200), (4, 1800), (5, 1800)] {
+        wait_for(Duration::from_secs(5), || {
+            line_count(&attempts) == timeout
+                && status(&state, "check-waiting")["overflow_stages"]["submitted"].is_string()
+        });
+        offset += 601;
+        set_overflow_clock(&state, offset);
+        wait_for(Duration::from_secs(5), || {
+            status(&state, "check-waiting")["status"] != "running"
+        });
+        let row = status(&state, "check-waiting");
+        let record = pool();
+        assert_eq!(record["consecutive_prestart_failures"], 0, "{record}");
+        assert_eq!(record["available"], true, "{record}");
+        assert_eq!(row["status"], "queued", "{row}");
+        assert_eq!(
+            record["consecutive_start_wait_timeouts"], timeout,
+            "{record}"
+        );
+        // Nothing is charged for the wait.
+        assert_eq!(record["budget"]["used_cpu_hours"], 0.0, "{record}");
+        let backoff_state = &record["capacity_backoff"];
+        assert_eq!(backoff_state["reason"], "overflow-start-wait-exceeded");
+        assert!(backoff_state["until"].is_string(), "{record}");
+        // During the backoff the pool takes no new job.
+        set_overflow_clock(&state, offset + backoff - 2);
+        complete_a_broker_pass(&state, &checkout, &format!("backoff-{timeout}"));
+        assert_eq!(status(&state, "check-waiting")["status"], "queued");
+        assert_eq!(line_count(&attempts), timeout);
+        offset += backoff + 1;
+        set_overflow_clock(&state, offset);
+        complete_a_broker_pass(&state, &checkout, &format!("after-backoff-{timeout}"));
+    }
+    // A machine arrives: the job runs, and its running report ends the backoff.
+    wait_for(Duration::from_secs(5), || line_count(&attempts) == 6);
+    fs::write(&go, "go").unwrap();
+    wait_for(Duration::from_secs(5), || ran.exists());
+    // While the job still runs, before its end settles the pool, the running report alone
+    // has reset the count.
+    assert_eq!(status(&state, "check-waiting")["status"], "running");
+    let record = pool();
+    assert_eq!(record["capacity_backoff"], Value::Null, "{record}");
+    assert_eq!(record["consecutive_start_wait_timeouts"], 0, "{record}");
+    fs::write(&release, "release").unwrap();
+    let passed = wait_status(&state, "check-waiting", "passed");
+    assert_eq!(passed["pool"], "short");
+    let log = run_log(&state, "check-waiting");
+    assert!(!log.contains("(return 1/3)"), "{log}");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn start_wait_timeouts_of_jobs_placed_together_grow_the_capacity_backoff_once() {
+    let temporary = TestDirectory::new("overflow-capacity-shortage");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let go = temporary.path().join("go");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_submitting_executor(temporary.path(), &go, &attempts, "exit 123");
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "pair",
+            "capacities": {"jobs": 2, "cpu": 4},
+            "executor": [executor.to_str().unwrap()],
+            "max_start_wait": 600,
+            "max_runtime": 3600,
+            "probe_after": 300,
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    let jobs = ["check-left", "check-right"];
+    for (index, run_id) in jobs.iter().enumerate() {
+        submit_overflow_ok(
+            &state,
+            &Submission {
+                run_id,
+                kind: "check",
+                repository: &format!("repo-{index}"),
+                checkout: &checkout,
+                command: touch_command(&temporary.path().join(run_id)),
+                gate_run_id: None,
+            },
+            &[("cpu", 2)],
+        );
+    }
+    let pool = || snapshot(&state).unwrap()["overflow_pools"][0].clone();
+    let mut offset = 0;
+    // Two rounds of one shortage: both jobs time out together each time.
+    for (round, timeouts, backoff) in [(1, 1, 300), (2, 2, 600)] {
+        wait_for(Duration::from_secs(5), || {
+            line_count(&attempts) == 2 * round
+                && jobs.iter().all(|run_id| {
+                    status(&state, run_id)["overflow_stages"]["submitted"].is_string()
+                })
+        });
+        offset += 601;
+        set_overflow_clock(&state, offset);
+        wait_for(Duration::from_secs(5), || {
+            jobs.iter()
+                .all(|run_id| status(&state, run_id)["status"] == "queued")
+        });
+        let record = pool();
+        assert_eq!(
+            record["consecutive_start_wait_timeouts"], timeouts,
+            "{record}"
+        );
+        assert_eq!(record["consecutive_prestart_failures"], 0, "{record}");
+        assert!(record["capacity_backoff"]["until"].is_string(), "{record}");
+        offset += backoff + 1;
+        set_overflow_clock(&state, offset);
+        // An idle broker wakes for the backoff's end on its real clock; wake it now that the
+        // test clock has passed it.
+        complete_a_broker_pass(&state, &checkout, &format!("shortage-{round}"));
+    }
+    wait_for(Duration::from_secs(5), || line_count(&attempts) == 6);
+    fs::write(&go, "go").unwrap();
+    for run_id in jobs {
+        wait_status(&state, run_id, "passed");
+    }
+    assert!(broker.terminate().success());
+}
+
+/// Place one job on a pool whose executor reports `submitted` and runs `on_stop` when the
+/// start wait stops it, and show that the job is requeued with a capacity backoff.
+fn a_capacity_stop_requeues_whatever_the_executor_exit(name: &str, on_stop: &str) {
+    let temporary = TestDirectory::new(name);
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let go = temporary.path().join("go");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_submitting_executor(temporary.path(), &go, &attempts, on_stop);
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "short",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_start_wait": 600,
+            "max_runtime": 3600,
+            "failure_threshold": 1,
+            "probe_after": 300,
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-stopped",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: touch_command(&temporary.path().join("ran")),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+    wait_for(Duration::from_secs(5), || {
+        status(&state, "check-stopped")["overflow_stages"]["submitted"].is_string()
+    });
+    set_overflow_clock(&state, 601);
+    wait_for(Duration::from_secs(10), || {
+        status(&state, "check-stopped")["status"] != "running"
+    });
+    let row = status(&state, "check-stopped");
+    assert_eq!(row["status"], "queued", "{row}");
+    let pool = &snapshot(&state).unwrap()["overflow_pools"][0];
+    assert_eq!(pool["available"], true, "{pool}");
+    assert_eq!(pool["consecutive_prestart_failures"], 0, "{pool}");
+    assert_eq!(pool["consecutive_start_wait_timeouts"], 1, "{pool}");
+    assert!(pool["capacity_backoff"]["until"].is_string(), "{pool}");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn an_executor_exiting_143_at_a_capacity_stop_still_requeues_the_job() {
+    a_capacity_stop_requeues_whatever_the_executor_exit("overflow-capacity-143", "exit 143");
+}
+
+#[test]
+fn an_executor_killed_at_a_capacity_stop_still_requeues_the_job() {
+    a_capacity_stop_requeues_whatever_the_executor_exit("overflow-capacity-killed", "kill -9 $$");
+}
+
+#[test]
+fn a_follower_that_sees_a_capacity_backoff_requeue_finds_its_line_in_the_log() {
+    let temporary = TestDirectory::new("overflow-backoff-line-before-commit");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let go = temporary.path().join("go");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_submitting_executor(temporary.path(), &go, &attempts, "exit 123");
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "short",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_start_wait": 600,
+            "max_runtime": 3600,
+            "probe_after": 300,
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let mut broker = RunningBroker::start_with_options(
+        &state,
+        &[("jobs", 4), ("cpu", 1)],
+        &["--stop-after", "finish-commit"],
+    );
+    let ran = temporary.path().join("ran");
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-backoff-log",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: touch_command(&ran),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+    wait_for(Duration::from_secs(5), || {
+        line_count(&attempts) == 1
+            && status(&state, "check-backoff-log")["overflow_stages"]["submitted"].is_string()
+    });
+    set_overflow_clock(&state, 601);
+    wait_until_stopped(&broker, || {
+        status(&state, "check-backoff-log")["status"] == "queued"
+    });
+    let requeued = status(&state, "check-backoff-log");
+    let log = follower_log(&state, "check-backoff-log");
+    assert!(
+        log.contains(
+            "AGCoord: overflow pool short accepted check-backoff-log but had no machine for it \
+             within its start wait; requeued at its original position with nothing charged; the \
+             pool's capacity backoff runs until "
+        ) && log.ends_with(" (1 start-wait timeouts in a row)\n"),
+        "{log}"
+    );
+    assert_eq!(requeued["log_bytes"], log.len());
+    signal_process(broker.pid(), "-CONT");
+    assert!(broker.terminate().success());
+    assert_eq!(run_log(&state, "check-backoff-log"), log);
+    assert_eq!(log.matches("AGCoord: ").count(), 1, "{log}");
+    assert!(!ran.exists());
+}
+
+#[test]
+fn a_follower_that_sees_a_run_requeued_or_ended_finds_the_coordinator_line_in_its_log() {
+    let temporary = TestDirectory::new("overflow-line-before-commit");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let attempts = temporary.path().join("attempts");
+    let executor = temporary.path().join("agcoord-test-unstarted-executor");
+    fs::write(
+        &executor,
+        format!(
+            "#!/bin/sh\necho start >>'{}'\necho 'executor could not start' >&2\nexit 123\n",
+            attempts.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "never",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "max_runtime": 60,
+            "failure_threshold": 10,
+        }),
+    );
+    // The broker stops itself right after each commit that returns the run to the queue or
+    // ends it, which is when a follower can first see that row.
+    let mut broker = RunningBroker::start_with_options(
+        &state,
+        &[("jobs", 4), ("cpu", 1)],
+        &["--stop-after", "finish-commit"],
+    );
+    let ran = temporary.path().join("ran");
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-unstarted",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: touch_command(&ran),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+
+    for returns in 1..=3 {
+        wait_until_stopped(&broker, || line_count(&attempts) == returns);
+        let requeued = status(&state, "check-unstarted");
+        assert_eq!(requeued["status"], "queued");
+        let log = follower_log(&state, "check-unstarted");
+        assert!(
+            log.ends_with(&format!(
+                "executor could not start\nAGCoord: overflow pool never did not start \
+                 check-unstarted; requeued at its original position (return {returns}/3)\n"
+            )),
+            "{log}"
+        );
+        signal_process(broker.pid(), "-CONT");
+    }
+    wait_until_stopped(&broker, || line_count(&attempts) == 4);
+    // A follower that reads the ended row prints the log to its end and exits; the line that
+    // says why the run ended is already there.
+    let ended = status(&state, "check-unstarted");
+    assert_eq!(ended["status"], "interrupted");
+    assert_eq!(ended["failure_reason"], "overflow-not-started");
+    let log = follower_log(&state, "check-unstarted");
+    let closing = "AGCoord: overflow pool never did not start check-unstarted after 3 requeues; \
+                   ending interrupted (overflow-not-started)\n";
+    assert!(log.ends_with(closing), "{log}");
+    assert_eq!(ended["log_bytes"], log.len());
+    signal_process(broker.pid(), "-CONT");
+    assert!(broker.terminate().success());
+    // Nothing was added once the run had ended, and no line was written twice.
+    assert_eq!(run_log(&state, "check-unstarted"), log);
+    assert_eq!(log.matches("AGCoord: ").count(), 4, "{log}");
+    assert!(!ran.exists());
 }
 
 #[test]
@@ -12243,6 +13030,253 @@ fn land_batch_selects_compatible_candidates_and_manages_claims() {
     wait_status(&state, "land-3", "passed");
     wait_status(&state, "land-4", "passed");
     assert!(broker.terminate().success());
+}
+
+/// Submit one `land` request of the batch-test repository, for publication request
+/// `request`, from its own worktree and branch, whose land runner runs `command` directly.
+fn submit_batch_land(
+    state: &Path,
+    run_id: &str,
+    worktree: &Path,
+    branch: &str,
+    request: &str,
+    command: &[String],
+) {
+    for args in [
+        vec!["init", "-q", "-b", branch],
+        vec!["config", "user.name", "AGCoord test"],
+        vec!["config", "user.email", "test@example.invalid"],
+        vec!["commit", "-q", "--allow-empty", "-m", "initial"],
+    ] {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(worktree)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let head = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let passthrough = worktree.join("agcoord-test-land-python");
+    fs::write(
+        &passthrough,
+        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&passthrough, fs::Permissions::from_mode(0o755)).unwrap();
+    let worktree_id = format!("worktree-{run_id}");
+    let pid = std::process::id().to_string();
+    let land_python = format!("_AGCOORD_LAND_PYTHON={}", passthrough.display());
+    let mut arguments = vec![
+        "submit",
+        "--state-dir",
+        state_argument(state),
+        "--run-id",
+        run_id,
+        "--kind",
+        "land",
+        "--label",
+        run_id,
+        "--repository-id",
+        "repo-batch",
+        "--repository",
+        "repo-batch",
+        "--worktree-id",
+        &worktree_id,
+        "--checkout",
+        worktree.to_str().unwrap(),
+        "--branch",
+        branch,
+        "--head",
+        &head,
+        "--resource",
+        "jobs=1",
+        "--caller-pid",
+        &pid,
+        "--publication-adapter",
+        "github",
+        "--publication-request-json",
+        request,
+        "--env",
+        &land_python,
+        "--",
+    ];
+    arguments.extend(command.iter().map(String::as_str));
+    let output = Command::new(BROKER).args(arguments).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_batch_member_that_ends_already_has_the_batch_log() {
+    let temporary = TestDirectory::new("land-batch-member-log");
+    let state = temporary.path().join("state");
+    let worktrees: Vec<PathBuf> = (1..=5)
+        .map(|index| temporary.path().join(format!("wt{index}")))
+        .collect();
+    for worktree in &worktrees {
+        fs::create_dir(worktree).unwrap();
+    }
+    // The broker stops itself right after each commit that ends a run.
+    let mut broker = RunningBroker::start_with_options(
+        &state,
+        &[("jobs", 1)],
+        &["--stop-after", "finish-commit"],
+    );
+    let entered_hold = temporary.path().join("hold-entered");
+    let release_hold = temporary.path().join("hold-release");
+    let entered_gate = temporary.path().join("gate-entered");
+    let release_gate = temporary.path().join("gate-release");
+    let _releases = ReleaseFiles(vec![release_hold.clone(), release_gate.clone()]);
+    submit_ok(
+        &state,
+        &Submission {
+            run_id: "hold-slot",
+            kind: "check",
+            repository: "repo-hold",
+            checkout: &worktrees[0],
+            command: blocking_command(&entered_hold, &release_hold, None),
+            gate_run_id: None,
+        },
+    );
+    wait_for(Duration::from_secs(5), || entered_hold.exists());
+
+    // The leader's gate prints a line, then fails once it is released.
+    let gate = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "echo 'combined gate output'; touch \"$1\"; i=0; \
+         while [ ! -e \"$2\" ] && [ \"$i\" -lt 500 ]; do sleep 0.02; i=$((i + 1)); done; exit 3"
+            .to_owned(),
+        "agcoord-test".to_owned(),
+        entered_gate.to_str().unwrap().to_owned(),
+        release_gate.to_str().unwrap().to_owned(),
+    ];
+    for (index, run_id) in ["land-1", "land-2", "land-3", "land-4"]
+        .into_iter()
+        .enumerate()
+    {
+        let branch = format!("feat/{run_id}");
+        let request = (101 + index).to_string();
+        submit_batch_land(
+            &state,
+            run_id,
+            &worktrees[index + 1],
+            &branch,
+            &request,
+            &gate,
+        );
+    }
+    fs::write(&release_hold, "release").unwrap();
+    wait_until_stopped(&broker, || {
+        status(&state, "hold-slot")["status"] == "passed"
+    });
+    signal_process(broker.pid(), "-CONT");
+    wait_for(Duration::from_secs(10), || entered_gate.exists());
+
+    let leader = status(&state, "land-1");
+    let pid = leader["worker_pid"].as_u64().unwrap().to_string();
+    let token: String = rusqlite::Connection::open(state.join("queue.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT worker_start_token FROM runs WHERE run_id = 'land-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let identity = [
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-1",
+        "--worker-pid",
+        &pid,
+        "--worker-start-token",
+        &token,
+        "--checkout",
+        leader["checkout"].as_str().unwrap(),
+        "--head",
+        leader["head_sha"].as_str().unwrap(),
+    ];
+    let claimed = Command::new(BROKER)
+        .arg("claim-batch")
+        .args(identity)
+        .args(["--members-json", r#"["land-2","land-3","land-4"]"#])
+        .output()
+        .unwrap();
+    assert!(
+        claimed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&claimed.stderr)
+    );
+
+    // The leader reports a member's result; that command stops right after the member's
+    // terminal commit, where a follower of the member can first see it ended.
+    let finished = Command::new(BROKER)
+        .arg("batch-finish")
+        .args(identity)
+        .args([
+            "--member-run-id",
+            "land-2",
+            "--exit-status",
+            "0",
+            "--gate-exit-status",
+            "0",
+            "--crash-after",
+            "finish-commit",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        finished.status.code(),
+        Some(86),
+        "{}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    assert_eq!(status(&state, "land-2")["status"], "passed");
+    let log = follower_log(&state, "land-2");
+    assert!(log.contains("combined gate output\n"), "{log:?}");
+
+    // The leader's gate fails while the other members are still in its batch, so they end
+    // with the leader. One of them has a directory where its log would be, so the batch log
+    // cannot be copied there: the member still ends, and the broker reports the failure.
+    let unwritable = state.join("logs").join("land-4.log");
+    fs::create_dir(&unwritable).unwrap();
+    fs::write(&release_gate, "release").unwrap();
+    wait_until_stopped(&broker, || status(&state, "land-1")["status"] == "failed");
+    let member = status(&state, "land-3");
+    assert_eq!(member["status"], "failed");
+    let log = follower_log(&state, "land-3");
+    assert!(log.contains("combined gate output\n"), "{log:?}");
+    assert_eq!(member["log_bytes"], log.len());
+    assert_eq!(status(&state, "land-4")["status"], "failed");
+    assert!(unwritable.is_dir());
+    signal_process(broker.pid(), "-CONT");
+    let (exit, stderr) = broker.terminate_with_stderr();
+    assert!(exit.success(), "{stderr}");
+    let reported = format!(
+        "AGCoord: incident: cannot copy the log of batch leader land-1 at {} to member land-4 \
+         at {}: ",
+        state.join("logs").join("land-1.log").display(),
+        unwritable.display()
+    );
+    assert!(stderr.contains(&reported), "{stderr}");
 }
 
 #[test]
@@ -13938,6 +14972,10 @@ fn cgroup_fixture_classifies_cgroup_oom_with_oom_and_oom_kill_as_memory_oom() {
 }
 
 fn spawn_wait(state_dir: &Path, run_id: &str, seen_status: &str) -> Child {
+    spawn_wait_with(state_dir, run_id, seen_status, &[])
+}
+
+fn spawn_wait_with(state_dir: &Path, run_id: &str, seen_status: &str, extra: &[&str]) -> Child {
     Command::new(BROKER)
         .args([
             "wait",
@@ -13950,6 +14988,7 @@ fn spawn_wait(state_dir: &Path, run_id: &str, seen_status: &str) -> Child {
             "--attempts",
             "1",
         ])
+        .args(extra)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -14092,4 +15131,114 @@ fn a_blocking_wait_returns_on_a_change_or_owner_loss_and_ends_when_its_input_clo
     wait_for(Duration::from_secs(10), || {
         status(&state, "check-waiting")["finished_at"].is_string()
     });
+}
+
+/// A job that prints `started`, prints `more` once `more` exists, and ends once `release`
+/// exists or this test process has exited.
+fn printing_when_told(more: &Path, release: &Path) -> Vec<String> {
+    vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "echo started; \
+         while [ ! -e \"$1\" ] && kill -0 \"$3\" 2>/dev/null; do sleep 0.02; done; echo more; \
+         while [ ! -e \"$2\" ] && kill -0 \"$3\" 2>/dev/null; do sleep 0.02; done"
+            .to_owned(),
+        "agcoord-test".to_owned(),
+        more.to_str().unwrap().to_owned(),
+        release.to_str().unwrap().to_owned(),
+        std::process::id().to_string(),
+    ]
+}
+
+#[test]
+fn a_blocking_wait_given_a_log_offset_also_returns_once_the_log_grows_past_it() {
+    let temporary = TestDirectory::new("blocking-log-wait");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let more = temporary.path().join("more");
+    let release = temporary.path().join("release");
+    let _release = ReleaseFiles(vec![more.clone(), release.clone()]);
+    let _broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    submit_ok(
+        &state,
+        &Submission {
+            run_id: "check-printing",
+            kind: "check",
+            repository: "repo-log-wait",
+            checkout: &checkout,
+            command: printing_when_told(&more, &release),
+            gate_run_id: None,
+        },
+    );
+    let started = "started\n".len() as u64;
+    wait_for(Duration::from_secs(10), || {
+        status(&state, "check-printing")["log_bytes"] == json!(started)
+    });
+    let running = status(&state, "check-printing");
+    assert_eq!(running["status"], "running");
+
+    // Output already past the offset is compared only from the wait's second read, so a wait
+    // that ends for new output has lasted a read interval however busy the run.
+    let behind = Instant::now();
+    let caught_up = finished_within(
+        spawn_wait_with(&state, "check-printing", "running", &["--log-offset", "0"]),
+        Duration::from_secs(5),
+    );
+    assert!(behind.elapsed() >= Duration::from_millis(250));
+    assert!(
+        caught_up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&caught_up.stderr)
+    );
+    let row: Value = serde_json::from_slice(&caught_up.stdout).unwrap();
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["log_bytes"], json!(started));
+
+    // At the log's end the wait holds while the run prints nothing...
+    let offset = started.to_string();
+    let mut quiet = spawn_wait_with(
+        &state,
+        "check-printing",
+        "running",
+        &["--log-offset", &offset],
+    );
+    thread::sleep(Duration::from_millis(600));
+    assert!(
+        quiet.try_wait().unwrap().is_none(),
+        "the wait returned although the run printed nothing"
+    );
+    // ...and returns the still running run once it prints more.
+    fs::write(&more, "more").unwrap();
+    let grown = finished_within(quiet, Duration::from_secs(5));
+    assert!(
+        grown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&grown.stderr)
+    );
+    let row: Value = serde_json::from_slice(&grown.stdout).unwrap();
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["log_bytes"], json!("started\nmore\n".len()));
+
+    let invalid = run(&[
+        "wait",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "check-printing",
+        "--status",
+        "running",
+        "--attempts",
+        "1",
+        "--log-offset",
+        "-1",
+    ]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&invalid.stderr).unwrap()["code"],
+        "broker-wait-invalid"
+    );
+
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, "check-printing", "passed");
 }

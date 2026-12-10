@@ -91,25 +91,35 @@ A client waiting for one run uses neither the socket nor a polling loop of short
 starts one process:
 
 ```text
-agcoord-broker wait --state-dir PATH --run-id ID --status STATUS --attempts N
+agcoord-broker wait --state-dir PATH --run-id ID --status STATUS --attempts N [--log-offset BYTES]
 ```
 
 `STATUS` and `N` are the `status` and `attempts` of the run's last `status` object the client
-saw. The command opens the spool once and repeatedly reads only that run's status, attempt
-count, and queue position, in one statement that counts no further than position 65, and probes
-the owner lock: every quarter of a second while the run is running or among the first eight
+saw. A client streaming the run's output passes `BYTES`, how much of the run's log it has read,
+and the wait then also ends once the log is larger, so the client waits for new output instead of
+polling for it. The command opens the spool once and repeatedly reads only that run's status, attempt
+count, and queue position, in one statement that counts no further than position 65, probes
+the owner lock, and, given `BYTES`, reads the size of the run's log: every quarter of a second
+while the run is running or among the first eight
 queued, and for a run further back every quarter of a second times its position divided by
 eight, at most every two seconds. Readers are not free: each holds a SQLite connection whose
 file locks every other reader's lock call scans, so reading the many runs far back less often
 keeps the waiters' total cost close to proportional to their number. It prints the run's
-ordinary `status` object and exits 0 as soon as the status or attempt count differs, or when no broker owns the
+ordinary `status` object and exits 0 as soon as the status or attempt count differs, as soon as
+the log is larger than `BYTES` when given, or when no broker owns the
 spool, so its caller can reconnect; an unknown run is `broker-run-unknown`, and a missing or
-malformed argument is `broker-wait-invalid`, never the generic `broker-command-invalid`. It holds no read
+malformed argument is `broker-wait-invalid`, never the generic `broker-command-invalid`. The log
+size is compared from the second read on, so a wait that ends for new output has lasted at least
+one read interval, and a client following a run that prints continuously starts at most one wait
+per interval rather than one per line. The printed object says which ended the wait: one whose
+status and attempt count are those the caller passed, and whose `log_bytes` is not larger than
+`BYTES`, means no broker owns the spool. It holds no read
 transaction between reads, so it never delays a checkpoint. The caller keeps the command's
 standard input open for as long as it wants the wait: when that input reaches end of file,
 because the caller exited or closed it, the command exits with `broker-wait-abandoned`, so a
 killed client never leaves a waiter behind. A wait costs one process for as long as the run
-does not change, however long that is, and its reads are indexed lookups. Because it blocks, `wait` is a
+does not change and, given `BYTES`, prints nothing, however long that is, and its reads are
+indexed lookups and one file size. Because it blocks, `wait` is a
 command-line command only and is never dispatched over the socket, where it would stall the
 broker's single serving thread.
 
@@ -119,6 +129,37 @@ that line released before `wait` existed refuses it as `broker-command-invalid`;
 receives that refusal, and only that one, stops asking that broker and polls `status` instead,
 with the back-off the [coordinator guide](coordinator.md#observation-and-cancellation)
 describes. Any other refusal of `wait` is reported, not read as an older broker.
+
+### Reading a run's log
+
+```text
+agcoord-broker log --state-dir PATH --run-id ID --offset BYTES --limit BYTES
+```
+
+returns one page of the run's combined log: at most `--limit` bytes, from 1 to 65536, starting
+at byte `--offset`, which must not be past the log's end (`broker-log-range-invalid`):
+
+```json
+{
+  "run_id": "check-0123456789ab",
+  "offset": 0,
+  "next_offset": 12,
+  "data": "aGVsbG8gd29ybGQK",
+  "text": "hello world\n",
+  "eof": true
+}
+```
+
+`data` holds the page's exact bytes in standard padded base64, `next_offset` is `offset` plus
+their number and is where the next page starts, and `eof` says that the page reached the end of
+the log as it stood. A page ends where its byte count does, which can be inside a multi-byte
+UTF-8 character, and a job may print bytes that are not UTF-8 at all. `text` is the page decoded
+on its own, with U+FFFD for each invalid or incomplete sequence, so it is right only for a
+reader of that one page. A reader that joins pages decodes their `data` as one stream: it keeps
+the bytes of a character that a page ends inside and decodes them with the page that completes
+it. It decodes what is still incomplete, as U+FFFD, only when it stops reading at the log's end;
+a reader following a running job stops only once the job has ended and its log can grow no
+further. Offsets therefore count the bytes a reader has received, not the characters it printed.
 
 ## Trust model
 
@@ -467,6 +508,22 @@ receipts, failure reason, exit status, authoritative gate status, and publicatio
 transition and its durable evidence commit atomically. The pump retries only SQLite busy or
 locked results; semantic and structural failures are terminal or broker-fatal according to the
 coordinator contract.
+
+The broker writes the coordinator lines that explain an end or a return to the queue (an
+overflow pool's return or exhaustion, a preemption notice or incident) into the run's log, and
+makes a batch member it ends a copy of its leader's log, inside the transaction that records the
+change and before it commits. A reader that sees the new status and reads the log to its end
+therefore reads them, and `log_bytes` in that status covers them. A pass that reaches the same
+transition again, after its commit failed or when a replacement owner completes a preemption
+requeue, appends its lines only when the log does not already end with exactly those lines.
+
+The row is authoritative; the log describes what the broker decided. When the owner is lost
+between writing the lines and committing, the lines stay in the log although their transition
+never committed, and a replacement owner decides the row again from what is durable, possibly
+differently: an overflow check whose executor exit status was lost ends `interrupted` with
+`worker-result-lost` while its log says it was requeued. A log write or copy that fails does not
+hold up the transition: the broker commits it without the lines and reports each failure on
+standard error as an `AGCoord: incident:` line that names the run and the log's path.
 
 ### Stable refusal envelope
 

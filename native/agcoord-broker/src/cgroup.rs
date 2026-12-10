@@ -941,6 +941,19 @@ fn current_cgroup_path() -> CgroupResult<PathBuf> {
     Ok(current)
 }
 
+/// The directory of the calling process's own unified cgroup, under a cgroup2 mount that
+/// shows it.
+pub fn current_group_directory() -> CgroupResult<PathBuf> {
+    let current = current_cgroup_path()?;
+    let mounts = cgroup_mounts().map_err(|_| CgroupError::new("mountinfo-unreadable"))?;
+    let mount = mounts
+        .iter()
+        .filter(|mount| current.starts_with(&mount.root))
+        .min_by_key(|mount| mount.path.components().count())
+        .ok_or_else(|| CgroupError::new("unified-mount-unavailable"))?;
+    cgroup_bind_source(mount, &current)
+}
+
 fn cgroup_bind_source(mount: &CgroupMount, current: &Path) -> CgroupResult<PathBuf> {
     let relative = current
         .strip_prefix(&mount.root)

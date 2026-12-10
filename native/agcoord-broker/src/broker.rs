@@ -2,16 +2,16 @@ use crate::error::{AppError, Result};
 use crate::host;
 use crate::overflow::Pool;
 use crate::platform::{
-    OwnerLock, process_group_exists, same_worker_process, signal_process_group,
-    worker_identity_conflicts,
+    GroupMember, OwnerLock, group_members, process_group_exists, same_worker_process,
+    signal_process_group, worker_identity_conflicts,
 };
 use crate::store::{
     LiveSchedulerState, Paths, RunRecord, configured_preempt_after, configured_stop_grace, connect,
-    copy_leader_log_to_member, initialize_native, load_live_runs, load_live_scheduler_state,
-    load_run, load_runs, local_allocations, local_blockers, maintain_child_cpu_leases,
-    maintenance_record, map_database_error, mark_maintenance_drained, now, overflow_candidate,
-    parse_land_options, publication_failure_reason, reconcile_batch_on_leader_exit,
-    select_land_batch_candidates, starving_row, validate_child_cpu_leases,
+    initialize_native, load_live_runs, load_live_scheduler_state, load_run, load_running_state,
+    load_runs, local_allocations, local_blockers, maintain_child_cpu_leases, maintenance_record,
+    map_database_error, mark_maintenance_drained, now, overflow_candidate, parse_land_options,
+    publication_failure_reason, reconcile_batch_on_leader_exit, select_land_batch_candidates,
+    starving_row, validate_child_cpu_leases,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
 use crate::{cgroup, overflow, preempt, project_quota, resources, socket};
@@ -34,6 +34,12 @@ const IDENTITY_COMMIT_RETRY_BOUND: Duration = Duration::from_millis(1500);
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// Failure reason of a job a stopping broker ended after its stop grace.
 const BROKER_STOPPED: &str = "broker-stopped";
+/// How long the managed service's broker waits, before it exits after a stop or a drain, for
+/// the processes still in its own cgroup, such as the cleanup a stopped overflow executor
+/// handed off to delete its remote job.
+const CLEANUP_GRACE: Duration = Duration::from_secs(60);
+/// How often that wait looks for the processes again.
+const CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub struct ServeOptions {
@@ -47,6 +53,11 @@ pub struct ServeOptions {
     pub cgroup_fixture: Option<PathBuf>,
     pub project_quota_fixture: Option<PathBuf>,
     pub local_userns: Option<bool>,
+    /// A wait before exit that replaces the managed service's, in any broker (tests only).
+    pub cleanup_grace: Option<Duration>,
+    /// A cgroup directory whose processes the wait counts instead of the broker's own
+    /// (tests only).
+    pub cleanup_cgroup: Option<PathBuf>,
 }
 
 pub struct Broker {
@@ -67,8 +78,12 @@ pub struct Broker {
     /// Held for the owner's lifetime so its per-tick connections are never the spool's last.
     /// Closing the last connection to a WAL database checkpoints and deletes the WAL under an
     /// exclusive lock that every opening reader waits behind, which a slow disk stretches past
-    /// a short `database_timeout`.
-    _spool_anchor: Connection,
+    /// a short `database_timeout`.  Its `data_version` also tells the scheduler whether any
+    /// other connection, in this process or another, committed since the last admission pass.
+    spool_anchor: Connection,
+    /// What the last admission pass that found nothing more to start depended on; `None`
+    /// until one completes, and after any pass that failed part way.
+    settled: Option<Settled>,
     /// Overflow pools in the configured order of preference.
     overflow_pools: Vec<Pool>,
     children: HashMap<String, NativeWorker>,
@@ -79,10 +94,55 @@ pub struct Broker {
     stopped: Arc<AtomicBool>,
     stop_signals: usize,
     stop_grace: Duration,
+    /// How long to wait before exit for the processes still in the broker's cgroup; `None`
+    /// exits at once.
+    cleanup_grace: Option<Duration>,
+    /// The directory of that cgroup: the managed service's verified supervisor subgroup, a
+    /// test's stand-in, or `None` for the one `/proc/self/cgroup` names.
+    cleanup_cgroup: Option<PathBuf>,
     /// How long the oldest starving row waits, from when it last entered the queue, before
     /// it may preempt later checks.
     preempt_after: Duration,
     idle_since: Option<Instant>,
+}
+
+/// The inputs an admission pass that started nothing depended on.  While the spool is
+/// unchanged and its wake time has not come, another pass would decide the same, so the
+/// broker skips it and its cost does not grow with the queue.
+struct Settled {
+    /// The anchor connection's `data_version` read before the pass.
+    data_version: i64,
+    /// The earliest moment a time threshold the pass found pending could admit, place, or
+    /// preempt a row, or abandon a preemption, with no change to the spool.
+    wake: Option<Instant>,
+}
+
+/// The longest an admission pass that started nothing is trusted before the queue is walked
+/// again, whatever its thresholds say.
+const MAX_WAKE: Duration = Duration::from_secs(60);
+
+/// The earliest of the moments an admission pass found it must look again by.
+#[derive(Default)]
+struct Wake(Option<Instant>);
+
+impl Wake {
+    /// Look again once `seconds` have passed; at once for zero.
+    ///
+    /// The thresholds are measured on the wall clock but the wake is kept on the monotonic
+    /// clock, which stops while the machine is suspended, so no wake is set further than
+    /// `MAX_WAKE` ahead: a threshold that came due during a suspension acts within that.
+    fn after(&mut self, seconds: f64) {
+        let seconds = if seconds.is_finite() {
+            seconds.clamp(0.0, MAX_WAKE.as_secs_f64())
+        } else {
+            0.0
+        };
+        self.at(Instant::now() + Duration::from_secs_f64(seconds));
+    }
+
+    fn at(&mut self, moment: Instant) {
+        self.0 = Some(self.0.map_or(moment, |earlier| earlier.min(moment)));
+    }
 }
 
 /// A preemption the scheduler decided on in one pass: the starving row and the running
@@ -204,8 +264,12 @@ impl Broker {
     }
     pub fn start(options: ServeOptions) -> Result<Self> {
         let managed_host = options.host_preflight.is_some();
+        let mut cleanup_cgroup = options.cleanup_cgroup.clone();
         if let Some(preflight) = &options.host_preflight {
             host::preflight(preflight)?;
+            if cleanup_cgroup.is_none() {
+                cleanup_cgroup = Some(host::service_group(preflight)?);
+            }
         }
         let paths = Paths::new(&options.state_dir);
         paths.prepare()?;
@@ -490,7 +554,8 @@ impl Broker {
             project_quota_backend,
             socket,
             _owner: owner,
-            _spool_anchor: connection,
+            spool_anchor: connection,
+            settled: None,
             overflow_pools,
             children: HashMap::new(),
             pending_setups: HashMap::new(),
@@ -499,6 +564,8 @@ impl Broker {
             stopped,
             stop_signals: 0,
             stop_grace,
+            cleanup_grace: cleanup_grace(managed_host, options.cleanup_grace),
+            cleanup_cgroup,
             preempt_after,
             idle_since: None,
         })
@@ -553,6 +620,7 @@ impl Broker {
                 Err(error) => return Err(error),
             };
             if drained {
+                self.wait_for_left_processes();
                 return Ok(());
             }
             if has_live {
@@ -663,10 +731,12 @@ impl Broker {
         Ok(())
     }
 
+    /// Observe running work, then run an admission pass unless nothing it depends on has
+    /// changed since the last one that started nothing.
     fn pump_once(&mut self) -> Result<()> {
         let connection = connect(&self.paths)?;
         maintain_child_cpu_leases(&connection)?;
-        let state = load_live_scheduler_state(&connection)?;
+        let state = load_running_state(&connection)?;
         self.validate_active(
             &state.active,
             &state.placed,
@@ -689,7 +759,35 @@ impl Broker {
         maintain_child_cpu_leases(&connection)?;
         drop(connection);
 
+        // Read before the pass, so a commit that lands while it runs, the pass's own
+        // included, makes the next tick look again.
+        let data_version = self.spool_data_version()?;
+        if self.settled.as_ref().is_some_and(|settled| {
+            settled.data_version == data_version
+                && settled.wake.is_none_or(|wake| Instant::now() < wake)
+        }) {
+            return Ok(());
+        }
+        self.settled = None;
+        let wake = self.admit()?;
+        self.settled = Some(Settled {
+            data_version,
+            wake: wake.0,
+        });
+        Ok(())
+    }
+
+    fn spool_data_version(&self) -> Result<i64> {
+        self.spool_anchor
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(map_database_error)
+    }
+
+    /// Start, place, or preempt for queued rows until none can be, and say when a time
+    /// threshold could change that with no change to the spool.
+    fn admit(&mut self) -> Result<Wake> {
         loop {
+            let mut wake = Wake::default();
             let connection = connect(&self.paths)?;
             let state = load_live_scheduler_state(&connection)?;
             self.validate_active(
@@ -698,7 +796,11 @@ impl Broker {
                 &state.batch_followers,
                 &state.batch_owners,
             )?;
-            if self.abandon_overdue_preemptions(&connection, &state.preemption)? {
+            if state.recovery {
+                // The proof helper on disk decides admission too; it is not in the spool.
+                wake.after(0.0);
+            }
+            if self.abandon_overdue_preemptions(&connection, &state.preemption, &mut wake)? {
                 // The abandoned preemption no longer holds later rows; plan from that state.
                 continue;
             }
@@ -708,7 +810,7 @@ impl Broker {
             // lacks would only add that row to the victims.
             let plan = match &state.hold {
                 Some(_) => None,
-                None => self.preemption_plan(&connection, &state, &used)?,
+                None => self.preemption_plan(&connection, &state, &used, &mut wake)?,
             };
             let hold = state
                 .hold
@@ -719,18 +821,18 @@ impl Broker {
             let selected = match self.next_admissible(&state, &used, hold.as_ref()) {
                 Some(next) => Some((next, None)),
                 None => self
-                    .next_overflow(&connection, &state, &used, hold.as_ref())?
+                    .next_overflow(&connection, &state, &used, hold.as_ref(), &mut wake)?
                     .map(|(next, pool)| (next, Some(pool))),
             };
             drop(connection);
             let Some((next, pool)) = selected else {
                 let Some(plan) = plan else {
-                    return Ok(());
+                    return Ok(wake);
                 };
                 if self.request_preemption(&plan)? {
                     continue;
                 }
-                return Ok(());
+                return Ok(wake);
             };
             self.start_worker(&next, pool.as_ref())?;
         }
@@ -749,16 +851,19 @@ impl Broker {
         connection: &Connection,
         state: &LiveSchedulerState,
         used: &BTreeMap<String, u64>,
+        wake: &mut Wake,
     ) -> Result<Option<PreemptionPlan>> {
         let Some(starving) = starving_row(&state.active, &state.queued, &self.local_runtime, used)
         else {
             return Ok(None);
         };
-        if starving.kind != "land"
-            && overflow::waited(connection, state.preemption.queued_since(starving))?
-                < self.preempt_after.as_secs_f64()
-        {
-            return Ok(None);
+        if starving.kind != "land" {
+            let waited = overflow::waited(connection, state.preemption.queued_since(starving))?;
+            let threshold = self.preempt_after.as_secs_f64();
+            if waited < threshold {
+                wake.after(threshold - waited);
+                return Ok(None);
+            }
         }
         let candidates: Vec<&RunRecord> = state
             .active
@@ -805,14 +910,26 @@ impl Broker {
         &self,
         connection: &Connection,
         preemption: &preempt::Live,
+        wake: &mut Wake,
     ) -> Result<bool> {
         let mut abandoned = false;
         for stop in &preemption.stops {
-            let overdue = self
-                .cancellation_started
-                .get(&stop.run_id)
-                .is_some_and(|delivered| delivered.elapsed() >= preempt::STOP_BOUND);
-            if stop.abandoned || !overdue || !preempt::abandon(connection, &stop.run_id)? {
+            if stop.abandoned {
+                continue;
+            }
+            let delivered = self.cancellation_started.get(&stop.run_id);
+            let overdue =
+                delivered.is_some_and(|delivered| delivered.elapsed() >= preempt::STOP_BOUND);
+            if !overdue {
+                // Delivering the stop changes nothing in the spool, so look again until it
+                // is delivered and then when its bound runs out.
+                match delivered {
+                    Some(delivered) => wake.at(*delivered + preempt::STOP_BOUND),
+                    None => wake.after(0.0),
+                }
+                continue;
+            }
+            if !preempt::abandon(connection, &stop.run_id)? {
                 continue;
             }
             abandoned = true;
@@ -825,34 +942,89 @@ impl Broker {
                 preemptor = stop.preemptor,
             );
             eprintln!("{incident}");
-            self.append_run_log(&stop.run_id, &incident);
+            self.append_run_log(&stop.run_id, &[incident]);
         }
         Ok(abandoned)
     }
 
-    /// Append one coordinator line to a run's log, starting on a line of its own.
-    fn append_run_log(&self, run_id: &str, line: &str) {
+    /// Append coordinator lines to a run's log, starting on a line of their own.
+    ///
+    /// When the log already ends with exactly these lines it is left as it is, so a pass
+    /// that is repeated after its commit failed, or a preemption requeue that a replacement
+    /// owner completes, does not write them twice.  A log that cannot be written does not
+    /// hold up the change the lines explain: each failure is reported on standard error as
+    /// an incident naming the run and the log's path.
+    fn append_run_log(&self, run_id: &str, lines: &[String]) {
         use std::io::{Read, Seek, SeekFrom, Write};
-        let Ok(mut log) = OpenOptions::new()
+        let path = self.paths.logs.join(format!("{run_id}.log"));
+        let mut log = match OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
             .mode(0o600)
-            .open(self.paths.logs.join(format!("{run_id}.log")))
-        else {
-            return;
+            .open(&path)
+        {
+            Ok(log) => log,
+            Err(error) => {
+                eprintln!(
+                    "AGCoord: incident: cannot open the log of {run_id} at {}: {error}; its \
+                     coordinator lines are not in it",
+                    path.display()
+                );
+                return;
+            }
         };
-        let mut last = [0_u8; 1];
-        let unterminated = log.seek(SeekFrom::End(-1)).is_ok()
-            && log.read_exact(&mut last).is_ok()
-            && last[0] != b'\n';
-        // One append, so the line is never interleaved with output of a worker still alive.
+        let block: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        // The end of the log: as many bytes as the block, and the one before them.
+        let tail = log.seek(SeekFrom::End(0)).and_then(|size| {
+            let mut tail = vec![0_u8; (block.len() as u64 + 1).min(size) as usize];
+            log.seek(SeekFrom::Start(size - tail.len() as u64))?;
+            log.read_exact(&mut tail)?;
+            Ok(tail)
+        });
+        let unterminated = match &tail {
+            Ok(tail)
+                if tail.ends_with(block.as_bytes())
+                    && (tail.len() == block.len() || tail[0] == b'\n') =>
+            {
+                return;
+            }
+            Ok(tail) => tail.last().is_some_and(|last| *last != b'\n'),
+            Err(error) => {
+                eprintln!(
+                    "AGCoord: incident: cannot read the end of the log of {run_id} at {}: \
+                     {error}; its coordinator lines are appended without checking for an \
+                     earlier copy",
+                    path.display()
+                );
+                false
+            }
+        };
+        // One append, so the lines are never interleaved with output of a worker still alive.
         let text = if unterminated {
-            format!("\n{line}\n")
+            format!("\n{block}")
         } else {
-            format!("{line}\n")
+            block
         };
-        let _ = log.write_all(text.as_bytes());
+        if let Err(error) = log.write_all(text.as_bytes()) {
+            eprintln!(
+                "AGCoord: incident: cannot append the coordinator lines of {run_id} to its log \
+                 at {}: {error}",
+                path.display()
+            );
+        }
+    }
+
+    /// Write the lines that explain how a run ends or why it returns to the queue, inside the
+    /// transaction that records it and before that commits.
+    ///
+    /// A client following the run prints its log to the end once it sees the row change and
+    /// may then stop reading, so every line that belongs to the change is in the log before
+    /// any client can see it, unless writing the log fails, which is reported and does not
+    /// hold up the change.
+    fn log_finish(&self, run_id: &str, lines: &[String]) {
+        self.append_run_log(run_id, lines);
+        self.crash("finish-log");
     }
 
     /// Choose the earliest queued row that may leave this machine, with the first
@@ -868,6 +1040,7 @@ impl Broker {
         state: &LiveSchedulerState,
         used: &BTreeMap<String, u64>,
         hold: Option<&preempt::Hold>,
+        wake: &mut Wake,
     ) -> Result<Option<(RunRecord, Pool)>> {
         if self.overflow_pools.is_empty() {
             return Ok(None);
@@ -899,7 +1072,8 @@ impl Broker {
             {
                 continue;
             }
-            let waited = overflow::waited_seconds(connection, &run.created_at)?;
+            let waited = overflow::waited(connection, &run.created_at)?;
+            let clock = overflow::clock(connection, &self.paths.state_dir)?;
             for pool in &self.overflow_pools {
                 if allowed_runtimes
                     .as_ref()
@@ -910,17 +1084,30 @@ impl Broker {
                 if !required_capabilities.is_subset(&pool.capabilities) {
                     continue;
                 }
-                if waited < pool.wait_threshold {
+                let threshold = pool.wait_threshold as f64;
+                if waited < threshold {
+                    wake.after(threshold - waited);
                     continue;
                 }
                 let pool_used =
                     overflow::pool_allocations(&state.active, &state.placed, &pool.name);
-                if overflow::pool_allows_placement(connection, pool, &pool_used)?
-                    && pool.fits(&run.resources, &pool_used)
-                    && overflow::budget_allows(connection, pool, &run.resources)?
-                {
-                    return Ok(Some((run.clone(), pool.clone())));
+                let Some(opens_in) =
+                    overflow::pool_placement_wait(connection, pool, &pool_used, &clock)?
+                else {
+                    continue;
+                };
+                if opens_in > 0.0 {
+                    wake.after(opens_in);
+                    continue;
                 }
+                if !pool.fits(&run.resources, &pool_used) {
+                    continue;
+                }
+                if !overflow::budget_allows(connection, pool, &run.resources)? {
+                    wake.after(overflow::budget_rollover_in(connection, pool)?);
+                    continue;
+                }
+                return Ok(Some((run.clone(), pool.clone())));
             }
         }
         Ok(None)
@@ -1032,9 +1219,10 @@ impl Broker {
             };
             let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
             let executor_not_started = placed
-                && overflow::executor_not_started(&run, exit_status)
-                && (!run.cancel_requested
-                    || overflow::stopped_at_bound(run.failure_reason.as_deref()));
+                && ((overflow::executor_not_started(&run, exit_status)
+                    && (!run.cancel_requested
+                        || overflow::stopped_at_bound(run.failure_reason.as_deref())))
+                    || overflow::stopped_waiting_for_capacity(connection, &run)?);
             let executor_failed = placed && overflow::executor_failed(&run, exit_status);
             let (status, selected_exit, failure_reason) = if executor_not_started {
                 (
@@ -1109,8 +1297,10 @@ impl Broker {
         let run = load_run(connection, &run.run_id)?;
         let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
         let (status, exit_status, failure_reason) = if placed
-            && overflow::executor_not_started(&run, -1)
-            && (!run.cancel_requested || overflow::stopped_at_bound(run.failure_reason.as_deref()))
+            && ((overflow::executor_not_started(&run, -1)
+                && (!run.cancel_requested
+                    || overflow::stopped_at_bound(run.failure_reason.as_deref())))
+                || overflow::stopped_waiting_for_capacity(connection, &run)?)
         {
             (
                 "not-started",
@@ -1285,36 +1475,38 @@ impl Broker {
             // as for a cancellation; only the outcome differs.  It waits again at its
             // original sequence, and its caller keeps waiting for the final attempt.
             preempt::requeue(connection, &current, stop)?;
-            connection
-                .execute_batch("COMMIT")
-                .map_err(map_database_error)?;
-            // Written once the requeue is durable, so no pass that is repeated after a
-            // failed commit writes the line twice.  A cancel that stopped waiting before the
-            // attempt's group emptied did not leave anything behind, but it is an incident.
+            // A cancel that stopped waiting before the attempt's group emptied did not leave
+            // anything behind, but it is an incident.
             let failed_cancels = preempt::failed_cancels(&current.resource_receipt);
-            if !failed_cancels.is_empty() {
-                let incident = format!(
+            let incident = (!failed_cancels.is_empty()).then(|| {
+                format!(
                     "AGCoord: incident: the cancel of {victim} for the preemption requested \
                      by {preemptor} failed ({failed}); the attempt was reclaimed cleanly \
                      afterwards, so {victim} is requeued",
                     victim = run.run_id,
                     preemptor = stop.preemptor,
                     failed = failed_cancels.join(", "),
-                );
-                eprintln!("{incident}");
-                self.append_run_log(&run.run_id, &incident);
-            }
-            self.append_run_log(
-                &run.run_id,
-                &format!(
-                    "AGCoord: preempted by {} at {}, attempt {}; requeued at its original \
-                     position as attempt {}",
-                    stop.preemptor,
-                    stop.requested_at,
-                    stop.attempt,
-                    stop.attempt + 1,
-                ),
+                )
+            });
+            let notice = format!(
+                "AGCoord: preempted by {} at {}, attempt {}; requeued at its original \
+                 position as attempt {}",
+                stop.preemptor,
+                stop.requested_at,
+                stop.attempt,
+                stop.attempt + 1,
             );
+            self.log_finish(
+                &run.run_id,
+                &incident.iter().cloned().chain([notice]).collect::<Vec<_>>(),
+            );
+            connection
+                .execute_batch("COMMIT")
+                .map_err(map_database_error)?;
+            self.stop_at("finish-commit");
+            if let Some(incident) = incident {
+                eprintln!("{incident}");
+            }
             return Ok(());
         }
         if !unreclaimed
@@ -1326,13 +1518,28 @@ impl Broker {
                 &current,
                 &self.overflow_pools,
                 &self.paths.logs,
+                &overflow::clock(connection, &self.paths.state_dir)?,
             )?
         {
             match outcome {
-                overflow::UnstartedOutcome::Requeued { pool, returns } => {
+                overflow::UnstartedOutcome::BackedOff {
+                    pool,
+                    timeouts,
+                    until,
+                } => {
+                    self.log_finish(
+                        &run.run_id,
+                        &[format!(
+                            "AGCoord: overflow pool {pool} accepted {} but had no machine for it \
+                             within its start wait; requeued at its original position with \
+                             nothing charged; the pool's capacity backoff runs until {until} \
+                             ({timeouts} start-wait timeouts in a row)",
+                            run.run_id,
+                        )],
+                    );
                     preempt::release(connection, &run.run_id)?;
                     if current.kind == "land" {
-                        let _ = reconcile_batch_on_leader_exit(
+                        reconcile_batch_on_leader_exit(
                             &self.paths,
                             connection,
                             &current,
@@ -1344,18 +1551,46 @@ impl Broker {
                     connection
                         .execute_batch("COMMIT")
                         .map_err(map_database_error)?;
-                    self.append_run_log(
+                    self.stop_at("finish-commit");
+                    return Ok(());
+                }
+                overflow::UnstartedOutcome::Requeued { pool, returns } => {
+                    self.log_finish(
                         &run.run_id,
-                        &format!(
+                        &[format!(
                             "AGCoord: overflow pool {pool} did not start {}; requeued at its \
                              original position (return {returns}/{})",
                             run.run_id,
                             overflow::MAX_UNSTARTED_RETURNS,
-                        ),
+                        )],
                     );
+                    preempt::release(connection, &run.run_id)?;
+                    if current.kind == "land" {
+                        reconcile_batch_on_leader_exit(
+                            &self.paths,
+                            connection,
+                            &current,
+                            "requeued",
+                            overflow::EXECUTOR_FAILED_EXIT,
+                            None,
+                        )?;
+                    }
+                    connection
+                        .execute_batch("COMMIT")
+                        .map_err(map_database_error)?;
+                    self.stop_at("finish-commit");
                     return Ok(());
                 }
                 overflow::UnstartedOutcome::Exhausted { pool, returns } => {
+                    self.log_finish(
+                        &run.run_id,
+                        &[format!(
+                            "AGCoord: overflow pool {pool} did not start {} after {returns} \
+                             requeues; ending interrupted ({})",
+                            run.run_id,
+                            overflow::EXECUTOR_NOT_STARTED,
+                        )],
+                    );
                     connection
                         .execute(
                             "UPDATE runs SET status = 'interrupted', phase = 'complete',
@@ -1371,7 +1606,7 @@ impl Broker {
                         )
                         .map_err(map_database_error)?;
                     preempt::release(connection, &run.run_id)?;
-                    let finalized_followers = reconcile_batch_on_leader_exit(
+                    reconcile_batch_on_leader_exit(
                         &self.paths,
                         connection,
                         &current,
@@ -1382,18 +1617,7 @@ impl Broker {
                     connection
                         .execute_batch("COMMIT")
                         .map_err(map_database_error)?;
-                    self.append_run_log(
-                        &run.run_id,
-                        &format!(
-                            "AGCoord: overflow pool {pool} did not start {} after {returns} \
-                             requeues; ending interrupted ({})",
-                            run.run_id,
-                            overflow::EXECUTOR_NOT_STARTED,
-                        ),
-                    );
-                    for member_id in finalized_followers {
-                        copy_leader_log_to_member(&self.paths, &run.run_id, &member_id);
-                    }
+                    self.stop_at("finish-commit");
                     return Ok(());
                 }
             }
@@ -1405,6 +1629,19 @@ impl Broker {
         } else {
             (status, exit_status, failure_reason)
         };
+        if let Some(stop) = stop.filter(|_| unreclaimed) {
+            self.log_finish(
+                &run.run_id,
+                &[format!(
+                    "AGCoord: preempted by {} at {}, attempt {}; not requeued, because the \
+                     resources of that attempt were not reclaimed cleanly ({})",
+                    stop.preemptor,
+                    stop.requested_at,
+                    stop.attempt,
+                    preempt::RECLAIM_FAILED,
+                )],
+            );
+        }
         let started_remotely = status == "passed"
             || (status == "failed"
                 && !matches!(
@@ -1431,7 +1668,7 @@ impl Broker {
         preempt::release(connection, &run.run_id)?;
         let settled_at = overflow::clock(connection, &self.paths.state_dir)?;
         overflow::settle(connection, &current, started_remotely, &settled_at)?;
-        let finalized_followers = reconcile_batch_on_leader_exit(
+        reconcile_batch_on_leader_exit(
             &self.paths,
             connection,
             &current,
@@ -1442,22 +1679,7 @@ impl Broker {
         connection
             .execute_batch("COMMIT")
             .map_err(map_database_error)?;
-        if let Some(stop) = stop.filter(|_| unreclaimed) {
-            self.append_run_log(
-                &run.run_id,
-                &format!(
-                    "AGCoord: preempted by {} at {}, attempt {}; not requeued, because the \
-                     resources of that attempt were not reclaimed cleanly ({})",
-                    stop.preemptor,
-                    stop.requested_at,
-                    stop.attempt,
-                    preempt::RECLAIM_FAILED,
-                ),
-            );
-        }
-        for member_id in finalized_followers {
-            copy_leader_log_to_member(&self.paths, &run.run_id, &member_id);
-        }
+        self.stop_at("finish-commit");
         Ok(())
     }
 
@@ -3097,12 +3319,119 @@ impl Broker {
                 }
             }
             match self.observe_active_once() {
-                Ok(0) => return Ok(()),
+                Ok(0) => {
+                    self.wait_for_left_processes();
+                    return Ok(());
+                }
                 Ok(_) => {}
                 Err(error) if error.code == "broker-database-busy" => {}
                 Err(error) => return Err(error),
             }
             let _ = self.socket.poll_or_sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Before the owner exits after a stop or a drain, waits up to `cleanup_grace` for the
+    /// processes still in its own cgroup, still serving clients.
+    ///
+    /// A stopped overflow executor runs in the broker's cgroup and hands the deletion of its
+    /// remote job to a process that outlives the kill of the executor's process group, in the
+    /// same cgroup.  The managed service's `KillMode=mixed` ends every process left in the
+    /// service once the broker has exited, so exiting first would leave the remote job
+    /// running.  A local job with a claim bound to the cgroup-v2 backend runs in a cgroup of
+    /// its own and is not waited for.  Further stop signals do not shorten the wait.  A process
+    /// still running at its end is reported and left as it is.
+    fn wait_for_left_processes(&mut self) {
+        let Some(grace) = self.cleanup_grace else {
+            return;
+        };
+        let Some(group) = self.cleanup_group() else {
+            return;
+        };
+        let Some(mut left) = Self::left_processes(&group) else {
+            return;
+        };
+        if left.is_empty() {
+            return;
+        }
+        eprintln!(
+            "AGCoord: waiting up to {seconds} seconds before the broker exits for {count} still \
+             in its cgroup; each may be a remote job's cleanup: {left}",
+            seconds = grace.as_secs_f64(),
+            count = process_count(left.len()),
+            left = describe_processes(&left),
+        );
+        let deadline = Instant::now() + grace;
+        let mut next_look = Instant::now() + CLEANUP_POLL_INTERVAL;
+        loop {
+            self.stop_signalled();
+            self.socket.serve_pending(&self.paths.state_dir, 64);
+            let now = Instant::now();
+            if now >= next_look {
+                let Some(current) = Self::left_processes(&group) else {
+                    return;
+                };
+                left = current;
+                if left.is_empty() {
+                    return;
+                }
+                if now >= deadline {
+                    break;
+                }
+                next_look = (now + CLEANUP_POLL_INTERVAL).min(deadline);
+            }
+            let _ = self
+                .socket
+                .poll_or_sleep(next_look.saturating_duration_since(Instant::now()));
+        }
+        eprintln!(
+            "AGCoord: incident: the broker exits after waiting {seconds} seconds with {count} \
+             still in its cgroup, which the service manager ends with the service; each may be \
+             a remote job's cleanup, whose remote job then runs until its provider's own limit \
+             ends it: {left}",
+            seconds = grace.as_secs_f64(),
+            count = process_count(left.len()),
+            left = describe_processes(&left),
+        );
+    }
+
+    /// The directory of the cgroup whose processes the wait counts, or `None`, after
+    /// reporting it, when it cannot be found.
+    fn cleanup_group(&self) -> Option<PathBuf> {
+        if let Some(group) = &self.cleanup_cgroup {
+            return Some(group.clone());
+        }
+        match cgroup::current_group_directory() {
+            Ok(group) => Some(group),
+            Err(error) => {
+                eprintln!(
+                    "AGCoord: incident: the broker cannot find its own cgroup ({code}), so it \
+                     exits without waiting for the processes still in it; the service manager \
+                     ends them with the service, and any that is a remote job's cleanup leaves \
+                     that remote job to run until its provider's own limit ends it",
+                    code = error.code,
+                );
+                None
+            }
+        }
+    }
+
+    /// The processes other than the broker in `group`, or `None`, after reporting it, when
+    /// they cannot be listed.
+    fn left_processes(group: &Path) -> Option<Vec<GroupMember>> {
+        match group_members(group) {
+            Ok(members) => Some(members),
+            Err(error) => {
+                eprintln!(
+                    "AGCoord: incident: the broker cannot list the processes still in its \
+                     cgroup {group} ({error}), so it exits without waiting for them; the \
+                     service manager ends them with the service, and any that is a remote \
+                     job's cleanup leaves that remote job to run until its provider's own limit \
+                     ends it",
+                    group = group.display(),
+                );
+                None
+            }
         }
     }
 
@@ -3207,9 +3536,36 @@ fn retry_bounded_database_commit(
     }
 }
 
+/// How long a broker waits before it exits for the processes still in its cgroup, if at all.
+///
+/// Only the managed service waits by default: its service manager ends what is left in the
+/// service once the broker exits.  A broker a client started leaves them running, so it exits
+/// at once and releases the state directory for a host install that follows a drain.
+fn cleanup_grace(managed_host: bool, requested: Option<Duration>) -> Option<Duration> {
+    requested.or(managed_host.then_some(CLEANUP_GRACE))
+}
+
+/// "1 process" or "N processes".
+fn process_count(count: usize) -> String {
+    if count == 1 {
+        "1 process".to_owned()
+    } else {
+        format!("{count} processes")
+    }
+}
+
+/// Each process as its PID and, in parentheses, its command line.
+fn describe_processes(processes: &[GroupMember]) -> String {
+    processes
+        .iter()
+        .map(|process| format!("{} ({})", process.pid, process.command))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::retry_bounded_database_commit;
+    use super::{CLEANUP_GRACE, cleanup_grace, retry_bounded_database_commit};
     use crate::error::AppError;
     use std::cell::Cell;
     use std::time::Duration;
@@ -3270,5 +3626,14 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(error.code, "broker-stop-requested");
         assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
+    fn only_the_managed_service_waits_for_its_cgroup_before_exit_by_default() {
+        assert_eq!(cleanup_grace(true, None), Some(CLEANUP_GRACE));
+        assert_eq!(cleanup_grace(false, None), None);
+        let requested = Some(Duration::from_millis(500));
+        assert_eq!(cleanup_grace(true, requested), requested);
+        assert_eq!(cleanup_grace(false, requested), requested);
     }
 }

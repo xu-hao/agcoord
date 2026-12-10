@@ -208,7 +208,9 @@ class FakeClient:
         )
         return deepcopy(self.result)
 
-    def log(self, run_id: str, *, offset: int = 0) -> dict[str, object]:
+    def read_log(
+        self, run_id: str, *, offset: int = 0, max_bytes: int | None = None
+    ) -> dict[str, object]:
         self._called("log")
         text = self.transcripts.get(
             run_id,
@@ -221,6 +223,7 @@ class FakeClient:
             "next_offset": offset + len(page),
             "text": page.decode(),
             "eof": True,
+            "truncated": False,
         }
 
     def cancel(self, run_id: str) -> dict[str, object]:

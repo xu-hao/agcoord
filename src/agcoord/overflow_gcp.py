@@ -21,7 +21,13 @@ import sys
 import tempfile
 from typing import Callable, Collection, Iterator, Sequence
 
-from agcoord.overflow_image import ExecutorError, RepositoryOverflow, build_job_image
+from agcoord.overflow_image import (
+    BROKER_STOP_GRACE_SECONDS,
+    ExecutorError,
+    RepositoryOverflow,
+    build_job_image,
+    hand_off,
+)
 
 
 #: The package names under which images are pushed.  The cleanup policies of the
@@ -57,8 +63,44 @@ ACCOUNT_HELP = (
 )
 
 
-#: Maximum seconds to spend re-checking remote state after SIGTERM before cleanup.
-STOP_STATE_CHECK_TIMEOUT_SECONDS = 5.0
+#: What an executor keeps back from the broker's grace for ending after its last remote call.
+STOP_EXIT_MARGIN_SECONDS = 0.25
+#: What a stop may spend asking the provider whether the job has started: the broker's grace
+#: less the exit margin, so an answer that arrives in time still gives its verdict before the
+#: kill.  The bound is not what keeps the cleanup safe, because that is already handed off; a
+#: kill before the verdict loses only the verdict.
+STOP_STATE_CHECK_TIMEOUT_SECONDS = BROKER_STOP_GRACE_SECONDS - STOP_EXIT_MARGIN_SECONDS
+
+
+def stop_remote_job(
+    cleanup: Sequence[Sequence[str]],
+    *,
+    started: bool,
+    unstarted_at_provider: Callable[[float], bool] | None,
+) -> bool:
+    """Hand off a stop's cleanup, and say whether it is certain that nothing started.
+
+    The cleanup goes to a detached process before anything that waits on the provider, and
+    waits there until the check is done, so the check still reads the job before its
+    deletion.  Whatever ends the executor first, its end releases the cleanup.
+
+    ``started`` is what the executor saw.  When it saw nothing start,
+    ``unstarted_at_provider`` (``None`` when there is nothing to ask) is called with at most
+    :data:`STOP_STATE_CHECK_TIMEOUT_SECONDS` to read the provider's state, because the job may
+    have started since the last poll.  A check that fails or does not answer in time does not
+    confirm, so the run is not requeued as one that never started.
+    """
+    handoff = hand_off(cleanup)
+    try:
+        confirmed = not started
+        if confirmed and unstarted_at_provider is not None:
+            try:
+                confirmed = unstarted_at_provider(STOP_STATE_CHECK_TIMEOUT_SECONDS)
+            except ExecutorError:
+                confirmed = False
+        return confirmed
+    finally:
+        handoff.release()
 
 
 class Gcloud:
@@ -313,10 +355,14 @@ def provider_run_limit(max_start_wait: int, max_runtime: int) -> int:
 class StageReports:
     """Report a cloud job's stages to the broker as the executor observes them.
 
-    Each stage other than ``running`` is sent once, whatever the answer: only its display
-    depends on it.  ``running`` starts the broker's runtime bound, so a refused or failed
-    report is sent again at each later observation, and after ``attempts`` failures the job
-    ends without a verdict rather than run on until the start wait stops it.
+    ``image-pushed`` and ``scheduled`` are sent once, whatever the answer: only their
+    display depends on them.  ``submitted`` says the provider accepted the job, which the
+    broker uses to treat a start-wait timeout as a capacity shortage rather than a pre-start
+    failure, so it is sent only once the provider has accepted the job, and a refused or
+    failed report is sent again at each later observation, up to ``attempts`` reports.
+    ``running`` starts the broker's runtime bound, so it is retried the same way, and after
+    ``attempts`` failures the job ends without a verdict rather than run on until the start
+    wait stops it.
     """
 
     def __init__(
@@ -330,12 +376,21 @@ class StageReports:
         self._attempts = attempts
         self._sent: set[str] = set()
         self._running_failures = 0
+        self._submitted_reports = 0
+        self._submitted_accepted = False
         self.running_accepted = False
 
     def once(self, stage: str) -> None:
         if stage not in self._sent:
             self._sent.add(stage)
             self._report(stage, self._say)
+
+    def submitted(self) -> None:
+        """Report ``submitted`` until it is accepted, at most ``attempts`` times."""
+        if self._submitted_accepted or self._submitted_reports >= self._attempts:
+            return
+        self._submitted_reports += 1
+        self._submitted_accepted = self._report("submitted", self._say)
 
     def running(self) -> None:
         if self.running_accepted:
