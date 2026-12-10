@@ -2308,6 +2308,60 @@ pub struct LiveSchedulerState {
     pub preemption: crate::preempt::Live,
     /// What the preemption that is still stopping its victims holds back.
     pub hold: Option<crate::preempt::Hold>,
+    /// Whether a guarded recovery limits which queued rows may start.
+    pub recovery: bool,
+}
+
+/// The running rows and what each one holds, without the queue behind them.
+pub struct RunningState {
+    pub active: Vec<RunRecord>,
+    pub placed: BTreeMap<String, String>,
+    pub batch_followers: BTreeMap<String, String>,
+    pub batch_owners: BTreeMap<String, String>,
+}
+
+/// Load running rows, their pool placements, and active land-batch membership from one
+/// snapshot.  Observing running work reads none of the queue, so it costs the same however
+/// many rows wait.
+pub fn load_running_state(connection: &Connection) -> Result<RunningState> {
+    ensure_land_batch_schema(connection)?;
+    connection
+        .execute_batch("BEGIN DEFERRED")
+        .map_err(map_database_error)?;
+    let loaded = (|| {
+        Ok(RunningState {
+            active: load_runs_with_status(connection, "running")?,
+            placed: crate::overflow::live_placements(connection)?,
+            batch_followers: active_batch_followers(connection)?,
+            batch_owners: active_batch_owners(connection)?,
+        })
+    })();
+    match loaded {
+        Ok(state) => {
+            connection
+                .execute_batch("COMMIT")
+                .map_err(map_database_error)?;
+            Ok(state)
+        }
+        Err(error) => {
+            let _ = connection.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
+fn load_runs_with_status(connection: &Connection, status: &str) -> Result<Vec<RunRecord>> {
+    let mut statement = connection
+        .prepare("SELECT * FROM runs WHERE status = ?1 ORDER BY sequence")
+        .map_err(map_database_error)?;
+    let mut rows = statement
+        .query(params![status])
+        .map_err(map_database_error)?;
+    let mut selected = Vec::new();
+    while let Some(row) = rows.next().map_err(map_database_error)? {
+        selected.push(run_from_row(row)?);
+    }
+    Ok(selected)
 }
 
 /// Load live runs, pool placements, active land-batch membership, and preemption state from
@@ -2330,7 +2384,7 @@ pub fn load_live_scheduler_state(connection: &Connection) -> Result<LiveSchedule
             .filter(|run| run.status == "queued")
             .cloned()
             .collect();
-        crate::recovery::filter_queued(connection, &mut queued)?;
+        let recovery = crate::recovery::filter_queued(connection, &mut queued)?;
         let placed = crate::overflow::live_placements(connection)?;
         let batch_followers = active_batch_followers(connection)?;
         let batch_owners = active_batch_owners(connection)?;
@@ -2344,6 +2398,7 @@ pub fn load_live_scheduler_state(connection: &Connection) -> Result<LiveSchedule
             batch_owners,
             preemption,
             hold,
+            recovery,
         })
     })();
     match loaded {
@@ -2455,24 +2510,27 @@ pub(crate) fn overflow_constraints(
     crate::overflow::parse_placement_constraints(&run.environment).ok()
 }
 
-/// `budget:<pool>` for each pool that would place this row now but for its remaining daily
-/// budget, given the row's local blockers.
-pub fn budget_blockers(
+/// `backoff:<pool>` and `budget:<pool>` for each pool that has room for this row now but
+/// keeps it out due to an active capacity backoff or its remaining daily budget, given the
+/// row's local blockers.
+#[allow(clippy::too_many_arguments)]
+pub fn overflow_blockers(
     connection: &Connection,
     run: &RunRecord,
     local_reasons: &[String],
     pools: &[Pool],
     active: &[RunRecord],
     placed: &BTreeMap<String, String>,
+    now: &str,
 ) -> Result<Vec<String>> {
     let Some((allowed_runtimes, required_capabilities)) = overflow_constraints(run, local_reasons)
     else {
         return Ok(Vec::new());
     };
-    let waited = crate::overflow::waited_seconds(connection, &run.created_at)?;
+    let waited = crate::overflow::waited(connection, &run.created_at)?;
     let mut reasons = Vec::new();
     for pool in pools {
-        if crate::overflow::pool_offer(
+        match crate::overflow::pool_offer(
             connection,
             pool,
             &run.resources,
@@ -2481,16 +2539,23 @@ pub fn budget_blockers(
             waited,
             active,
             placed,
-        )? == crate::overflow::PoolOffer::BudgetShort
-        {
-            reasons.push(format!("budget:{}", pool.name));
+            now,
+        )? {
+            crate::overflow::PoolOffer::BackingOff => {
+                reasons.push(format!("backoff:{}", pool.name))
+            }
+            crate::overflow::PoolOffer::BudgetShort => {
+                reasons.push(format!("budget:{}", pool.name))
+            }
+            crate::overflow::PoolOffer::Unavailable | crate::overflow::PoolOffer::Places => {}
         }
     }
     Ok(reasons)
 }
 
 /// Everything that keeps a queued row from starting now, here or in a pool: its local
-/// blockers and, when it may overflow, each pool whose budget alone refuses it.
+/// blockers and, when it may overflow, each pool whose capacity backoff or remaining daily
+/// budget keeps it from being placed there.
 #[allow(clippy::too_many_arguments)]
 fn reported_blockers(
     connection: &Connection,
@@ -2502,6 +2567,7 @@ fn reported_blockers(
     placed: &BTreeMap<String, String>,
     batch_followers: &BTreeMap<String, String>,
     hold: Option<&crate::preempt::Hold>,
+    now: &str,
 ) -> Result<Vec<String>> {
     let mut reasons = blocked_by(
         run,
@@ -2512,8 +2578,8 @@ fn reported_blockers(
         batch_followers,
         hold,
     );
-    let budget = budget_blockers(connection, run, &reasons, pools, active, placed)?;
-    reasons.extend(budget);
+    let overflow = overflow_blockers(connection, run, &reasons, pools, active, placed, now)?;
+    reasons.extend(overflow);
     Ok(reasons)
 }
 
@@ -2680,9 +2746,6 @@ pub fn public_run(
     batch: Value,
     attempts: Option<&crate::preempt::Attempts>,
 ) -> Value {
-    let log_bytes = fs::metadata(paths.logs.join(format!("{}.log", run.run_id)))
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
     let publication = run.publication_adapter.as_ref().map(|adapter| {
         json!({
             "adapter": adapter,
@@ -2724,7 +2787,7 @@ pub fn public_run(
         "exit_status": run.exit_status,
         "worker_pid": run.worker_pid,
         "cancel_requested": run.cancel_requested,
-        "log_bytes": log_bytes,
+        "log_bytes": log_bytes(paths, &run.run_id),
         "position": position,
     })
 }
@@ -3013,6 +3076,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             attempts.get(&run.run_id),
         ));
     }
+    let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
     let mut queued_public = Vec::with_capacity(queued.len());
     for (index, run) in queued.iter().enumerate() {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
@@ -3030,6 +3094,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
                 &live_placed,
                 &batch_followers,
                 hold.as_ref(),
+                &overflow_clock,
             )?,
             &placed,
             batch,
@@ -3062,6 +3127,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &overflow_pools,
             &all_active,
             &live_placed,
+            &overflow_clock,
         )?,
         "maintenance": maintenance.as_ref().map(|record| maintenance_value(
             record,
@@ -3128,6 +3194,7 @@ pub fn status(paths: &Paths, run_id: &str) -> Result<Value> {
     let hold = crate::preempt::live(&connection)?.hold(&queued);
     let mut batch_cache = BTreeMap::new();
     let batch = batch_for_run_cached(&connection, &run, &mut batch_cache)?;
+    let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
     let mut result = public_run(
         paths,
         &run,
@@ -3142,6 +3209,7 @@ pub fn status(paths: &Paths, run_id: &str) -> Result<Value> {
             &live_placed,
             &batch_followers,
             hold.as_ref(),
+            &overflow_clock,
         )?,
         &placed,
         batch,
@@ -3185,16 +3253,40 @@ fn wait_read_interval(position: Option<u32>) -> Duration {
     }
 }
 
-/// Block until the run's status or attempt count differs from what the caller last saw, or
-/// until no broker owns the spool, then return the run's ordinary `status` object.
+/// The size of a run's combined log, which its status object reports as `log_bytes`; a run that
+/// has written nothing has no log file yet.
+fn log_bytes(paths: &Paths, run_id: &str) -> u64 {
+    fs::metadata(paths.logs.join(format!("{run_id}.log")))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0)
+}
+
+/// What a blocking `wait` waits for, from the run's last `status` object its caller saw.
+pub struct WaitRequest {
+    pub run_id: String,
+    pub seen_status: String,
+    pub seen_attempts: u64,
+    /// The log size the caller has read up to; when given, the wait also ends once the log is
+    /// larger.
+    pub log_offset: Option<u64>,
+}
+
+/// Block until the run's status or attempt count differs from what the caller last saw, until
+/// its log grows past the caller's `log_offset` when one is given, or until no broker owns the
+/// spool, then return the run's ordinary `status` object.
 ///
 /// Each read is a few indexed lookups outside any held transaction, and a run far back in the
-/// queue reads less often, so the waiters together cost little however long the queue is.
+/// queue reads less often, so the waiters together cost little however long the queue is. The
+/// log size is compared from the second read on, so a wait that ends for new output has lasted
+/// at least one read interval, and a caller streaming a run that prints continuously starts at
+/// most one wait per interval instead of one per line.
 /// The wait ends early, as `broker-wait-abandoned`, when its standard input reaches end of
 /// file: the caller that holds it open has gone.
-pub fn wait(paths: &Paths, run_id: &str, seen_status: &str, seen_attempts: u64) -> Result<Value> {
+pub fn wait(paths: &Paths, request: &WaitRequest) -> Result<Value> {
+    let run_id = request.run_id.as_str();
     let connection = open_protocol5(paths)?;
     let mut read = connection.prepare(WAIT_READ).map_err(map_database_error)?;
+    let mut first_read = true;
     loop {
         // One statement, so one read transaction, per poll.
         let current: Option<(String, i64, Option<i64>)> = read
@@ -3207,14 +3299,19 @@ pub fn wait(paths: &Paths, run_id: &str, seen_status: &str, seen_attempts: u64) 
             None => (None, true),
             Some((current, attempts, position)) => (
                 position.map(|position| u32::try_from(position).unwrap_or(u32::MAX)),
-                current != seen_status || attempts.max(1) as u64 != seen_attempts,
+                current != request.seen_status || attempts.max(1) as u64 != request.seen_attempts,
             ),
         };
-        if changed || live_owner_metadata(&paths.state_dir)?.is_none() {
+        let printed = !first_read
+            && request
+                .log_offset
+                .is_some_and(|offset| log_bytes(paths, run_id) > offset);
+        if changed || printed || live_owner_metadata(&paths.state_dir)?.is_none() {
             drop(read);
             drop(connection);
             return status(paths, run_id);
         }
+        first_read = false;
         if caller_closed_input(wait_read_interval(position))? {
             return Err(AppError::new(
                 "broker-wait-abandoned",
@@ -3305,13 +3402,38 @@ pub fn log(paths: &Paths, run_id: &str, offset: u64, limit: usize) -> Result<Val
             })?;
     }
     let next_offset = offset + data.len() as u64;
+    // A page can end inside a multi-byte character, so `data` carries the page's exact bytes for
+    // a reader that joins pages; `text` is this page decoded on its own.
     Ok(json!({
         "run_id": run_id,
         "offset": offset,
         "next_offset": next_offset,
+        "data": base64(&data),
         "text": String::from_utf8_lossy(&data),
         "eof": next_offset >= size,
     }))
+}
+
+/// Standard base64 with padding (RFC 4648, section 4).
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |group, (index, byte)| {
+                group | (u32::from(*byte) << (16 - 8 * index))
+            });
+        for index in 0..4 {
+            encoded.push(if index <= chunk.len() {
+                char::from(ALPHABET[((group >> (18 - 6 * index)) & 0x3f) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    encoded
 }
 
 fn child_lease_from_row(row: &Row<'_>) -> Result<ChildLeaseRecord> {
@@ -4508,7 +4630,11 @@ pub fn reset_pool(paths: &Paths, pool_name: &str) -> Result<Value> {
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(map_database_error)?;
     let reset = (|| -> Result<bool> {
-        let was_unavailable = crate::overflow::reset_pool_state(&connection, selected)?;
+        let was_unavailable = crate::overflow::reset_pool_state(
+            &connection,
+            selected,
+            &crate::overflow::clock(&connection, &paths.state_dir)?,
+        )?;
         set_metadata(&connection, "last_activity", &now(&connection)?)?;
         Ok(was_unavailable)
     })();
@@ -6289,18 +6415,36 @@ pub fn reuse_batch_member_gate(paths: &Paths, request: &BatchMemberReuseRequest)
     Ok(outcome)
 }
 
-pub fn copy_leader_log_to_member(paths: &Paths, leader_run_id: &str, member_run_id: &str) {
+/// Make a batch member's log a copy of its leader's, before the transaction that ends the member
+/// commits: a client following the member prints its log once it sees the row has ended.
+///
+/// The caller holds the database write lock meanwhile, so the kernel copies the file rather
+/// than this process reading the whole log into memory and writing it out again. A leader that
+/// has no log leaves nothing to copy. A copy that fails does not hold up the member's end: it is
+/// reported on standard error as an incident naming both runs and paths.
+fn copy_leader_log_to_member(paths: &Paths, leader_run_id: &str, member_run_id: &str) {
     if leader_run_id == member_run_id {
         return;
     }
     let source = paths.logs.join(format!("{leader_run_id}.log"));
     let target = paths.logs.join(format!("{member_run_id}.log"));
-    if let Ok(bytes) = fs::read(&source) {
-        let _ = fs::write(&target, bytes);
+    match fs::copy(&source, &target) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !source.exists() => {}
+        Err(error) => eprintln!(
+            "AGCoord: incident: cannot copy the log of batch leader {leader_run_id} at {} to \
+             member {member_run_id} at {}: {error}; the member's log does not hold the batch log",
+            source.display(),
+            target.display()
+        ),
     }
 }
 
-pub fn finish_batch_member(paths: &Paths, request: &BatchMemberFinishRequest) -> Result<Value> {
+pub fn finish_batch_member(
+    paths: &Paths,
+    request: &BatchMemberFinishRequest,
+    crash_after_commit: bool,
+) -> Result<Value> {
     if !(0..=255).contains(&request.exit_status) {
         return Err(AppError::new(
             "broker-land-result-invalid",
@@ -6381,14 +6525,20 @@ pub fn finish_batch_member(paths: &Paths, request: &BatchMemberFinishRequest) ->
             params![member_status, failure_reason, request.run_id, member.run_id],
         )
         .map_err(map_database_error)?;
+    copy_leader_log_to_member(paths, &request.run_id, &member.run_id);
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
-    copy_leader_log_to_member(paths, &request.run_id, &member.run_id);
+    if crash_after_commit {
+        std::process::exit(86);
+    }
     status(paths, &request.member_run_id)
 }
 
 /// Finalize or re-queue any still-active batch followers inside the leader's finish transaction.
+///
+/// A follower that ends with its leader gets a copy of the leader's log before that transaction
+/// commits, so the caller writes the leader's own last lines first.
 pub fn reconcile_batch_on_leader_exit(
     paths: &Paths,
     connection: &Connection,
@@ -6396,7 +6546,7 @@ pub fn reconcile_batch_on_leader_exit(
     leader_status: &str,
     leader_exit_status: i64,
     leader_failure_reason: Option<&str>,
-) -> Result<Vec<String>> {
+) -> Result<()> {
     ensure_land_batch_schema(connection)?;
     let finished_at = now(connection)?;
     let active_batch_id: Option<i64> = connection
@@ -6481,10 +6631,6 @@ pub fn reconcile_batch_on_leader_exit(
             params![leader.run_id],
         )
         .map_err(map_database_error)?;
-    if entries.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut finalized_for_log_copy = Vec::new();
     let leader_requeue = leader.cancel_requested
         || matches!(leader_status, "cancelled" | "interrupted" | "requeued");
     for (member_id, orig_checkout, orig_env) in entries {
@@ -6577,11 +6723,10 @@ pub fn reconcile_batch_on_leader_exit(
                     )
                     .map_err(map_database_error)?;
             }
-            finalized_for_log_copy.push(member_id);
+            copy_leader_log_to_member(paths, &leader.run_id, &member_id);
         }
     }
-    let _ = paths;
-    Ok(finalized_for_log_copy)
+    Ok(())
 }
 
 pub fn is_terminal(status: &str) -> bool {

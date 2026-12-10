@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from copy import deepcopy
 from io import BytesIO, StringIO
 import json
@@ -23,6 +24,29 @@ from conftest import (
     wait_for,
     write_broker_config,
 )
+
+
+def _log_page(run_id: str, offset: int, text: str, *, eof: bool) -> dict[str, object]:
+    """One broker log page holding ``text``, as its exact bytes and decoded on its own."""
+    data = text.encode("utf-8")
+    return {
+        "run_id": run_id,
+        "offset": offset,
+        "next_offset": offset + len(data),
+        "data": base64.b64encode(data).decode("ascii"),
+        "text": text,
+        "eof": eof,
+    }
+
+
+def _pages_to_eof(client, run_id: str, offset: int):
+    """Yield a fake client's log pages through EOF, as ``CoordinatorClient.iter_log_pages``."""
+    while True:
+        page = client.log(run_id, offset=offset)
+        yield page
+        if page["eof"]:
+            return
+        offset = page["next_offset"]
 
 
 def _row(
@@ -212,20 +236,11 @@ def fake_client(monkeypatch):
         def log(self, run_id, *, offset=0):
             observations["log"].append((run_id, offset))
             if offset == 0:
-                return {
-                    "run_id": run_id,
-                    "offset": 0,
-                    "next_offset": 6,
-                    "text": "first\n",
-                    "eof": False,
-                }
-            return {
-                "run_id": run_id,
-                "offset": 6,
-                "next_offset": 13,
-                "text": "second\n",
-                "eof": True,
-            }
+                return _log_page(run_id, 0, "first\n", eof=False)
+            return _log_page(run_id, 6, "second\n", eof=True)
+
+        def iter_log_pages(self, run_id, *, offset=0):
+            yield from _pages_to_eof(self, run_id, offset)
 
         def submit(self, command, **metadata):
             observations["submitted"].append((list(command), metadata))
@@ -1750,8 +1765,11 @@ def test_follow_retries_a_transient_coordinator_error_and_keeps_the_verdict(
                 raise _locked_error()
             return _row(run_id, "running" if calls["status"] < 3 else "passed", "check", "flaky")
 
+        def wait_for_change(self, run_id, _seen, *, log_offset=None):
+            return self.status(run_id)
+
         def log(self, run_id, *, offset=0):
-            return {"run_id": run_id, "offset": offset, "next_offset": offset, "text": "", "eof": True}
+            return _log_page(run_id, offset, "", eof=True)
 
     monkeypatch.setattr(cli, "CoordinatorClient", FlakyClient)
 
@@ -1797,48 +1815,52 @@ def test_follow_reports_a_lost_stream_and_exits_75_without_claiming_a_verdict(
     assert "--follow" not in captured.err
 
 
-def test_follow_blocks_while_queued_and_streams_promptly_once_admitted(
+def test_follow_blocks_while_queued_and_while_its_running_job_prints_nothing(
     monkeypatch,
     tmp_path: Path,
 ):
     from agcoord import queue as queue_module
 
-    statuses = ["queued", "running", "running", "passed"]
-    reads = {"count": 0}
-    waits: list[str] = []
-    logged: list[str] = []
-    sleeps: list[tuple[str, float]] = []
+    transcript = "first\nsecond\n"
+    # Each read of the run: its status and how much of the transcript its log holds.
+    reads = [
+        ("queued", 0),
+        ("running", 0),
+        ("running", len("first\n")),
+        ("passed", len(transcript)),
+    ]
+    state = {"read": 0}
+    waits: list[tuple[str, int | None]] = []
 
-    def current() -> str:
-        return statuses[reads["count"] - 1]
-
-    class QueuedClient:
+    class FollowedClient:
         def __init__(self, **_options):
             pass
 
         def submit(self, _command, **_metadata):
-            return "check-queued"
+            return "check-followed"
 
         def status(self, run_id):
-            reads["count"] += 1
-            return _row(run_id, current(), "check", "queued")
+            state["read"] += 1
+            return _row(run_id, reads[state["read"] - 1][0], "check", "followed")
 
-        def wait_for_change(self, run_id, seen):
-            waits.append(seen["status"])
+        def wait_for_change(self, run_id, seen, *, log_offset=None):
+            waits.append((seen["status"], log_offset))
             return self.status(run_id)
 
         def log(self, run_id, *, offset=0):
-            logged.append(current())
-            return {"run_id": run_id, "offset": offset, "next_offset": offset, "text": "", "eof": True}
+            visible = reads[state["read"] - 1][1]
+            return _log_page(run_id, offset, transcript[offset:visible], eof=True)
 
-    monkeypatch.setattr(cli, "CoordinatorClient", QueuedClient)
-    monkeypatch.setattr(queue_module.time, "sleep", lambda seconds: sleeps.append((current(), seconds)))
+    monkeypatch.setattr(cli, "CoordinatorClient", FollowedClient)
+    monkeypatch.setattr(queue_module.time, "sleep", lambda _seconds: pytest.fail("the follower slept"))
 
-    assert cli.run(_args("run", "--label", "queued wait", "--checkout", str(tmp_path), "--", "true"), out=StringIO()) == 0
-    assert waits == ["queued"]
-    assert [status for status, _seconds in sleeps] == ["running", "running"]
-    assert [seconds for _status, seconds in sleeps] == pytest.approx([0.1, 0.1])
-    assert logged == ["running", "running", "passed"]
+    output = StringIO()
+    assert cli.run(_args("run", "--label", "followed", "--checkout", str(tmp_path), "--", "true"), out=output) == 0
+    # Queued, it waits for the run to change; running, also for its log to pass what it printed.
+    assert waits == [("queued", None), ("running", 0), ("running", len("first\n"))]
+    assert output.getvalue().endswith(
+        "Gate queue: check-followed running as pid 5100 in /worktrees/example\n" + transcript
+    )
 
 
 def test_follow_prints_a_preemption_notice_and_returns_the_final_attempt(
@@ -1878,18 +1900,12 @@ def test_follow_prints_a_preemption_notice_and_returns_the_final_attempt(
                 row["exit_status"] = 7
             return row
 
-        def wait_for_change(self, run_id, _seen):
+        def wait_for_change(self, run_id, _seen, *, log_offset=None):
             return self.status(run_id)
 
         def log(self, run_id, *, offset=0):
             _status, visible = polls[state["poll"] - 1]
-            return {
-                "run_id": run_id,
-                "offset": offset,
-                "next_offset": visible,
-                "text": transcript[offset:visible],
-                "eof": True,
-            }
+            return _log_page(run_id, offset, transcript[offset:visible], eof=True)
 
     monkeypatch.setattr(cli, "CoordinatorClient", PreemptedClient)
     monkeypatch.setattr(queue_module.time, "sleep", lambda _seconds: None)
@@ -1955,7 +1971,7 @@ def test_follow_reports_a_broker_stopped_job_as_no_verdict_and_returns_its_exit_
             return row
 
         def log(self, run_id, *, offset=0):
-            return {"run_id": run_id, "offset": offset, "next_offset": offset, "text": "", "eof": True}
+            return _log_page(run_id, offset, "", eof=True)
 
     monkeypatch.setattr(cli, "CoordinatorClient", StoppedClient)
 
@@ -1983,7 +1999,7 @@ def test_run_reports_host_oom_interruption_without_blaming_memory_claim(
             return row
 
         def log(self, run_id, *, offset=0):
-            return {"run_id": run_id, "offset": offset, "next_offset": offset, "text": "", "eof": True}
+            return _log_page(run_id, offset, "", eof=True)
 
     monkeypatch.setattr(cli, "CoordinatorClient", HostOomClient)
 
@@ -2046,8 +2062,10 @@ def test_a_claim_delegated_to_an_overflow_pool_is_labelled_delegated():
     assert resource_enforcement_summary(receipt) == "delegated"
 
 
-def test_cli_log_drains_multipage_output_without_per_page_status_or_sleep(monkeypatch):
-    sleeps: list[float] = []
+def test_cli_log_drains_multipage_output_and_follows_by_waiting_at_its_end(monkeypatch):
+    from agcoord import queue as queue_module
+
+    waits: list[int | None] = []
     status_calls: list[str] = []
     pages = ["chunk-1\n", "chunk-2\n", "chunk-3\n", "chunk-4\n"]
     full_text = "".join(pages)
@@ -2061,52 +2079,83 @@ def test_cli_log_drains_multipage_output_without_per_page_status_or_sleep(monkey
             if run_id == "done-run":
                 for idx, chunk in enumerate(pages):
                     start = sum(len(p) for p in pages[:idx])
-                    end = start + len(chunk)
                     if offset == start:
-                        return {
-                            "run_id": run_id,
-                            "offset": offset,
-                            "next_offset": end,
-                            "text": chunk,
-                            "eof": idx == len(pages) - 1,
-                        }
-                return {"run_id": run_id, "offset": offset, "next_offset": offset, "text": "", "eof": True}
+                        return _log_page(run_id, offset, chunk, eof=idx == len(pages) - 1)
+                return _log_page(run_id, offset, "", eof=True)
 
             available = run_state["available"]
             remaining = full_text[offset:available]
             piece = remaining[:8]
-            next_off = offset + len(piece)
-            return {
-                "run_id": run_id,
-                "offset": offset,
-                "next_offset": next_off,
-                "text": piece,
-                "eof": next_off >= available,
-            }
+            return _log_page(run_id, offset, piece, eof=offset + len(piece) >= available)
+
+        def iter_log_pages(self, run_id: str, *, offset: int = 0):
+            yield from _pages_to_eof(self, run_id, offset)
 
         def status(self, run_id: str):
             status_calls.append(run_id)
             return _row(run_id, run_state["status"], "check", "paged log")
 
-    def fake_sleep(seconds: float) -> None:
-        sleeps.append(seconds)
-        run_state["available"] = len(full_text)
-        run_state["status"] = "passed"
+        def wait_for_change(self, run_id: str, _seen, *, log_offset=None):
+            waits.append(log_offset)
+            run_state["available"] = len(full_text)
+            run_state["status"] = "passed"
+            return self.status(run_id)
 
     monkeypatch.setattr(cli, "CoordinatorClient", PagedLogClient)
-    monkeypatch.setattr(cli.time, "sleep", fake_sleep)
+    monkeypatch.setattr(queue_module.time, "sleep", lambda _seconds: pytest.fail("the log slept"))
 
     non_follow = StringIO()
     assert cli.run(_args("log", "done-run"), out=non_follow) == 0
     assert non_follow.getvalue() == full_text
-    assert sleeps == []
+    assert waits == []
     assert status_calls == []
 
     followed = StringIO()
     assert cli.run(_args("log", "live-run", "--follow"), out=followed) == 0
     assert followed.getvalue() == full_text
-    # Sleeps once at the live EOF boundary rather than after each of the first three pages.
-    assert len(sleeps) == 1
+    # Waits once, at the live end of the log, rather than after each of the first three pages.
+    assert waits == [len("chunk-1\nchunk-2\nchunk-3\n")]
+    assert status_calls == ["live-run", "live-run"]
+
+
+def test_log_follow_ends_with_75_when_the_coordinator_stays_unreachable(monkeypatch, capsys):
+    from agcoord import queue as queue_module
+
+    monkeypatch.setattr(queue_module, "FOLLOW_RETRY_SECONDS", 0.3)
+    unknown_reads: list[str] = []
+    pages_served: list[int] = []
+
+    class LosingClient:
+        """Answers the first status and log reads, then stays unreachable."""
+
+        def __init__(self, **_options):
+            pass
+
+        def status(self, run_id):
+            if run_id == "check-unknown":
+                unknown_reads.append(run_id)
+                raise CoordinatorError(f"unknown run: {run_id}", code="broker-run-unknown")
+            return _row(run_id, "running", "check", "lost log")
+
+        def log(self, run_id, *, offset=0):
+            if pages_served:
+                raise _locked_error()
+            pages_served.append(offset)
+            return _log_page(run_id, offset, "", eof=True)
+
+        def wait_for_change(self, _run_id, _seen, *, log_offset=None):
+            raise _locked_error()
+
+    monkeypatch.setattr(cli, "CoordinatorClient", LosingClient)
+
+    assert cli.run(_args("log", "check-lost", "--follow"), out=StringIO()) == 75
+    err = capsys.readouterr().err
+    assert "lost contact with the coordinator while following check-lost" in err
+    assert "was not cancelled and is still queued or running" in err
+    # The first read is not retried: an unknown run is refused at once.
+    with pytest.raises(CoordinatorError, match="unknown run"):
+        cli.run(_args("log", "check-unknown", "--follow"), out=StringIO())
+    assert unknown_reads == ["check-unknown"]
 
 
 def test_host_install_and_upgrade_print_resolved_client_path_and_version_first(

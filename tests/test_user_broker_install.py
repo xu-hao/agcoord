@@ -80,6 +80,23 @@ def unadmitted(monkeypatch):
     monkeypatch.delenv(STATE_DIR_ENV, raising=False)
 
 
+def test_without_a_destination_the_broker_goes_into_the_callers_home(
+    monkeypatch,
+    pinned,
+    tmp_path: Path,
+):
+    source = _broker_script(tmp_path / "download" / ASSET)
+    pinned(_digest(source))
+    home = tmp_path / "caller-home"
+    monkeypatch.setenv("HOME", str(home))
+
+    result = native_host.install_user_broker(source, state_dir=tmp_path / "state")
+
+    placed = home.resolve() / ".local" / "libexec" / "agcoord" / "agcoord-broker"
+    assert result["broker"] == str(placed)
+    assert _digest(placed) == _digest(source)
+
+
 def test_user_install_places_verifies_and_configures_an_unmanaged_spool(
     pinned,
     unadmitted,

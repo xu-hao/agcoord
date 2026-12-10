@@ -128,6 +128,7 @@ class Runner:
             cwd=self.checkout,
             env={
                 "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                "HOME": os.environ["HOME"],
                 "RUSTUP_HOME": str(self.home),
                 "FAKE_STATE": str(self.state),
                 "AGCOORD_RUST_INSTALL_RETRY_DELAY": "0",

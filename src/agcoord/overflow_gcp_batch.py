@@ -38,12 +38,12 @@ from agcoord.overflow_gcp import (
     LOST_CONTACT_CHECKS,
     LogRelay,
     Registry,
-    STOP_STATE_CHECK_TIMEOUT_SECONDS,
     StageReports,
     follow_job,
     provider_run_limit,
     publish_job_image,
     resource_name,
+    stop_remote_job,
 )
 from agcoord.overflow_gcp_executor_key import (
     CREATE_EXECUTOR_KEY_COMMAND,
@@ -365,10 +365,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
         )
         submitted = True
         _say(f"submitted Batch job {job.name}; waiting for a machine")
-        stages.once("submitted")
+        stages.submitted()
 
         def note_state(observed: str) -> None:
             nonlocal started
+            stages.submitted()
             if observed == "SCHEDULED":
                 stages.once("scheduled")
             if observed in {"RUNNING", "SUCCEEDED"}:
@@ -394,17 +395,19 @@ def main(arguments: Sequence[str] | None = None) -> int:
             raise ExecutorError(f"the Batch job ended as {state} without a verdict")
     except Stopped:
         ignore_stop_signals()
-        confirmed_not_started = not started
-        if confirmed_not_started and submitted and job is not None:
-            try:
-                confirmed_not_started = (
-                    job.state(timeout=STOP_STATE_CHECK_TIMEOUT_SECONDS)
+        # The job is deleted first: that is what stops the machine.
+        confirmed_not_started = stop_remote_job(
+            list(reversed(cleanup)),
+            started=started,
+            unstarted_at_provider=(
+                (
+                    lambda timeout: job.state(timeout=timeout)
                     in {"STATE_UNSPECIFIED", "QUEUED", "SCHEDULED"}
                 )
-            except ExecutorError:
-                confirmed_not_started = False
-        # The job is deleted first: that is what stops the machine.
-        run_detached(list(reversed(cleanup)))
+                if submitted and job is not None
+                else None
+            ),
+        )
         if confirmed_not_started:
             _say("stopped before the Batch job started")
             return EXIT_NOT_STARTED

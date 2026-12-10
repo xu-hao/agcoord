@@ -53,6 +53,7 @@ fn print_help() {
             "  {NAME} submit --state-dir PATH [OPTIONS] -- COMMAND...\n",
             "  {NAME} snapshot|status|log|cancel|clear|pool-reset --state-dir PATH [OPTIONS]\n",
             "  {NAME} wait --state-dir PATH --run-id ID --status STATUS --attempts N\n",
+            "       [--log-offset BYTES]\n",
             "  {NAME} verify|phase|report --state-dir PATH [OPTIONS]\n",
             "  {NAME} lease-request|lease-status|lease-list --state-dir PATH [OPTIONS]\n",
             "  {NAME} lease-release|lease-cancel --state-dir PATH [OPTIONS]\n",
@@ -73,7 +74,8 @@ fn print_help() {
             "  submit           Append one validated immutable run\n",
             "  snapshot         Read the live queue snapshot\n",
             "  status           Read one durable run\n",
-            "  wait             Block until one run changes, then read it; ends when input closes\n",
+            "  wait             Block until one run changes or its log grows past BYTES, then\n",
+            "                   read it; ends when input closes\n",
             "  log              Read one bounded run-log page\n",
             "  cancel           Request durable cancellation\n",
             "  clear            Remove terminal history while the queue is idle\n",
@@ -431,6 +433,8 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
     let mut cgroup_fixture = None;
     let mut project_quota_fixture = None;
     let mut local_userns = None;
+    let mut cleanup_grace = None;
+    let mut cleanup_cgroup = None;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -491,6 +495,7 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
                         | "terminal-commit"
                         | "worker-cleanup"
                         | "preemption-request"
+                        | "finish-log"
                 ) {
                     return Err(AppError::usage("unknown broker crash point"));
                 }
@@ -501,7 +506,7 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
                     return Err(AppError::usage("unknown option: --stop-after"));
                 }
                 let point = option_value(arguments, &mut index, "--stop-after")?;
-                if point != "preemption-request" {
+                if !matches!(point.as_str(), "preemption-request" | "finish-commit") {
                     return Err(AppError::usage("unknown broker stop point"));
                 }
                 stop_after = Some(point);
@@ -534,6 +539,30 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
                     arguments,
                     &mut index,
                     "--project-quota-fixture",
+                )?));
+            }
+            "--cleanup-grace" => {
+                if !cfg!(debug_assertions) {
+                    return Err(AppError::usage("unknown option: --cleanup-grace"));
+                }
+                let value = option_value(arguments, &mut index, "--cleanup-grace")?;
+                let seconds = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                    .ok_or_else(|| {
+                        AppError::usage("--cleanup-grace must be a non-negative number")
+                    })?;
+                cleanup_grace = Some(Duration::from_secs_f64(seconds));
+            }
+            "--cleanup-cgroup" => {
+                if !cfg!(debug_assertions) {
+                    return Err(AppError::usage("unknown option: --cleanup-cgroup"));
+                }
+                cleanup_cgroup = Some(PathBuf::from(option_value(
+                    arguments,
+                    &mut index,
+                    "--cleanup-cgroup",
                 )?));
             }
             "--local-userns" => {
@@ -593,6 +622,8 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
         cgroup_fixture,
         project_quota_fixture,
         local_userns,
+        cleanup_grace,
+        cleanup_cgroup,
     })
 }
 
@@ -865,6 +896,7 @@ struct BatchArgs {
     gate_exit_status: Option<i64>,
     exit_status: Option<i64>,
     failure_reason: Option<String>,
+    crash_after_commit: bool,
 }
 
 fn parse_batch_args(arguments: &[String], allowed: &[&str]) -> Result<(Paths, BatchArgs)> {
@@ -935,6 +967,15 @@ fn parse_batch_args(arguments: &[String], allowed: &[&str]) -> Result<(Paths, Ba
                 );
             }
             "--failure-reason" => parsed.failure_reason = Some(value),
+            "--crash-after" => {
+                if !cfg!(debug_assertions) {
+                    return Err(AppError::usage("unknown option: --crash-after"));
+                }
+                if value != "finish-commit" {
+                    return Err(AppError::usage("unknown batch finish crash point"));
+                }
+                parsed.crash_after_commit = true;
+            }
             _ => unreachable!(),
         }
         index += 1;
@@ -1112,7 +1153,7 @@ fn parse_batch_reuse(arguments: &[String]) -> Result<(Paths, BatchMemberReuseReq
     ))
 }
 
-fn parse_batch_finish(arguments: &[String]) -> Result<(Paths, BatchMemberFinishRequest)> {
+fn parse_batch_finish(arguments: &[String]) -> Result<(Paths, BatchMemberFinishRequest, bool)> {
     let (paths, args) = parse_batch_args(
         arguments,
         &[
@@ -1120,6 +1161,7 @@ fn parse_batch_finish(arguments: &[String]) -> Result<(Paths, BatchMemberFinishR
             "--exit-status",
             "--failure-reason",
             "--gate-exit-status",
+            "--crash-after",
         ],
     )?;
     let (run_id, worker_pid, worker_start_token, checkout, head_sha) =
@@ -1141,6 +1183,7 @@ fn parse_batch_finish(arguments: &[String]) -> Result<(Paths, BatchMemberFinishR
             failure_reason: args.failure_reason,
             gate_exit_status: args.gate_exit_status,
         },
+        args.crash_after_commit,
     ))
 }
 
@@ -1483,7 +1526,7 @@ fn parse_child_lease_list(arguments: &[String]) -> Result<(Paths, Option<String>
 
 /// Parse `wait` arguments. A broker that has `wait` refuses bad ones as `broker-wait-invalid`,
 /// so a client never mistakes them for the `broker-command-invalid` of a broker without it.
-fn parse_wait(arguments: &[String]) -> Result<(Paths, String, String, u64)> {
+fn parse_wait(arguments: &[String]) -> Result<(Paths, store::WaitRequest)> {
     parse_wait_arguments(arguments).map_err(|error| {
         if error.code == "broker-command-invalid" {
             AppError {
@@ -1496,11 +1539,12 @@ fn parse_wait(arguments: &[String]) -> Result<(Paths, String, String, u64)> {
     })
 }
 
-fn parse_wait_arguments(arguments: &[String]) -> Result<(Paths, String, String, u64)> {
+fn parse_wait_arguments(arguments: &[String]) -> Result<(Paths, store::WaitRequest)> {
     let mut state_dir = None;
     let mut run_id = None;
     let mut status = None;
     let mut attempts = None;
+    let mut log_offset = None;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -1523,6 +1567,13 @@ fn parse_wait_arguments(arguments: &[String]) -> Result<(Paths, String, String, 
                         .ok_or_else(|| AppError::usage("--attempts must be a positive integer"))?,
                 );
             }
+            "--log-offset" => {
+                let value = option_value(arguments, &mut index, "--log-offset")?;
+                log_offset =
+                    Some(value.parse::<u64>().map_err(|_| {
+                        AppError::usage("--log-offset must be a non-negative integer")
+                    })?);
+            }
             option => return Err(AppError::usage(format!("unknown option: {option}"))),
         }
         index += 1;
@@ -1530,9 +1581,12 @@ fn parse_wait_arguments(arguments: &[String]) -> Result<(Paths, String, String, 
     let state_dir = state_dir.ok_or_else(|| AppError::usage("--state-dir is required"))?;
     Ok((
         Paths::new(&state_dir).configured()?,
-        run_id.ok_or_else(|| AppError::usage("--run-id is required"))?,
-        status.ok_or_else(|| AppError::usage("--status is required"))?,
-        attempts.ok_or_else(|| AppError::usage("--attempts is required"))?,
+        store::WaitRequest {
+            run_id: run_id.ok_or_else(|| AppError::usage("--run-id is required"))?,
+            seen_status: status.ok_or_else(|| AppError::usage("--status is required"))?,
+            seen_attempts: attempts.ok_or_else(|| AppError::usage("--attempts is required"))?,
+            log_offset,
+        },
     ))
 }
 
@@ -1659,8 +1713,8 @@ pub(crate) fn dispatch_rpc_command(command: &str, rest: &[String]) -> Result<Val
             store::reuse_batch_member_gate(&paths, &request)
         }
         "batch-finish" => {
-            let (paths, request) = parse_batch_finish(rest)?;
-            store::finish_batch_member(&paths, &request)
+            let (paths, request, crash_after_commit) = parse_batch_finish(rest)?;
+            store::finish_batch_member(&paths, &request, crash_after_commit)
         }
         "lease-request" => {
             let (paths, request) = parse_child_lease_request(rest)?;
@@ -1717,8 +1771,8 @@ fn run_command(arguments: &[String]) -> Result<()> {
         // A blocking wait is a command-line command only: served over the socket it would
         // stall the broker's one serving thread.
         [command, rest @ ..] if command == "wait" => {
-            let (paths, run_id, status, attempts) = parse_wait(rest)?;
-            emit_json(&store::wait(&paths, &run_id, &status, attempts)?)
+            let (paths, request) = parse_wait(rest)?;
+            emit_json(&store::wait(&paths, &request)?)
         }
         [command] if command == "identity" => Err(AppError::usage("identity requires --json")),
         [command, rest @ ..] => emit_json(&dispatch_rpc_command(command, rest)?),

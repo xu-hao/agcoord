@@ -134,7 +134,7 @@ def test_container_command_merges_stderr_and_sequence_tags_chunks(tmp_path):
     # Also exercise the pure POSIX /bin/sh fallback when awk is absent on PATH.
     fallback = subprocess.run(
         wrapped,
-        env={"PATH": str(tmp_path)},
+        env={"PATH": str(tmp_path), "HOME": os.environ["HOME"]},
         capture_output=True,
         text=True,
     )
