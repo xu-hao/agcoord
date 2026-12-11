@@ -2354,8 +2354,9 @@ requeued. Publishing land jobs refuse cancellation as described above. Unknown I
 produce named errors rather than silently changing another row.
 
 `agc cancel --reason REASON` takes 1–256 characters after trimming. The broker records the
-operator's text in `cancellation_reason` and writes it to the log before committing the
-cancellation request. `agc show --json`, `agc cancel --json`, and `agc wait --json` expose the
+operator's text in `cancellation_reason` and writes it to the log before the run becomes
+terminal. For a batch member, the broker appends the reason after copying the leader's log.
+`agc show --json`, `agc cancel --json`, and `agc wait --json` expose the
 field, which is null for rows with no recorded reason. Human-readable `show`, `cancel`, and
 `wait` display the reason when present, and streaming clients receive it through the run's log.
 

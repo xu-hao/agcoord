@@ -359,7 +359,8 @@
       "tests": {
         "rust_native": [
           "scheduler::cancellation_drains_the_complete_owned_process_group_before_terminal_state",
-          "scheduler::cancellation_commit_crash_preserves_the_request_for_the_owner"
+          "scheduler::cancellation_commit_crash_preserves_the_request_for_the_owner",
+          "scheduler::a_batch_member_that_ends_already_has_the_batch_log"
         ]
       }
     },

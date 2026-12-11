@@ -4505,7 +4505,7 @@ pub fn submit(paths: &Paths, request: &SubmitRequest) -> Result<Value> {
 }
 
 /// Append coordinator lines on their own line, reusing an identical tail after a retry.
-pub fn append_run_log(paths: &Paths, run_id: &str, block: &str) -> std::io::Result<()> {
+pub fn append_run_log(paths: &Paths, run_id: &str, block: &str) -> Result<()> {
     let path = paths.logs.join(format!("{run_id}.log"));
     let mut log = OpenOptions::new()
         .create(true)
@@ -4513,7 +4513,16 @@ pub fn append_run_log(paths: &Paths, run_id: &str, block: &str) -> std::io::Resu
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)?;
+        .open(&path)
+        .map_err(|error| {
+            AppError::new(
+                "broker-log-open-failed",
+                format!(
+                    "cannot open the log of {run_id} at {}: {error}; its coordinator lines are not in it",
+                    path.display()
+                ),
+            )
+        })?;
     let tail = log.seek(SeekFrom::End(0)).and_then(|size| {
         let mut tail = vec![0_u8; (block.len() as u64 + 1).min(size) as usize];
         log.seek(SeekFrom::Start(size - tail.len() as u64))?;
@@ -4538,11 +4547,22 @@ pub fn append_run_log(paths: &Paths, run_id: &str, block: &str) -> std::io::Resu
         }
     };
     // One append keeps coordinator lines together even while a worker is writing.
-    if unterminated {
-        log.write_all(format!("\n{block}").as_bytes())
+    let prefixed;
+    let text = if unterminated {
+        prefixed = format!("\n{block}");
+        prefixed.as_str()
     } else {
-        log.write_all(block.as_bytes())
-    }
+        block
+    };
+    log.write_all(text.as_bytes()).map_err(|error| {
+        AppError::new(
+            "broker-log-write-failed",
+            format!(
+                "cannot append the coordinator lines of {run_id} to its log at {}: {error}",
+                path.display()
+            ),
+        )
+    })
 }
 
 fn append_cancellation_reason(paths: &Paths, run_id: &str, reason: &str) -> Result<()> {
@@ -4551,12 +4571,8 @@ fn append_cancellation_reason(paths: &Paths, run_id: &str, reason: &str) -> Resu
         "AGCoord: cancellation requested: {}\n",
         reason.escape_debug()
     );
-    append_run_log(paths, run_id, &line).map_err(|error| {
-        AppError::new(
-            "broker-cancellation-log-unavailable",
-            format!("cannot write the cancellation reason to the log of {run_id}: {error}"),
-        )
-    })
+    append_run_log(paths, run_id, &line)
+        .map_err(|error| AppError::new("broker-cancellation-log-unavailable", error.message))
 }
 
 /// Add the nullable field lazily under the cancellation transaction's writer lock.
@@ -4576,19 +4592,14 @@ fn ensure_cancellation_reason_column(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn record_cancellation_reason(
-    paths: &Paths,
-    connection: &Connection,
-    run_id: &str,
-    reason: &str,
-) -> Result<()> {
+fn record_cancellation_reason(connection: &Connection, run_id: &str, reason: &str) -> Result<()> {
     connection
         .execute(
             "UPDATE runs SET cancellation_reason = ?1 WHERE run_id = ?2",
             params![reason, run_id],
         )
         .map_err(map_database_error)?;
-    append_cancellation_reason(paths, run_id, reason)
+    Ok(())
 }
 
 fn cancel_queued_run(connection: &Connection, run_id: &str, timestamp: &str) -> Result<()> {
@@ -4621,7 +4632,8 @@ fn cancel_queued_for_drain(
         let timestamp = now(connection)?;
         for run_id in &ids {
             cancel_queued_run(connection, run_id, &timestamp)?;
-            record_cancellation_reason(paths, connection, run_id, reason)?;
+            record_cancellation_reason(connection, run_id, reason)?;
+            append_cancellation_reason(paths, run_id, reason)?;
         }
     }
     Ok(ids)
@@ -4690,7 +4702,12 @@ pub fn cancel(
     }
     if let Some(reason) = reason {
         ensure_cancellation_reason_column(&connection)?;
-        record_cancellation_reason(paths, &connection, run_id, reason)?;
+        record_cancellation_reason(&connection, run_id, reason)?;
+        // A batch member writes its notice after the leader's log has been copied.
+        // Writing it now would expose an offset that the final copy could invalidate.
+        if run.kind != "land" || !is_active_batch_follower(&connection, run_id)? {
+            append_cancellation_reason(paths, run_id, reason)?;
+        }
     }
     connection
         .execute_batch("COMMIT")
@@ -5378,6 +5395,17 @@ pub fn active_batch_followers(connection: &Connection) -> Result<BTreeMap<String
         );
     }
     Ok(selected)
+}
+
+fn is_active_batch_follower(connection: &Connection, run_id: &str) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM land_batch_members
+                           WHERE member_run_id = ?1 AND active = 1 AND member_run_id != leader_run_id)",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)
 }
 
 /// Active member -> leader mapping for all active members of any running land batch.
@@ -6604,14 +6632,7 @@ fn copy_leader_log_to_member(paths: &Paths, leader_run_id: &str, member: &RunRec
     let source = paths.logs.join(format!("{leader_run_id}.log"));
     let target = paths.logs.join(format!("{member_run_id}.log"));
     match fs::copy(&source, &target) {
-        Ok(_) => {
-            // The copy replaced the member's own log, including any cancellation notice.
-            if let Some(reason) = &member.cancellation_reason
-                && let Err(error) = append_cancellation_reason(paths, member_run_id, reason)
-            {
-                eprintln!("AGCoord: incident: {error}");
-            }
-        }
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !source.exists() => {}
         Err(error) => eprintln!(
             "AGCoord: incident: cannot copy the log of batch leader {leader_run_id} at {} to \
@@ -6619,6 +6640,11 @@ fn copy_leader_log_to_member(paths: &Paths, leader_run_id: &str, member: &RunRec
             source.display(),
             target.display()
         ),
+    }
+    if let Some(reason) = &member.cancellation_reason
+        && let Err(error) = append_cancellation_reason(paths, member_run_id, reason)
+    {
+        eprintln!("AGCoord: incident: {error}");
     }
 }
 

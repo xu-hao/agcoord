@@ -13507,8 +13507,20 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
         String::from_utf8_lossy(&claimed.stderr)
     );
 
+    let reason = "operator cancelled this batch member";
+    let requested = json_output(&[
+        "cancel",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-2",
+        "--reason",
+        reason,
+    ]);
+    assert_eq!(requested["cancellation_reason"], reason);
+    assert_eq!(requested["status"], "running");
     // The leader reports a member's result; that command stops right after the member's
-    // terminal commit, where a follower of the member can first see it ended.
+    // terminal commit, where a follower of the member can first see its cancellation.
     let finished = Command::new(BROKER)
         .arg("batch-finish")
         .args(identity)
@@ -13530,9 +13542,15 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
         "{}",
         String::from_utf8_lossy(&finished.stderr)
     );
-    assert_eq!(status(&state, "land-2")["status"], "passed");
+    let member = status(&state, "land-2");
+    assert_eq!(member["status"], "cancelled");
+    assert_eq!(member["cancellation_reason"], reason);
     let log = follower_log(&state, "land-2");
     assert!(log.contains("combined gate output\n"), "{log:?}");
+    assert!(
+        log.ends_with(&format!("AGCoord: cancellation requested: {reason}\n")),
+        "{log:?}"
+    );
 
     // The leader's gate fails while the other members are still in its batch, so they end
     // with the leader. One of them has a directory where its log would be, so the batch log

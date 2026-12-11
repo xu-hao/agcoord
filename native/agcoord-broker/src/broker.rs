@@ -957,9 +957,7 @@ impl Broker {
     fn append_run_log(&self, run_id: &str, lines: &[String]) {
         let block: String = lines.iter().map(|line| format!("{line}\n")).collect();
         if let Err(error) = crate::store::append_run_log(&self.paths, run_id, &block) {
-            eprintln!(
-                "AGCoord: incident: cannot append the coordinator lines of {run_id}: {error}"
-            );
+            eprintln!("AGCoord: incident: {error}");
         }
     }
 
