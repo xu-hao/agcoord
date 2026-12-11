@@ -7364,6 +7364,15 @@ fn cancellation_commit_crash_preserves_the_request_for_the_owner() {
 
 #[test]
 fn drain_cancels_the_queue_in_the_guard_transaction_before_readmission() {
+    drain_queue_at_admission_boundary(false);
+}
+
+#[test]
+fn queue_cancelling_drain_finishes_immediately_without_an_owner() {
+    drain_queue_at_admission_boundary(true);
+}
+
+fn drain_queue_at_admission_boundary(stop_owner: bool) {
     let temporary = TestDirectory::new("drain-cancel-queue");
     let state = temporary.path().join("state");
     let checkout = temporary.path().join("checkout");
@@ -7427,9 +7436,16 @@ fn drain_cancels_the_queue_in_the_guard_transaction_before_readmission() {
         assert_eq!(status(&state, id)["status"], "queued");
     }
     fs::remove_dir(bad_log).unwrap();
+    if stop_owner {
+        broker.kill();
+    }
 
     let receipt = json_output(&arguments);
     assert_eq!(receipt["live"], 0);
+    if stop_owner {
+        assert_eq!(receipt["state"], "drained");
+        assert!(receipt["broker_pid"].is_null());
+    }
     assert_eq!(
         receipt["cancelled_queued_ids"],
         json!(["queued-z", "queued-a"])
@@ -7446,24 +7462,26 @@ fn drain_cancels_the_queue_in_the_guard_transaction_before_readmission() {
             "AGCoord: cancellation requested: maintenance drain\n"
         );
     }
-    let submission = submit(
-        &state,
-        &Submission {
-            run_id: "after-drain",
-            kind: "check",
-            repository: "repo-c",
-            checkout: &checkout,
-            command: touch_command(&ran),
-            gate_run_id: None,
-        },
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&submission.stderr).unwrap()["code"],
-        "broker-draining"
-    );
-    signal_process(broker.pid(), "-CONT");
-    wait_for(|| !broker.is_running());
-    assert!(broker.wait().success());
+    if !stop_owner {
+        let submission = submit(
+            &state,
+            &Submission {
+                run_id: "after-drain",
+                kind: "check",
+                repository: "repo-c",
+                checkout: &checkout,
+                command: touch_command(&ran),
+                gate_run_id: None,
+            },
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&submission.stderr).unwrap()["code"],
+            "broker-draining"
+        );
+        signal_process(broker.pid(), "-CONT");
+        wait_for(|| !broker.is_running());
+        assert!(broker.wait().success());
+    }
     let drained = json_output(&["drain-status", "--state-dir", state_argument(&state)]);
     assert_eq!(drained["state"], "drained");
     assert!(drained["broker_pid"].is_null());

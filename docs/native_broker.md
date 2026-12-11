@@ -78,6 +78,8 @@ private `0700` state directory:
   back to subprocess invocation when the socket is absent, unreachable, or reports
   `broker-wire-unsupported`. The database file and state directory are mode `0600` and `0700`
   respectively and must be owned by the broker account.
+- A queue-cancelling drain uses a native subprocess so the list of cancelled IDs can exceed
+  a socket frame. The subprocess uses the same spool transaction as other drain requests.
 
 The state directory is not a boundary between mutually hostile processes with the same UID.
 Any same-UID process that can write the spool is inside the coordinator trust domain. The native

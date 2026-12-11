@@ -223,6 +223,12 @@ class NativeBrokerCommand:
         state_dir: str | os.PathLike[str],
         arguments: Sequence[str] = (),
     ) -> Any:
+        # A queue-cancelling drain returns one ID per cancelled row. Use the
+        # subprocess transport so a deep queue cannot overflow the socket frame.
+        if command == "drain" and "--cancel-queued" in arguments:
+            return self._subprocess_invoke(
+                command, state_dir=state_dir, arguments=arguments, max_stdout_bytes=None
+            )
         if command not in _NON_SOCKET_COMMANDS:
             socket_result = self._socket_invoke(
                 command, state_dir=state_dir, arguments=arguments
@@ -338,6 +344,7 @@ class NativeBrokerCommand:
         *,
         state_dir: str | os.PathLike[str],
         arguments: Sequence[str] = (),
+        max_stdout_bytes: int | None = MAX_NATIVE_JSON_BYTES,
     ) -> Any:
         argv = [
             str(self.path),
@@ -359,7 +366,10 @@ class NativeBrokerCommand:
             raise NativeClientError(
                 f"cannot run native broker command {command!r}: {exc}"
             ) from exc
-        return _command_result(command, completed.returncode, completed.stdout, completed.stderr)
+        return _command_result(
+            command, completed.returncode, completed.stdout, completed.stderr,
+            max_stdout_bytes=max_stdout_bytes,
+        )
 
     def invoke_blocking(
         self,
@@ -409,8 +419,18 @@ class NativeBrokerCommand:
         return command
 
 
-def _command_result(command: str, returncode: int, stdout: bytes, stderr: bytes) -> Any:
-    if len(stdout) > MAX_NATIVE_JSON_BYTES or len(stderr) > MAX_NATIVE_JSON_BYTES:
+def _command_result(
+    command: str,
+    returncode: int,
+    stdout: bytes,
+    stderr: bytes,
+    *,
+    max_stdout_bytes: int | None = MAX_NATIVE_JSON_BYTES,
+) -> Any:
+    if (
+        (max_stdout_bytes is not None and len(stdout) > max_stdout_bytes)
+        or len(stderr) > MAX_NATIVE_JSON_BYTES
+    ):
         raise NativeClientError(
             f"native broker command {command!r} returned oversized output"
         )
@@ -426,7 +446,9 @@ def _command_result(command: str, returncode: int, stdout: bytes, stderr: bytes)
         raise NativeClientError(
             f"native broker command {command!r} wrote unexpected standard error"
         )
-    return _decode_json(stdout, subject=f"native broker {command} result")
+    return _decode_json(
+        stdout, subject=f"native broker {command} result", max_bytes=max_stdout_bytes
+    )
 
 
 def _validate_host_platform() -> None:
@@ -688,9 +710,9 @@ def _decode_json(
     raw: bytes,
     *,
     subject: str,
-    max_bytes: int = MAX_NATIVE_JSON_BYTES,
+    max_bytes: int | None = MAX_NATIVE_JSON_BYTES,
 ) -> Any:
-    if len(raw) > max_bytes:
+    if max_bytes is not None and len(raw) > max_bytes:
         raise NativeClientError(f"{subject} is oversized")
     try:
         text = raw.decode("utf-8", errors="strict")

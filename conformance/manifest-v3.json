@@ -347,6 +347,7 @@
       "tests": {
         "rust_native": [
           "scheduler::drain_cancels_the_queue_in_the_guard_transaction_before_readmission",
+          "scheduler::queue_cancelling_drain_finishes_immediately_without_an_owner",
           "scheduler::land_phase_commit_is_the_atomic_cancellation_authority_boundary"
         ]
       }

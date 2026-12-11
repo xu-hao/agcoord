@@ -1197,6 +1197,32 @@ def test_host_maintenance_drain_tolerates_pre_inspect_outgoing_broker(tmp_path: 
         ordinary.drain(wait=False)
 
 
+def test_queue_cancelling_drain_can_return_more_ids_than_fit_in_one_socket_frame(
+    monkeypatch, tmp_path: Path,
+):
+    ids = [f"check-{index:012x}" for index in range(60_000)]
+    receipt = {"cancelled_queued_ids": ids, "cancelled_queued_count": len(ids)}
+    (tmp_path / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    executable = _identity_executable(tmp_path / "agcoord-broker")
+    original = executable.read_text(encoding="utf-8")
+    executable.write_text(
+        original.replace(
+            "exit 97\n",
+            'if [ "$1" = drain ]; then exec cat "${0%/*}/receipt.json"; fi\nexit 97\n',
+        ),
+        encoding="utf-8",
+    )
+    selected = NativeBrokerCommand.select(
+        NativeBrokerConfig(path=str(executable), allow_development=True)
+    )
+
+    def refuse_bounded_transport(*args, **kwargs):
+        pytest.fail("queue-cancelling drain attempted the bounded socket transport")
+
+    monkeypatch.setattr(NativeBrokerCommand, "_socket_invoke", refuse_bounded_transport)
+    assert selected.invoke("drain", state_dir=tmp_path, arguments=("--cancel-queued",)) == receipt
+
+
 def test_client_reads_inspect_once_per_operation_and_once_across_multipage_read_log(
     tmp_path: Path,
 ):
