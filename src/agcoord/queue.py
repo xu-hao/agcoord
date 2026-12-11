@@ -2314,11 +2314,23 @@ class CoordinatorClient:
                     f"cancellation reason must be 1 to {MAX_MAINTENANCE_REASON} characters",
                     code="broker-cancellation-reason-invalid",
                 )
-            arguments += ("--reason", reason.strip())
+            reason = reason.strip()
+            arguments += ("--reason", reason)
         self._ensure_readable_spool()
         result = self._native_invoke("cancel", arguments)
-        if not isinstance(result, dict):
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("run_id"), str)
+            or result.get("run_id") != run_id
+            or result.get("status") not in ("running", "cancelled", "interrupted")
+            or result.get("cancel_requested") is not True
+        ):
             raise CoordinatorError("native broker returned an invalid cancellation receipt")
+        recorded = result.get("cancellation_reason")
+        if (recorded is not None and not isinstance(recorded, str)) or (
+            reason is not None and recorded != reason
+        ):
+            raise CoordinatorError("native broker returned an invalid cancellation receipt reason")
         return result
 
     def clear(self) -> dict[str, int]:

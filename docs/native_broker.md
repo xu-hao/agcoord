@@ -71,15 +71,16 @@ private `0700` state directory:
   `"command"`, and `"arguments"` whose `--state-dir` must match the listening broker's directory.
 - The broker verifies `SO_PEERCRED` owner UID match (`broker-socket-unauthorized` otherwise),
   replaces stale socket inodes while refusing non-socket obstructions (`broker-socket-failed`),
-  dispatches the same command handlers as CLI invocations with exact refusal parity, and wakes the
+  dispatches the same command handlers as CLI invocations, and wakes the
   scheduler loop immediately from `poll` on incoming connections.
 - When `broker.sock` is present in the state directory, Python clients try the socket first
   (keeping `identity --json` keys unchanged for `0.9.x` worker-environment compatibility) and fall
   back to subprocess invocation when the socket is absent, unreachable, or reports
   `broker-wire-unsupported`. The database file and state directory are mode `0600` and `0700`
   respectively and must be owned by the broker account.
-- A queue-cancelling drain uses a native subprocess so the list of cancelled IDs can exceed
-  a socket frame. The subprocess uses the same spool transaction as other drain requests.
+- A queue-cancelling drain uses a native subprocess without a client-imposed time or receipt-size
+  limit. `drain --cancel-queued` requests on the framed socket receive
+  `broker-drain-subprocess-required` before the spool changes.
 
 The state directory is not a boundary between mutually hostile processes with the same UID.
 Any same-UID process that can write the spool is inside the coordinator trust domain. The native

@@ -395,7 +395,7 @@ fn process_request_bytes(bytes: &[u8], expected_state_dir: &Path) -> Result<Valu
         arguments.push(arg.to_owned());
     }
     verify_state_dir(expected_state_dir, &arguments)?;
-    crate::dispatch_rpc_command(command, &arguments)
+    crate::dispatch_command(command, &arguments, crate::CommandTransport::Socket)
 }
 
 fn verify_state_dir(expected_state_dir: &Path, arguments: &[String]) -> Result<()> {

@@ -225,9 +225,11 @@ class NativeBrokerCommand:
     ) -> Any:
         # A queue-cancelling drain returns one ID per cancelled row. Use the
         # subprocess transport so a deep queue cannot overflow the socket frame.
-        if command == "drain" and "--cancel-queued" in arguments:
+        # Before this flag, each drain option consumes one value.
+        if command == "drain" and "--cancel-queued" in arguments[::2]:
             return self._subprocess_invoke(
-                command, state_dir=state_dir, arguments=arguments, max_stdout_bytes=None
+                command, state_dir=state_dir, arguments=arguments,
+                max_stdout_bytes=None, timeout=None,
             )
         if command not in _NON_SOCKET_COMMANDS:
             socket_result = self._socket_invoke(
@@ -345,6 +347,7 @@ class NativeBrokerCommand:
         state_dir: str | os.PathLike[str],
         arguments: Sequence[str] = (),
         max_stdout_bytes: int | None = MAX_NATIVE_JSON_BYTES,
+        timeout: float | None = 30,
     ) -> Any:
         argv = [
             str(self.path),
@@ -360,7 +363,7 @@ class NativeBrokerCommand:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 check=False,
-                timeout=30,
+                timeout=timeout,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise NativeClientError(

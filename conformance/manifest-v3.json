@@ -542,10 +542,11 @@
     {
       "id": "ipc.owner-unix-socket",
       "domain": "protocol",
-      "description": "A live broker serves its command set over an owner-only SOCK_SEQPACKET Unix socket with CLI refusal parity, recovers stale socket inodes, refuses obstructions, and wakes the scheduler immediately on socket submissions.",
+      "description": "A live broker serves bounded requests over an owner-only SOCK_SEQPACKET Unix socket, refuses queue-cancelling drain requests before changing the spool, recovers stale socket inodes, refuses obstructions, and wakes the scheduler immediately on socket submissions.",
       "tests": {
         "rust_native": [
           "scheduler::socket_serves_commands_with_refusal_parity_and_owner_only_permissions",
+          "scheduler::socket_refuses_queue_cancellation_and_plain_drain_keeps_its_legacy_receipt",
           "scheduler::socket_recovers_stale_socket_and_refuses_obstruction",
           "scheduler::socket_submit_wakes_scheduler_and_completes_run"
         ]

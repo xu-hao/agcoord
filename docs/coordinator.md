@@ -122,9 +122,9 @@ before committing the cancellations. If a log write fails, the transaction rolls
 already appended describe the attempted cancellation.
 
 The drain receipt contains `state`, `drain_id`, `reason`, `started_at`, `protocol`, `live`,
-and `broker_pid`. Current brokers also report `cancelled_queued_ids` in submission order and
-`cancelled_queued_count` for this invocation. Earlier brokers can omit both fields when
-`--cancel-queued` is absent. The marker and its SQLite guards survive client exit, broker crash, host
+and `broker_pid`. With `--cancel-queued`, the receipt also reports `cancelled_queued_ids` in
+submission order and `cancelled_queued_count` for this invocation. The marker and its SQLite
+guards survive client exit, broker crash, host
 activation, migration, and rollback. `resume` requires the exact `drain-…` identifier. While
 `state` is `draining`, `resume` atomically removes the marker and guards inside an immediate
 SQLite write transaction without stopping live rows or displacing the serving owner, cancelling
@@ -2355,7 +2355,10 @@ produce named errors rather than silently changing another row.
 
 `agc cancel --reason REASON` takes 1–256 characters after trimming. The broker records the
 operator's text in `cancellation_reason` and writes it to the log before the run becomes
-terminal. For a batch member, the broker appends the reason after copying the leader's log.
+terminal. For a batch member, the broker stages the leader's log and the cancellation line
+together, then publishes and syncs the complete member log before committing `cancelled`.
+If writing or publishing that log fails, the finish transaction rolls back. The broker reports
+`broker-cancellation-log-unavailable` so the log can be repaired and finalization retried.
 `agc show --json`, `agc cancel --json`, and `agc wait --json` expose the
 field, which is null for rows with no recorded reason. Human-readable `show`, `cancel`, and
 `wait` display the reason when present, and streaming clients receive it through the run's log.

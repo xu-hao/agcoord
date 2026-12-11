@@ -89,6 +89,44 @@ const MAINTENANCE_KEYS: [&str; 4] = [
     "maintenance_started_at",
 ];
 
+const REQUIRED_RUN_COLUMNS: &[&str] = &[
+    "sequence",
+    "run_id",
+    "status",
+    "kind",
+    "phase",
+    "label",
+    "agent",
+    "repository_id",
+    "repository",
+    "worktree_id",
+    "checkout",
+    "branch",
+    "head_sha",
+    "barrier",
+    "resources_json",
+    "resource_contract_json",
+    "resource_receipt_json",
+    "resource_state_json",
+    "gate_run_id",
+    "publication_adapter",
+    "publication_request",
+    "failure_reason",
+    "gate_exit_status",
+    "reported_exit_status",
+    "caller_pid",
+    "command_json",
+    "environment_json",
+    "created_at",
+    "started_at",
+    "finished_at",
+    "exit_status",
+    "worker_pid",
+    "worker_start_token",
+    "cancel_requested",
+    "cancel_requested_at",
+];
+
 const RUNS_SCHEMA: &str = r#"
 CREATE TABLE runs (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1609,13 +1647,15 @@ pub fn begin_drain(
         }
     }
     let cancelled = if cancel_queued {
-        cancel_queued_for_drain(&paths, &connection, reason)?
+        Some(cancel_queued_for_drain(&paths, &connection, reason)?)
     } else {
-        Vec::new()
+        None
     };
     let mut receipt = maintenance_status(&paths, &connection, selected)?;
-    receipt["cancelled_queued_count"] = json!(cancelled.len());
-    receipt["cancelled_queued_ids"] = json!(cancelled);
+    if let Some(ids) = cancelled {
+        receipt["cancelled_queued_count"] = json!(ids.len());
+        receipt["cancelled_queued_ids"] = json!(ids);
+    }
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
@@ -1781,46 +1821,10 @@ fn validate_schema(connection: &Connection) -> Result<()> {
         .map_err(map_database_error)?
         .collect::<std::result::Result<BTreeSet<_>, _>>()
         .map_err(map_database_error)?;
-    let required: BTreeSet<String> = [
-        "sequence",
-        "run_id",
-        "status",
-        "kind",
-        "phase",
-        "label",
-        "agent",
-        "repository_id",
-        "repository",
-        "worktree_id",
-        "checkout",
-        "branch",
-        "head_sha",
-        "barrier",
-        "resources_json",
-        "resource_contract_json",
-        "resource_receipt_json",
-        "resource_state_json",
-        "gate_run_id",
-        "publication_adapter",
-        "publication_request",
-        "failure_reason",
-        "gate_exit_status",
-        "reported_exit_status",
-        "caller_pid",
-        "command_json",
-        "environment_json",
-        "created_at",
-        "started_at",
-        "finished_at",
-        "exit_status",
-        "worker_pid",
-        "worker_start_token",
-        "cancel_requested",
-        "cancel_requested_at",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
+    let required: BTreeSet<String> = REQUIRED_RUN_COLUMNS
+        .iter()
+        .map(|&name| name.to_owned())
+        .collect();
     let missing: Vec<_> = required.difference(&columns).cloned().collect();
     if !missing.is_empty() {
         return Err(AppError::new(
@@ -3186,10 +3190,14 @@ pub fn status(paths: &Paths, run_id: &str) -> Result<Value> {
     connection
         .execute_batch("BEGIN")
         .map_err(map_database_error)?;
-    let runs = load_live_runs(&connection)?;
+    status_in_transaction(paths, &connection, run_id)
+}
+
+fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -> Result<Value> {
+    let runs = load_live_runs(connection)?;
     let run = match runs.iter().find(|run| run.run_id == run_id) {
         Some(run) => run.clone(),
-        None => load_run(&connection, run_id)?,
+        None => load_run(connection, run_id)?,
     };
     let active: Vec<_> = runs
         .iter()
@@ -3215,7 +3223,7 @@ pub fn status(paths: &Paths, run_id: &str) -> Result<Value> {
     let local_runtime = match live_owner {
         Some(owner) => owner.local_runtime,
         None => {
-            let capacities = metadata(&connection, "capacities_json")
+            let capacities = metadata(connection, "capacities_json")
                 .ok()
                 .flatten()
                 .and_then(|value| serde_json::from_str(&value).ok())
@@ -3225,20 +3233,20 @@ pub fn status(paths: &Paths, run_id: &str) -> Result<Value> {
             crate::overflow::Runtime::local(capacities, capabilities)
         }
     };
-    let live_placed = crate::overflow::live_placements(&connection)?;
-    let placed = crate::overflow::placements_for(&connection, [run.run_id.as_str()])?;
-    let batch_followers = active_batch_followers(&connection)?;
-    let attempts = crate::preempt::attempts_of(&connection, &run.run_id)?;
-    let hold = crate::preempt::live(&connection)?.hold(&queued);
+    let live_placed = crate::overflow::live_placements(connection)?;
+    let placed = crate::overflow::placements_for(connection, [run.run_id.as_str()])?;
+    let batch_followers = active_batch_followers(connection)?;
+    let attempts = crate::preempt::attempts_of(connection, &run.run_id)?;
+    let hold = crate::preempt::live(connection)?.hold(&queued);
     let mut batch_cache = BTreeMap::new();
-    let batch = batch_for_run_cached(&connection, &run, &mut batch_cache)?;
-    let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
+    let batch = batch_for_run_cached(connection, &run, &mut batch_cache)?;
+    let overflow_clock = crate::overflow::clock(connection, &paths.state_dir)?;
     let mut result = public_run(
         paths,
         &run,
         position,
         reported_blockers(
-            &connection,
+            connection,
             &run,
             &active,
             &queued,
@@ -3253,8 +3261,8 @@ pub fn status(paths: &Paths, run_id: &str) -> Result<Value> {
         batch,
         Some(&attempts),
     );
-    result["batch_slice"] = batch_slice(&connection, &run.run_id)?;
-    result["overflow_stages"] = crate::overflow::stages_of(&connection, &run)?;
+    result["batch_slice"] = batch_slice(connection, &run.run_id)?;
+    result["overflow_stages"] = crate::overflow::stages_of(connection, &run)?;
     Ok(result)
 }
 
@@ -4565,26 +4573,32 @@ pub fn append_run_log(paths: &Paths, run_id: &str, block: &str) -> Result<()> {
     })
 }
 
-fn append_cancellation_reason(paths: &Paths, run_id: &str, reason: &str) -> Result<()> {
-    validate_identifier(run_id, "run ID")?;
-    let line = format!(
+fn cancellation_reason_line(reason: &str) -> String {
+    format!(
         "AGCoord: cancellation requested: {}\n",
         reason.escape_debug()
-    );
-    append_run_log(paths, run_id, &line)
+    )
+}
+
+fn append_cancellation_reason(paths: &Paths, run_id: &str, reason: &str) -> Result<()> {
+    validate_identifier(run_id, "run ID")?;
+    append_run_log(paths, run_id, &cancellation_reason_line(reason))
         .map_err(|error| AppError::new("broker-cancellation-log-unavailable", error.message))
 }
 
-/// Add the nullable field lazily under the cancellation transaction's writer lock.
-fn ensure_cancellation_reason_column(connection: &Connection) -> Result<()> {
-    let present: bool = connection
+fn cancellation_reason_column_present(connection: &Connection) -> Result<bool> {
+    connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs') WHERE name = 'cancellation_reason')",
             [],
             |row| row.get(0),
         )
-        .map_err(map_database_error)?;
-    if !present {
+        .map_err(map_database_error)
+}
+
+/// Add the nullable field lazily under the cancellation transaction's writer lock.
+fn ensure_cancellation_reason_column(connection: &Connection) -> Result<()> {
+    if !cancellation_reason_column_present(connection)? {
         connection
             .execute_batch("ALTER TABLE runs ADD COLUMN cancellation_reason TEXT")
             .map_err(map_database_error)?;
@@ -4709,13 +4723,15 @@ pub fn cancel(
             append_cancellation_reason(paths, run_id, reason)?;
         }
     }
+    // The receipt describes this cancellation even if a second operator cancels the running row.
+    let receipt = status_in_transaction(paths, &connection, run_id)?;
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
     if crash_after_commit {
         std::process::exit(86);
     }
-    status(paths, run_id)
+    Ok(receipt)
 }
 
 pub fn clear(paths: &Paths) -> Result<Value> {
@@ -6620,14 +6636,17 @@ pub fn reuse_batch_member_gate(paths: &Paths, request: &BatchMemberReuseRequest)
 /// Make a batch member's log a copy of its leader's, before the transaction that ends the member
 /// commits: a client following the member prints its log once it sees the row has ended.
 ///
-/// The caller holds the database write lock meanwhile, so the kernel copies the file rather
-/// than this process reading the whole log into memory and writing it out again. A leader that
-/// has no log leaves nothing to copy. A copy that fails does not hold up the member's end: it is
-/// reported on standard error as an incident naming both runs and paths.
-fn copy_leader_log_to_member(paths: &Paths, leader_run_id: &str, member: &RunRecord) {
+/// The caller holds the database write lock. A reasoned cancellation requires the finished log
+/// before its terminal state can commit. Other members retain best-effort copying.
+fn copy_leader_log_to_member(paths: &Paths, leader_run_id: &str, member: &RunRecord) -> Result<()> {
     let member_run_id = member.run_id.as_str();
     if leader_run_id == member_run_id {
-        return;
+        return Ok(());
+    }
+    if let Some(reason) = &member.cancellation_reason {
+        validate_identifier(leader_run_id, "run ID")?;
+        validate_identifier(member_run_id, "run ID")?;
+        return write_batch_cancellation_log(paths, leader_run_id, member_run_id, reason);
     }
     let source = paths.logs.join(format!("{leader_run_id}.log"));
     let target = paths.logs.join(format!("{member_run_id}.log"));
@@ -6641,11 +6660,62 @@ fn copy_leader_log_to_member(paths: &Paths, leader_run_id: &str, member: &RunRec
             target.display()
         ),
     }
-    if let Some(reason) = &member.cancellation_reason
-        && let Err(error) = append_cancellation_reason(paths, member_run_id, reason)
-    {
-        eprintln!("AGCoord: incident: {error}");
-    }
+    Ok(())
+}
+
+fn write_batch_cancellation_log(
+    paths: &Paths,
+    leader_run_id: &str,
+    member_run_id: &str,
+    reason: &str,
+) -> Result<()> {
+    let source = paths.logs.join(format!("{leader_run_id}.log"));
+    let target = paths.logs.join(format!("{member_run_id}.log"));
+    let staging = paths.logs.join(format!(".{member_run_id}.batch-log.tmp"));
+    let write = || -> std::io::Result<()> {
+        // The database writer lock makes this member's staging path exclusive. A
+        // retry can discard the incomplete file left by a process that crashed.
+        match fs::remove_file(&staging) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let mut log = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&staging)?;
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&source)
+        {
+            Ok(mut leader_log) => {
+                if std::io::copy(&mut leader_log, &mut log)? > 0 {
+                    log.seek(SeekFrom::End(-1))?;
+                    let mut last = [0];
+                    log.read_exact(&mut last)?;
+                    if last[0] != b'\n' {
+                        log.write_all(b"\n")?;
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        log.write_all(cancellation_reason_line(reason).as_bytes())?;
+        log.sync_all()?;
+        fs::rename(&staging, &target)?;
+        File::open(&paths.logs)?.sync_all()
+    };
+    write().map_err(|error| {
+        let _ = fs::remove_file(&staging);
+        AppError::new(
+            "broker-cancellation-log-unavailable",
+            format!("cannot finish the cancellation log of {member_run_id}: {error}"),
+        )
+    })
 }
 
 pub fn finish_batch_member(
@@ -6733,7 +6803,7 @@ pub fn finish_batch_member(
             params![member_status, failure_reason, request.run_id, member.run_id],
         )
         .map_err(map_database_error)?;
-    copy_leader_log_to_member(paths, &request.run_id, &member);
+    copy_leader_log_to_member(paths, &request.run_id, &member)?;
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
@@ -6931,7 +7001,7 @@ pub fn reconcile_batch_on_leader_exit(
                     )
                     .map_err(map_database_error)?;
             }
-            copy_leader_log_to_member(paths, &leader.run_id, &member);
+            copy_leader_log_to_member(paths, &leader.run_id, &member)?;
         }
     }
     Ok(())
@@ -7368,10 +7438,18 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
             row.get(0)
         })
         .map_err(map_database_error)?;
+    // The protocol-4 backup predates optional native run columns. Restore the
+    // baseline columns it owns, then retain native-only history with its metadata.
+    let backup_columns = REQUIRED_RUN_COLUMNS.join(", ");
+    let native_columns = if cancellation_reason_column_present(&connection)? {
+        format!("{backup_columns}, cancellation_reason")
+    } else {
+        backup_columns.clone()
+    };
     connection
-        .execute_batch(
+        .execute_batch(&format!(
             "CREATE TEMP TABLE native_terminal_runs AS
-                 SELECT * FROM runs
+                 SELECT {native_columns} FROM runs
                  WHERE status IN ('passed', 'failed', 'cancelled', 'interrupted');
              CREATE TEMP TABLE native_terminal_leases AS
                  SELECT child_cpu_leases.* FROM child_cpu_leases
@@ -7381,13 +7459,15 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
              DELETE FROM runs;
              DELETE FROM coordinator_meta;
              INSERT INTO coordinator_meta SELECT * FROM rollback_backup.coordinator_meta;
-             INSERT INTO runs SELECT * FROM rollback_backup.runs ORDER BY sequence;
-             INSERT OR IGNORE INTO runs SELECT * FROM native_terminal_runs ORDER BY sequence;
+             INSERT INTO runs ({backup_columns})
+                 SELECT {backup_columns} FROM rollback_backup.runs ORDER BY sequence;
+             INSERT OR IGNORE INTO runs ({native_columns})
+                 SELECT {native_columns} FROM native_terminal_runs ORDER BY sequence;
              INSERT INTO child_cpu_leases
                  SELECT * FROM rollback_backup.child_cpu_leases ORDER BY sequence;
              INSERT OR IGNORE INTO child_cpu_leases
                  SELECT * FROM native_terminal_leases ORDER BY sequence;",
-        )
+        ))
         .map_err(map_database_error)?;
     connection
         .execute(

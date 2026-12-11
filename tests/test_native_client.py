@@ -1219,8 +1219,54 @@ def test_queue_cancelling_drain_can_return_more_ids_than_fit_in_one_socket_frame
     def refuse_bounded_transport(*args, **kwargs):
         pytest.fail("queue-cancelling drain attempted the bounded socket transport")
 
+    real_run = subprocess.run
+
+    def run_without_timeout(arguments, **options):
+        assert arguments[1] == "drain"
+        assert options["timeout"] is None
+        return real_run(arguments, **options)
+
     monkeypatch.setattr(NativeBrokerCommand, "_socket_invoke", refuse_bounded_transport)
+    monkeypatch.setattr(subprocess, "run", run_without_timeout)
     assert selected.invoke("drain", state_dir=tmp_path, arguments=("--cancel-queued",)) == receipt
+
+
+@pytest.mark.parametrize(
+    ("reason", "fields", "accepted"),
+    [
+        (None, {}, True),  # old brokers omit cancellation_reason
+        ("  maintenance  ", {"cancellation_reason": "maintenance"}, True),
+        (None, {"status": "running"}, True),
+        (None, {"status": "interrupted"}, True),
+        (None, {"run_id": "check-other"}, False),
+        (None, {"status": ["cancelled"]}, False),
+        (None, {"status": "queued"}, False),
+        (None, {"cancel_requested": 1}, False),
+        (None, {"cancel_requested": False}, False),
+        (None, {"cancellation_reason": True}, False),
+        ("maintenance", {}, False),
+        ("maintenance", {"cancellation_reason": None}, False),
+        ("maintenance", {"cancellation_reason": "another reason"}, False),
+    ],
+)
+def test_named_cancel_validates_the_returned_receipt(monkeypatch, tmp_path, reason, fields, accepted):
+    client = CoordinatorClient(state_dir=tmp_path, autostart=False)
+    receipt = {"run_id": "check-1", "status": "cancelled", "cancel_requested": True, **fields}
+    monkeypatch.setattr(client, "_ensure_readable_spool", lambda: None)
+
+    def invoke(command, arguments):
+        expected = ("--run-id", "check-1")
+        if reason is not None:
+            expected += ("--reason", reason.strip())
+        assert (command, arguments) == ("cancel", expected)
+        return receipt
+
+    monkeypatch.setattr(client, "_native_invoke", invoke)
+    if accepted:
+        assert client.cancel("check-1", reason=reason) == receipt
+    else:
+        with pytest.raises(CoordinatorError, match="invalid cancellation receipt"):
+            client.cancel("check-1", reason=reason)
 
 
 def test_client_reads_inspect_once_per_operation_and_once_across_multipage_read_log(

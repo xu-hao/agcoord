@@ -1611,10 +1611,26 @@ fn emit_json(value: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn dispatch_rpc_command(command: &str, rest: &[String]) -> Result<Value> {
+pub(crate) enum CommandTransport {
+    Process,
+    Socket,
+}
+
+pub(crate) fn dispatch_command(
+    command: &str,
+    rest: &[String],
+    transport: CommandTransport,
+) -> Result<Value> {
     match command {
         "drain" => {
             let (state_dir, drain_id, reason, cancel_queued) = parse_drain(rest)?;
+            if cancel_queued && matches!(transport, CommandTransport::Socket) {
+                return Err(AppError::new(
+                    "broker-drain-subprocess-required",
+                    "drain --cancel-queued can return more IDs than fit in a socket frame; \
+                     invoke agcoord-broker directly with the same arguments",
+                ));
+            }
             store::begin_drain(&state_dir, &drain_id, reason.as_deref(), cancel_queued)
         }
         "drain-status" => store::drain_status(&parse_state_only(rest)?),
@@ -1783,7 +1799,9 @@ fn run_command(arguments: &[String]) -> Result<()> {
             emit_json(&store::wait(&paths, &request)?)
         }
         [command] if command == "identity" => Err(AppError::usage("identity requires --json")),
-        [command, rest @ ..] => emit_json(&dispatch_rpc_command(command, rest)?),
+        [command, rest @ ..] => {
+            emit_json(&dispatch_command(command, rest, CommandTransport::Process)?)
+        }
         [] => {
             print_help();
             Ok(())
