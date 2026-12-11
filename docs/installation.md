@@ -157,11 +157,15 @@ agc resume DRAIN_ID
 
 ### Upgrading Managed host mode
 
-Managed host upgrades are atomic and preserve running work without dropping queue state:
+By default, managed host upgrades wait for all accepted work to finish:
 
 ```bash
 agc host upgrade --download
 ```
+
+Pass `--cancel-queued` to cancel jobs that are still queued when the drain starts and let
+running jobs finish. This requires support in the outgoing broker. If it rejects the flag,
+rerun the upgrade without it to wait for all accepted work.
 
 `agc host upgrade` (and `agc host install`) prints the running client's version and resolved path
 on its first output line, then compares the client's release against the active broker before

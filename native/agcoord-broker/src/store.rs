@@ -11,9 +11,9 @@ use crate::resources::{
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -129,7 +129,8 @@ CREATE TABLE runs (
     worker_pid INTEGER,
     worker_start_token TEXT,
     cancel_requested INTEGER NOT NULL DEFAULT 0,
-    cancel_requested_at TEXT
+    cancel_requested_at TEXT,
+    cancellation_reason TEXT
 );
 CREATE INDEX runs_status_sequence ON runs(status, sequence);
 CREATE INDEX runs_repository_sequence ON runs(repository_id, sequence);
@@ -726,6 +727,7 @@ pub struct RunRecord {
     pub worker_pid: Option<u32>,
     pub worker_start_token: Option<String>,
     pub cancel_requested: bool,
+    pub cancellation_reason: Option<String>,
 }
 
 pub fn map_database_error(error: rusqlite::Error) -> AppError {
@@ -1535,14 +1537,25 @@ fn maintenance_value(
     })
 }
 
-pub fn begin_drain(state_dir: &Path, drain_id: &str, reason: &str) -> Result<Value> {
+pub fn begin_drain(
+    state_dir: &Path,
+    drain_id: &str,
+    reason: Option<&str>,
+    cancel_queued: bool,
+) -> Result<Value> {
     if !drain_id_valid(drain_id) {
         return Err(AppError::new(
             "broker-drain-id-invalid",
             "maintenance drain ID is invalid",
         ));
     }
-    let reason = reason.trim();
+    let reason = reason
+        .unwrap_or(if cancel_queued {
+            "maintenance drain"
+        } else {
+            "maintenance"
+        })
+        .trim();
     if reason.is_empty() || reason.chars().count() > MAX_MAINTENANCE_REASON || reason.contains('\0')
     {
         return Err(AppError::new(
@@ -1561,20 +1574,21 @@ pub fn begin_drain(state_dir: &Path, drain_id: &str, reason: &str) -> Result<Val
     connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(map_database_error)?;
-    let selected = protocol(&connection)?;
-    if !matches!(selected, 4 | PROTOCOL) {
+    let selected = drain_protocol(&connection)?;
+    if cancel_queued && selected != PROTOCOL {
         return Err(AppError::new(
             "broker-protocol-unsupported",
-            format!("durable draining does not support protocol {selected}"),
+            "cancelling queued work during drain requires a protocol-5 spool",
         ));
     }
-    if maintenance_record(&connection)?.is_some_and(|m| m.state == "recovering") {
+    let existing = maintenance_record(&connection)?;
+    if existing.as_ref().is_some_and(|m| m.state == "recovering") {
         return Err(AppError::new(
             "host-recovery-required",
             "guarded recovery cannot be replaced by a normal drain",
         ));
     }
-    if maintenance_record(&connection)?.is_none() {
+    if existing.is_none() {
         connection
             .execute(
                 "INSERT INTO coordinator_meta(key, value)
@@ -1594,10 +1608,18 @@ pub fn begin_drain(state_dir: &Path, drain_id: &str, reason: &str) -> Result<Val
             set_metadata(&connection, key, value)?;
         }
     }
+    let cancelled = if cancel_queued {
+        cancel_queued_for_drain(&paths, &connection, reason)?
+    } else {
+        Vec::new()
+    };
+    let mut receipt = maintenance_status(&paths, &connection, selected)?;
+    receipt["cancelled_queued_count"] = json!(cancelled.len());
+    receipt["cancelled_queued_ids"] = json!(cancelled);
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
-    drain_status(state_dir)
+    Ok(receipt)
 }
 
 pub fn drain_status(state_dir: &Path) -> Result<Value> {
@@ -1612,14 +1634,27 @@ pub fn drain_status(state_dir: &Path) -> Result<Value> {
     connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(map_database_error)?;
-    let selected = protocol(&connection)?;
+    let selected = drain_protocol(&connection)?;
+    let receipt = maintenance_status(&paths, &connection, selected)?;
+    connection
+        .execute_batch("COMMIT")
+        .map_err(map_database_error)?;
+    Ok(receipt)
+}
+
+fn drain_protocol(connection: &Connection) -> Result<u64> {
+    let selected = protocol(connection)?;
     if !matches!(selected, 4 | PROTOCOL) {
         return Err(AppError::new(
             "broker-protocol-unsupported",
             format!("durable draining does not support protocol {selected}"),
         ));
     }
-    let mut record = maintenance_record(&connection)?
+    Ok(selected)
+}
+
+fn maintenance_status(paths: &Paths, connection: &Connection, selected: u64) -> Result<Value> {
+    let mut record = maintenance_record(connection)?
         .ok_or_else(|| AppError::new("broker-not-draining", "coordinator is not draining"))?;
     let live: i64 = connection
         .query_row(
@@ -1628,14 +1663,11 @@ pub fn drain_status(state_dir: &Path) -> Result<Value> {
             |row| row.get(0),
         )
         .map_err(map_database_error)?;
-    let broker_pid = maintenance_owner_pid(state_dir)?;
+    let broker_pid = maintenance_owner_pid(&paths.state_dir)?;
     if record.state == "draining" && live == 0 && broker_pid.is_none() {
-        set_metadata(&connection, "maintenance_state", "drained")?;
+        set_metadata(connection, "maintenance_state", "drained")?;
         record.state = "drained".to_owned();
     }
-    connection
-        .execute_batch("COMMIT")
-        .map_err(map_database_error)?;
     Ok(maintenance_value(&record, selected, live, broker_pid))
 }
 
@@ -2284,6 +2316,11 @@ fn run_from_row(row: &Row<'_>) -> Result<RunRecord> {
             .get::<_, i64>("cancel_requested")
             .map_err(map_database_error)?
             != 0,
+        // Protocol-5 spools from older brokers add this column on the first reasoned cancel.
+        cancellation_reason: match row.get("cancellation_reason") {
+            Err(rusqlite::Error::InvalidColumnName(_)) => None,
+            result => result.map_err(map_database_error)?,
+        },
     })
 }
 
@@ -2787,6 +2824,7 @@ pub fn public_run(
         "exit_status": run.exit_status,
         "worker_pid": run.worker_pid,
         "cancel_requested": run.cancel_requested,
+        "cancellation_reason": run.cancellation_reason,
         "log_bytes": log_bytes(paths, &run.run_id),
         "position": position,
     })
@@ -4466,7 +4504,146 @@ pub fn submit(paths: &Paths, request: &SubmitRequest) -> Result<Value> {
     Ok(json!({"run_id": request.run_id}))
 }
 
-pub fn cancel(paths: &Paths, run_id: &str, crash_after_commit: bool) -> Result<Value> {
+/// Append coordinator lines on their own line, reusing an identical tail after a retry.
+pub fn append_run_log(paths: &Paths, run_id: &str, block: &str) -> std::io::Result<()> {
+    let path = paths.logs.join(format!("{run_id}.log"));
+    let mut log = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let tail = log.seek(SeekFrom::End(0)).and_then(|size| {
+        let mut tail = vec![0_u8; (block.len() as u64 + 1).min(size) as usize];
+        log.seek(SeekFrom::Start(size - tail.len() as u64))?;
+        log.read_exact(&mut tail)?;
+        Ok(tail)
+    });
+    let unterminated = match &tail {
+        Ok(tail)
+            if tail.ends_with(block.as_bytes())
+                && (tail.len() == block.len() || tail[0] == b'\n') =>
+        {
+            return Ok(());
+        }
+        Ok(tail) => tail.last().is_some_and(|last| *last != b'\n'),
+        Err(error) => {
+            eprintln!(
+                "AGCoord: incident: cannot read the end of the log of {run_id} at {}: \
+                 {error}; appending without checking for an earlier copy",
+                path.display()
+            );
+            false
+        }
+    };
+    // One append keeps coordinator lines together even while a worker is writing.
+    if unterminated {
+        log.write_all(format!("\n{block}").as_bytes())
+    } else {
+        log.write_all(block.as_bytes())
+    }
+}
+
+fn append_cancellation_reason(paths: &Paths, run_id: &str, reason: &str) -> Result<()> {
+    validate_identifier(run_id, "run ID")?;
+    let line = format!(
+        "AGCoord: cancellation requested: {}\n",
+        reason.escape_debug()
+    );
+    append_run_log(paths, run_id, &line).map_err(|error| {
+        AppError::new(
+            "broker-cancellation-log-unavailable",
+            format!("cannot write the cancellation reason to the log of {run_id}: {error}"),
+        )
+    })
+}
+
+/// Add the nullable field lazily under the cancellation transaction's writer lock.
+fn ensure_cancellation_reason_column(connection: &Connection) -> Result<()> {
+    let present: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs') WHERE name = 'cancellation_reason')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    if !present {
+        connection
+            .execute_batch("ALTER TABLE runs ADD COLUMN cancellation_reason TEXT")
+            .map_err(map_database_error)?;
+    }
+    Ok(())
+}
+
+fn record_cancellation_reason(
+    paths: &Paths,
+    connection: &Connection,
+    run_id: &str,
+    reason: &str,
+) -> Result<()> {
+    connection
+        .execute(
+            "UPDATE runs SET cancellation_reason = ?1 WHERE run_id = ?2",
+            params![reason, run_id],
+        )
+        .map_err(map_database_error)?;
+    append_cancellation_reason(paths, run_id, reason)
+}
+
+fn cancel_queued_run(connection: &Connection, run_id: &str, timestamp: &str) -> Result<()> {
+    connection
+        .execute(
+            "UPDATE runs SET status = 'cancelled', phase = 'complete', finished_at = ?1,
+             exit_status = 130, cancel_requested = 1, cancel_requested_at = ?1,
+             environment_json = '{}' WHERE run_id = ?2 AND status = 'queued'",
+            params![timestamp, run_id],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
+fn cancel_queued_for_drain(
+    paths: &Paths,
+    connection: &Connection,
+    reason: &str,
+) -> Result<Vec<String>> {
+    // Admission and batch enrollment also take the immediate writer lock and recheck status.
+    let ids = connection
+        .prepare("SELECT run_id FROM runs WHERE status = 'queued' ORDER BY sequence")
+        .map_err(map_database_error)?
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(map_database_error)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(map_database_error)?;
+    if !ids.is_empty() {
+        ensure_cancellation_reason_column(connection)?;
+        let timestamp = now(connection)?;
+        for run_id in &ids {
+            cancel_queued_run(connection, run_id, &timestamp)?;
+            record_cancellation_reason(paths, connection, run_id, reason)?;
+        }
+    }
+    Ok(ids)
+}
+
+pub fn cancel(
+    paths: &Paths,
+    run_id: &str,
+    reason: Option<&str>,
+    crash_after_commit: bool,
+) -> Result<Value> {
+    let reason = reason.map(str::trim);
+    if reason.is_some_and(|reason| {
+        reason.is_empty()
+            || reason.chars().count() > MAX_MAINTENANCE_REASON
+            || reason.contains('\0')
+    }) {
+        return Err(AppError::new(
+            "broker-cancellation-reason-invalid",
+            format!("cancellation reason must be 1 to {MAX_MAINTENANCE_REASON} characters"),
+        ));
+    }
     let _owner = owner_info(paths)?;
     let connection = open_protocol5(paths)?;
     connection
@@ -4489,14 +4666,7 @@ pub fn cancel(paths: &Paths, run_id: &str, crash_after_commit: bool) -> Result<V
     }
     let timestamp = now(&connection)?;
     if run.status == "queued" {
-        connection
-            .execute(
-                "UPDATE runs SET status = 'cancelled', phase = 'complete', finished_at = ?1,
-                 exit_status = 130, cancel_requested = 1, cancel_requested_at = ?1,
-                 environment_json = '{}' WHERE run_id = ?2",
-                params![timestamp, run_id],
-            )
-            .map_err(map_database_error)?;
+        cancel_queued_run(&connection, run_id, &timestamp)?;
     } else {
         // A preemption or pre-start overflow timeout may already be stopping this row.
         // Its caller's cancellation wins: the row ends cancelled instead of returning to
@@ -4517,6 +4687,10 @@ pub fn cancel(paths: &Paths, run_id: &str, crash_after_commit: bool) -> Result<V
             )
             .map_err(map_database_error)?;
         crate::preempt::caller_cancelled(&connection, run_id)?;
+    }
+    if let Some(reason) = reason {
+        ensure_cancellation_reason_column(&connection)?;
+        record_cancellation_reason(paths, &connection, run_id, reason)?;
     }
     connection
         .execute_batch("COMMIT")
@@ -6422,14 +6596,22 @@ pub fn reuse_batch_member_gate(paths: &Paths, request: &BatchMemberReuseRequest)
 /// than this process reading the whole log into memory and writing it out again. A leader that
 /// has no log leaves nothing to copy. A copy that fails does not hold up the member's end: it is
 /// reported on standard error as an incident naming both runs and paths.
-fn copy_leader_log_to_member(paths: &Paths, leader_run_id: &str, member_run_id: &str) {
+fn copy_leader_log_to_member(paths: &Paths, leader_run_id: &str, member: &RunRecord) {
+    let member_run_id = member.run_id.as_str();
     if leader_run_id == member_run_id {
         return;
     }
     let source = paths.logs.join(format!("{leader_run_id}.log"));
     let target = paths.logs.join(format!("{member_run_id}.log"));
     match fs::copy(&source, &target) {
-        Ok(_) => {}
+        Ok(_) => {
+            // The copy replaced the member's own log, including any cancellation notice.
+            if let Some(reason) = &member.cancellation_reason
+                && let Err(error) = append_cancellation_reason(paths, member_run_id, reason)
+            {
+                eprintln!("AGCoord: incident: {error}");
+            }
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !source.exists() => {}
         Err(error) => eprintln!(
             "AGCoord: incident: cannot copy the log of batch leader {leader_run_id} at {} to \
@@ -6525,7 +6707,7 @@ pub fn finish_batch_member(
             params![member_status, failure_reason, request.run_id, member.run_id],
         )
         .map_err(map_database_error)?;
-    copy_leader_log_to_member(paths, &request.run_id, &member.run_id);
+    copy_leader_log_to_member(paths, &request.run_id, &member);
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
@@ -6723,7 +6905,7 @@ pub fn reconcile_batch_on_leader_exit(
                     )
                     .map_err(map_database_error)?;
             }
-            copy_leader_log_to_member(paths, &leader.run_id, &member_id);
+            copy_leader_log_to_member(paths, &leader.run_id, &member);
         }
     }
     Ok(())

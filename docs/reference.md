@@ -1,0 +1,15 @@
+# Maintenance command reference
+
+| Command | Effect |
+| --- | --- |
+| `agc drain [--reason REASON] [--no-wait]` | Close submissions and let accepted work finish. `--no-wait` returns once the guard commits. |
+| `agc drain --cancel-queued [--reason REASON]` | Cancel the queued rows in the guard transaction and let running jobs finish. The default cancellation reason is `maintenance drain`. |
+| `agc resume DRAIN_ID` | Reopen submissions using the exact drain ID. |
+| `agc cancel RUN_ID [--reason REASON]` | Cancel a queued or cancellable running job. Supply a reason to record it in the run and its log. |
+| `agc host upgrade --download [--cancel-queued]` | Stage and activate the managed broker. The optional queue cancellation requires support in the outgoing broker. |
+
+Use `agc drain --json` to read `cancelled_queued_ids` and `cancelled_queued_count`, and
+`agc show --json RUN_ID` to read an individual run's `cancellation_reason`. See the
+[durable drain contract](coordinator.md#durable-maintenance-drain) and the
+[host upgrade procedure](native_host.md#upgrade-recovery-and-rollback) for receipt and
+ownership details.

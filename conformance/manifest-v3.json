@@ -341,12 +341,24 @@
       }
     },
     {
-      "id": "cancellation.complete-process-tree",
-      "domain": "cancellation",
-      "description": "Cancellation drains the complete owned process tree before publishing a terminal result.",
+      "id": "contention.drain-cancels-queued",
+      "domain": "contention",
+      "description": "Opt-in drain cancels queued rows atomically with closing submissions, records the cancellation reasons in the logs and protocol-5 spool, and preserves authoritative publication.",
       "tests": {
         "rust_native": [
-          "scheduler::cancellation_drains_the_complete_owned_process_group_before_terminal_state"
+          "scheduler::drain_cancels_the_queue_in_the_guard_transaction_before_readmission",
+          "scheduler::land_phase_commit_is_the_atomic_cancellation_authority_boundary"
+        ]
+      }
+    },
+    {
+      "id": "cancellation.complete-process-tree",
+      "domain": "cancellation",
+      "description": "Cancellation drains the complete owned process tree before publishing a terminal result, and an operator reason is durable and visible to followers even if the requesting process crashes after commit.",
+      "tests": {
+        "rust_native": [
+          "scheduler::cancellation_drains_the_complete_owned_process_group_before_terminal_state",
+          "scheduler::cancellation_commit_crash_preserves_the_request_for_the_owner"
         ]
       }
     },

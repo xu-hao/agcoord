@@ -1142,6 +1142,10 @@ def test_host_maintenance_drain_tolerates_pre_inspect_outgoing_broker(tmp_path: 
         "if [ \"$cmd\" = drain ]; then\n"
         "  drain_id=''\n"
         "  while [ \"$#\" -gt 0 ]; do\n"
+        "    if [ \"$1\" = --cancel-queued ]; then\n"
+        "      printf '{\"code\":\"broker-command-invalid\",\"message\":\"unknown option: --cancel-queued\"}\\n' >&2\n"
+        "      exit 2\n"
+        "    fi\n"
         "    if [ \"$1\" = --drain-id ]; then drain_id=\"$2\"; shift 2; else shift; fi\n"
         "  done\n"
         f"  printf '%s' \"$drain_id\" > '{drain_id_file}'\n"
@@ -1172,6 +1176,11 @@ def test_host_maintenance_drain_tolerates_pre_inspect_outgoing_broker(tmp_path: 
         autostart=False,
         host_maintenance=True,
     )
+    with pytest.raises(CoordinatorError, match="rerun without --cancel-queued") as refused:
+        maintenance.drain(cancel_queued=True)
+    assert refused.value.code == "broker-cancel-queued-unsupported"
+    assert not drain_id_file.exists()
+
     receipt = maintenance.drain(reason="native host upgrade to 0.10.0", wait=True, poll_interval=0.01)
     assert receipt["state"] == "drained"
     assert receipt["live"] == 0

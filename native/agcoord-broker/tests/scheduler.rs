@@ -7349,13 +7349,125 @@ fn cancellation_commit_crash_preserves_the_request_for_the_owner() {
         state_argument(&state),
         "--run-id",
         "cancel-crash",
+        "--reason",
+        "operator stopped this run",
         "--crash-after",
         "cancel-commit",
     ]);
     assert_eq!(cancellation.status.code(), Some(86));
     let finished = wait_status(&state, "cancel-crash", "cancelled");
     assert_eq!(finished["exit_status"], 130);
+    assert_eq!(finished["cancellation_reason"], "operator stopped this run");
+    assert!(follower_log(&state, "cancel-crash").contains("operator stopped this run\n"));
     assert!(broker.terminate().success());
+}
+
+#[test]
+fn drain_cancels_the_queue_in_the_guard_transaction_before_readmission() {
+    let temporary = TestDirectory::new("drain-cancel-queue");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let ran = temporary.path().join("queued-worker-ran");
+    let mut broker = RunningBroker::start_with_options(
+        &state,
+        &[("jobs", 1)],
+        &["--stop-after", "finish-commit"],
+    );
+    submit_check(
+        &state,
+        &checkout,
+        "blocker",
+        "repo-a",
+        blocking_command(&entered, &release, None),
+        &[],
+    );
+    wait_for(|| entered.exists());
+    for id in ["queued-z", "queued-a"] {
+        submit_check(&state, &checkout, id, "repo-b", touch_command(&ran), &[]);
+        assert_eq!(status(&state, id)["status"], "queued");
+    }
+
+    // Simulate an older protocol-5 database, including reads before any upgrade writes.
+    let db = Connection::open(state.join("queue.sqlite3")).unwrap();
+    db.busy_timeout(HANG_GUARD).unwrap();
+    db.execute_batch(
+        "ALTER TABLE runs DROP COLUMN cancellation_reason;
+         CREATE TRIGGER require_drain_guard BEFORE UPDATE OF status ON runs
+         WHEN OLD.status = 'queued' AND NEW.status = 'cancelled'
+           AND NOT EXISTS (SELECT 1 FROM coordinator_meta
+                           WHERE key = 'maintenance_state' AND value = 'draining')
+         BEGIN SELECT RAISE(ABORT, 'missing drain in cancellation transaction'); END;",
+    )
+    .unwrap();
+    assert!(status(&state, "queued-z")["cancellation_reason"].is_null());
+    fs::write(&release, "release").unwrap();
+    wait_until_stopped(&broker, || status(&state, "blocker")["status"] == "passed");
+
+    // Failing a log append for the second row rolls back the first row and the guard.
+    let bad_log = state.join("logs/queued-a.log");
+    fs::create_dir(&bad_log).unwrap();
+    let arguments = [
+        "drain",
+        "--state-dir",
+        state_argument(&state),
+        "--drain-id",
+        "drain-123456789abc",
+        "--cancel-queued",
+    ];
+    let refused = run(&arguments);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
+        "broker-cancellation-log-unavailable"
+    );
+    assert!(snapshot(&state).unwrap()["maintenance"].is_null());
+    for id in ["queued-z", "queued-a"] {
+        assert_eq!(status(&state, id)["status"], "queued");
+    }
+    fs::remove_dir(bad_log).unwrap();
+
+    let receipt = json_output(&arguments);
+    assert_eq!(receipt["live"], 0);
+    assert_eq!(
+        receipt["cancelled_queued_ids"],
+        json!(["queued-z", "queued-a"])
+    );
+    assert_eq!(receipt["cancelled_queued_count"], 2);
+    for id in ["queued-z", "queued-a"] {
+        let row = status(&state, id);
+        assert_eq!(row["status"], "cancelled");
+        assert_eq!(row["exit_status"], 130);
+        assert!(row["started_at"].is_null());
+        assert_eq!(row["cancellation_reason"], "maintenance drain");
+        assert_eq!(
+            follower_log(&state, id),
+            "AGCoord: cancellation requested: maintenance drain\n"
+        );
+    }
+    let submission = submit(
+        &state,
+        &Submission {
+            run_id: "after-drain",
+            kind: "check",
+            repository: "repo-c",
+            checkout: &checkout,
+            command: touch_command(&ran),
+            gate_run_id: None,
+        },
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&submission.stderr).unwrap()["code"],
+        "broker-draining"
+    );
+    signal_process(broker.pid(), "-CONT");
+    wait_for(|| !broker.is_running());
+    assert!(broker.wait().success());
+    let drained = json_output(&["drain-status", "--state-dir", state_argument(&state)]);
+    assert_eq!(drained["state"], "drained");
+    assert!(drained["broker_pid"].is_null());
+    assert!(!ran.exists());
 }
 
 #[test]
@@ -7623,17 +7735,53 @@ fn land_phase_commit_is_the_atomic_cancellation_authority_boundary() {
         state_argument(&state),
         "--run-id",
         "authoritative-land",
+        "--reason",
+        "cannot stop publication",
     ]);
     assert!(!cancellation.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&cancellation.stderr).unwrap()["code"],
         "broker-publication-authoritative"
     );
+    let queued_marker = temporary.path().join("queued-ran");
+    submit_check(
+        &state,
+        &checkout,
+        "queued-after-land",
+        "repo-b",
+        touch_command(&queued_marker),
+        &[],
+    );
+    let draining = json_output(&[
+        "drain",
+        "--state-dir",
+        state_argument(&state),
+        "--drain-id",
+        "drain-123456789abc",
+        "--cancel-queued",
+        "--reason",
+        "upgrade while publishing",
+    ]);
+    assert_eq!(draining["state"], "draining");
+    assert_eq!(draining["live"], 1);
+    assert_eq!(
+        draining["cancelled_queued_ids"],
+        json!(["queued-after-land"])
+    );
+    let land = status(&state, "authoritative-land");
+    assert_eq!(land["phase"], "publishing");
+    assert_eq!(land["cancel_requested"], false);
+    assert!(land["cancellation_reason"].is_null());
     fs::write(&release, "release").unwrap();
     let finished = wait_status(&state, "authoritative-land", "passed");
     assert_eq!(finished["phase"], "complete");
     assert_eq!(finished["gate_exit_status"], 0);
-    assert!(broker.terminate().success());
+    wait_for(|| !broker.is_running());
+    assert!(broker.wait().success());
+    assert!(!queued_marker.exists());
+    let drained = json_output(&["drain-status", "--state-dir", state_argument(&state)]);
+    assert_eq!(drained["state"], "drained");
+    assert!(drained["broker_pid"].is_null());
 }
 
 #[test]

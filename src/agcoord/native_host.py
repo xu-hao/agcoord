@@ -40,6 +40,7 @@ from .queue import (
     STATE_DIR_ENV,
     CoordinatorClient,
     CoordinatorError,
+    _validated_maintenance_receipt,
     configured_capacities,
     queue_paths,
     wait,
@@ -1032,15 +1033,18 @@ def _run_checked(
     return completed
 
 
-def _validate_drain(receipt: object) -> dict[str, Any]:
+def _validate_drain(receipt: object, *, cancel_queued: bool) -> dict[str, Any]:
+    try:
+        receipt = _validated_maintenance_receipt(receipt, cancel_queued=cancel_queued)
+    except CoordinatorError as exc:
+        raise CoordinatorError(
+            f"native-host upgrade did not receive a valid drain receipt: {exc}",
+            code="native-host-upgrade-drain-invalid",
+        ) from exc
     if (
-        not isinstance(receipt, dict)
-        or receipt.get("state") != "drained"
-        or type(receipt.get("live")) is not int
+        receipt["state"] != "drained"
         or receipt["live"] != 0
-        or receipt.get("protocol") != NATIVE_PROTOCOL
-        or not isinstance(receipt.get("drain_id"), str)
-        or _DRAIN_ID.fullmatch(receipt["drain_id"]) is None
+        or receipt["broker_pid"] is not None
     ):
         raise CoordinatorError(
             "native-host upgrade did not receive a drained protocol-5 receipt",
@@ -1334,6 +1338,7 @@ def upgrade_native_host(
     require_pin: bool = False,
     broker_sha256: str | None = None,
     allow_downgrade: bool = False,
+    cancel_queued: bool = False,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Upgrade one managed native host without reopening an unverified activation."""
@@ -1386,12 +1391,23 @@ def upgrade_native_host(
         host_maintenance=True,
     )
     drain_noun = "downgrade" if relation < 0 else "upgrade"
-    drain = _validate_drain(
-        drain_client.drain(
-            reason=f"native host {drain_noun} to {target_version}",
+    transition = (
+        f"{active_version} -> {target_version}" if cancel_queued else f"to {target_version}"
+    )
+    try:
+        receipt = drain_client.drain(
+            reason=f"native host {drain_noun} {transition}",
+            cancel_queued=cancel_queued,
             wait=True,
         )
-    )
+    except CoordinatorError as exc:
+        if exc.code == "broker-cancel-queued-unsupported":
+            raise CoordinatorError(
+                f"the outgoing broker cannot confirm cancellation of queued work: {exc}",
+                code="native-host-upgrade-cancel-queued-unsupported",
+            ) from exc
+        raise
+    drain = _validate_drain(receipt, cancel_queued=cancel_queued)
     drain_id = drain["drain_id"]
     service_stopped = False
     service_started = False

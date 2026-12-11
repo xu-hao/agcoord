@@ -955,62 +955,10 @@ impl Broker {
     /// hold up the change the lines explain: each failure is reported on standard error as
     /// an incident naming the run and the log's path.
     fn append_run_log(&self, run_id: &str, lines: &[String]) {
-        use std::io::{Read, Seek, SeekFrom, Write};
-        let path = self.paths.logs.join(format!("{run_id}.log"));
-        let mut log = match OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(log) => log,
-            Err(error) => {
-                eprintln!(
-                    "AGCoord: incident: cannot open the log of {run_id} at {}: {error}; its \
-                     coordinator lines are not in it",
-                    path.display()
-                );
-                return;
-            }
-        };
         let block: String = lines.iter().map(|line| format!("{line}\n")).collect();
-        // The end of the log: as many bytes as the block, and the one before them.
-        let tail = log.seek(SeekFrom::End(0)).and_then(|size| {
-            let mut tail = vec![0_u8; (block.len() as u64 + 1).min(size) as usize];
-            log.seek(SeekFrom::Start(size - tail.len() as u64))?;
-            log.read_exact(&mut tail)?;
-            Ok(tail)
-        });
-        let unterminated = match &tail {
-            Ok(tail)
-                if tail.ends_with(block.as_bytes())
-                    && (tail.len() == block.len() || tail[0] == b'\n') =>
-            {
-                return;
-            }
-            Ok(tail) => tail.last().is_some_and(|last| *last != b'\n'),
-            Err(error) => {
-                eprintln!(
-                    "AGCoord: incident: cannot read the end of the log of {run_id} at {}: \
-                     {error}; its coordinator lines are appended without checking for an \
-                     earlier copy",
-                    path.display()
-                );
-                false
-            }
-        };
-        // One append, so the lines are never interleaved with output of a worker still alive.
-        let text = if unterminated {
-            format!("\n{block}")
-        } else {
-            block
-        };
-        if let Err(error) = log.write_all(text.as_bytes()) {
+        if let Err(error) = crate::store::append_run_log(&self.paths, run_id, &block) {
             eprintln!(
-                "AGCoord: incident: cannot append the coordinator lines of {run_id} to its log \
-                 at {}: {error}",
-                path.display()
+                "AGCoord: incident: cannot append the coordinator lines of {run_id}: {error}"
             );
         }
     }

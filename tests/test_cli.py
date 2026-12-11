@@ -227,11 +227,12 @@ def fake_client(monkeypatch):
             observations["admitted_status"].append(run_id)
             return _row(run_id, "running", "land", "own admitted job")
 
-        def cancel(self, run_id):
+        def cancel(self, run_id, *, reason=None):
             observations["cancel"].append(run_id)
             return {
                 **_row(run_id, "running", "check", "selected job"),
                 "cancel_requested": True,
+                "cancellation_reason": reason,
             }
 
         def log(self, run_id, *, offset=0):
@@ -257,8 +258,10 @@ def fake_client(monkeypatch):
             observations["clear"].append(True)
             return {"cleared": 3}
 
-        def drain(self, *, reason="maintenance", wait=True):
-            observations["drain"].append({"reason": reason, "wait": wait})
+        def drain(self, *, reason=None, wait=True, cancel_queued=False):
+            observations["drain"].append({
+                "reason": reason, "wait": wait, "cancel_queued": cancel_queued,
+            })
             return {
                 "state": "draining" if not wait else "drained",
                 "drain_id": "drain-0123456789ab",
@@ -267,6 +270,8 @@ def fake_client(monkeypatch):
                 "protocol": 4,
                 "live": 1 if not wait else 0,
                 "broker_pid": 4001 if not wait else None,
+                "cancelled_queued_ids": ["check-queued"] if cancel_queued else [],
+                "cancelled_queued_count": int(cancel_queued),
             }
 
         def resume(self, drain_id):
@@ -1315,13 +1320,15 @@ def test_drain_and_resume_are_explicit_non_autostarting_cli_operations(
             "--reason",
             "native host upgrade",
             "--no-wait",
+            "--cancel-queued",
         ),
         out=drained,
     ) == 0
     assert "drain-0123456789ab" in drained.getvalue()
     assert "draining" in drained.getvalue()
+    assert "cancelled 1 queued" in drained.getvalue()
     assert fake_client["drain"] == [
-        {"reason": "native host upgrade", "wait": False}
+        {"reason": "native host upgrade", "wait": False, "cancel_queued": True}
     ]
 
     resumed = StringIO()
@@ -1372,6 +1379,7 @@ def test_native_host_upgrade_is_one_public_cli_operation(monkeypatch, tmp_path: 
         require_pin,
         broker_sha256,
         allow_downgrade,
+        cancel_queued,
         progress,
     ):
         observed.append(
@@ -1382,6 +1390,7 @@ def test_native_host_upgrade_is_one_public_cli_operation(monkeypatch, tmp_path: 
                 "require_pin": require_pin,
                 "broker_sha256": broker_sha256,
                 "allow_downgrade": allow_downgrade,
+                "cancel_queued": cancel_queued,
                 "progress": progress,
             }
         )
@@ -1398,6 +1407,7 @@ def test_native_host_upgrade_is_one_public_cli_operation(monkeypatch, tmp_path: 
             "host",
             "upgrade",
             str(package),
+            "--cancel-queued",
         ),
         out=output,
     ) == 0
@@ -1410,6 +1420,7 @@ def test_native_host_upgrade_is_one_public_cli_operation(monkeypatch, tmp_path: 
             "require_pin": False,
             "broker_sha256": None,
             "allow_downgrade": False,
+            "cancel_queued": True,
             "progress": None,
         }
     ]
@@ -2308,6 +2319,7 @@ def test_host_install_and_upgrade_print_resolved_client_path_and_version_first(
         require_pin,
         broker_sha256,
         allow_downgrade=False,
+        cancel_queued=False,
         progress=None,
     ):
         upgrade_calls.append({"allow_downgrade": allow_downgrade})
