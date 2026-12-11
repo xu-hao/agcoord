@@ -47,8 +47,9 @@ replacement can adopt each worker whose recorded PID and process-start token sti
 A graceful stop — SIGTERM or SIGINT, which is what `systemctl --user stop` and `restart` send —
 drains instead of cancelling. The owner stops admitting work, leaves queued rows for the next
 owner, keeps observing running jobs and granting their child CPU leases, and releases ownership
-once none is running. If jobs are still running when `stop_grace` elapses, or when a second stop
-signal arrives, the owner ends each one that is not publishing as a complete process group and
+once the workers finish. Batch followers waiting only for a deferred log keep their durable
+cancellation requests for the replacement owner. If jobs are still running when `stop_grace`
+elapses, or when a second stop signal arrives, the owner ends each one that is not publishing as a complete process group and
 records it `interrupted` with exit status 125 and failure reason `broker-stopped`, so its agent
 can tell an operator stop from a verdict and submit it again. A publishing land or retained
 merge is never interrupted; the owner waits for its authoritative result. A caller's own
@@ -2357,10 +2358,11 @@ produce named errors rather than silently changing another row.
 operator's text in `cancellation_reason` and writes it to the log before the run becomes
 terminal. For a batch member, the broker stages the leader's log and the cancellation line
 together, then publishes and syncs the complete member log before committing `cancelled`.
-If publishing the member's log fails, `broker-batch-log-unavailable` leaves that follower's
-cancellation pending while the leader finishes and releases its job slot. The broker reports
-the incident and retries the follower's log until it can commit the cancellation. The pending
-follower retains its repository barrier while the log is unavailable.
+If publishing the member's log fails, the batch-finish command acknowledges the member's
+current row and leaves its cancellation pending. The broker records `broker-batch-log-unavailable`
+as an incident and retries the follower's log after the leader finishes and releases its job slot.
+The pending follower retains its repository barrier while the log is unavailable. A graceful
+stop hands the retry to the replacement owner.
 `agc show --json`, `agc cancel --json`, and `agc wait --json` expose the
 field, which is null for rows with no recorded reason. Human-readable `show`, `cancel`, and
 `wait` display the reason when present, and streaming clients receive it through the run's log.

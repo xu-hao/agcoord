@@ -426,7 +426,7 @@ if Path('follower.txt').exists():
         _wait_terminal(client, leader, "passed")
         assert client.status(follower)["status"] == "running"
         assert client.snapshot()["broker_pid"] == broker.pid
-        assert "broker-batch-log-unavailable" in client.log(leader)["text"]
+        assert "AGCoord: incident (broker-batch-log-unavailable)" in client.log(leader)["text"]
         assert _git(remote, "show", "main:leader.txt") == "yes"
         assert "follower.txt" not in _git(remote, "ls-tree", "--name-only", "main").splitlines()
 

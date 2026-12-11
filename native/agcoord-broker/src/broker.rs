@@ -7,11 +7,12 @@ use crate::platform::{
 };
 use crate::store::{
     LiveSchedulerState, Paths, RunRecord, configured_preempt_after, configured_stop_grace, connect,
-    initialize_native, load_live_runs, load_live_scheduler_state, load_run, load_running_state,
-    load_runs, local_allocations, local_blockers, maintain_child_cpu_leases, maintenance_record,
-    map_database_error, mark_maintenance_drained, now, parse_land_options,
-    publication_failure_reason, reconcile_batch_on_leader_exit, retry_pending_batch_logs,
-    select_land_batch_candidates, starving_row, validate_child_cpu_leases,
+    has_running_work_to_stop, initialize_native, load_live_runs, load_live_scheduler_state,
+    load_run, load_running_state, load_runs, local_allocations, local_blockers,
+    maintain_child_cpu_leases, maintenance_record, map_database_error, mark_maintenance_drained,
+    now, parse_land_options, publication_failure_reason, reconcile_batch_on_leader_exit,
+    retry_pending_batch_logs, select_land_batch_candidates, starving_row,
+    validate_child_cpu_leases,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
 use crate::{cgroup, overflow, preempt, project_quota, resources, socket};
@@ -3221,9 +3222,9 @@ impl Broker {
     }
 
     /// Drains after a stop signal: admits nothing, leaves queued rows for the next owner, and
-    /// releases ownership once no job is running. When `stop_grace` elapses or a second stop
-    /// signal arrives, every running job that is not publishing is ended and recorded
-    /// `interrupted` as `broker-stopped`.
+    /// releases ownership once the workers finish. The next owner retries any deferred batch
+    /// logs. When `stop_grace` elapses or a second stop signal arrives, every running job that
+    /// is not publishing is ended and recorded `interrupted` as `broker-stopped`.
     fn graceful_shutdown(&mut self) -> Result<()> {
         let stopping_since = Instant::now();
         let mut interruption_committed = false;
@@ -3240,11 +3241,11 @@ impl Broker {
                 }
             }
             match self.observe_active_once() {
-                Ok(0) => {
+                Ok(false) => {
                     self.wait_for_left_processes();
                     return Ok(());
                 }
-                Ok(_) => {}
+                Ok(true) => {}
                 Err(error) if error.code == "broker-database-busy" => {}
                 Err(error) => return Err(error),
             }
@@ -3403,9 +3404,8 @@ impl Broker {
         }
     }
 
-    fn observe_active_once(&mut self) -> Result<i64> {
-        let mut connection = connect(&self.paths)?;
-        self.retry_batch_logs(&mut connection)?;
+    fn observe_active_once(&mut self) -> Result<bool> {
+        let connection = connect(&self.paths)?;
         // Running jobs keep their child CPU leases granted while the owner drains.
         maintain_child_cpu_leases(&connection)?;
         let snapshot_state = load_live_scheduler_state(&connection)?;
@@ -3420,13 +3420,7 @@ impl Broker {
             }
             self.observe(&connection, run)?;
         }
-        connection
-            .query_row(
-                "SELECT COUNT(*) FROM runs WHERE status = 'running'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(map_database_error)
+        has_running_work_to_stop(&connection)
     }
 
     fn retry_batch_logs(&mut self, connection: &mut Connection) -> Result<()> {

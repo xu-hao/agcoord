@@ -13476,6 +13476,15 @@ fn submit_batch_land(
 
 #[test]
 fn a_batch_member_that_ends_already_has_the_batch_log() {
+    exercise_batch_member_log_retry(false);
+}
+
+#[test]
+fn graceful_stop_hands_deferred_batch_log_to_the_replacement_owner() {
+    exercise_batch_member_log_retry(true);
+}
+
+fn exercise_batch_member_log_retry(restart_broker: bool) {
     let temporary = TestDirectory::new("land-batch-member-log");
     let state = temporary.path().join("state");
     let worktrees: Vec<PathBuf> = (1..=5)
@@ -13628,18 +13637,21 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
             Ok(())
         });
     }
-    let refused = limited.output().unwrap();
+    let deferred = limited.output().unwrap();
     source.set_len(original_len).unwrap();
-    assert!(!refused.status.success());
-    let refusal: Value = serde_json::from_slice(&refused.stderr).unwrap();
-    assert_eq!(refusal["code"], "broker-batch-log-unavailable");
     assert!(
-        refusal["message"]
-            .as_str()
-            .unwrap()
-            .contains("File too large")
+        deferred.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deferred.stderr)
     );
+    assert!(
+        deferred.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&deferred.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&deferred.stdout).unwrap();
     let still_running = status(&state, "land-2");
+    assert_eq!(receipt, still_running);
     assert_eq!(still_running["status"], "running");
     assert_eq!(still_running["cancellation_reason"], reason);
     assert!(!state.join("logs/land-2.log").exists());
@@ -13727,8 +13739,35 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
     assert_eq!(status(&state, "land-3")["status"], "running");
     assert_eq!(snapshot(&state).unwrap()["broker_pid"], owner_pid);
 
+    let stopped_stderr = if restart_broker {
+        broker.signal_terminate();
+        signal_process(owner_pid, "-CONT");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while broker.is_running() {
+            assert!(
+                Instant::now() < deadline,
+                "graceful stop hung waiting for a deferred log"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (exit, stderr) = broker.terminate_with_stderr();
+        assert!(exit.success(), "{stderr}");
+        assert!(blocked_member_log.is_dir());
+        assert!(
+            snapshot(&state).is_none(),
+            "the old broker still owns the spool"
+        );
+        assert_eq!(status(&state, "land-3")["status"], "running");
+
+        broker = RunningBroker::start(&state, &[("jobs", 1)]);
+        assert_eq!(snapshot(&state).unwrap()["broker_pid"], broker.pid());
+        assert_eq!(status(&state, "land-3")["status"], "running");
+        stderr
+    } else {
+        signal_process(owner_pid, "-CONT");
+        String::new()
+    };
     fs::remove_dir(blocked_member_log).unwrap();
-    signal_process(owner_pid, "-CONT");
     let member = wait_status(&state, "land-3", "cancelled");
     assert_eq!(member["exit_status"], 130);
     assert_eq!(member["cancellation_reason"], reason);
@@ -13741,9 +13780,10 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
     assert_eq!(member["log_bytes"], log.len());
     assert_eq!(status(&state, "land-4")["status"], "failed");
     assert!(unwritable.is_dir());
-    assert_eq!(snapshot(&state).unwrap()["broker_pid"], owner_pid);
+    assert_eq!(snapshot(&state).unwrap()["broker_pid"], broker.pid());
     let (exit, stderr) = broker.terminate_with_stderr();
     assert!(exit.success(), "{stderr}");
+    let stderr = stopped_stderr + &stderr;
     assert!(stderr.contains("broker-batch-log-unavailable"), "{stderr}");
     let reported = format!(
         "AGCoord: incident: cannot copy the log of batch leader land-1 at {} to member land-4 \

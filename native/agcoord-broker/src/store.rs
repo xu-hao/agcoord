@@ -4517,6 +4517,15 @@ pub fn submit(paths: &Paths, request: &SubmitRequest) -> Result<Value> {
 
 /// Append coordinator lines on their own line, reusing an identical tail after a retry.
 pub fn append_run_log(paths: &Paths, run_id: &str, block: &str) -> Result<()> {
+    append_log_block(paths, run_id, block, true)
+}
+
+fn append_log_block(
+    paths: &Paths,
+    run_id: &str,
+    block: &str,
+    report_tail_error: bool,
+) -> Result<()> {
     let path = paths.logs.join(format!("{run_id}.log"));
     let mut log = OpenOptions::new()
         .create(true)
@@ -4549,11 +4558,13 @@ pub fn append_run_log(paths: &Paths, run_id: &str, block: &str) -> Result<()> {
         }
         Ok(tail) => tail.last().is_some_and(|last| *last != b'\n'),
         Err(error) => {
-            eprintln!(
-                "AGCoord: incident: cannot read the end of the log of {run_id} at {}: \
-                 {error}; appending without checking for an earlier copy",
-                path.display()
-            );
+            if report_tail_error {
+                eprintln!(
+                    "AGCoord: incident: cannot read the end of the log of {run_id} at {}: \
+                     {error}; appending without checking for an earlier copy",
+                    path.display()
+                );
+            }
             false
         }
     };
@@ -6721,6 +6732,13 @@ fn write_batch_cancellation_log(
     })
 }
 
+fn batch_log_retry_notice(error: &AppError) -> String {
+    format!(
+        "AGCoord: incident ({}): {}. Will retry the member's log.",
+        error.code, error
+    )
+}
+
 pub fn finish_batch_member(
     paths: &Paths,
     request: &BatchMemberFinishRequest,
@@ -6754,6 +6772,21 @@ pub fn finish_batch_member(
         false,
     )?;
     let member = verify_active_batch_member(&connection, &request.run_id, &request.member_run_id)?;
+    match copy_leader_log_to_member(paths, &request.run_id, &member) {
+        Err(error) if error.code == BATCH_LOG_UNAVAILABLE => {
+            // Keep the active member and its cancellation request for reconciliation.
+            // A native subprocess receipt must keep stderr empty, even when the leader's
+            // log is also unwritable.
+            let _ = append_log_block(
+                paths,
+                &request.run_id,
+                &format!("{}\n", batch_log_retry_notice(&error)),
+                false,
+            );
+            return status_in_transaction(paths, &connection, &member.run_id);
+        }
+        result => result?,
+    }
     let effective_gate = request.gate_exit_status.or(member.gate_exit_status);
     let (member_status, exit_status, failure_reason): (&str, i64, Option<String>) =
         if member.cancel_requested {
@@ -6806,7 +6839,6 @@ pub fn finish_batch_member(
             params![member_status, failure_reason, request.run_id, member.run_id],
         )
         .map_err(map_database_error)?;
-    copy_leader_log_to_member(paths, &request.run_id, &member)?;
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
@@ -6984,10 +7016,7 @@ pub fn reconcile_batch_on_leader_exit(
                     // This active follower already shares the leader's allocation. Leaving
                     // the membership live lets the leader release its slot while the
                     // member retains its cancellation request and the source of its log.
-                    eprintln!(
-                        "AGCoord: incident ({}): {}. Will retry the member's log.",
-                        error.code, error
-                    );
+                    eprintln!("{}", batch_log_retry_notice(&error));
                     continue;
                 }
                 result => result?,
@@ -7037,22 +7066,38 @@ fn record_reconciled_batch_member(
     Ok(())
 }
 
-/// A cancelled follower left active after its leader releases the batch is waiting for its
-/// log. The relationship and cancellation request survive a broker restart. The follower's
-/// repository barrier prevents a requeued leader from starting another batch in the meantime.
+// A cancelled follower left active after its leader releases the batch is waiting for its
+// log. The relationship and cancellation request survive a broker restart. The follower's
+// repository barrier prevents a requeued leader from starting another batch in the meantime.
+const PENDING_BATCH_LOGS: &str = "SELECT m.member_run_id, m.leader_run_id
+    FROM land_batch_members m
+    JOIN runs member ON member.run_id = m.member_run_id
+    JOIN runs leader ON leader.run_id = m.leader_run_id
+    WHERE m.active = 1 AND m.member_run_id != m.leader_run_id
+      AND member.status = 'running' AND member.cancel_requested = 1
+      AND member.worker_pid IS NULL AND leader.status != 'running'";
+
+/// Deferred logs are durable and own no worker. A stopping broker leaves them for its successor.
+pub fn has_running_work_to_stop(connection: &Connection) -> Result<bool> {
+    connection
+        .query_row(
+            &format!(
+                "WITH pending AS ({PENDING_BATCH_LOGS})
+                 SELECT EXISTS(
+                     SELECT 1 FROM runs WHERE status = 'running'
+                       AND run_id NOT IN (SELECT member_run_id FROM pending)
+                 )"
+            ),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)
+}
+
 pub fn retry_pending_batch_logs(paths: &Paths, connection: &mut Connection) -> Result<()> {
     let pending = {
         let mut statement = connection
-            .prepare(
-                "SELECT m.member_run_id, m.leader_run_id
-                 FROM land_batch_members m
-                 JOIN runs member ON member.run_id = m.member_run_id
-                 JOIN runs leader ON leader.run_id = m.leader_run_id
-                 WHERE m.active = 1 AND m.member_run_id != m.leader_run_id
-                   AND member.status = 'running' AND member.cancel_requested = 1
-                   AND leader.status != 'running'
-                 ORDER BY member.sequence",
-            )
+            .prepare(&format!("{PENDING_BATCH_LOGS} ORDER BY member.sequence"))
             .map_err(map_database_error)?;
         statement
             .query_map([], |row| {
