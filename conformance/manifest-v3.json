@@ -355,7 +355,7 @@
     {
       "id": "cancellation.complete-process-tree",
       "domain": "cancellation",
-      "description": "Cancellation drains the complete owned process tree before publishing a terminal result, and an operator reason is durable and visible to followers even if the requesting process crashes after commit.",
+      "description": "Cancellation drains the complete owned process tree before publishing a terminal result. Operator reasons are durable and visible to followers, and a blocked batch-member log defers only that member while the broker continues serving work.",
       "tests": {
         "rust_native": [
           "scheduler::cancellation_drains_the_complete_owned_process_group_before_terminal_state",

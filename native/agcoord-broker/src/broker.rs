@@ -10,8 +10,8 @@ use crate::store::{
     initialize_native, load_live_runs, load_live_scheduler_state, load_run, load_running_state,
     load_runs, local_allocations, local_blockers, maintain_child_cpu_leases, maintenance_record,
     map_database_error, mark_maintenance_drained, now, parse_land_options,
-    publication_failure_reason, reconcile_batch_on_leader_exit, select_land_batch_candidates,
-    starving_row, validate_child_cpu_leases,
+    publication_failure_reason, reconcile_batch_on_leader_exit, retry_pending_batch_logs,
+    select_land_batch_candidates, starving_row, validate_child_cpu_leases,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
 use crate::{cgroup, overflow, preempt, project_quota, resources, socket};
@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 const OWNER_LOCK_STARTUP_RETRY: Duration = Duration::from_millis(250);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const BATCH_LOG_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const IDENTITY_COMMIT_RETRY_BOUND: Duration = Duration::from_millis(1500);
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// Failure reason of a job a stopping broker ended after its stop grace.
@@ -91,6 +92,7 @@ pub struct Broker {
     /// When this owner first delivered each requested stop that is still in progress.
     cancellation_started: HashMap<String, Instant>,
     group_drain_started: HashMap<String, Instant>,
+    batch_log_retry_at: Instant,
     stopped: Arc<AtomicBool>,
     stop_signals: usize,
     stop_grace: Duration,
@@ -561,6 +563,7 @@ impl Broker {
             pending_setups: HashMap::new(),
             cancellation_started: HashMap::new(),
             group_drain_started: HashMap::new(),
+            batch_log_retry_at: Instant::now(),
             stopped,
             stop_signals: 0,
             stop_grace,
@@ -734,7 +737,8 @@ impl Broker {
     /// Observe running work, then run an admission pass unless nothing it depends on has
     /// changed since the last one that started nothing.
     fn pump_once(&mut self) -> Result<()> {
-        let connection = connect(&self.paths)?;
+        let mut connection = connect(&self.paths)?;
+        self.retry_batch_logs(&mut connection)?;
         maintain_child_cpu_leases(&connection)?;
         let state = load_running_state(&connection)?;
         self.validate_active(
@@ -3400,7 +3404,8 @@ impl Broker {
     }
 
     fn observe_active_once(&mut self) -> Result<i64> {
-        let connection = connect(&self.paths)?;
+        let mut connection = connect(&self.paths)?;
+        self.retry_batch_logs(&mut connection)?;
         // Running jobs keep their child CPU leases granted while the owner drains.
         maintain_child_cpu_leases(&connection)?;
         let snapshot_state = load_live_scheduler_state(&connection)?;
@@ -3422,6 +3427,15 @@ impl Broker {
                 |row| row.get(0),
             )
             .map_err(map_database_error)
+    }
+
+    fn retry_batch_logs(&mut self, connection: &mut Connection) -> Result<()> {
+        let now = Instant::now();
+        if now >= self.batch_log_retry_at {
+            self.batch_log_retry_at = now + BATCH_LOG_RETRY_INTERVAL;
+            retry_pending_batch_logs(&self.paths, connection)?;
+        }
+        Ok(())
     }
 }
 

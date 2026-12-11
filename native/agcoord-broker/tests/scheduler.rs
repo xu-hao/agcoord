@@ -6488,8 +6488,6 @@ fn migration_refuses_live_and_preserves_terminal_project_quota_identity() {
     );
     let database = state.join("queue.sqlite3");
     let db = Connection::open(&database).unwrap();
-    db.execute_batch("ALTER TABLE runs DROP COLUMN cancellation_reason")
-        .unwrap();
     db.execute("DELETE FROM coordinator_meta WHERE key != 'protocol'", [])
         .unwrap();
     db.execute(
@@ -7891,6 +7889,8 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
 
     let database = state.join("queue.sqlite3");
     let db = Connection::open(&database).unwrap();
+    db.execute_batch("ALTER TABLE runs DROP COLUMN cancellation_reason")
+        .unwrap();
     db.execute("DELETE FROM coordinator_meta WHERE key != 'protocol'", [])
         .unwrap();
     db.execute(
@@ -8052,6 +8052,31 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
         )
         .unwrap(),
         "4"
+    );
+    drop(db);
+
+    assert_eq!(
+        json_output(&["migrate", "--state-dir", state_argument(&state)]),
+        json!({"changed": true, "from_protocol": 4, "to_protocol": 5})
+    );
+    assert_eq!(
+        json_output(&["rollback", "--state-dir", state_argument(&state)]),
+        json!({"changed": true, "from_protocol": 5, "to_protocol": 4})
+    );
+    let db = Connection::open(&database).unwrap();
+    let restored: (String, Option<String>) = db
+        .query_row(
+            "SELECT status, cancellation_reason FROM runs WHERE run_id = 'native-cancel'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        restored,
+        (
+            "cancelled".to_owned(),
+            Some("rollback rehearsal".to_owned())
+        )
     );
 }
 
@@ -13607,7 +13632,7 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
     source.set_len(original_len).unwrap();
     assert!(!refused.status.success());
     let refusal: Value = serde_json::from_slice(&refused.stderr).unwrap();
-    assert_eq!(refusal["code"], "broker-cancellation-log-unavailable");
+    assert_eq!(refusal["code"], "broker-batch-log-unavailable");
     assert!(
         refusal["message"]
             .as_str()
@@ -13681,28 +13706,32 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
     ]);
     let blocked_member_log = state.join("logs/land-3.log");
     fs::create_dir(&blocked_member_log).unwrap();
+    let owner_pid = broker.pid();
     fs::write(&release_gate, "release").unwrap();
-    wait_for(|| {
-        !broker.is_running() || process_state(u64::from(broker.pid())).as_deref() == Some("T")
-    });
-    assert!(
-        !broker.is_running(),
-        "the broker committed a finish with a blocked log"
-    );
-    let (refused, stderr) = broker.terminate_with_stderr();
-    assert!(!refused.success(), "{stderr}");
-    assert!(
-        stderr.contains("broker-cancellation-log-unavailable"),
-        "{stderr}"
-    );
-    assert_eq!(status(&state, "land-1")["status"], "running");
+    wait_until_stopped(&broker, || status(&state, "land-1")["status"] == "failed");
     assert_eq!(status(&state, "land-3")["status"], "running");
+    signal_process(owner_pid, "-CONT");
+
+    // This check only fits after the leader releases the single job slot.
+    submit_check(
+        &state,
+        &worktrees[0],
+        "unrelated",
+        "repo-unrelated",
+        vec!["/bin/true".to_owned()],
+        &[],
+    );
+    wait_until_stopped(&broker, || {
+        status(&state, "unrelated")["status"] == "passed"
+    });
+    assert_eq!(status(&state, "land-3")["status"], "running");
+    assert_eq!(snapshot(&state).unwrap()["broker_pid"], owner_pid);
 
     fs::remove_dir(blocked_member_log).unwrap();
-    let mut replacement = RunningBroker::start(&state, &[("jobs", 1)]);
-    wait_status(&state, "land-1", "failed");
-    let member = status(&state, "land-3");
-    assert_eq!(member["status"], "cancelled");
+    signal_process(owner_pid, "-CONT");
+    let member = wait_status(&state, "land-3", "cancelled");
+    assert_eq!(member["exit_status"], 130);
+    assert_eq!(member["cancellation_reason"], reason);
     let log = follower_log(&state, "land-3");
     assert!(log.contains("combined gate output\n"), "{log:?}");
     assert!(
@@ -13712,8 +13741,10 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
     assert_eq!(member["log_bytes"], log.len());
     assert_eq!(status(&state, "land-4")["status"], "failed");
     assert!(unwritable.is_dir());
-    let (exit, stderr) = replacement.terminate_with_stderr();
+    assert_eq!(snapshot(&state).unwrap()["broker_pid"], owner_pid);
+    let (exit, stderr) = broker.terminate_with_stderr();
     assert!(exit.success(), "{stderr}");
+    assert!(stderr.contains("broker-batch-log-unavailable"), "{stderr}");
     let reported = format!(
         "AGCoord: incident: cannot copy the log of batch leader land-1 at {} to member land-4 \
          at {}: ",

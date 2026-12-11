@@ -2357,8 +2357,10 @@ produce named errors rather than silently changing another row.
 operator's text in `cancellation_reason` and writes it to the log before the run becomes
 terminal. For a batch member, the broker stages the leader's log and the cancellation line
 together, then publishes and syncs the complete member log before committing `cancelled`.
-If writing or publishing that log fails, the finish transaction rolls back. The broker reports
-`broker-cancellation-log-unavailable` so the log can be repaired and finalization retried.
+If publishing the member's log fails, `broker-batch-log-unavailable` leaves that follower's
+cancellation pending while the leader finishes and releases its job slot. The broker reports
+the incident and retries the follower's log until it can commit the cancellation. The pending
+follower retains its repository barrier while the log is unavailable.
 `agc show --json`, `agc cancel --json`, and `agc wait --json` expose the
 field, which is null for rows with no recorded reason. Human-readable `show`, `cancel`, and
 `wait` display the reason when present, and streaming clients receive it through the run's log.

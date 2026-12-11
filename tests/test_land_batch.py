@@ -379,6 +379,70 @@ while not Path(sys.argv[2]).exists():
     return hold_id, release
 
 
+def test_unwritable_follower_log_does_not_cancel_the_land_leader(coordinator, tmp_path: Path):
+    broker, client = coordinator
+    remote, state_file, checkouts, _ = _setup_remote_and_worktrees(
+        tmp_path,
+        [
+            {"pr": 1, "branch": "feat/leader", "files": {"leader.txt": "yes\n"}},
+            {"pr": 2, "branch": "feat/follower", "files": {"follower.txt": "yes\n"}},
+        ],
+    )
+    environment = _env_with_gh(_install_stateful_gh(tmp_path, remote, state_file, tmp_path / "gh.jsonl"))
+    gate_entered = tmp_path / "gate-entered"
+    gate_release = tmp_path / "gate-release"
+    gate = _python(
+        """
+from pathlib import Path
+import sys, time
+if Path('follower.txt').exists():
+    Path(sys.argv[1]).touch()
+    while not Path(sys.argv[2]).exists():
+        time.sleep(0.02)
+""",
+        gate_entered,
+        gate_release,
+    )
+    hold, hold_release = _submit_hold(client, tmp_path, checkouts[1], "log-retry")
+    obstruction = None
+    try:
+        leader, follower = [
+            client.submit_land(
+                "github", pr, gate, checkout=str(checkouts[pr]),
+                label=f"land #{pr}", resources={"jobs": 1},
+                caller_pid=os.getpid(), environment=environment,
+            )
+            for pr in (1, 2)
+        ]
+        hold_release.touch()
+        _wait_terminal(client, hold, "passed")
+        wait_for(gate_entered.exists, "combined gate did not start")
+        assert client.status(follower)["batch"]["leader_run_id"] == leader
+        obstruction = broker.paths.state_dir / "logs" / f"{follower}.log"
+        obstruction.mkdir()
+        client.cancel(follower, reason="operator removed the follower")
+        gate_release.touch()
+
+        _wait_terminal(client, leader, "passed")
+        assert client.status(follower)["status"] == "running"
+        assert client.snapshot()["broker_pid"] == broker.pid
+        assert "broker-batch-log-unavailable" in client.log(leader)["text"]
+        assert _git(remote, "show", "main:leader.txt") == "yes"
+        assert "follower.txt" not in _git(remote, "ls-tree", "--name-only", "main").splitlines()
+
+        obstruction.rmdir()
+        row = _wait_terminal(client, follower, "cancelled")
+        assert row["exit_status"] == 130
+        assert client.log(follower)["text"].endswith(
+            "AGCoord: cancellation requested: operator removed the follower\n"
+        )
+    finally:
+        hold_release.touch()
+        gate_release.touch()
+        if obstruction is not None and obstruction.is_dir():
+            obstruction.rmdir()
+
+
 @pytest.mark.parametrize("bad_pr", [None, 1, 2])
 def test_batch_slice_admission_and_status(coordinator, tmp_path: Path, bad_pr):
     _broker, client = coordinator

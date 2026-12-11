@@ -8,7 +8,9 @@ use crate::resources::{
     BackendState, Binding, initial_receipt, parse_backend_state, parse_bindings,
     parse_bindings_json, parse_capabilities_json, receipt_valid, resource_contract,
 };
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior, params,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -26,6 +28,7 @@ const DEFAULT_LAND_MAX_BATCH_SIZE: u64 = 8;
 const MAX_LAND_MAX_BATCH_SIZE: u64 = 1024;
 const LAND_BATCH_HISTORY_WINDOW: usize = 16;
 const LAND_BATCH_COLD_START_MIN_RUNS: usize = 4;
+const BATCH_LOG_UNAVAILABLE: &str = "broker-batch-log-unavailable";
 const STOP_GRACE: Duration = Duration::from_secs(600);
 const RECENT_LIMIT: usize = 50;
 
@@ -4586,11 +4589,11 @@ fn append_cancellation_reason(paths: &Paths, run_id: &str, reason: &str) -> Resu
         .map_err(|error| AppError::new("broker-cancellation-log-unavailable", error.message))
 }
 
-fn cancellation_reason_column_present(connection: &Connection) -> Result<bool> {
+fn cancellation_reason_column_present(connection: &Connection, schema: &str) -> Result<bool> {
     connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs') WHERE name = 'cancellation_reason')",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs', ?1) WHERE name = 'cancellation_reason')",
+            params![schema],
             |row| row.get(0),
         )
         .map_err(map_database_error)
@@ -4598,7 +4601,7 @@ fn cancellation_reason_column_present(connection: &Connection) -> Result<bool> {
 
 /// Add the nullable field lazily under the cancellation transaction's writer lock.
 fn ensure_cancellation_reason_column(connection: &Connection) -> Result<()> {
-    if !cancellation_reason_column_present(connection)? {
+    if !cancellation_reason_column_present(connection, "main")? {
         connection
             .execute_batch("ALTER TABLE runs ADD COLUMN cancellation_reason TEXT")
             .map_err(map_database_error)?;
@@ -6712,7 +6715,7 @@ fn write_batch_cancellation_log(
     write().map_err(|error| {
         let _ = fs::remove_file(&staging);
         AppError::new(
-            "broker-cancellation-log-unavailable",
+            BATCH_LOG_UNAVAILABLE,
             format!("cannot finish the cancellation log of {member_run_id}: {error}"),
         )
     })
@@ -6976,35 +6979,120 @@ pub fn reconcile_batch_on_leader_exit(
                     Some(leader_failure_reason.unwrap_or("batch-leader-failed")),
                 )
             };
-            connection
-                .execute(
-                    "UPDATE runs
-                     SET status = ?1, phase = 'complete', finished_at = ?2,
-                         exit_status = ?3, failure_reason = ?4, environment_json = '{}'
-                     WHERE run_id = ?5",
-                    params![status, finished_at, exit_status, failure_reason, member_id],
-                )
-                .map_err(map_database_error)?;
-            connection
-                .execute(
-                    "UPDATE land_batch_members SET active = 0 WHERE member_run_id = ?1",
-                    params![member_id],
-                )
-                .map_err(map_database_error)?;
-            if let Some(batch_id) = active_batch_id {
-                connection
-                    .execute(
-                        "UPDATE land_batch_entries
-                         SET final_status = ?1, final_failure_reason = ?2
-                         WHERE batch_id = ?3 AND member_run_id = ?4",
-                        params![status, failure_reason, batch_id, member_id],
-                    )
-                    .map_err(map_database_error)?;
+            match copy_leader_log_to_member(paths, &leader.run_id, &member) {
+                Err(error) if error.code == BATCH_LOG_UNAVAILABLE => {
+                    // This active follower already shares the leader's allocation. Leaving
+                    // the membership live lets the leader release its slot while the
+                    // member retains its cancellation request and the source of its log.
+                    eprintln!(
+                        "AGCoord: incident ({}): {}. Will retry the member's log.",
+                        error.code, error
+                    );
+                    continue;
+                }
+                result => result?,
             }
-            copy_leader_log_to_member(paths, &leader.run_id, &member)?;
+            record_reconciled_batch_member(
+                connection,
+                &member_id,
+                active_batch_id,
+                &finished_at,
+                (status, exit_status, failure_reason),
+            )?;
         }
     }
     Ok(())
+}
+
+fn record_reconciled_batch_member(
+    connection: &Connection,
+    member_id: &str,
+    batch_id: Option<i64>,
+    finished_at: &str,
+    (status, exit_status, failure_reason): (&str, i64, Option<&str>),
+) -> Result<()> {
+    connection
+        .execute(
+            "UPDATE runs SET status = ?1, phase = 'complete', finished_at = ?2,
+                 exit_status = ?3, failure_reason = ?4, environment_json = '{}'
+             WHERE run_id = ?5",
+            params![status, finished_at, exit_status, failure_reason, member_id],
+        )
+        .map_err(map_database_error)?;
+    connection
+        .execute(
+            "UPDATE land_batch_members SET active = 0 WHERE member_run_id = ?1",
+            params![member_id],
+        )
+        .map_err(map_database_error)?;
+    if let Some(batch_id) = batch_id {
+        connection
+            .execute(
+                "UPDATE land_batch_entries SET final_status = ?1, final_failure_reason = ?2
+                 WHERE batch_id = ?3 AND member_run_id = ?4",
+                params![status, failure_reason, batch_id, member_id],
+            )
+            .map_err(map_database_error)?;
+    }
+    Ok(())
+}
+
+/// A cancelled follower left active after its leader releases the batch is waiting for its
+/// log. The relationship and cancellation request survive a broker restart. The follower's
+/// repository barrier prevents a requeued leader from starting another batch in the meantime.
+pub fn retry_pending_batch_logs(paths: &Paths, connection: &mut Connection) -> Result<()> {
+    let pending = {
+        let mut statement = connection
+            .prepare(
+                "SELECT m.member_run_id, m.leader_run_id
+                 FROM land_batch_members m
+                 JOIN runs member ON member.run_id = m.member_run_id
+                 JOIN runs leader ON leader.run_id = m.leader_run_id
+                 WHERE m.active = 1 AND m.member_run_id != m.leader_run_id
+                   AND member.status = 'running' AND member.cancel_requested = 1
+                   AND leader.status != 'running'
+                 ORDER BY member.sequence",
+            )
+            .map_err(map_database_error)?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(map_database_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(map_database_error)?
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_database_error)?;
+    for (member_id, leader_id) in pending {
+        // Reload the member under the write lock to use the latest operator reason.
+        let member = load_run(&transaction, &member_id)?;
+        match copy_leader_log_to_member(paths, &leader_id, &member) {
+            Err(error) if error.code == BATCH_LOG_UNAVAILABLE => continue,
+            result => result?,
+        }
+        let batch_id = transaction
+            .query_row(
+                "SELECT MAX(entries.batch_id)
+                 FROM land_batch_entries entries JOIN land_batches batches USING (batch_id)
+                 WHERE entries.member_run_id = ?1 AND batches.leader_run_id = ?2",
+                params![member_id, leader_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map_err(map_database_error)?;
+        record_reconciled_batch_member(
+            &transaction,
+            &member_id,
+            batch_id,
+            &now(&transaction)?,
+            ("cancelled", 130, None),
+        )?;
+    }
+    transaction.commit().map_err(map_database_error)
 }
 
 pub fn is_terminal(status: &str) -> bool {
@@ -7438,13 +7526,22 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
             row.get(0)
         })
         .map_err(map_database_error)?;
-    // The protocol-4 backup predates optional native run columns. Restore the
-    // baseline columns it owns, then retain native-only history with its metadata.
-    let backup_columns = REQUIRED_RUN_COLUMNS.join(", ");
-    let native_columns = if cancellation_reason_column_present(&connection)? {
-        format!("{backup_columns}, cancellation_reason")
+    // A legacy backup may lack the reason column, while a backup made after a
+    // previous rollback can already contain reasoned native history.
+    let backup_has_reason = cancellation_reason_column_present(&connection, "rollback_backup")?;
+    if backup_has_reason {
+        ensure_cancellation_reason_column(&connection)?;
+    }
+    let required_columns = REQUIRED_RUN_COLUMNS.join(", ");
+    let native_columns = if cancellation_reason_column_present(&connection, "main")? {
+        format!("{required_columns}, cancellation_reason")
     } else {
-        backup_columns.clone()
+        required_columns.clone()
+    };
+    let backup_columns = if backup_has_reason {
+        &native_columns
+    } else {
+        &required_columns
     };
     connection
         .execute_batch(&format!(
