@@ -5,6 +5,10 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.14.0 — 2026-12-11
+
+Upgrade the client and the host broker together. The 0.14 client requires a broker from the 0.14 release line.
+
 - Add `--cancel-queued` to `agc drain` and `agc host upgrade` to cancel queued work atomically
   with blocking submissions while running work finishes. Record cancellation reasons in run
   logs and JSON receipts with `agc cancel --reason` and queue-cancelling drains. #524 — Add
