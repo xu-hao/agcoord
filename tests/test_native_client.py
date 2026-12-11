@@ -1142,6 +1142,10 @@ def test_host_maintenance_drain_tolerates_pre_inspect_outgoing_broker(tmp_path: 
         "if [ \"$cmd\" = drain ]; then\n"
         "  drain_id=''\n"
         "  while [ \"$#\" -gt 0 ]; do\n"
+        "    if [ \"$1\" = --cancel-queued ]; then\n"
+        "      printf '{\"code\":\"broker-command-invalid\",\"message\":\"unknown option: --cancel-queued\"}\\n' >&2\n"
+        "      exit 2\n"
+        "    fi\n"
         "    if [ \"$1\" = --drain-id ]; then drain_id=\"$2\"; shift 2; else shift; fi\n"
         "  done\n"
         f"  printf '%s' \"$drain_id\" > '{drain_id_file}'\n"
@@ -1172,6 +1176,11 @@ def test_host_maintenance_drain_tolerates_pre_inspect_outgoing_broker(tmp_path: 
         autostart=False,
         host_maintenance=True,
     )
+    with pytest.raises(CoordinatorError, match="rerun without --cancel-queued") as refused:
+        maintenance.drain(cancel_queued=True)
+    assert refused.value.code == "broker-cancel-queued-unsupported"
+    assert not drain_id_file.exists()
+
     receipt = maintenance.drain(reason="native host upgrade to 0.10.0", wait=True, poll_interval=0.01)
     assert receipt["state"] == "drained"
     assert receipt["live"] == 0
@@ -1186,6 +1195,78 @@ def test_host_maintenance_drain_tolerates_pre_inspect_outgoing_broker(tmp_path: 
     ordinary = CoordinatorClient(state_dir=state_dir, autostart=False, host_maintenance=False)
     with pytest.raises(CoordinatorError, match="version is unsupported"):
         ordinary.drain(wait=False)
+
+
+def test_queue_cancelling_drain_can_return_more_ids_than_fit_in_one_socket_frame(
+    monkeypatch, tmp_path: Path,
+):
+    ids = [f"check-{index:012x}" for index in range(60_000)]
+    receipt = {"cancelled_queued_ids": ids, "cancelled_queued_count": len(ids)}
+    (tmp_path / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    executable = _identity_executable(tmp_path / "agcoord-broker")
+    original = executable.read_text(encoding="utf-8")
+    executable.write_text(
+        original.replace(
+            "exit 97\n",
+            'if [ "$1" = drain ]; then exec cat "${0%/*}/receipt.json"; fi\nexit 97\n',
+        ),
+        encoding="utf-8",
+    )
+    selected = NativeBrokerCommand.select(
+        NativeBrokerConfig(path=str(executable), allow_development=True)
+    )
+
+    def refuse_bounded_transport(*args, **kwargs):
+        pytest.fail("queue-cancelling drain attempted the bounded socket transport")
+
+    real_run = subprocess.run
+
+    def run_without_timeout(arguments, **options):
+        assert arguments[1] == "drain"
+        assert options["timeout"] is None
+        return real_run(arguments, **options)
+
+    monkeypatch.setattr(NativeBrokerCommand, "_socket_invoke", refuse_bounded_transport)
+    monkeypatch.setattr(subprocess, "run", run_without_timeout)
+    assert selected.invoke("drain", state_dir=tmp_path, arguments=("--cancel-queued",)) == receipt
+
+
+@pytest.mark.parametrize(
+    ("reason", "fields", "accepted"),
+    [
+        (None, {}, True),  # old brokers omit cancellation_reason
+        ("  maintenance  ", {"cancellation_reason": "maintenance"}, True),
+        (None, {"status": "running"}, True),
+        (None, {"status": "interrupted"}, True),
+        (None, {"run_id": "check-other"}, False),
+        (None, {"status": ["cancelled"]}, False),
+        (None, {"status": "queued"}, False),
+        (None, {"cancel_requested": 1}, False),
+        (None, {"cancel_requested": False}, False),
+        (None, {"cancellation_reason": True}, False),
+        ("maintenance", {}, False),
+        ("maintenance", {"cancellation_reason": None}, False),
+        ("maintenance", {"cancellation_reason": "another reason"}, False),
+    ],
+)
+def test_named_cancel_validates_the_returned_receipt(monkeypatch, tmp_path, reason, fields, accepted):
+    client = CoordinatorClient(state_dir=tmp_path, autostart=False)
+    receipt = {"run_id": "check-1", "status": "cancelled", "cancel_requested": True, **fields}
+    monkeypatch.setattr(client, "_ensure_readable_spool", lambda: None)
+
+    def invoke(command, arguments):
+        expected = ("--run-id", "check-1")
+        if reason is not None:
+            expected += ("--reason", reason.strip())
+        assert (command, arguments) == ("cancel", expected)
+        return receipt
+
+    monkeypatch.setattr(client, "_native_invoke", invoke)
+    if accepted:
+        assert client.cancel("check-1", reason=reason) == receipt
+    else:
+        with pytest.raises(CoordinatorError, match="invalid cancellation receipt"):
+            client.cancel("check-1", reason=reason)
 
 
 def test_client_reads_inspect_once_per_operation_and_once_across_multipage_read_log(

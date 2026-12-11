@@ -8,6 +8,10 @@ import tarfile
 
 import pytest
 
+from agcoord import land
+from agcoord.merge import EXIT_MERGE_ERROR
+from agcoord.queue import CoordinatorClient, CoordinatorError
+
 from conftest import RunningCoordinator, caller_environment, wait_for, write_broker_config
 from test_queue import (
     _git,
@@ -18,6 +22,30 @@ from test_queue import (
     _python,
     _row,
 )
+
+
+@pytest.mark.parametrize(
+    ("code", "message", "expected"),
+    [
+        ("broker-batch-log-unavailable", "cannot publish the follower's cancellation log", EXIT_MERGE_ERROR),
+        ("broker-land-cancelled", "the broker rejected the transition", 130),
+    ],
+)
+def test_land_worker_classifies_cancellation_by_code(monkeypatch, tmp_path, code, message, expected):
+    monkeypatch.setenv("AGCOORD_RUN_ID", "land-test")
+    monkeypatch.setenv("AGCOORD_RUN_KIND", "land")
+    monkeypatch.setenv("AGCOORD_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(CoordinatorClient, "verify_admission", lambda *args, **kwargs: None)
+
+    def refuse_batch(**kwargs):
+        raise CoordinatorError(message, code=code)
+
+    monkeypatch.setattr(land, "_execute_batch_if_applicable", refuse_batch)
+    assert land.main([
+        "--run-id", "land-test", "--state-dir", str(tmp_path), "--checkout", str(tmp_path),
+        "--branch", "topic", "--head-sha", "a" * 40, "--adapter", "github",
+        "--request-json", "1", "--", "true",
+    ]) == expected
 
 
 @pytest.mark.parametrize("kind", ["full", "land"])

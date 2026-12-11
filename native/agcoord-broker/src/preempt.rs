@@ -780,6 +780,7 @@ mod tests {
             worker_pid: Some(1),
             worker_start_token: Some("token".to_owned()),
             cancel_requested: false,
+            cancellation_reason: None,
         }
     }
 

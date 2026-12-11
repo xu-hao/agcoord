@@ -47,11 +47,12 @@ fn print_help() {
             "  {NAME} host-preflight --state-dir PATH\n",
             "  {NAME} host-client-preflight\n",
             "  {NAME} host-drain-check|host-drain-hold --state-dir PATH\n",
-            "  {NAME} drain --state-dir PATH --drain-id ID --reason TEXT\n",
+            "  {NAME} drain --state-dir PATH --drain-id ID [--cancel-queued] [--reason TEXT]\n",
             "  {NAME} drain-status --state-dir PATH\n",
             "  {NAME} resume --state-dir PATH --drain-id ID\n",
             "  {NAME} submit --state-dir PATH [OPTIONS] -- COMMAND...\n",
-            "  {NAME} snapshot|status|log|cancel|clear|pool-reset --state-dir PATH [OPTIONS]\n",
+            "  {NAME} snapshot|status|log|clear|pool-reset --state-dir PATH [OPTIONS]\n",
+            "  {NAME} cancel --state-dir PATH --run-id ID [--reason TEXT]\n",
             "  {NAME} wait --state-dir PATH --run-id ID --status STATUS --attempts N\n",
             "       [--log-offset BYTES]\n",
             "  {NAME} verify|phase|report --state-dir PATH [OPTIONS]\n",
@@ -225,31 +226,30 @@ fn parse_snapshot(arguments: &[String]) -> Result<(PathBuf, SnapshotFilter)> {
     ))
 }
 
-fn parse_drain(arguments: &[String]) -> Result<(PathBuf, String, String)> {
+fn parse_drain(arguments: &[String]) -> Result<(PathBuf, String, Option<String>, bool)> {
     let mut state_dir = None;
     let mut drain_id = None;
     let mut reason = None;
+    let mut cancel_queued = false;
     let mut index = 0;
     while index < arguments.len() {
         let option = arguments[index].clone();
-        let value = match option.as_str() {
-            "--state-dir" | "--drain-id" | "--reason" => {
-                option_value(arguments, &mut index, &option)?
-            }
-            option => return Err(AppError::usage(format!("unknown option: {option}"))),
-        };
         match option.as_str() {
-            "--state-dir" => state_dir = Some(PathBuf::from(value)),
-            "--drain-id" => drain_id = Some(value),
-            "--reason" => reason = Some(value),
-            _ => unreachable!(),
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(option_value(arguments, &mut index, &option)?));
+            }
+            "--drain-id" => drain_id = Some(option_value(arguments, &mut index, &option)?),
+            "--reason" => reason = Some(option_value(arguments, &mut index, &option)?),
+            "--cancel-queued" => cancel_queued = true,
+            _ => return Err(AppError::usage(format!("unknown option: {option}"))),
         }
         index += 1;
     }
     Ok((
         state_dir.ok_or_else(|| AppError::usage("--state-dir is required"))?,
         drain_id.ok_or_else(|| AppError::usage("--drain-id is required"))?,
-        reason.ok_or_else(|| AppError::usage("--reason is required"))?,
+        reason,
+        cancel_queued,
     ))
 }
 
@@ -314,9 +314,13 @@ fn parse_host_preflight(arguments: &[String]) -> Result<host::PreflightOptions> 
     })
 }
 
-fn parse_run_selector(arguments: &[String], allow_crash: bool) -> Result<(Paths, String, bool)> {
+fn parse_run_selector(
+    arguments: &[String],
+    cancel: bool,
+) -> Result<(Paths, String, Option<String>, bool)> {
     let mut state_dir = None;
     let mut run_id = None;
+    let mut reason = None;
     let mut crash_after_commit = false;
     let mut index = 0;
     while index < arguments.len() {
@@ -331,7 +335,10 @@ fn parse_run_selector(arguments: &[String], allow_crash: bool) -> Result<(Paths,
             "--run-id" => {
                 run_id = Some(option_value(arguments, &mut index, "--run-id")?);
             }
-            "--crash-after" if allow_crash => {
+            "--reason" if cancel => {
+                reason = Some(option_value(arguments, &mut index, "--reason")?);
+            }
+            "--crash-after" if cancel => {
                 if !cfg!(debug_assertions) {
                     return Err(AppError::usage("unknown option: --crash-after"));
                 }
@@ -349,6 +356,7 @@ fn parse_run_selector(arguments: &[String], allow_crash: bool) -> Result<(Paths,
     Ok((
         Paths::new(&state_dir).configured()?,
         run_id.ok_or_else(|| AppError::usage("--run-id is required"))?,
+        reason,
         crash_after_commit,
     ))
 }
@@ -1603,11 +1611,27 @@ fn emit_json(value: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn dispatch_rpc_command(command: &str, rest: &[String]) -> Result<Value> {
+pub(crate) enum CommandTransport {
+    Process,
+    Socket,
+}
+
+pub(crate) fn dispatch_command(
+    command: &str,
+    rest: &[String],
+    transport: CommandTransport,
+) -> Result<Value> {
     match command {
         "drain" => {
-            let (state_dir, drain_id, reason) = parse_drain(rest)?;
-            store::begin_drain(&state_dir, &drain_id, &reason)
+            let (state_dir, drain_id, reason, cancel_queued) = parse_drain(rest)?;
+            if cancel_queued && matches!(transport, CommandTransport::Socket) {
+                return Err(AppError::new(
+                    "broker-drain-subprocess-required",
+                    "drain --cancel-queued can return more IDs than fit in a socket frame; \
+                     invoke agcoord-broker directly with the same arguments",
+                ));
+            }
+            store::begin_drain(&state_dir, &drain_id, reason.as_deref(), cancel_queued)
         }
         "drain-status" => store::drain_status(&parse_state_only(rest)?),
         "resume" => {
@@ -1628,7 +1652,7 @@ pub(crate) fn dispatch_rpc_command(command: &str, rest: &[String]) -> Result<Val
             store::inspect(&paths)
         }
         "status" => {
-            let (paths, run_id, _) = parse_run_selector(rest, false)?;
+            let (paths, run_id, _, _) = parse_run_selector(rest, false)?;
             store::status(&paths, &run_id)
         }
         "log" => {
@@ -1636,8 +1660,8 @@ pub(crate) fn dispatch_rpc_command(command: &str, rest: &[String]) -> Result<Val
             store::log(&paths, &run_id, offset, limit)
         }
         "cancel" => {
-            let (paths, run_id, crash_after) = parse_run_selector(rest, true)?;
-            store::cancel(&paths, &run_id, crash_after)
+            let (paths, run_id, reason, crash_after) = parse_run_selector(rest, true)?;
+            store::cancel(&paths, &run_id, reason.as_deref(), crash_after)
         }
         "clear" => {
             let paths = Paths::new(&parse_state_only(rest)?).configured()?;
@@ -1775,7 +1799,9 @@ fn run_command(arguments: &[String]) -> Result<()> {
             emit_json(&store::wait(&paths, &request)?)
         }
         [command] if command == "identity" => Err(AppError::usage("identity requires --json")),
-        [command, rest @ ..] => emit_json(&dispatch_rpc_command(command, rest)?),
+        [command, rest @ ..] => {
+            emit_json(&dispatch_command(command, rest, CommandTransport::Process)?)
+        }
         [] => {
             print_help();
             Ok(())

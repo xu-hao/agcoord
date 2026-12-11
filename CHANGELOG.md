@@ -3,6 +3,13 @@
 All notable user-facing changes to AGCoord are recorded here. Versions follow semantic
 versioning; dates use ISO 8601.
 
+## [Unreleased]
+
+- Add `--cancel-queued` to `agc drain` and `agc host upgrade` to cancel queued work atomically
+  with blocking submissions while running work finishes. Record cancellation reasons in run
+  logs and JSON receipts with `agc cancel --reason` and queue-cancelling drains. #524 — Add
+  queue cancellation to maintenance drains and operator reasons to individual cancellations.
+
 ## 0.13.0 — 2026-12-10
 
 Upgrade the client and the host broker together. The 0.13 client requires a broker from

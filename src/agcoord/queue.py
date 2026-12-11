@@ -1121,7 +1121,12 @@ def _overflow_environment(
         ) from exc
     selected[OVERFLOW_ENV] = "1"
     return selected, True
-def _validated_maintenance_receipt(value: Any) -> dict[str, Any]:
+_CANCELLED_QUEUE_FIELDS = {"cancelled_queued_ids", "cancelled_queued_count"}
+
+
+def _validated_maintenance_receipt(
+    value: Any, *, cancel_queued: bool = False
+) -> dict[str, Any]:
     expected = {
         "state",
         "drain_id",
@@ -1131,8 +1136,28 @@ def _validated_maintenance_receipt(value: Any) -> dict[str, Any]:
         "live",
         "broker_pid",
     }
-    if not isinstance(value, dict) or set(value) != expected:
+    if not isinstance(value, dict) or set(value) not in (expected, expected | _CANCELLED_QUEUE_FIELDS):
         raise CoordinatorError("coordinator returned an invalid maintenance receipt")
+    if _CANCELLED_QUEUE_FIELDS <= value.keys():
+        ids = value["cancelled_queued_ids"]
+        count = value["cancelled_queued_count"]
+        if (
+            not isinstance(ids, list)
+            or any(
+                not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", run_id)
+                for run_id in ids
+            )
+            or type(count) is not int
+            or count != len(ids)
+            or count != len(set(ids))
+        ):
+            raise CoordinatorError("coordinator returned an invalid queued cancellation receipt")
+    elif cancel_queued:
+        raise CoordinatorError(
+            "the selected broker did not confirm --cancel-queued; verify the drain status "
+            "before retrying",
+            code="broker-cancel-queued-unsupported",
+        )
     if value["state"] not in MAINTENANCE_STATES:
         raise CoordinatorError("coordinator returned an invalid maintenance state")
     id_pattern = r"recovery-[0-9a-f]{12}" if value["state"] == "recovering" else _DRAIN_ID
@@ -2277,11 +2302,35 @@ class CoordinatorClient:
             self._poll_intervals[run_id] = min(interval * 2, WAIT_POLL_MAX_SECONDS)
         return row
 
-    def cancel(self, run_id: str) -> dict[str, Any]:
+    def cancel(self, run_id: str, *, reason: str | None = None) -> dict[str, Any]:
+        arguments = ("--run-id", run_id)
+        if reason is not None:
+            if (
+                not isinstance(reason, str)
+                or not 1 <= len(reason.strip()) <= MAX_MAINTENANCE_REASON
+                or "\0" in reason
+            ):
+                raise CoordinatorError(
+                    f"cancellation reason must be 1 to {MAX_MAINTENANCE_REASON} characters",
+                    code="broker-cancellation-reason-invalid",
+                )
+            reason = reason.strip()
+            arguments += ("--reason", reason)
         self._ensure_readable_spool()
-        result = self._native_invoke("cancel", ("--run-id", run_id))
-        if not isinstance(result, dict):
+        result = self._native_invoke("cancel", arguments)
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("run_id"), str)
+            or result.get("run_id") != run_id
+            or result.get("status") not in ("running", "cancelled", "interrupted")
+            or result.get("cancel_requested") is not True
+        ):
             raise CoordinatorError("native broker returned an invalid cancellation receipt")
+        recorded = result.get("cancellation_reason")
+        if (recorded is not None and not isinstance(recorded, str)) or (
+            reason is not None and recorded != reason
+        ):
+            raise CoordinatorError("native broker returned an invalid cancellation receipt reason")
         return result
 
     def clear(self) -> dict[str, int]:
@@ -2321,11 +2370,16 @@ class CoordinatorClient:
     def drain(
         self,
         *,
-        reason: str = "maintenance",
+        reason: str | None = None,
+        cancel_queued: bool = False,
         wait: bool = True,
         poll_interval: float = 0.1,
     ) -> dict[str, Any]:
-        """Atomically reject new submissions and optionally wait for ownership yield."""
+        """Atomically reject new submissions and optionally cancel queued work."""
+        if not isinstance(cancel_queued, bool):
+            raise CoordinatorError("maintenance cancel_queued must be boolean")
+        if reason is None:
+            reason = "maintenance drain" if cancel_queued else "maintenance"
         if (
             not isinstance(reason, str)
             or not reason.strip()
@@ -2340,26 +2394,35 @@ class CoordinatorClient:
         if poll_interval <= 0:
             raise CoordinatorError("maintenance poll interval must be positive")
         drain_id = f"drain-{uuid4().hex[:12]}"
-        result = self._maintenance_invoke(
-            "drain",
-            ("--drain-id", drain_id, "--reason", reason.strip()),
-        )
-        result = _validated_maintenance_receipt(result)
+        arguments = ("--drain-id", drain_id, "--reason", reason.strip())
+        if cancel_queued:
+            arguments += ("--cancel-queued",)
+        try:
+            result = self._maintenance_invoke("drain", arguments)
+        except CoordinatorError as exc:
+            if cancel_queued and exc.code == "broker-command-invalid":
+                raise CoordinatorError(
+                    "the selected broker does not support drain --cancel-queued; rerun "
+                    "without --cancel-queued to let queued work finish",
+                    code="broker-cancel-queued-unsupported",
+                ) from exc
+            raise
+        result = _validated_maintenance_receipt(result, cancel_queued=cancel_queued)
         if not wait:
             return result
         expected_id = result["drain_id"]
-        while result.get("state") != "drained":
+        cancellations = {key: result[key] for key in _CANCELLED_QUEUE_FIELDS if key in result}
+        while result["state"] != "drained" or result["broker_pid"] is not None:
             result = self._recover_native_drain(result)
-            if result["state"] == "drained":
-                break
-            time.sleep(poll_interval)
-            result = self.drain_status()
+            if result["state"] != "drained" or result["broker_pid"] is not None:
+                time.sleep(poll_interval)
+                result = self.drain_status()
             if result["drain_id"] != expected_id:
                 raise CoordinatorError(
                     f"maintenance drain {expected_id} was cancelled while waiting",
                     code="broker-not-draining",
                 )
-        return result
+        return {**result, **cancellations}
 
     def drain_status(self) -> dict[str, Any]:
         """Return the validated durable drain status without starting a broker."""

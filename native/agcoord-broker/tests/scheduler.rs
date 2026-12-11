@@ -7349,13 +7349,143 @@ fn cancellation_commit_crash_preserves_the_request_for_the_owner() {
         state_argument(&state),
         "--run-id",
         "cancel-crash",
+        "--reason",
+        "operator stopped this run",
         "--crash-after",
         "cancel-commit",
     ]);
     assert_eq!(cancellation.status.code(), Some(86));
     let finished = wait_status(&state, "cancel-crash", "cancelled");
     assert_eq!(finished["exit_status"], 130);
+    assert_eq!(finished["cancellation_reason"], "operator stopped this run");
+    assert!(follower_log(&state, "cancel-crash").contains("operator stopped this run\n"));
     assert!(broker.terminate().success());
+}
+
+#[test]
+fn drain_cancels_the_queue_in_the_guard_transaction_before_readmission() {
+    drain_queue_at_admission_boundary(false);
+}
+
+#[test]
+fn queue_cancelling_drain_finishes_immediately_without_an_owner() {
+    drain_queue_at_admission_boundary(true);
+}
+
+fn drain_queue_at_admission_boundary(stop_owner: bool) {
+    let temporary = TestDirectory::new("drain-cancel-queue");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let ran = temporary.path().join("queued-worker-ran");
+    let mut broker = RunningBroker::start_with_options(
+        &state,
+        &[("jobs", 1)],
+        &["--stop-after", "finish-commit"],
+    );
+    submit_check(
+        &state,
+        &checkout,
+        "blocker",
+        "repo-a",
+        blocking_command(&entered, &release, None),
+        &[],
+    );
+    wait_for(|| entered.exists());
+    for id in ["queued-z", "queued-a"] {
+        submit_check(&state, &checkout, id, "repo-b", touch_command(&ran), &[]);
+        assert_eq!(status(&state, id)["status"], "queued");
+    }
+
+    // Simulate an older protocol-5 database, including reads before any upgrade writes.
+    let db = Connection::open(state.join("queue.sqlite3")).unwrap();
+    db.busy_timeout(HANG_GUARD).unwrap();
+    db.execute_batch(
+        "ALTER TABLE runs DROP COLUMN cancellation_reason;
+         CREATE TRIGGER require_drain_guard BEFORE UPDATE OF status ON runs
+         WHEN OLD.status = 'queued' AND NEW.status = 'cancelled'
+           AND NOT EXISTS (SELECT 1 FROM coordinator_meta
+                           WHERE key = 'maintenance_state' AND value = 'draining')
+         BEGIN SELECT RAISE(ABORT, 'missing drain in cancellation transaction'); END;",
+    )
+    .unwrap();
+    assert!(status(&state, "queued-z")["cancellation_reason"].is_null());
+    fs::write(&release, "release").unwrap();
+    wait_until_stopped(&broker, || status(&state, "blocker")["status"] == "passed");
+
+    // Failing a log append for the second row rolls back the first row and the guard.
+    let bad_log = state.join("logs/queued-a.log");
+    fs::create_dir(&bad_log).unwrap();
+    let arguments = [
+        "drain",
+        "--state-dir",
+        state_argument(&state),
+        "--drain-id",
+        "drain-123456789abc",
+        "--cancel-queued",
+    ];
+    let refused = run(&arguments);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
+        "broker-cancellation-log-unavailable"
+    );
+    assert!(snapshot(&state).unwrap()["maintenance"].is_null());
+    for id in ["queued-z", "queued-a"] {
+        assert_eq!(status(&state, id)["status"], "queued");
+    }
+    fs::remove_dir(bad_log).unwrap();
+    if stop_owner {
+        broker.kill();
+    }
+
+    let receipt = json_output(&arguments);
+    assert_eq!(receipt["live"], 0);
+    if stop_owner {
+        assert_eq!(receipt["state"], "drained");
+        assert!(receipt["broker_pid"].is_null());
+    }
+    assert_eq!(
+        receipt["cancelled_queued_ids"],
+        json!(["queued-z", "queued-a"])
+    );
+    assert_eq!(receipt["cancelled_queued_count"], 2);
+    for id in ["queued-z", "queued-a"] {
+        let row = status(&state, id);
+        assert_eq!(row["status"], "cancelled");
+        assert_eq!(row["exit_status"], 130);
+        assert!(row["started_at"].is_null());
+        assert_eq!(row["cancellation_reason"], "maintenance drain");
+        assert_eq!(
+            follower_log(&state, id),
+            "AGCoord: cancellation requested: maintenance drain\n"
+        );
+    }
+    if !stop_owner {
+        let submission = submit(
+            &state,
+            &Submission {
+                run_id: "after-drain",
+                kind: "check",
+                repository: "repo-c",
+                checkout: &checkout,
+                command: touch_command(&ran),
+                gate_run_id: None,
+            },
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&submission.stderr).unwrap()["code"],
+            "broker-draining"
+        );
+        signal_process(broker.pid(), "-CONT");
+        wait_for(|| !broker.is_running());
+        assert!(broker.wait().success());
+    }
+    let drained = json_output(&["drain-status", "--state-dir", state_argument(&state)]);
+    assert_eq!(drained["state"], "drained");
+    assert!(drained["broker_pid"].is_null());
+    assert!(!ran.exists());
 }
 
 #[test]
@@ -7623,17 +7753,53 @@ fn land_phase_commit_is_the_atomic_cancellation_authority_boundary() {
         state_argument(&state),
         "--run-id",
         "authoritative-land",
+        "--reason",
+        "cannot stop publication",
     ]);
     assert!(!cancellation.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&cancellation.stderr).unwrap()["code"],
         "broker-publication-authoritative"
     );
+    let queued_marker = temporary.path().join("queued-ran");
+    submit_check(
+        &state,
+        &checkout,
+        "queued-after-land",
+        "repo-b",
+        touch_command(&queued_marker),
+        &[],
+    );
+    let draining = json_output(&[
+        "drain",
+        "--state-dir",
+        state_argument(&state),
+        "--drain-id",
+        "drain-123456789abc",
+        "--cancel-queued",
+        "--reason",
+        "upgrade while publishing",
+    ]);
+    assert_eq!(draining["state"], "draining");
+    assert_eq!(draining["live"], 1);
+    assert_eq!(
+        draining["cancelled_queued_ids"],
+        json!(["queued-after-land"])
+    );
+    let land = status(&state, "authoritative-land");
+    assert_eq!(land["phase"], "publishing");
+    assert_eq!(land["cancel_requested"], false);
+    assert!(land["cancellation_reason"].is_null());
     fs::write(&release, "release").unwrap();
     let finished = wait_status(&state, "authoritative-land", "passed");
     assert_eq!(finished["phase"], "complete");
     assert_eq!(finished["gate_exit_status"], 0);
-    assert!(broker.terminate().success());
+    wait_for(|| !broker.is_running());
+    assert!(broker.wait().success());
+    assert!(!queued_marker.exists());
+    let drained = json_output(&["drain-status", "--state-dir", state_argument(&state)]);
+    assert_eq!(drained["state"], "drained");
+    assert!(drained["broker_pid"].is_null());
 }
 
 #[test]
@@ -7723,6 +7889,8 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
 
     let database = state.join("queue.sqlite3");
     let db = Connection::open(&database).unwrap();
+    db.execute_batch("ALTER TABLE runs DROP COLUMN cancellation_reason")
+        .unwrap();
     db.execute("DELETE FROM coordinator_meta WHERE key != 'protocol'", [])
         .unwrap();
     db.execute(
@@ -7788,6 +7956,29 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
         },
     );
     let native_full = wait_status(&state, "native-full", "passed");
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let _release = ReleaseFiles(vec![release.clone()]);
+    submit_check(
+        &state,
+        &checkout,
+        "native-cancel",
+        "repo-b",
+        blocking_command(&entered, &release, None),
+        &[],
+    );
+    wait_for(|| entered.exists());
+    json_output(&[
+        "cancel",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "native-cancel",
+        "--reason",
+        "rollback rehearsal",
+    ]);
+    let cancelled = wait_status(&state, "native-cancel", "cancelled");
+    assert_eq!(cancelled["cancellation_reason"], "rollback rehearsal");
     assert!(broker.terminate().success());
     let db = Connection::open(&database).unwrap();
     db.execute(
@@ -7821,6 +8012,26 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
         .unwrap(),
         "passed"
     );
+    let reasoned_rows: Vec<(String, Option<String>)> = db
+        .prepare(
+            "SELECT status, cancellation_reason FROM runs
+                  WHERE run_id IN ('legacy-full', 'native-cancel') ORDER BY sequence",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        reasoned_rows,
+        vec![
+            ("passed".to_owned(), None),
+            (
+                "cancelled".to_owned(),
+                Some("rollback rehearsal".to_owned())
+            ),
+        ]
+    );
     assert!(
         db.query_row(
             "SELECT value FROM coordinator_meta
@@ -7841,6 +8052,31 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
         )
         .unwrap(),
         "4"
+    );
+    drop(db);
+
+    assert_eq!(
+        json_output(&["migrate", "--state-dir", state_argument(&state)]),
+        json!({"changed": true, "from_protocol": 4, "to_protocol": 5})
+    );
+    assert_eq!(
+        json_output(&["rollback", "--state-dir", state_argument(&state)]),
+        json!({"changed": true, "from_protocol": 5, "to_protocol": 4})
+    );
+    let db = Connection::open(&database).unwrap();
+    let restored: (String, Option<String>) = db
+        .query_row(
+            "SELECT status, cancellation_reason FROM runs WHERE run_id = 'native-cancel'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        restored,
+        (
+            "cancelled".to_owned(),
+            Some("rollback rehearsal".to_owned())
+        )
     );
 }
 
@@ -13240,6 +13476,15 @@ fn submit_batch_land(
 
 #[test]
 fn a_batch_member_that_ends_already_has_the_batch_log() {
+    exercise_batch_member_log_retry(false);
+}
+
+#[test]
+fn graceful_stop_hands_deferred_batch_log_to_the_replacement_owner() {
+    exercise_batch_member_log_retry(true);
+}
+
+fn exercise_batch_member_log_retry(restart_broker: bool) {
     let temporary = TestDirectory::new("land-batch-member-log");
     let state = temporary.path().join("state");
     let worktrees: Vec<PathBuf> = (1..=5)
@@ -13341,8 +13586,78 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
         String::from_utf8_lossy(&claimed.stderr)
     );
 
+    let reason = "operator cancelled this batch member";
+    let requested = json_output(&[
+        "cancel",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-2",
+        "--reason",
+        reason,
+    ]);
+    assert_eq!(requested["cancellation_reason"], reason);
+    assert_eq!(requested["status"], "running");
+
+    // The process can copy the whole leader log but cannot grow the resulting file.
+    let source = OpenOptions::new()
+        .write(true)
+        .open(state.join("logs/land-1.log"))
+        .unwrap();
+    let original_len = source.metadata().unwrap().len();
+    let limit = fs::metadata(state.join("queue.sqlite3-wal")).unwrap().len() + MIB;
+    source.set_len(limit).unwrap();
+    assert_eq!(
+        std::os::unix::fs::FileExt::write_at(&source, b"\n", limit - 1).unwrap(),
+        1
+    );
+    let mut limited = Command::new(BROKER);
+    limited.arg("batch-finish").args(identity).args([
+        "--member-run-id",
+        "land-2",
+        "--exit-status",
+        "0",
+        "--gate-exit-status",
+        "0",
+    ]);
+    // SAFETY: only signal disposition and resource limits of the new child are changed.
+    unsafe {
+        limited.pre_exec(move || {
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::setrlimit(
+                    libc::RLIMIT_FSIZE,
+                    &libc::rlimit {
+                        rlim_cur: limit,
+                        rlim_max: limit,
+                    },
+                ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let deferred = limited.output().unwrap();
+    source.set_len(original_len).unwrap();
+    assert!(
+        deferred.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deferred.stderr)
+    );
+    assert!(
+        deferred.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&deferred.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&deferred.stdout).unwrap();
+    let still_running = status(&state, "land-2");
+    assert_eq!(receipt, still_running);
+    assert_eq!(still_running["status"], "running");
+    assert_eq!(still_running["cancellation_reason"], reason);
+    assert!(!state.join("logs/land-2.log").exists());
+
     // The leader reports a member's result; that command stops right after the member's
-    // terminal commit, where a follower of the member can first see it ended.
+    // terminal commit, where a follower of the member can first see its cancellation.
     let finished = Command::new(BROKER)
         .arg("batch-finish")
         .args(identity)
@@ -13364,27 +13679,112 @@ fn a_batch_member_that_ends_already_has_the_batch_log() {
         "{}",
         String::from_utf8_lossy(&finished.stderr)
     );
-    assert_eq!(status(&state, "land-2")["status"], "passed");
+    let member = status(&state, "land-2");
+    assert_eq!(member["status"], "cancelled");
+    assert_eq!(member["cancellation_reason"], reason);
     let log = follower_log(&state, "land-2");
     assert!(log.contains("combined gate output\n"), "{log:?}");
+    assert!(
+        log.ends_with(&format!("AGCoord: cancellation requested: {reason}\n")),
+        "{log:?}"
+    );
 
     // The leader's gate fails while the other members are still in its batch, so they end
     // with the leader. One of them has a directory where its log would be, so the batch log
     // cannot be copied there: the member still ends, and the broker reports the failure.
     let unwritable = state.join("logs").join("land-4.log");
     fs::create_dir(&unwritable).unwrap();
+    json_output(&[
+        "cancel",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-3",
+        "--reason",
+        reason,
+    ]);
+    json_output(&[
+        "report",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-1",
+        "--worker-pid",
+        &pid,
+        "--worker-start-token",
+        &token,
+        "--exit-status",
+        "3",
+    ]);
+    let blocked_member_log = state.join("logs/land-3.log");
+    fs::create_dir(&blocked_member_log).unwrap();
+    let owner_pid = broker.pid();
     fs::write(&release_gate, "release").unwrap();
     wait_until_stopped(&broker, || status(&state, "land-1")["status"] == "failed");
-    let member = status(&state, "land-3");
-    assert_eq!(member["status"], "failed");
+    assert_eq!(status(&state, "land-3")["status"], "running");
+    signal_process(owner_pid, "-CONT");
+
+    // This check only fits after the leader releases the single job slot.
+    submit_check(
+        &state,
+        &worktrees[0],
+        "unrelated",
+        "repo-unrelated",
+        vec!["/bin/true".to_owned()],
+        &[],
+    );
+    wait_until_stopped(&broker, || {
+        status(&state, "unrelated")["status"] == "passed"
+    });
+    assert_eq!(status(&state, "land-3")["status"], "running");
+    assert_eq!(snapshot(&state).unwrap()["broker_pid"], owner_pid);
+
+    let stopped_stderr = if restart_broker {
+        broker.signal_terminate();
+        signal_process(owner_pid, "-CONT");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while broker.is_running() {
+            assert!(
+                Instant::now() < deadline,
+                "graceful stop hung waiting for a deferred log"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (exit, stderr) = broker.terminate_with_stderr();
+        assert!(exit.success(), "{stderr}");
+        assert!(blocked_member_log.is_dir());
+        assert!(
+            snapshot(&state).is_none(),
+            "the old broker still owns the spool"
+        );
+        assert_eq!(status(&state, "land-3")["status"], "running");
+
+        broker = RunningBroker::start(&state, &[("jobs", 1)]);
+        assert_eq!(snapshot(&state).unwrap()["broker_pid"], broker.pid());
+        assert_eq!(status(&state, "land-3")["status"], "running");
+        stderr
+    } else {
+        signal_process(owner_pid, "-CONT");
+        String::new()
+    };
+    fs::remove_dir(blocked_member_log).unwrap();
+    let member = wait_status(&state, "land-3", "cancelled");
+    assert_eq!(member["exit_status"], 130);
+    assert_eq!(member["cancellation_reason"], reason);
     let log = follower_log(&state, "land-3");
     assert!(log.contains("combined gate output\n"), "{log:?}");
+    assert!(
+        log.ends_with(&format!("AGCoord: cancellation requested: {reason}\n")),
+        "{log:?}"
+    );
     assert_eq!(member["log_bytes"], log.len());
     assert_eq!(status(&state, "land-4")["status"], "failed");
     assert!(unwritable.is_dir());
-    signal_process(broker.pid(), "-CONT");
+    assert_eq!(snapshot(&state).unwrap()["broker_pid"], broker.pid());
     let (exit, stderr) = broker.terminate_with_stderr();
     assert!(exit.success(), "{stderr}");
+    let stderr = stopped_stderr + &stderr;
+    assert!(stderr.contains("broker-batch-log-unavailable"), "{stderr}");
     let reported = format!(
         "AGCoord: incident: cannot copy the log of batch leader land-1 at {} to member land-4 \
          at {}: ",
@@ -14562,6 +14962,102 @@ fn socket_rpc_call(state_dir: &Path, request: &Value) -> Value {
         }
     }
     serde_json::from_slice(&response[4..4 + expected_len.unwrap()]).unwrap()
+}
+
+#[test]
+fn socket_refuses_queue_cancellation_and_plain_drain_keeps_its_legacy_receipt() {
+    let temporary = TestDirectory::new("socket-bulk-drain");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    let _release = ReleaseFiles(vec![release.clone()]);
+    submit_check(
+        &state,
+        &checkout,
+        "active",
+        "repo-a",
+        blocking_command(&entered, &release, None),
+        &[],
+    );
+    wait_for(|| entered.exists());
+    submit_check(
+        &state,
+        &checkout,
+        "queued",
+        "repo-b",
+        vec!["/bin/false".to_owned()],
+        &[],
+    );
+
+    let refused = socket_rpc_call(
+        &state,
+        &json!({
+            "wire": 1, "command": "drain", "arguments": [
+                "--state-dir", state_argument(&state), "--drain-id", "drain-111111111111",
+                "--cancel-queued",
+            ],
+        }),
+    );
+    assert_eq!(refused["ok"], false);
+    assert_eq!(refused["code"], "broker-drain-subprocess-required");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("invoke agcoord-broker directly")
+    );
+    assert!(snapshot(&state).unwrap()["maintenance"].is_null());
+    let queued = status(&state, "queued");
+    assert_eq!(queued["status"], "queued");
+    assert!(queued["cancellation_reason"].is_null());
+    assert!(!state.join("logs/queued.log").exists());
+
+    let plain = socket_rpc_call(
+        &state,
+        &json!({
+            "wire": 1, "command": "drain", "arguments": [
+                "--state-dir", state_argument(&state), "--drain-id", "drain-222222222222",
+                "--reason", "--cancel-queued",
+            ],
+        }),
+    );
+    assert_eq!(plain["ok"], true, "{plain}");
+    let plain = plain["result"].as_object().unwrap();
+    assert_eq!(
+        plain.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            "state",
+            "drain_id",
+            "reason",
+            "started_at",
+            "protocol",
+            "live",
+            "broker_pid",
+        ])
+    );
+    assert_eq!(plain["reason"], "--cancel-queued");
+    assert_eq!(plain["live"], 2);
+    assert_eq!(status(&state, "queued")["status"], "queued");
+
+    let mut bulk = json_output(&[
+        "drain",
+        "--state-dir",
+        state_argument(&state),
+        "--drain-id",
+        "drain-333333333333",
+        "--cancel-queued",
+    ]);
+    let bulk = bulk.as_object_mut().unwrap();
+    assert_eq!(bulk.remove("cancelled_queued_ids"), Some(json!(["queued"])));
+    assert_eq!(bulk.remove("cancelled_queued_count"), Some(json!(1)));
+    assert_eq!(bulk.insert("live".to_owned(), json!(2)), Some(json!(1)));
+    assert_eq!(&*bulk, plain);
+    fs::write(&release, "release").unwrap();
+    wait_for(|| !broker.is_running());
+    assert!(broker.wait().success());
 }
 
 #[test]

@@ -213,6 +213,7 @@ def _install_fakes(
     installed_broker: Path | None = None,
     ownership_after: int = 0,
     active_version: str | None = None,
+    unsupported_cancel_queued: bool = False,
 ):
     from agcoord import native_host
 
@@ -273,8 +274,16 @@ def _install_fakes(
             self.host_maintenance = host_maintenance
             clients.append(self)
 
-        def drain(self, *, reason, wait):
-            timeline.append(("drain", {"reason": reason, "wait": wait}))
+        def drain(self, *, reason, wait, cancel_queued):
+            request = {"reason": reason, "wait": wait}
+            if cancel_queued:
+                request["cancel_queued"] = True
+            timeline.append(("drain", request))
+            if cancel_queued and unsupported_cancel_queued:
+                raise CoordinatorError(
+                    "rerun without --cancel-queued to let queued work finish",
+                    code="broker-cancel-queued-unsupported",
+                )
             if installed_broker is not None:
                 select = (
                     NativeBrokerCommand.select_for_host_maintenance
@@ -291,7 +300,7 @@ def _install_fakes(
                 except NativeClientError as exc:
                     raise CoordinatorError(str(exc)) from exc
                 timeline.append(("drain-selected", command.identity.version))
-            return {
+            receipt = {
                 "state": "drained",
                 "drain_id": drain_id,
                 "reason": reason,
@@ -300,6 +309,9 @@ def _install_fakes(
                 "live": 0,
                 "broker_pid": None,
             }
+            if cancel_queued:
+                receipt.update(cancelled_queued_ids=["check-queued"], cancelled_queued_count=1)
+            return receipt
 
         def resume(self, drain_id):
             timeline.append(("resume", drain_id))
@@ -451,6 +463,35 @@ def test_upgrade_stages_before_drain_and_proves_the_restarted_host(
         "proof_run_id": "check-native-host-proof",
         "proof": _proof(),
     }
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_upgrade_passes_cancel_queued_to_the_outgoing_broker(monkeypatch, tmp_path, supported):
+    native_host, timeline, _clients = _install_fakes(
+        monkeypatch, unsupported_cancel_queued=not supported,
+    )
+    package = _release_bundle(tmp_path)
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=True)
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+
+    if supported:
+        result = native_host.upgrade_native_host(package, state_dir=state_dir, cancel_queued=True)
+        assert result["drain"]["cancelled_queued_ids"] == ["check-queued"]
+        assert result["drain"]["cancelled_queued_count"] == 1
+    else:
+        with pytest.raises(CoordinatorError, match="rerun without --cancel-queued") as refused:
+            native_host.upgrade_native_host(package, state_dir=state_dir, cancel_queued=True)
+        assert refused.value.code == "native-host-upgrade-cancel-queued-unsupported"
+        commands = [value for kind, value in timeline if kind == "command"]
+        assert not any("stop" in command or "activate" in command for command in commands)
+        assert not any(kind == "resume" for kind, _ in timeline)
+
+    assert [value for kind, value in timeline if kind == "drain"] == [{
+        "reason": f"native host upgrade 0.1.0 -> {__version__}",
+        "wait": True,
+        "cancel_queued": True,
+    }]
 
 
 def test_upgrade_drains_a_previous_minor_installed_broker(monkeypatch, tmp_path: Path):

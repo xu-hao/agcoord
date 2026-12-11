@@ -155,6 +155,11 @@ def _table(rows: list[dict], *, color: bool = False) -> str:
     return "\n".join(lines)
 
 
+def _cancellation_reason_suffix(row: dict) -> str:
+    reason = row.get("cancellation_reason")
+    return f" · cancellation reason {reason!r}" if reason is not None else ""
+
+
 def _format_run_show(row: dict) -> str:
     pool_val = row.get("pool")
     if isinstance(pool_val, str) and pool_val:
@@ -189,7 +194,7 @@ def _format_run_show(row: dict) -> str:
         pub_text = "—"
     lines = [
         f"Run: {row['run_id']}",
-        f"Status: {status_line}",
+        f"Status: {status_line}{_cancellation_reason_suffix(row)}",
         f"Kind: {row['kind']} · Phase: {row['phase']} · Pool: {pool}",
         f"Label: {row['label']}",
         f"Agent: {row['agent']}",
@@ -283,6 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
     log.add_argument("--follow", action="store_true", help="wait through terminal status")
     cancel = state(commands.add_parser("cancel", help="cancel one live run"))
     cancel.add_argument("run_id")
+    cancel.add_argument("--reason", help="record an operator reason in the run and its log")
     state(commands.add_parser("clear", help="clear terminal history and logs while idle"))
     state(commands.add_parser("tui", help="open the machine queue terminal view"))
     drain = state(
@@ -293,8 +299,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     drain.add_argument(
         "--reason",
-        default="maintenance",
-        help="operator-visible reason retained with the durable drain",
+        help="operator reason for the drain and any queued cancellations",
+    )
+    drain.add_argument(
+        "--cancel-queued",
+        action="store_true",
+        help="cancel queued runs while running work finishes",
     )
     drain.add_argument(
         "--no-wait",
@@ -359,6 +369,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-downgrade",
         action="store_true",
         help="allow replacing a newer active broker with this older client's release",
+    )
+    host_upgrade.add_argument(
+        "--cancel-queued",
+        action="store_true",
+        help="cancel queued runs during the upgrade drain",
     )
     host_recover = state(host_commands.add_parser("recover", help="recover a dead managed owner while preserving queued work behind verification"))
     _bundle_source(host_recover)
@@ -811,6 +826,7 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 require_pin=args.download,
                 broker_sha256=args.broker_sha256,
                 allow_downgrade=args.allow_downgrade,
+                cancel_queued=args.cancel_queued,
                 progress=(
                     None
                     if emit is not None
@@ -914,16 +930,20 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
             autostart=False,
         )
         result = (
-            client.drain(reason=args.reason, wait=args.wait)
+            client.drain(reason=args.reason, cancel_queued=args.cancel_queued, wait=args.wait)
             if args.command == "drain"
             else client.resume(args.drain_id)
         )
         if emit:
             emit(result)
         elif args.command == "drain":
+            cancelled = (
+                f" · cancelled {result['cancelled_queued_count']} queued"
+                if args.cancel_queued else ""
+            )
             print(
                 f"AGCoord: {result['drain_id']} is {result['state']} "
-                f"({result['live']} live); new submissions are refused",
+                f"({result['live']} live); new submissions are refused{cancelled}",
                 file=out,
             )
         else:
@@ -1012,10 +1032,11 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
     if args.command == "wait":
         return _wait_for_run(client, args.run_id, emit=emit, out=out)
     if args.command == "cancel":
-        row = client.cancel(args.run_id)
+        row = client.cancel(args.run_id, reason=args.reason)
         emit(row) if emit else print(
             f"{row['run_id']}: {row['status']}"
-            + (" · cancellation requested" if row["cancel_requested"] else ""),
+            + (" · cancellation requested" if row["cancel_requested"] else "")
+            + _cancellation_reason_suffix(row),
             file=out,
         )
         return 0
@@ -1204,7 +1225,11 @@ def _wait_for_run(
     else:
         if final["status"] == "interrupted":
             _report_interruption(final, sys.stderr)
-        print(f"AGCoord: {run_id} {final['status']} (exit status {exit_status})", file=out)
+        print(
+            f"AGCoord: {run_id} {final['status']} (exit status {exit_status})"
+            + _cancellation_reason_suffix(final),
+            file=out,
+        )
     return exit_status
 
 

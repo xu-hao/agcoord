@@ -708,14 +708,25 @@ class _BatchRunner:
                 return
             self.leader_outcome = (exit_status, gate_exit_status)
             return
-        self.client.finish_batch_member(
-            self.leader_run_id,
-            member_run_id=member.run_id,
-            exit_status=exit_status,
-            worker_pid=self.worker_pid,
-            failure_reason=failure_reason,
-            gate_exit_status=gate_exit_status,
-        )
+        from .queue import CoordinatorError
+
+        try:
+            self.client.finish_batch_member(
+                self.leader_run_id,
+                member_run_id=member.run_id,
+                exit_status=exit_status,
+                worker_pid=self.worker_pid,
+                failure_reason=failure_reason,
+                gate_exit_status=gate_exit_status,
+            )
+        except CoordinatorError as exc:
+            if exc.code != "broker-batch-log-unavailable":
+                raise
+            print(
+                f"Land coordinator: deferred batch member {member.run_id} ({exc.code}) — {exc}",
+                file=self.err,
+                flush=True,
+            )
 
     def _fetch_remote_refs(
         self,
@@ -1901,7 +1912,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise
         return result
     except CoordinatorError as exc:
-        cancelled = "cancel" in str(exc).lower()
+        cancelled = exc.code == "broker-land-cancelled"
         reason = "cancelled" if cancelled else "merge-error"
         print(f"Land coordinator: REFUSED ({reason}) — {exc}", file=sys.stderr)
         return 130 if cancelled else EXIT_MERGE_ERROR

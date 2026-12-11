@@ -278,6 +278,9 @@ def _detail(row: dict | None) -> str:
     if row["exit_status"] is not None:
         result = f" · exit {row['exit_status']}"
     cancel = " · cancellation requested" if row["cancel_requested"] else ""
+    reason = row.get("cancellation_reason")
+    if reason is not None:
+        cancel += f" · cancellation reason {reason!r}"
     failure = f" · {row['failure_reason']}" if row["failure_reason"] else ""
     attempts = row.get("attempts") or 1
     preempted_by = row.get("preempted_by")
@@ -324,6 +327,8 @@ def _detail(row: dict | None) -> str:
 
 def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
     command = shlex.join(row["command"])
+    reason = row.get("cancellation_reason")
+    cancellation = f"Cancellation reason: {reason!r}\n" if reason is not None else ""
     base = (
         f"Status: {row['status']}\n"
         f"Kind: {row['kind']}\n"
@@ -345,6 +350,7 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
         f"Gate receipt: {row['gate_run_id'] or '—'}\n"
         f"Publication: {json.dumps(row['publication'], sort_keys=True) if row['publication'] else '—'}\n"
         f"Failure reason: {row['failure_reason'] or '—'}\n"
+        f"{cancellation}"
         f"Attempts: {row.get('attempts') or 1}\n"
         f"Preempted by: {row.get('preempted_by') or '—'}\n"
         f"Checkout: {row['checkout']}\n"

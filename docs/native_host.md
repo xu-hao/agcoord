@@ -358,8 +358,9 @@ sudo ./install-native-host activate "$state" --drain-id "$drain_id"
 systemctl --user daemon-reload
 ```
 
-`drain` rejects every later submission at the database transaction boundary while accepted work
-finishes normally; it does not cancel those rows. The owner commits `drained` and yields its lock
+`drain` rejects every later submission at the database transaction boundary. By default accepted
+work finishes normally. `--cancel-queued` cancels rows still queued in that same transaction
+and lets running rows finish. The owner commits `drained` and yields its lock
 when the live count reaches zero. Activation then takes that same lock, validates the complete
 durable marker, independently confirms zero live rows, and requires `--drain-id` to match it
 exactly. It installs and verifies the selected files without starting or restarting the service.
@@ -575,6 +576,13 @@ a nondefault, unsafe, fresh, or pre-protocol-5 spool, and it validates and prese
 for day-2 configuration edits. A failure before activation leaves the live
 host unchanged; a failure after stop reports the exact drain ID and leaves the service stopped
 and coordinator drained unless the resume step had already succeeded.
+
+`agc host upgrade --cancel-queued` asks the outgoing broker to cancel queued rows atomically
+with closing submissions. Running rows, including authoritative publication, finish normally.
+The cancellation reason records the active and target versions, and the JSON result's `drain`
+receipt reports the cancelled IDs and count. If the outgoing broker predates this option,
+the upgrade refuses before service stop or activation. Rerun without `--cancel-queued` to
+let accepted work finish under the normal drain.
 
 For manual upgrade or recovery where the outgoing broker can drain, run `stage` while the
 current service remains available. Inspect the staged package digest, run `agc drain`, retain

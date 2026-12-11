@@ -74,6 +74,7 @@ ROW_KEYS = {
     "exit_status",
     "worker_pid",
     "cancel_requested",
+    "cancellation_reason",
     "log_bytes",
     "position",
 }
@@ -3727,6 +3728,90 @@ def test_resume_cancels_active_draining_state_without_stopping_running_work_and_
         assert client.ping()["broker_pid"] == initial_broker_pid
     finally:
         release.touch()
+        running.stop()
+
+
+@pytest.mark.parametrize("operation", ["cancel-queued", "cancel-running", "drain"])
+def test_cancellation_reason_reaches_waiters_followers_and_show(tmp_path: Path, operation: str):
+    state_dir = tmp_path / "state"
+    running = RunningCoordinator(state_dir, capacities={"jobs": 1})
+    client = running.start()
+    checkout = _repository(tmp_path / "repository")
+    entered = tmp_path / "entered"
+    release = tmp_path / "release"
+    reason = "operator scheduled maintenance"
+    argv = [sys.executable, "-m", "agcoord", "--state-dir", str(state_dir)]
+    children = []
+
+    def start_cli(*args: str) -> subprocess.Popen[str]:
+        process = subprocess.Popen(
+            [*argv, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=caller_environment(),
+        )
+        children.append(process)
+        return process
+
+    def complete(process: subprocess.Popen[str], exit_status: int = 0) -> str:
+        output, error = process.communicate(timeout=15)
+        assert process.returncode == exit_status, (output, error)
+        return output
+
+    try:
+        active = _submit(client, _blocking_command(entered, release, "blocker"), checkout)
+        wait_for(entered.exists, "the blocker did not start")
+        run_id = active
+        if operation != "cancel-running":
+            run_id = _submit(client, _python("raise SystemExit(9)"), checkout)
+            assert client.status(run_id)["status"] == "queued"
+        waiter = start_cli("--json", "wait", run_id)
+        follower = start_cli("log", run_id, "--follow")
+
+        if operation == "drain":
+            original = client.drain(reason="original maintenance reason", wait=False)
+            drain = start_cli("--json", "drain", "--cancel-queued", "--reason", reason)
+        else:
+            receipt = json.loads(complete(start_cli("--json", "cancel", run_id, "--reason", reason)))
+            assert receipt["cancel_requested"] is True
+            assert receipt["cancellation_reason"] == reason
+
+        waited = json.loads(complete(waiter, 130))
+        assert waited["status"] == "cancelled"
+        assert waited["cancellation_reason"] == reason
+        assert f"AGCoord: cancellation requested: {reason}\n" in complete(follower)
+        shown = json.loads(complete(start_cli("--json", "show", run_id)))
+        assert shown["status"] == "cancelled"
+        assert shown["cancellation_reason"] == reason
+        assert reason in complete(start_cli("show", run_id))
+        assert reason in complete(start_cli("wait", run_id), 130)
+
+        if operation == "drain":
+            assert client.status(active)["status"] == "running"
+            with pytest.raises(CoordinatorError) as refused:
+                _submit(client, _python("raise SystemExit(9)"), checkout)
+            assert refused.value.code == "broker-draining"
+            repeated = client.drain(cancel_queued=True, wait=False)
+            assert repeated["drain_id"] == original["drain_id"]
+            assert repeated["reason"] == original["reason"]
+            assert repeated["cancelled_queued_ids"] == []
+            assert repeated["cancelled_queued_count"] == 0
+
+            release.touch()
+            drained = json.loads(complete(drain))
+            assert drained["state"] == "drained"
+            assert drained["live"] == 0
+            assert drained["broker_pid"] is None
+            assert drained["drain_id"] == original["drain_id"]
+            assert drained["reason"] == original["reason"]
+            assert drained["started_at"] == original["started_at"]
+            assert drained["cancelled_queued_ids"] == [run_id]
+            assert drained["cancelled_queued_count"] == 1
+            assert client.status(active)["status"] == "passed"
+    finally:
+        release.touch()
+        for process in children:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=10)
         running.stop()
 
 

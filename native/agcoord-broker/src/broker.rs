@@ -7,11 +7,12 @@ use crate::platform::{
 };
 use crate::store::{
     LiveSchedulerState, Paths, RunRecord, configured_preempt_after, configured_stop_grace, connect,
-    initialize_native, load_live_runs, load_live_scheduler_state, load_run, load_running_state,
-    load_runs, local_allocations, local_blockers, maintain_child_cpu_leases, maintenance_record,
-    map_database_error, mark_maintenance_drained, now, parse_land_options,
-    publication_failure_reason, reconcile_batch_on_leader_exit, select_land_batch_candidates,
-    starving_row, validate_child_cpu_leases,
+    has_running_work_to_stop, initialize_native, load_live_runs, load_live_scheduler_state,
+    load_run, load_running_state, load_runs, local_allocations, local_blockers,
+    maintain_child_cpu_leases, maintenance_record, map_database_error, mark_maintenance_drained,
+    now, parse_land_options, publication_failure_reason, reconcile_batch_on_leader_exit,
+    retry_pending_batch_logs, select_land_batch_candidates, starving_row,
+    validate_child_cpu_leases,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
 use crate::{cgroup, overflow, preempt, project_quota, resources, socket};
@@ -30,6 +31,7 @@ use std::time::{Duration, Instant};
 const OWNER_LOCK_STARTUP_RETRY: Duration = Duration::from_millis(250);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const BATCH_LOG_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const IDENTITY_COMMIT_RETRY_BOUND: Duration = Duration::from_millis(1500);
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// Failure reason of a job a stopping broker ended after its stop grace.
@@ -91,6 +93,7 @@ pub struct Broker {
     /// When this owner first delivered each requested stop that is still in progress.
     cancellation_started: HashMap<String, Instant>,
     group_drain_started: HashMap<String, Instant>,
+    batch_log_retry_at: Instant,
     stopped: Arc<AtomicBool>,
     stop_signals: usize,
     stop_grace: Duration,
@@ -561,6 +564,7 @@ impl Broker {
             pending_setups: HashMap::new(),
             cancellation_started: HashMap::new(),
             group_drain_started: HashMap::new(),
+            batch_log_retry_at: Instant::now(),
             stopped,
             stop_signals: 0,
             stop_grace,
@@ -734,7 +738,8 @@ impl Broker {
     /// Observe running work, then run an admission pass unless nothing it depends on has
     /// changed since the last one that started nothing.
     fn pump_once(&mut self) -> Result<()> {
-        let connection = connect(&self.paths)?;
+        let mut connection = connect(&self.paths)?;
+        self.retry_batch_logs(&mut connection)?;
         maintain_child_cpu_leases(&connection)?;
         let state = load_running_state(&connection)?;
         self.validate_active(
@@ -955,63 +960,9 @@ impl Broker {
     /// hold up the change the lines explain: each failure is reported on standard error as
     /// an incident naming the run and the log's path.
     fn append_run_log(&self, run_id: &str, lines: &[String]) {
-        use std::io::{Read, Seek, SeekFrom, Write};
-        let path = self.paths.logs.join(format!("{run_id}.log"));
-        let mut log = match OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(log) => log,
-            Err(error) => {
-                eprintln!(
-                    "AGCoord: incident: cannot open the log of {run_id} at {}: {error}; its \
-                     coordinator lines are not in it",
-                    path.display()
-                );
-                return;
-            }
-        };
         let block: String = lines.iter().map(|line| format!("{line}\n")).collect();
-        // The end of the log: as many bytes as the block, and the one before them.
-        let tail = log.seek(SeekFrom::End(0)).and_then(|size| {
-            let mut tail = vec![0_u8; (block.len() as u64 + 1).min(size) as usize];
-            log.seek(SeekFrom::Start(size - tail.len() as u64))?;
-            log.read_exact(&mut tail)?;
-            Ok(tail)
-        });
-        let unterminated = match &tail {
-            Ok(tail)
-                if tail.ends_with(block.as_bytes())
-                    && (tail.len() == block.len() || tail[0] == b'\n') =>
-            {
-                return;
-            }
-            Ok(tail) => tail.last().is_some_and(|last| *last != b'\n'),
-            Err(error) => {
-                eprintln!(
-                    "AGCoord: incident: cannot read the end of the log of {run_id} at {}: \
-                     {error}; its coordinator lines are appended without checking for an \
-                     earlier copy",
-                    path.display()
-                );
-                false
-            }
-        };
-        // One append, so the lines are never interleaved with output of a worker still alive.
-        let text = if unterminated {
-            format!("\n{block}")
-        } else {
-            block
-        };
-        if let Err(error) = log.write_all(text.as_bytes()) {
-            eprintln!(
-                "AGCoord: incident: cannot append the coordinator lines of {run_id} to its log \
-                 at {}: {error}",
-                path.display()
-            );
+        if let Err(error) = crate::store::append_run_log(&self.paths, run_id, &block) {
+            eprintln!("AGCoord: incident: {error}");
         }
     }
 
@@ -3271,9 +3222,9 @@ impl Broker {
     }
 
     /// Drains after a stop signal: admits nothing, leaves queued rows for the next owner, and
-    /// releases ownership once no job is running. When `stop_grace` elapses or a second stop
-    /// signal arrives, every running job that is not publishing is ended and recorded
-    /// `interrupted` as `broker-stopped`.
+    /// releases ownership once the workers finish. The next owner retries any deferred batch
+    /// logs. When `stop_grace` elapses or a second stop signal arrives, every running job that
+    /// is not publishing is ended and recorded `interrupted` as `broker-stopped`.
     fn graceful_shutdown(&mut self) -> Result<()> {
         let stopping_since = Instant::now();
         let mut interruption_committed = false;
@@ -3290,11 +3241,11 @@ impl Broker {
                 }
             }
             match self.observe_active_once() {
-                Ok(0) => {
+                Ok(false) => {
                     self.wait_for_left_processes();
                     return Ok(());
                 }
-                Ok(_) => {}
+                Ok(true) => {}
                 Err(error) if error.code == "broker-database-busy" => {}
                 Err(error) => return Err(error),
             }
@@ -3453,7 +3404,7 @@ impl Broker {
         }
     }
 
-    fn observe_active_once(&mut self) -> Result<i64> {
+    fn observe_active_once(&mut self) -> Result<bool> {
         let connection = connect(&self.paths)?;
         // Running jobs keep their child CPU leases granted while the owner drains.
         maintain_child_cpu_leases(&connection)?;
@@ -3469,13 +3420,16 @@ impl Broker {
             }
             self.observe(&connection, run)?;
         }
-        connection
-            .query_row(
-                "SELECT COUNT(*) FROM runs WHERE status = 'running'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(map_database_error)
+        has_running_work_to_stop(&connection)
+    }
+
+    fn retry_batch_logs(&mut self, connection: &mut Connection) -> Result<()> {
+        let now = Instant::now();
+        if now >= self.batch_log_retry_at {
+            self.batch_log_retry_at = now + BATCH_LOG_RETRY_INTERVAL;
+            retry_pending_batch_logs(&self.paths, connection)?;
+        }
+        Ok(())
     }
 }
 

@@ -47,8 +47,9 @@ replacement can adopt each worker whose recorded PID and process-start token sti
 A graceful stop — SIGTERM or SIGINT, which is what `systemctl --user stop` and `restart` send —
 drains instead of cancelling. The owner stops admitting work, leaves queued rows for the next
 owner, keeps observing running jobs and granting their child CPU leases, and releases ownership
-once none is running. If jobs are still running when `stop_grace` elapses, or when a second stop
-signal arrives, the owner ends each one that is not publishing as a complete process group and
+once the workers finish. Batch followers waiting only for a deferred log keep their durable
+cancellation requests for the replacement owner. If jobs are still running when `stop_grace`
+elapses, or when a second stop signal arrives, the owner ends each one that is not publishing as a complete process group and
 records it `interrupted` with exit status 125 and failure reason `broker-stopped`, so its agent
 can tell an operator stop from a verdict and submit it again. A publishing land or retained
 merge is never interrupted; the owner waits for its authoritative result. A caller's own
@@ -99,8 +100,8 @@ and submission guards. The transaction is the linearization point: every competi
 commits completely before the guard or is refused completely after it. Native clients receive
 the stable `broker-draining` code; a direct or older SQLite writer receives
 `agcoord-maintenance-draining`. With `--json`, `agc` writes the native-style `code` and `message`
-refusal object to standard error. Repeating `drain` while a marker exists returns the original
-receipt instead of replacing its identity or reason.
+refusal object to standard error. Repeating `drain` while a marker exists retains its original
+ID, reason, and start time.
 
 Queued and running rows remain owned work. The broker admits or recovers them, preserves
 resource and repository-lane ownership, and lets them reach a durable terminal result. A land
@@ -111,8 +112,20 @@ recover live rows while the state is `draining`. Once no live row remains, the o
 `drained` and yields its ownership lock even when configured as a managed service; a drained
 spool cannot autostart an ordinary owner.
 
-The receipt contains exactly `state`, `drain_id`, `reason`, `started_at`, `protocol`, `live`,
-and `broker_pid`. The marker and its SQLite guards survive client exit, broker crash, host
+`agc drain --cancel-queued` cancels every row still queued when the drain takes the write lock.
+The guard and cancellations commit together, so an admission that commits first remains running
+and every row still queued at that point ends with status `cancelled` and exit status `130`.
+Already-running work, including publishing lands, finishes normally. A repeat invocation with
+`--cancel-queued` applies the same policy to any rows currently queued under the original guard.
+Each cancelled row gets this invocation's `--reason` or the default `maintenance drain`, even
+when the existing guard has a different reason. The broker appends the reason to each run log
+before committing the cancellations. If a log write fails, the transaction rolls back and notices
+already appended describe the attempted cancellation.
+
+The drain receipt contains `state`, `drain_id`, `reason`, `started_at`, `protocol`, `live`,
+and `broker_pid`. With `--cancel-queued`, the receipt also reports `cancelled_queued_ids` in
+submission order and `cancelled_queued_count` for this invocation. The marker and its SQLite
+guards survive client exit, broker crash, host
 activation, migration, and rollback. `resume` requires the exact `drain-…` identifier. While
 `state` is `draining`, `resume` atomically removes the marker and guards inside an immediate
 SQLite write transaction without stopping live rows or displacing the serving owner, cancelling
@@ -1660,7 +1673,7 @@ barrier · resources · resource_contract · resource_receipt · blocked_by · p
 attempts · preempted_by
 gate_run_id · publication · failure_reason · phase · gate_exit_status
 caller_pid · command · created_at · started_at · finished_at
-exit_status · worker_pid · cancel_requested · log_bytes · position
+exit_status · worker_pid · cancel_requested · cancellation_reason · log_bytes · position
 ```
 
 `kind` is exactly `check`, `full`, `merge`, or `land`; `merge` remains representable for
@@ -2313,7 +2326,7 @@ agc list --json
 agc show [--json] <run-id>
 agc wait [--json] <run-id>
 agc log <run-id> [--follow]
-agc cancel <run-id>
+agc cancel [--json] <run-id> [--reason REASON]
 ```
 
 The non-JSON `list` table summarizes each row as `admission-only`, `applied`, `partial`,
@@ -2340,6 +2353,19 @@ receive process-group cancellation and become terminal only after every descenda
 Cancelling a check that a preemption is already stopping ends it `cancelled` instead of
 requeued. Publishing land jobs refuse cancellation as described above. Unknown IDs and terminal jobs
 produce named errors rather than silently changing another row.
+
+`agc cancel --reason REASON` takes 1–256 characters after trimming. The broker records the
+operator's text in `cancellation_reason` and writes it to the log before the run becomes
+terminal. For a batch member, the broker stages the leader's log and the cancellation line
+together, then publishes and syncs the complete member log before committing `cancelled`.
+If publishing the member's log fails, the batch-finish command acknowledges the member's
+current row and leaves its cancellation pending. The broker records `broker-batch-log-unavailable`
+as an incident and retries the follower's log after the leader finishes and releases its job slot.
+The pending follower retains its repository barrier while the log is unavailable. A graceful
+stop hands the retry to the replacement owner.
+`agc show --json`, `agc cancel --json`, and `agc wait --json` expose the
+field, which is null for rows with no recorded reason. Human-readable `show`, `cancel`, and
+`wait` display the reason when present, and streaming clients receive it through the run's log.
 
 A submitting client streams the job it accepted. A preempted check is followed across its
 attempts: the client prints the rest of the stopped attempt's output and the preemption line,
