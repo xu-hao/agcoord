@@ -8,8 +8,9 @@
 | `agc cancel RUN_ID [--reason REASON]` | Cancel a queued or cancellable running job. Supply a reason to record it in the run and its log. |
 | `agc host upgrade --download [--cancel-queued]` | Stage and activate the managed broker. The optional queue cancellation requires support in the outgoing broker. |
 
-Use `agc drain --json` to read `cancelled_queued_ids` and `cancelled_queued_count`, and
-`agc show --json RUN_ID` to read an individual run's `cancellation_reason`. See the
+Use `agc drain --cancel-queued --json` to read `cancelled_queued_ids` and
+`cancelled_queued_count`, and `agc show --json RUN_ID` to read an individual run's
+`cancellation_reason`. See the
 [durable drain contract](coordinator.md#durable-maintenance-drain) and the
 [host upgrade procedure](native_host.md#upgrade-recovery-and-rollback) for receipt and
 ownership details.

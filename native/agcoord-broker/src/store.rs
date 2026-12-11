@@ -6671,7 +6671,7 @@ fn write_batch_cancellation_log(
 ) -> Result<()> {
     let source = paths.logs.join(format!("{leader_run_id}.log"));
     let target = paths.logs.join(format!("{member_run_id}.log"));
-    let staging = paths.logs.join(format!(".{member_run_id}.batch-log.tmp"));
+    let staging = target.with_extension("tmp");
     let write = || -> std::io::Result<()> {
         // The database writer lock makes this member's staging path exclusive. A
         // retry can discard the incomplete file left by a process that crashed.
