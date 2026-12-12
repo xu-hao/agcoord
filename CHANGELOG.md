@@ -5,6 +5,10 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fix stage reports from the Batch, Cloud Run, and SSH overflow executors on managed hosts,
+  so placed jobs can start and continue past their running-stage reports. #528 — Fix overflow
+  stage reporting from the host namespace while preserving restricted callback attestation.
+
 ## 0.14.0 — 2026-12-11
 
 Upgrade the client and the host broker together. The 0.14 client requires a broker from the 0.14 release line.

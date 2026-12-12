@@ -5,10 +5,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -530,6 +533,184 @@ def test_admitted_callback_fails_closed_when_native_attestation_is_not_exact(
     assert calls == [
         [DEFAULT_NATIVE_BROKER_PATH, "host-client-preflight"],
     ]
+
+
+@pytest.fixture
+def managed_host_callback_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Exercise real root-owned executable selection with a stubbed broker peer."""
+    candidates = [shutil.which("true"), sys.executable]
+    executable = next(
+        (
+            candidate
+            for name in candidates
+            if name is not None
+            for candidate in [Path(name).resolve()]
+            if candidate.is_file()
+            and candidate.stat().st_uid == 0
+            and not candidate.stat().st_mode & 0o022
+            and os.access(candidate, os.X_OK)
+        ),
+        None,
+    )
+    if executable is None:
+        pytest.skip("the test needs a root-owned executable to represent the installed broker")
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "native_broker": {
+                    "path": str(executable),
+                    "allow_development": False,
+                    "managed_service": True,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    run_id = "check-placed"
+    identity = NativeBrokerIdentity(
+        name="agcoord-broker",
+        version=__version__,
+        protocol=NATIVE_PROTOCOL,
+        implementation=NATIVE_IMPLEMENTATION,
+        build=f"sha256:{'a' * 64}",
+        target="x86_64-unknown-linux-musl",
+        sqlite="3.53.2",
+    )
+    owner = {
+        "protocol": NATIVE_PROTOCOL,
+        "pid": 4100,
+        "capacities": {"jobs": 1},
+        "resource_bindings": {},
+        "resource_capabilities": {},
+        "implementation": NATIVE_IMPLEMENTATION,
+        "version": identity.version,
+        "build": identity.build,
+    }
+    calls: list[tuple[str, tuple[str, ...]]] = []
+
+    # The executable's real ownership, mode, and selector are exercised. Only its
+    # identity and protocol responses stand in for the broker peer.
+    monkeypatch.setattr("agcoord.native_client._read_identity", lambda _path, **_kwargs: identity)
+
+    def invoke(command_self, command, *, state_dir, arguments=()):
+        assert command_self.path == executable
+        assert Path(state_dir) == state_dir_path
+        calls.append((command, tuple(arguments)))
+        if command == "inspect":
+            return {"protocol": NATIVE_PROTOCOL, "owner": owner, "maintenance": None}
+        if command == "overflow-stage":
+            arguments_by_name = dict(zip(arguments[::2], arguments[1::2], strict=True))
+            assert arguments_by_name["--run-id"] == run_id
+            assert arguments_by_name["--owner-pid"] == str(os.getpid())
+            assert arguments_by_name["--owner-start-token"]
+            return {
+                "run_id": run_id,
+                "stage": arguments_by_name["--stage"],
+                "at": "2026-01-01T00:00:00Z",
+            }
+        raise AssertionError(f"unexpected broker command: {command}")
+
+    state_dir_path = state_dir.resolve()
+    monkeypatch.setattr(NativeBrokerCommand, "invoke", invoke)
+    monkeypatch.setenv("AGCOORD_RUN_ID", run_id)
+    monkeypatch.setenv("AGCOORD_STATE_DIR", str(state_dir_path))
+    return state_dir_path, run_id, calls
+
+
+def test_overflow_stages_use_the_managed_host_broker_selector(managed_host_callback_boundary):
+    from agcoord.overflow_image import report_stage
+
+    state_dir, _run_id, calls = managed_host_callback_boundary
+    client = CoordinatorClient(state_dir=state_dir, autostart=False)
+    for stage in ("image-pushed", "submitted", "scheduled", "running"):
+        assert client.report_overflow_stage(stage) == "2026-01-01T00:00:00Z"
+
+    messages: list[str] = []
+    assert report_stage("running", messages.append)
+    assert messages == []
+    assert [command for command, _arguments in calls] == [
+        "inspect", "overflow-stage", "inspect", "overflow-stage",
+        "inspect", "overflow-stage", "inspect", "overflow-stage",
+        "inspect", "overflow-stage",
+    ]
+
+
+def test_overflow_stage_does_not_start_a_missing_broker(
+    managed_host_callback_boundary,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    state_dir, _run_id, _calls = managed_host_callback_boundary
+    monkeypatch.setattr(
+        NativeBrokerCommand,
+        "invoke",
+        lambda _self, command, **_kwargs: {
+            "protocol": NATIVE_PROTOCOL, "owner": None, "maintenance": None,
+        } if command == "inspect" else pytest.fail(f"unexpected command: {command}"),
+    )
+    client = CoordinatorClient(state_dir=state_dir, autostart=True, connect_timeout=0.01)
+    monkeypatch.setattr(
+        client, "_start_broker", lambda: pytest.fail("stage reporting started a broker")
+    )
+    with pytest.raises(CoordinatorError, match="no gate broker owns"):
+        client.report_overflow_stage("running")
+
+
+def test_overflow_stage_does_not_restart_a_draining_broker(
+    managed_host_callback_boundary,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    state_dir, _run_id, _calls = managed_host_callback_boundary
+    maintenance = {
+        "state": "draining",
+        "drain_id": "drain-0123456789ab",
+        "reason": "test maintenance",
+        "started_at": "2026-01-01T00:00:00Z",
+        "protocol": NATIVE_PROTOCOL,
+        "live": 1,
+        "broker_pid": None,
+    }
+    monkeypatch.setattr(
+        NativeBrokerCommand,
+        "invoke",
+        lambda _self, command, **_kwargs: {
+            "protocol": NATIVE_PROTOCOL, "owner": None, "maintenance": maintenance,
+        } if command == "inspect" else pytest.fail(f"unexpected command: {command}"),
+    )
+    client = CoordinatorClient(state_dir=state_dir, autostart=True)
+    monkeypatch.setattr(
+        client, "_start_broker", lambda: pytest.fail("stage reporting restarted a broker")
+    )
+    with pytest.raises(CoordinatorError, match="coordinator is draining") as refused:
+        client.report_overflow_stage("running")
+    assert refused.value.code == "broker-draining"
+
+
+@pytest.mark.parametrize("operation", ["verify", "lease", "land", "status"])
+def test_managed_host_still_rejects_restricted_admitted_callbacks(
+    managed_host_callback_boundary,
+    operation: str,
+):
+    state_dir, run_id, calls = managed_host_callback_boundary
+    client = CoordinatorClient(state_dir=state_dir, autostart=False)
+    with pytest.raises(
+        CoordinatorError,
+        match="native broker admitted callbacks require the fixed installed release",
+    ):
+        if operation == "verify":
+            client.verify_admission(
+                run_id, kind="land", checkout=str(state_dir), head_sha="a" * 40,
+                worker_pid=os.getpid(),
+            )
+        elif operation == "lease":
+            client.acquire_child_cpu_lease(1)
+        elif operation == "land":
+            client.report_land_result(run_id, exit_status=0, worker_pid=os.getpid())
+        else:
+            client.admitted_run_status(run_id)
+    assert calls == []
 
 
 def test_client_routes_only_exact_admitted_status_through_the_callback_selector(
