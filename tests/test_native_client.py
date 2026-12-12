@@ -7,11 +7,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import stat
 import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -537,23 +535,19 @@ def test_admitted_callback_fails_closed_when_native_attestation_is_not_exact(
 
 @pytest.fixture
 def managed_host_callback_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Exercise real root-owned executable selection with a stubbed broker peer."""
-    candidates = [shutil.which("true"), sys.executable]
-    executable = next(
-        (
-            candidate
-            for name in candidates
-            if name is not None
-            for candidate in [Path(name).resolve()]
-            if candidate.is_file()
-            and candidate.stat().st_uid == 0
-            and not candidate.stat().st_mode & 0o022
-            and os.access(candidate, os.X_OK)
-        ),
-        None,
-    )
-    if executable is None:
-        pytest.skip("the test needs a root-owned executable to represent the installed broker")
+    """Exercise managed-host selection with a test-owned executable and broker peer."""
+    executable = _release_executable(tmp_path / "agcoord-broker")
+    real_lstat = Path.lstat
+
+    def root_owned_executable_lstat(path: Path):
+        details = real_lstat(path)
+        if path != executable:
+            return details
+        fields = list(details)
+        fields[4] = 0  # st_uid; retain the executable's real file type and mode.
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", root_owned_executable_lstat)
 
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -591,8 +585,8 @@ def managed_host_callback_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     }
     calls: list[tuple[str, tuple[str, ...]]] = []
 
-    # The executable's real ownership, mode, and selector are exercised. Only its
-    # identity and protocol responses stand in for the broker peer.
+    # The selector still checks the executable's real type, mode, and access rights.
+    # Only its reported UID, identity, and protocol responses stand in for a host broker.
     monkeypatch.setattr("agcoord.native_client._read_identity", lambda _path, **_kwargs: identity)
 
     def invoke(command_self, command, *, state_dir, arguments=()):

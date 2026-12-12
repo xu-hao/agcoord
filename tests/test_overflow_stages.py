@@ -101,8 +101,8 @@ os.execvp(command[0], command)
         encoding="utf-8",
     )
     running = RunningCoordinator(state_dir, capacities={"jobs": 2, "cpu": 1})
-    client = running.start()
     try:
+        client = running.start()
         placed_id = client.submit(
             [sys.executable, "-c", "pass"],
             checkout=str(checkout),
@@ -193,8 +193,8 @@ os.execvp(command[0], command)
         encoding="utf-8",
     )
     running = RunningCoordinator(state_dir, capacities={"jobs": 2, "cpu": 1})
-    client = running.start()
     try:
+        client = running.start()
         run_id = client.submit(
             [sys.executable, "-c", "pass"],
             checkout=str(checkout),
