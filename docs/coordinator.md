@@ -794,12 +794,16 @@ from placement to a running command, image push, provisioning, and image pull in
 that runs past it has not started, so it is requeued rather than failed. A pool whose provider
 is regularly slower sets `max_start_wait` itself.
 
-An executor reports how far a placed job has come with the admitted callback
-`CoordinatorClient.report_overflow_stage(stage)` (the broker command `overflow-stage`), which
-the broker accepts only from a live descendant of the run's admitted worker, while the run is
-running, placed, and not being stopped. The stages are `image-pushed`, `submitted`,
-`scheduled`, and `running`; the broker records the time of the first report of each and
-ignores repeats. A report that arrives once the bound then in force has passed (the start wait
+An executor reports how far a placed job has come with
+`CoordinatorClient.report_overflow_stage(stage)` (the broker command `overflow-stage`). The
+built-in executors run in the host namespace and select the broker through the normal host
+client boundary. A stage report never starts a broker. The broker requires the supplied PID and
+start token to identify a live descendant of the run's admitted worker, while the run is
+running, placed, and not being stopped. Callbacks from restricted admitted workers, including
+admission verification, child CPU leases, and land reporting, retain their separate namespace
+and AppArmor attestation. The stages are `image-pushed`, `submitted`, `scheduled`, and `running`;
+the broker records the time of the first report of each and ignores repeats. A report that
+arrives once the bound then in force has passed (the start wait
 before `running`, the runtime after it) is refused with `broker-overflow-stage-late`, even if
 the broker has not yet stopped the job, so a late report never extends a job. Two stages change
 what the broker does: `running` starts the runtime bound, and `submitted` or `scheduled` decides

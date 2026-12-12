@@ -1538,6 +1538,7 @@ class CoordinatorClient:
         *,
         for_submission: bool = False,
         admitted_callback: bool = False,
+        allow_autostart: bool = True,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + self.connect_timeout
         last_metadata_error: CoordinatorError | None = None
@@ -1598,6 +1599,7 @@ class CoordinatorClient:
                 and maintenance["state"] == "draining"
                 and maintenance["live"] > 0
                 and self.autostart
+                and allow_autostart
             ):
                 self._start_broker()
                 return self.ping()
@@ -1610,7 +1612,7 @@ class CoordinatorClient:
             raise CoordinatorError(
                 f"no gate broker owns {self.paths.state_dir} for the admitted callback"
             )
-        if not self.autostart:
+        if not self.autostart or not allow_autostart:
             if last_metadata_error is not None:
                 raise CoordinatorError(str(last_metadata_error))
             raise CoordinatorError(
@@ -2586,12 +2588,15 @@ class CoordinatorClient:
         before.
         """
         run_id = self._admitted_callback_run_id()
-        self._ensure_broker(admitted_callback=True)
+        # Overflow executors run in the host namespace, not the restricted admitted
+        # user namespace. The broker checks the reported process identity against
+        # the placed worker's process tree.
+        self._ensure_broker(allow_autostart=False)
         owner_pid = os.getpid()
         owner_token = _process_start_token(owner_pid)
         if owner_token is None:
             raise CoordinatorError("cannot identify overflow executor process")
-        result = self._native_callback_invoke(
+        result = self._native_invoke(
             "overflow-stage",
             (
                 "--run-id",

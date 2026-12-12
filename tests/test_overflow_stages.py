@@ -8,6 +8,10 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
+from agcoord.queue import CoordinatorClient, CoordinatorError
+
 from conftest import RunningCoordinator, caller_environment, wait_for
 
 
@@ -97,8 +101,8 @@ os.execvp(command[0], command)
         encoding="utf-8",
     )
     running = RunningCoordinator(state_dir, capacities={"jobs": 2, "cpu": 1})
-    client = running.start()
     try:
+        client = running.start()
         placed_id = client.submit(
             [sys.executable, "-c", "pass"],
             checkout=str(checkout),
@@ -150,6 +154,66 @@ os.execvp(command[0], command)
         assert stages["finished"] == shown["finished_at"]
 
         assert _show(state_dir, local_id)["overflow_stages"] is None
+    finally:
+        running.stop()
+
+
+def test_overflow_stage_refuses_an_outside_caller_reporting_its_own_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    checkout = _checkout(tmp_path)
+    entered = tmp_path / "entered"
+    release = tmp_path / "release"
+    executor = tmp_path / "waiting-executor"
+    executor.write_text(
+        f"""#!{sys.executable}
+import os, sys, time
+open(sys.argv[1], "w", encoding="utf-8").close()
+while not os.path.exists(sys.argv[2]):
+    time.sleep(0.01)
+command = sys.argv[sys.argv.index("--") + 1:]
+os.execvp(command[0], command)
+""",
+        encoding="utf-8",
+    )
+    executor.chmod(0o755)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    (state_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "overflow_pools": [{
+                    "name": "elsewhere",
+                    "capacities": {"jobs": 1, "cpu": 4},
+                    "executor": [str(executor), str(entered), str(release)],
+                    "max_runtime": 600,
+                }]
+            }
+        ),
+        encoding="utf-8",
+    )
+    running = RunningCoordinator(state_dir, capacities={"jobs": 2, "cpu": 1})
+    try:
+        client = running.start()
+        run_id = client.submit(
+            [sys.executable, "-c", "pass"],
+            checkout=str(checkout),
+            label="placed",
+            resources={"cpu": 2},
+            overflow=True,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
+        wait_for(entered.exists, "the placed executor did not start")
+        monkeypatch.setenv("AGCOORD_RUN_ID", run_id)
+        monkeypatch.setenv("AGCOORD_STATE_DIR", str(state_dir))
+        outsider = CoordinatorClient(state_dir=state_dir, autostart=False)
+        with pytest.raises(CoordinatorError) as refused:
+            outsider.report_overflow_stage("running")
+        assert refused.value.code == "broker-overflow-stage-refused"
+        assert client.status(run_id)["overflow_stages"]["running"] is None
+        release.write_text("release", encoding="utf-8")
+        wait_for(lambda: client.status(run_id)["status"] == "passed", "the run did not pass")
     finally:
         running.stop()
 
