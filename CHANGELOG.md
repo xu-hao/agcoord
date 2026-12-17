@@ -16,6 +16,15 @@ versioning; dates use ISO 8601.
   override is for local runs only. #518 — The repository's gate honours a prebuilt-broker
   override from the submitter's environment, so a gate can test a broker built from another
   tree.
+- Build the native broker inside a builder image named by content digest in
+  `native/build-toolchain.json`. The Rust release, C compiler, and musl now all come from that
+  image, so an Ubuntu package update on a maintainer host or a new hosted runner image can no
+  longer refuse or change the build. `./scripts/build-native-broker` needs Docker and no longer
+  needs Rust or `musl-tools` on the build machine; `AGCOORD_MUSL_CC` is removed, and
+  `AGCOORD_NATIVE_BUILDER_MIRROR` pulls the same digest from another registry when the declared
+  one is unavailable. The broker digest changes with the toolchain and is pinned at the next
+  release. #541 — Pin the native broker C toolchain so Ubuntu point updates cannot break the
+  build.
 - A repository can declare its gate environment: `environment = ["NAME", ...]` under `[gate]`
   in `agcoord.toml` or `[tool.agcoord]`. An `agc full` or `agc land` gate on this machine
   then receives only those variables from the submitting shell, besides what AGCoord sets for
