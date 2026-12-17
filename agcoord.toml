@@ -3,12 +3,24 @@
 # `agc repo-config` validates this file; the coordinator guide describes every key.
 
 [gate]
-# The gate tests the gate tree only: it imports Python from this checkout's src and builds
-# its own broker, whatever checkout or prebuilt broker the submitter's environment names.
+# The gate runs every CI check that a source change can break and that an ordinary host can
+# run, cheapest first so a format or lint failure refuses the land in seconds: format, lint,
+# the conformance manifest and its native selectors, the Python suite, then the native suites
+# with one test thread as the conformance contract requires. The contributor guide lists which
+# CI checks stay CI-only and why. Every cargo step shares the gate tree's target directory and
+# runs one Rust build job per claimed CPU.
+# The gate tests the gate tree only: every step imports Python from this checkout's src, and
+# the suites build their own broker, whatever checkout or prebuilt broker the submitter's
+# environment names.
 command = [
   "sh",
   "-c",
-  'PYTHONPATH="$PWD/src" exec env -u AGCOORD_TEST_NATIVE_BROKER python -m pytest -q',
+  '''export PYTHONPATH="$PWD/src" && unset AGCOORD_TEST_NATIVE_BROKER \
+&& cargo fmt --all --check \
+&& cargo clippy --frozen -j 4 --workspace --all-targets -- -D warnings \
+&& python scripts/check-conformance --coverage-only \
+&& python -m pytest -q \
+&& exec cargo test --frozen -j 4 --workspace -- --test-threads=1''',
 ]
 no_overflow = true
 
