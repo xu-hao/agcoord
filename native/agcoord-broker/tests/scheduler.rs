@@ -134,7 +134,7 @@ impl RunningBroker {
                 .status()
                 .unwrap();
             assert!(signaled.success());
-            child.wait().unwrap()
+            wait_for_broker_exit(&mut child)
         };
         let stderr = child_stderr(&mut child);
         (status, stderr)
@@ -162,9 +162,28 @@ impl RunningBroker {
     }
 
     fn wait(&mut self) -> std::process::ExitStatus {
-        let status = self.child.as_mut().unwrap().wait().unwrap();
+        let status = wait_for_broker_exit(self.child.as_mut().unwrap());
         self.child = None;
         status
+    }
+}
+
+/// Waits for a broker the test has asked to stop. A graceful stop waits for running work, and
+/// test-owned jobs never end by themselves, so a broker that ignores its stop would otherwise
+/// keep this wait open until its stop grace elapses or forever; reaching `HANG_GUARD` kills it
+/// and fails the test instead.
+fn wait_for_broker_exit(child: &mut Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + HANG_GUARD;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the broker did not exit within {HANG_GUARD:?} of being stopped");
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -810,14 +829,26 @@ fn assert_submitted(submission: &Submission<'_>, result: Output) {
     );
 }
 
+/// A shell loop that ends once `release`, a shell word such as `"$2"`, names an existing path
+/// or this test process has exited. A test-owned job holds its claim with it and has no timer
+/// of its own: a timer would end it at a moment the test did not choose, however slow the
+/// host, while the test still asserts it is queued or running. The test releases each such job
+/// itself, usually through `ReleaseFiles`.
+fn hold_until_released(release: &str) -> String {
+    format!(
+        "while [ ! -e {release} ] && kill -0 {} 2>/dev/null; do sleep 0.02; done",
+        std::process::id()
+    )
+}
+
+/// A job that touches `entered`, appends one line to `started` if given, and then runs until
+/// `release` exists or this test process has exited.
 fn blocking_command(entered: &Path, release: &Path, started: Option<&Path>) -> Vec<String> {
     let mut script = "touch \"$1\"; ".to_owned();
     if started.is_some() {
         script.push_str("printf 'started\\n' >>\"$3\"; ");
     }
-    script.push_str(
-        "i=0; while [ ! -e \"$2\" ] && [ \"$i\" -lt 500 ]; do sleep 0.02; i=$((i + 1)); done",
-    );
+    script.push_str(&hold_until_released("\"$2\""));
     let mut command = vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
@@ -7209,13 +7240,17 @@ fn cancellation_drains_the_complete_owned_process_group_before_terminal_state() 
     fs::create_dir(&checkout).unwrap();
     let child_pid = temporary.path().join("child.pid");
     let entered = temporary.path().join("entered");
-    let script = r#"
-/bin/sh -c 'trap "" TERM; i=0; while [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done' agcoord-descendant &
+    // The descendant ignores SIGTERM and, like the job itself, has no timer of its own: only
+    // the cancellation's SIGKILL, or this test process exiting, ends it.
+    let script = format!(
+        r#"
+/bin/sh -c 'trap "" TERM; while kill -0 {test} 2>/dev/null; do sleep 0.1; done' agcoord-descendant &
 printf '%s\n' "$!" >"$1"
 touch "$2"
-i=0
-while [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
-"#;
+while kill -0 {test} 2>/dev/null; do sleep 0.1; done
+"#,
+        test = std::process::id()
+    );
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
     submit_ok(
         &state,
@@ -7227,7 +7262,7 @@ while [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
             command: vec![
                 "/bin/sh".to_owned(),
                 "-c".to_owned(),
-                script.to_owned(),
+                script,
                 "agcoord-tree".to_owned(),
                 child_pid.to_str().unwrap().to_owned(),
                 entered.to_str().unwrap().to_owned(),
@@ -8850,13 +8885,15 @@ fn retained_environments(state: &Path) -> Vec<String> {
 }
 
 /// A check that appends one line to `starts` on every attempt and then holds its claim until
-/// `release` exists, for up to a minute.
+/// `release` exists or this test process has exited.
 fn attempt_command(starts: &Path, release: &Path) -> Vec<String> {
     vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        "printf 'started\\n' >>\"$1\"; i=0; while [ ! -e \"$2\" ] && [ \"$i\" -lt 3000 ]; do sleep 0.02; i=$((i + 1)); done"
-            .to_owned(),
+        format!(
+            "printf 'started\\n' >>\"$1\"; {}",
+            hold_until_released("\"$2\"")
+        ),
         "agcoord-test".to_owned(),
         starts.to_str().unwrap().to_owned(),
         release.to_str().unwrap().to_owned(),
@@ -8869,8 +8906,10 @@ fn stubborn_attempt_command(starts: &Path, release: &Path, later_exit: u8) -> Ve
     vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        "printf 'started\\n' >>\"$1\"; if [ \"$(wc -l <\"$1\")\" -gt 1 ]; then exit \"$3\"; fi; trap '' TERM; i=0; while [ ! -e \"$2\" ] && [ \"$i\" -lt 3000 ]; do sleep 0.02; i=$((i + 1)); done"
-            .to_owned(),
+        format!(
+            "printf 'started\\n' >>\"$1\"; if [ \"$(wc -l <\"$1\")\" -gt 1 ]; then exit \"$3\"; fi; trap '' TERM; {}",
+            hold_until_released("\"$2\"")
+        ),
         "agcoord-test".to_owned(),
         starts.to_str().unwrap().to_owned(),
         release.to_str().unwrap().to_owned(),
@@ -8884,8 +8923,10 @@ fn verdict_command(starts: &Path, release: &Path, exit: u8) -> Vec<String> {
     vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        "printf 'started\\n' >>\"$1\"; i=0; while [ ! -e \"$2\" ] && [ \"$i\" -lt 3000 ]; do sleep 0.02; i=$((i + 1)); done; exit \"$3\""
-            .to_owned(),
+        format!(
+            "printf 'started\\n' >>\"$1\"; {}; exit \"$3\"",
+            hold_until_released("\"$2\"")
+        ),
         "agcoord-test".to_owned(),
         starts.to_str().unwrap().to_owned(),
         release.to_str().unwrap().to_owned(),
@@ -13521,9 +13562,10 @@ fn exercise_batch_member_log_retry(restart_broker: bool) {
     let gate = vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        "echo 'combined gate output'; touch \"$1\"; i=0; \
-         while [ ! -e \"$2\" ] && [ \"$i\" -lt 500 ]; do sleep 0.02; i=$((i + 1)); done; exit 3"
-            .to_owned(),
+        format!(
+            "echo 'combined gate output'; touch \"$1\"; {}; exit 3",
+            hold_until_released("\"$2\"")
+        ),
         "agcoord-test".to_owned(),
         entered_gate.to_str().unwrap().to_owned(),
         release_gate.to_str().unwrap().to_owned(),
@@ -15620,17 +15662,14 @@ fn wait_finished(mut child: Child) -> Output {
     child.wait_with_output().unwrap()
 }
 
-/// A job that runs until `release` exists or this test process has exited. Unlike
-/// `blocking_command` it has no timer of its own, which would end it at a moment the test did
-/// not choose while the test still asserts it is queued or running.
+/// A job that runs until `release` exists or this test process has exited.
 fn held_until(release: &Path) -> Vec<String> {
     vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        "while [ ! -e \"$1\" ] && kill -0 \"$2\" 2>/dev/null; do sleep 0.02; done".to_owned(),
+        hold_until_released("\"$1\""),
         "agcoord-test".to_owned(),
         release.to_str().unwrap().to_owned(),
-        std::process::id().to_string(),
     ]
 }
 
