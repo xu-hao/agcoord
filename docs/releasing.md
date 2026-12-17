@@ -152,10 +152,35 @@ version set in step 1; there is no separate setting to move.
    publication, real TUI behavior, resources/receipts, migration/rollback, malformed
    state, contention, cancellation, and crash-recovery safety properties. Missing declared
    coverage closes the gate.
-3. On every host, run the deterministic cgroup lifecycle suite. On an exclusive delegated v2
-   host, set `AGCOORD_TEST_CGROUP_ROOT` and require the opt-in namespace, CPU, PID, metrics, and
-   cleanup tests. On an init-namespace-root host, also set `AGCOORD_TEST_CGROUP_IO=1` for owned
-   loop-device bandwidth and IOPS tests. These do not replace the supported-Ubuntu host proof.
+3. On every host, run the deterministic cgroup lifecycle suite:
+
+   ```bash
+   agc run --label "native cgroup lifecycle tests" -- \
+     cargo test --locked -p agcoord-broker --bin agcoord-broker --test scheduler cgroup \
+     -- --test-threads=1
+   ```
+
+   On an exclusive delegated v2 host that allows unprivileged user namespaces, run the opt-in
+   `real_cgroup_*` namespace, CPU, PID, memory, tmpfs, and cleanup tests from a host shell inside
+   the delegation and require them to pass; without `AGCOORD_TEST_CGROUP_ROOT` they pass without
+   exercising anything. On a systemd host:
+
+   ```bash
+   systemd-run --user --scope -p Delegate=yes -- sh -c '
+     root=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
+     mkdir "$root/runner"
+     echo $$ > "$root/runner/cgroup.procs"
+     echo "+cpu +memory +pids" > "$root/cgroup.subtree_control"
+     AGCOORD_TEST_CGROUP_ROOT="$root" cargo test --locked -p agcoord-broker \
+       --test scheduler real_cgroup_ -- --test-threads=1
+   '
+   ```
+
+   On an init-namespace-root host, run the same command with `systemd-run --scope` (without
+   `--user`) and `AGCOORD_TEST_CGROUP_IO=1` set beside `AGCOORD_TEST_CGROUP_ROOT` for the owned
+   loop-device bandwidth and IOPS test. The
+   [contributor guide](contributing.md#coordinate-validation) explains each command. These do not
+   replace the supported-Ubuntu host proof.
 4. Build into three initially absent directories and audit the inputs:
 
    ```bash

@@ -5,6 +5,10 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- The contributor guide and release checklist name the native commands for the deterministic
+  cgroup lifecycle suite and the opt-in real-cgroup tests, replacing the retired Python test
+  files, and say why the real-cgroup tests run from a host shell inside the delegation rather
+  than through `agc run`. #542 — The contributor guide names retired Python cgroup test files.
 - This repository's own gate now tests only the tree it gates. Its configured command
   imports Python from the gate tree's `src` and clears `AGCOORD_TEST_NATIVE_BROKER`, so
   `agc full` and `agc land` no longer test a prebuilt broker or another checkout's Python
