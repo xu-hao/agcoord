@@ -1762,6 +1762,7 @@ def build_app(
             self.push_screen(Show(
                 "Keys",
                 "\n".join(lines)
+                + "\ntab  utilization/jobs"
                 + "\n\nmerge  cancellable only while queued"
                 + "\nland   cancellable until publishing",
             ))
