@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 from conftest import RunningCoordinator, caller_environment, wait_for
 
 
@@ -169,3 +171,106 @@ def test_agc_show_names_the_pool_whose_budget_keeps_a_job_waiting(tmp_path: Path
     finally:
         release.touch()
         running.stop()
+
+
+def test_the_snapshot_reports_reserved_budget_and_the_queued_claims_each_runtime_could_hold(
+    tmp_path: Path,
+):
+    checkout = _make_git_checkout(tmp_path)
+    state_dir = tmp_path / "state"
+    _write_pool(state_dir, _write_executor(tmp_path / "executor"))
+    running = RunningCoordinator(state_dir, capacities={"jobs": 4, "cpu": 1})
+    client = running.start()
+    release = tmp_path / "release"
+
+    def hold(name: str) -> tuple[Path, list[str]]:
+        entered = tmp_path / f"entered-{name}"
+        return entered, [
+            sys.executable,
+            "-c",
+            "import pathlib,sys,time\n"
+            "pathlib.Path(sys.argv[1]).touch()\n"
+            "while not pathlib.Path(sys.argv[2]).exists():\n"
+            "    time.sleep(0.02)\n",
+            str(entered),
+            str(release),
+        ]
+
+    def submit(command: list[str], label: str, cpu: int, overflow: bool) -> str:
+        return client.submit(
+            command,
+            checkout=str(checkout),
+            label=label,
+            resources={"cpu": cpu},
+            overflow=overflow,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
+
+    try:
+        idle = client.snapshot()
+        assert idle["waiting"]["cpu"] == 0
+        assert set(idle["waiting"]) == set(idle["capacities"])
+        assert idle["local_runtime"]["privileged"] is False
+        assert isinstance(idle["local_runtime"]["capabilities"], list)
+        pool = idle["overflow_pools"][0]
+        assert pool["waiting"] == {"jobs": 0, "cpu": 0}
+        assert pool["budget"]["reserved_cpu_hours"] == 0
+        assert (pool["probe_at"], pool["probe_run_id"]) == (None, None)
+
+        # Two CPUs never fit this one-CPU machine, so the first job runs in the pool and
+        # reserves 2 x (600 + 1800) CPU-seconds of its budget day.
+        pooled_entered, pooled_command = hold("pooled")
+        submit(pooled_command, "runs in the pool", 2, True)
+        wait_for(pooled_entered.exists, "the first job did not start in the pool")
+        local_entered, local_command = hold("local")
+        submit(local_command, "holds this machine", 1, False)
+        wait_for(local_entered.exists, "the local job did not start")
+        # The pool's remaining budget cannot cover a second two-CPU reservation, and the
+        # machine's one CPU is held, so both of these wait.
+        for_pool = submit(["true"], "waits for the pool", 2, True)
+        for_local = submit(["true"], "waits for this machine", 1, False)
+        wait_for(
+            lambda: client.status(for_pool)["blocked_by"] == ["resource:cpu", "budget:paid"]
+            and client.status(for_local)["status"] == "queued",
+            "the two waiting jobs were not both queued",
+        )
+
+        busy = client.snapshot()
+        # Only the one-CPU job could ever run on this machine.
+        assert busy["waiting"]["cpu"] == 1
+        pool = busy["overflow_pools"][0]
+        # Only the job that allowed overflow could ever run in the pool.
+        assert pool["waiting"]["cpu"] == 2
+        assert pool["allocations"]["cpu"] == 2
+        assert pool["budget"]["reserved_cpu_hours"] == pytest.approx(2 * 2400 / 3600)
+        assert pool["budget"]["used_cpu_hours"] == pytest.approx(2 * 2400 / 3600)
+
+        listed = subprocess.run(
+            [sys.executable, "-m", "agcoord", "--json", "list", "--state-dir", str(state_dir)],
+            env=caller_environment(),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert listed.returncode == 0, listed.stderr
+        machine = json.loads(listed.stdout)
+        assert machine["waiting"]["cpu"] == 1
+        assert machine["overflow_pools"][0]["waiting"]["cpu"] == 2
+
+        release.touch()
+        wait_for(
+            lambda: client.status(for_pool)["status"] == "passed"
+            and client.status(for_local)["status"] == "passed",
+            "the waiting jobs did not finish",
+        )
+        done = client.snapshot()
+        assert done["waiting"]["cpu"] == 0
+        assert done["overflow_pools"][0]["waiting"]["cpu"] == 0
+        # Finished jobs keep only the CPU time they used; nothing stays reserved.
+        assert done["overflow_pools"][0]["budget"]["reserved_cpu_hours"] == 0
+    finally:
+        release.touch()
+        running.stop()
+

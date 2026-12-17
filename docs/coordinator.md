@@ -682,9 +682,12 @@ remotely on a pool resets that pool's consecutive counter to `0`. After `failure
 `unavailable_since` (UTC timestamp) and `last_error` (the executor's last diagnostic line), and
 stops placing jobs on that pool so waiting jobs run locally or on another available pool. Each
 entry in `snapshot["overflow_pools"]` (`agc list --json`) exposes `available`,
-`unavailable_since`, `last_error`, and `consecutive_prestart_failures`; `agc list` prints an
+`unavailable_since`, `last_error`, `consecutive_prestart_failures`, `probe_at` (the UTC
+timestamp at which the `probe_after` cooldown ends, or null while the pool is available), and
+`probe_run_id` (the probe placement that is out, or null); `agc list` prints an
 `AGCoord: overflow pool <name> unavailable since <timestamp> — <last_error>` banner line for each
-unavailable pool; and `agc tui` marks unavailable pools in its status bar. An unavailable pool
+unavailable pool; and `agc tui` marks unavailable pools in its status bar and in its
+[utilization view](#utilization-view). An unavailable pool
 recovers in two ways: immediately when an operator runs `agc pool reset <pool>`
 (`CoordinatorClient.reset_pool(pool)`, which refuses unknown pool names as `broker-pool-unknown`),
 or automatically after `probe_after` seconds (default `300`), when the broker allows at most one
@@ -1665,20 +1668,33 @@ preempted; see [the starvation gap](#the-starvation-gap).
 The snapshot top level is strict:
 
 ```text
-protocol · broker_pid · captured_at · capacities · allocations
-resource_bindings · resource_capabilities · overflow_pools
-active · queued · recent
+protocol · broker_pid · captured_at · capacities · allocations · waiting
+resource_bindings · resource_capabilities · local_runtime · overflow_pools
+maintenance · available_filters · active · queued · recent
 ```
 
 `capacities` maps each configured resource to a positive integer; `allocations` maps it to
-the nonnegative units currently held. `resource_bindings` is the exact machine binding map
+the nonnegative units currently held; `waiting` maps it to the units that queued jobs claim
+and this machine could hold. A queued job counts toward a runtime's `waiting` when that
+runtime could ever run it, whatever is running now: its runtime selector allows the runtime,
+the runtime has every capability it requires, and each of its claims fits the runtime's
+capacity and `max_claim`. A pool additionally counts only jobs that allowed overflow. One job
+can therefore count toward several runtimes, and a server-side filter never changes
+`allocations` or `waiting`. `local_runtime` holds this machine's `privileged` flag and
+sorted `capabilities`. `resource_bindings` is the exact machine binding map
 frozen by the live broker. `resource_capabilities` maps each installed or referenced backend to
 its `available`, `kinds`, `units`, `operations`, and stable `reason` fields. It contains no host
 paths or backend exception text. `overflow_pools` lists each configured
 [overflow pool](#overflow-pools) in order with its configuration (including `privileged` and
 sorted `capabilities`), the `allocations` its running
-jobs hold, and, inside a configured `budget`, the current budget day's `used_cpu_hours` and
-`remaining_cpu_hours`. Active and queued jobs appear in scheduling order; recent
+jobs hold, the `waiting` claims of queued jobs it could hold, its circuit-breaker state
+(`available`, `unavailable_since`, `last_error`, `consecutive_prestart_failures`, `probe_at`,
+`probe_run_id`, and `capacity_backoff`), and, inside a configured `budget`, the current budget
+day's `used_cpu_hours`, `remaining_cpu_hours`, and `reserved_cpu_hours`. `used_cpu_hours`
+is everything charged to the day: the CPU time finished placements used plus what live
+placements still reserve. `reserved_cpu_hours` is that second part alone, the worst-case
+reservations of jobs still placed in the pool, which return to the budget as those jobs end
+early. Active and queued jobs appear in scheduling order; recent
 contains retained terminal history ordered by completion time (`finished_at` descending, tie-broken
 by sequence descending).
 
@@ -2504,14 +2520,15 @@ role when batched; the modal detail (`Enter`) includes the pool, attempts, exact
 sanitized receipt events, and live-updating chronological **Batch & Bisect History** across active
 and completed batched lands; and the status bar summarizes configured overflow pools' active
 allocations and used/limit daily CPU-hour budgets (with estimated used/limit cost when
-`cpu_hour_price` is configured).
+`cpu_hour_price` is configured). The jobs view is the default; `u` or `Tab` switches to the
+[utilization view](#utilization-view) and back.
 
 The expected key map is:
 
 | Key | Action |
 | --- | --- |
 | `r` | refresh from the durable snapshot |
-| `Enter` | inspect the selected job and exact fields |
+| `Enter` | inspect the selected job and exact fields, or the selected runtime in the utilization view |
 | `l` | read the selected job log |
 | `c` | request cancellation; a publishing land explains why it cannot be cancelled |
 | `h` | hide or restore terminal history without deleting it or rereading the spool |
@@ -2519,6 +2536,7 @@ The expected key map is:
 | `p` | open the searchable repository picker |
 | `o` | open the searchable pool picker |
 | `a` | open the searchable agent picker |
+| `u`, `Tab` | switch between the jobs view and the utilization view |
 | `?` | show context-sensitive help |
 | `q` | quit the view; jobs continue |
 
@@ -2564,6 +2582,73 @@ command, exact created/started/finished timestamps, head, receipt, publication, 
 exit, and failure values remain available without abbreviation in persistent selection detail
 and the detail view. A land remains one selected row as it moves from gating to publishing,
 and `l` reads one combined gate-and-publication transcript rather than separate run logs.
+
+### Utilization view
+
+`u` (or `Tab`) replaces the jobs table with one row per runtime and resource: `local` first,
+then each configured overflow pool in placement order. Press it again to return to the jobs
+view, which keeps its own selection and scroll position. The view is drawn from the same
+snapshot as the jobs view, so both refresh together.
+
+```text
+RUNTIME     STATUS         RESOURCE  USED   CAP    %USED      FREE   WAITING
+local       OK             cpu       7      8      ████  88%  1      6
+local       OK             memory    4.0G   24.0G  █░░░  17%  20.0G  16.0G
+gcp-batch   UNAVAILABLE    cpu       16     32     ██░░  50%  16     4
+gcp-batch   RESETS 3h12m   cpu-h     41.5   120.0  █░░░  35%  78.5   —
+gcp-batch                  reserved  20.0   120.0  █░░░  17%  —      —
+gcp-batch                  cost $    1.66   4.80   █░░░  35%  3.14   —
+```
+
+| Column | Meaning |
+| --- | --- |
+| `RUNTIME` | `local` or the pool name |
+| `STATUS` | the runtime's state (below); on a budget row, `RESETS` and the time left until the pool's `rollover_utc` |
+| `RESOURCE` | a configured capacity, or one of the budget rows `cpu-h`, `reserved`, and `cost $` |
+| `USED`, `CAP`, `FREE` | units running jobs hold, the configured capacity, and the difference |
+| `%USED` | `USED` as a share of `CAP`, as a four-cell bar and a number: green below 70%, yellow from 70%, red from 90% |
+| `WAITING` | the snapshot's `waiting` claims: units that queued jobs claim and this runtime could hold; `—` when the snapshot does not report them |
+
+Amounts of a resource bound to the `bytes` unit, or named `memory`, `memory-high`, `swap`,
+`tmpfs`, or `storage` when the machine binds no unit to it, are shown in GiB with a `G`
+suffix. Other counts of 100,000 or more are shortened with `k` or `M`.
+
+`STATUS` is the first of these that applies:
+
+| Status | When |
+| --- | --- |
+| `DRAINING`, `DRAINED`, `RECOVERING` | the coordinator is in that [maintenance](#durable-maintenance-drain) state; every runtime shows it |
+| `UNAVAILABLE` | the pool's circuit breaker is open after consecutive pre-start failures |
+| `BACKOFF` | the pool is in [capacity backoff](#capacity-backoff) |
+| `NO BUDGET` | what is left of the pool's budget day cannot cover the worst-case reservation of a one-CPU job (`max_start_wait` plus `max_runtime`), so the pool can place nothing until jobs return reservations or the day rolls over |
+| `OK` | none of the above |
+
+Where the status cell is wide enough (terminals of about 110 columns or more), an unavailable
+pool also shows `til` and the UTC time of its next probe, or `probing` while a probe is out,
+and a pool in backoff shows `til` and the time the backoff ends. At 80 columns those times are
+in the detail pane instead.
+
+A pool with a `budget` adds budget rows after its resources. `cpu-h` shows the CPU-hours
+charged to the budget day, the daily limit, and what is left. `reserved` shows the part of
+the charged hours that live jobs' worst-case reservations hold, against the same limit. With
+a `cpu_hour_price`, `cost $` shows the estimated cost of the charged hours, of the whole
+limit, and of what is left.
+
+The pane under the table describes the selected row's runtime: status with its probe or
+backoff time, capacities, units in use, waiting claims, `max_claim` and the start-wait and
+runtime bounds, capabilities, circuit-breaker state with the last error, the budget as
+numbers and percentages with its reset time, and the IDs of the jobs running there. `Enter`
+opens the same runtime in full, with exact unit counts and one line per running job (ID,
+kind, label, claims, and duration); it follows later snapshots while open. Running jobs are
+taken from the snapshot's active rows, so an active job filter narrows that list, while
+`USED` and `WAITING` always cover every job.
+
+Refresh updates cells in place and keeps the selected row and the scroll position. If the
+set of rows changes, because the broker restarted with different pools or resources, the
+table is rebuilt around the same selected row. At 80 columns the table fits without
+horizontal scrolling, including beside its vertical scrollbar; a longer runtime or resource
+name ends in an ellipsis, and wider terminals give `RUNTIME`, `RESOURCE`, and then `STATUS`
+more room. The job keys (`l`, `c`, `h`, `k`, `p`, `o`, `a`) act only in the jobs view.
 
 ## Worker scratch and cleanup
 

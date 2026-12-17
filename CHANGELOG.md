@@ -5,6 +5,18 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Add a resource utilization view to `agc tui`, opened with `u` or `Tab`: one row per runtime
+  and resource (this machine, then each overflow pool) with units used, capacity, a
+  percentage bar, free units, and the claims of queued jobs the runtime could hold, plus each
+  pool's status (`OK`, `UNAVAILABLE`, `BACKOFF`, `NO BUDGET`, or the maintenance state) and
+  its daily budget: CPU-hours used, reserved by live jobs, and left, estimated cost, and the
+  time until the budget resets. `Enter` shows the selected runtime's limits, capabilities,
+  circuit-breaker state, and running jobs. The snapshot that `agc --json list` prints gains
+  `waiting` and `local_runtime` at the top level and `waiting`, `probe_at`, `probe_run_id`,
+  and `budget.reserved_cpu_hours` on each overflow pool; upgrade the host broker with the
+  client to see waiting claims, reservations, and probe times. #543 — Show how much of each
+  runtime's capacity and budget is in use in a resource utilization view of the terminal UI.
+
 ## 0.15.0 — 2026-12-17
 
 Upgrade the client and the host broker together. The 0.15 client requires a broker from

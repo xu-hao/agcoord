@@ -1659,3 +1659,391 @@ async def test_slow_periodic_refresh_waits_after_completion_and_log_uses_read_lo
         await _settled(pilot)
         assert client.read_log_calls == [("check-active", 1024 * 1024)]
         assert "single-preflight log" in _screen_text(app)
+
+
+def _utilization_snapshot() -> dict[str, object]:
+    """A machine with one unavailable pool, one pool out of budget, and queued claims."""
+    snapshot = _snapshot()
+    snapshot["captured_at"] = "2026-08-30T20:48:00+00:00"
+    snapshot["capacities"] = {
+        "jobs": 4,
+        "cpu": 8,
+        "memory": 24 * 2**30,
+        "tmpfs_inodes": 524288,
+    }
+    snapshot["allocations"] = {"jobs": 1, "cpu": 7, "memory": 4 * 2**30, "tmpfs_inodes": 0}
+    snapshot["waiting"] = {"jobs": 2, "cpu": 6, "memory": 16 * 2**30, "tmpfs_inodes": 0}
+    snapshot["local_runtime"] = {"privileged": False, "capabilities": ["docker"]}
+    snapshot["active"] = [
+        _row("check-local", 1, "running", label="local suite"),
+        _row("check-cloud", 2, "running", label="cloud suite", pool="gcp-batch"),
+    ]
+    snapshot["overflow_pools"] = [
+        {
+            "name": "gcp-batch",
+            "capacities": {"jobs": 4, "cpu": 32},
+            "allocations": {"jobs": 1, "cpu": 16},
+            "waiting": {"jobs": 1, "cpu": 4},
+            "max_claim": {"cpu": 16},
+            "wait_threshold": 60,
+            "max_start_wait": 900,
+            "max_runtime": 3600,
+            "capabilities": ["userns"],
+            "privileged": True,
+            "available": False,
+            "unavailable_since": "2026-08-30T20:40:00.000Z",
+            "probe_at": "2026-08-30T20:55:00.000Z",
+            "probe_run_id": None,
+            "last_error": "quota exceeded in the pool's region",
+            "consecutive_prestart_failures": 3,
+            "failure_threshold": 3,
+            "probe_after": 900,
+            "capacity_backoff": None,
+            "consecutive_start_wait_timeouts": 0,
+            "budget": {
+                "cpu_hours_per_day": 120.0,
+                "used_cpu_hours": 41.5,
+                "remaining_cpu_hours": 78.5,
+                "reserved_cpu_hours": 20.0,
+                "rollover_utc": "00:00",
+            },
+            "cpu_hour_price": 0.04,
+        },
+        {
+            "name": "lan-box",
+            "capacities": {"jobs": 2, "cpu": 32},
+            "allocations": {"jobs": 0, "cpu": 0},
+            "waiting": {"jobs": 1, "cpu": 4},
+            "max_claim": {},
+            "wait_threshold": 0,
+            "max_start_wait": 900,
+            "max_runtime": 3600,
+            "capabilities": [],
+            "privileged": False,
+            "available": True,
+            "unavailable_since": None,
+            "probe_at": None,
+            "probe_run_id": None,
+            "last_error": None,
+            "consecutive_prestart_failures": 0,
+            "failure_threshold": 3,
+            "probe_after": 900,
+            "capacity_backoff": None,
+            "consecutive_start_wait_timeouts": 0,
+            # A one-CPU job reserves 1.25 CPU-hours here, more than the 0.1 left.
+            "budget": {
+                "cpu_hours_per_day": 10.0,
+                "used_cpu_hours": 9.9,
+                "remaining_cpu_hours": 0.1,
+                "reserved_cpu_hours": 0.0,
+                "rollover_utc": "08:30",
+            },
+            "cpu_hour_price": None,
+        },
+    ]
+    return snapshot
+
+
+def _utilization(app) -> DataTable:
+    return app.query_one("#utilization", DataTable)
+
+
+def _utilization_cells(app) -> list[list[str]]:
+    table = _utilization(app)
+    return [
+        [str(cell) for cell in table.get_row_at(index)]
+        for index in range(table.row_count)
+    ]
+
+
+def _utilization_lines(app) -> list[str]:
+    return [" ".join(cell for cell in row if cell) for row in _utilization_cells(app)]
+
+
+def _meter(bar: str, percent: int) -> str:
+    return f"{bar}{percent:>4d}%"
+
+
+@pytest.mark.asyncio
+async def test_jobs_stay_the_default_view_and_u_or_tab_switches_to_utilization():
+    client = FakeClient(_utilization_snapshot())
+    app = build_app(lambda: client, refresh_interval=60)
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settled(pilot)
+        jobs = app.query_one("#gates", DataTable)
+        utilization = _utilization(app)
+        assert jobs.display and jobs.has_focus
+        assert not utilization.display
+        assert "active" in _widget_text(app.query_one("#gate-subject", Static))
+
+        await pilot.press("u")
+        await _settled(pilot)
+        assert utilization.display and utilization.has_focus
+        assert not jobs.display
+        assert _headers(utilization) == [
+            "RUNTIME",
+            "STATUS",
+            "RESOURCE",
+            "USED",
+            "CAP",
+            "%USED",
+            "FREE",
+            "WAITING",
+        ]
+        subject = _widget_text(app.query_one("#gate-subject", Static))
+        assert "utilization · 3 runtimes · 1 no budget · 1 unavailable" in subject
+
+        # Job actions belong to the jobs view: they neither read a log nor open a picker.
+        await pilot.press("l")
+        await pilot.press("k")
+        await _settled(pilot)
+        assert client.calls["log"] == 0
+        assert not app.screen.query("#filter-picker")
+
+        await pilot.press("tab")
+        await _settled(pilot)
+        assert jobs.display and jobs.has_focus and not utilization.display
+        assert "active" in _widget_text(app.query_one("#gate-subject", Static))
+        assert "check-local" in _widget_text(app.query_one("#gate-detail", Static))
+
+        await pilot.press("tab")
+        await _settled(pilot)
+        assert utilization.display and utilization.has_focus
+
+        # Tab inside a filter picker still moves from the search field to the choices.
+        await pilot.press("u")
+        await pilot.press("k")
+        await _settled(pilot)
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.screen.query_one("#filter-options", OptionList).has_focus
+        assert jobs.display
+
+
+@pytest.mark.asyncio
+async def test_utilization_rows_show_unavailable_pool_exhausted_budget_and_queued_claims():
+    app = build_app(lambda: FakeClient(_utilization_snapshot()), refresh_interval=60)
+
+    # Fifteen rows in a 24-line terminal need the vertical scrollbar as well.
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settled(pilot)
+        await pilot.press("u")
+        await _settled(pilot)
+        table = _utilization(app)
+        assert table.show_vertical_scrollbar
+        assert not table.show_horizontal_scrollbar
+        assert table.max_scroll_x == 0
+
+        assert _utilization_cells(app) == [
+            # RUNTIME, STATUS, RESOURCE, USED, CAP, %USED, FREE, WAITING
+            ["local", "OK", "jobs", "1", "4", _meter("█░░░", 25), "3", "2"],
+            ["local", "OK", "cpu", "7", "8", _meter("████", 88), "1", "6"],
+            ["local", "OK", "memory", "4.0G", "24.0G", _meter("█░░░", 17), "20.0G", "16.0G"],
+            ["local", "OK", "tmpfs_inodes", "0", "524k", _meter("░░░░", 0), "524k", "0"],
+            ["gcp-batch", "UNAVAILABLE", "jobs", "1", "4", _meter("█░░░", 25), "3", "1"],
+            ["gcp-batch", "UNAVAILABLE", "cpu", "16", "32", _meter("██░░", 50), "16", "4"],
+            ["gcp-batch", "RESETS 3h12m", "cpu-h", "41.5", "120.0", _meter("█░░░", 35), "78.5", "—"],
+            ["gcp-batch", "", "reserved", "20.0", "120.0", _meter("█░░░", 17), "—", "—"],
+            ["gcp-batch", "", "cost $", "1.66", "4.80", _meter("█░░░", 35), "3.14", "—"],
+            ["lan-box", "NO BUDGET", "jobs", "0", "2", _meter("░░░░", 0), "2", "1"],
+            ["lan-box", "NO BUDGET", "cpu", "0", "32", _meter("░░░░", 0), "32", "4"],
+            ["lan-box", "RESETS 11h42m", "cpu-h", "9.9", "10.0", _meter("████", 99), "0.1", "—"],
+            ["lan-box", "", "reserved", "0.0", "10.0", _meter("░░░░", 0), "—", "—"],
+        ]
+
+        # Every column keeps a gutter at 80 columns, and a long value ends in an ellipsis.
+        first = table.render_line(table.header_height).text
+        assert re.search(r"\blocal +OK +jobs +1 +4 +█░░░ +25% +3 +2\b", first), first
+        inodes = table.render_line(table.header_height + 3).text
+        assert "tmpfs_i…" in inodes
+
+        # A fuller resource is painted in a warning colour, an emptier one is not.
+        cpu_meter = table.get_row("local/resource:cpu")[5]
+        jobs_meter = table.get_row("local/resource:jobs")[5]
+        assert any("yellow" in str(span.style) for span in cpu_meter.spans)
+        assert not any("yellow" in str(span.style) for span in jobs_meter.spans)
+        full_meter = table.get_row("lan-box/budget:cpu-hours")[5]
+        assert any("red" in str(span.style) for span in full_meter.spans)
+
+        table.move_cursor(row=5)
+        await pilot.pause()
+        assert "runtime gcp-batch" in _widget_text(app.query_one("#gate-rule", Static))
+        pane = _widget_text(app.query_one("#gate-detail", Static))
+        assert "gcp-batch · overflow pool · UNAVAILABLE til 20:55:00Z" in pane
+        assert "waiting: jobs=1, cpu=4" in pane
+        assert "max claim: cpu=16 · start wait: 15m00s · runtime: 1h00m" in pane
+        assert "open since 2026-08-30T20:40:00.000Z" in pane
+        assert "next probe at 2026-08-30T20:55:00.000Z" in pane
+        assert "running: check-cloud" in pane
+
+        await pilot.press("enter")
+        await pilot.pause()
+        modal = _screen_text(app)
+        assert "Runtime: gcp-batch (overflow pool)" in modal
+        assert 'Capacities: {"cpu": 32, "jobs": 4}' in modal
+        assert 'Max claim: {"cpu": 16}' in modal
+        assert "Max start wait: 15m00s" in modal
+        assert "Max runtime: 1h00m" in modal
+        assert "Capabilities: userns" in modal
+        assert "3 pre-start failures in a row (threshold 3)" in modal
+        assert "last error: quota exceeded in the pool's region" in modal
+        assert (
+            "Budget: 41.5 of 120.0 CPU-hours used (35%), 20.0 of them reserved by live "
+            "jobs (17%), 78.5 left (65%) · est. cost $1.66 of $4.80 · resets in 3h12m "
+            "at 00:00 UTC"
+        ) in modal
+        assert "Running here (1):" in modal
+        assert "check-cloud · check · cloud suite" in modal
+        assert "check-local" not in modal
+        await pilot.press("escape")
+        await _settled(pilot)
+
+        table.move_cursor(row=0)
+        await pilot.press("enter")
+        await pilot.pause()
+        local_modal = _screen_text(app)
+        assert "Runtime: local (this machine)" in local_modal
+        assert "Capabilities: docker" in local_modal
+        assert "check-local · check · local suite" in local_modal
+        assert "check-cloud" not in local_modal
+        await pilot.press("escape")
+        await _settled(pilot)
+
+        # With more width the status cell also says when the pool is probed next.
+        await pilot.resize_terminal(110, 24)
+        await _settled(pilot)
+        assert table.max_scroll_x == 0
+        wide = table.render_line(table.header_height + 4).text
+        assert re.search(r"\bgcp-batch +UNAVAILABLE til 20:55:00Z +jobs\b", wide), wide
+        assert "tmpfs_inodes" in table.render_line(table.header_height + 3).text
+
+
+@pytest.mark.asyncio
+async def test_utilization_refresh_keeps_selection_viewport_and_open_runtime_detail():
+    snapshot = _utilization_snapshot()
+    client = FakeClient(snapshot)
+    app = build_app(lambda: client, refresh_interval=60)
+
+    async with app.run_test(size=(80, 20)) as pilot:
+        await _settled(pilot)
+        await pilot.press("u")
+        await _settled(pilot)
+        table = _utilization(app)
+        table.move_cursor(row=5)
+        table.scroll_to(
+            y=min(4, table.max_scroll_y), animate=False, force=True, immediate=True
+        )
+        await pilot.pause()
+        before = (table.scroll_x, table.scroll_y)
+        assert before[1] > 0
+        offsets: list[tuple[float, float]] = []
+        app.watch(table, "scroll_y", lambda old, new: offsets.append((old, new)), init=False)
+
+        changed = deepcopy(snapshot)
+        changed["captured_at"] = "2026-08-30T20:49:00+00:00"
+        changed["overflow_pools"][0]["allocations"]["cpu"] = 30
+        changed["overflow_pools"][0]["waiting"]["cpu"] = 12
+        client.result = changed
+        await pilot.press("r")
+        await _settled(pilot)
+
+        assert offsets == []
+        assert (table.scroll_x, table.scroll_y) == before
+        assert table.cursor_row == 5
+        assert _utilization_cells(app)[5] == [
+            "gcp-batch", "UNAVAILABLE", "cpu", "30", "32", _meter("████", 94), "2", "12",
+        ]
+        assert "RESETS 3h11m" in _utilization_lines(app)[6]
+
+        # The open runtime detail follows later snapshots, as the job detail does.
+        await pilot.press("enter")
+        await pilot.pause()
+        assert 'In use: {"cpu": 30, "jobs": 1}' in _screen_text(app)
+        later = deepcopy(changed)
+        later["overflow_pools"][0]["allocations"]["cpu"] = 8
+        client.result = later
+        app.action_refresh()
+        await _settled(pilot)
+        assert 'In use: {"cpu": 8, "jobs": 1}' in _screen_text(app)
+        await pilot.press("escape")
+        await _settled(pilot)
+
+        # A pool that leaves the configuration takes its rows; the selection survives.
+        removed = deepcopy(later)
+        removed["overflow_pools"] = removed["overflow_pools"][:1]
+        client.result = removed
+        await pilot.press("r")
+        await _settled(pilot)
+        assert table.row_count == 9
+        assert table.cursor_row == 5
+        assert _utilization_cells(app)[5][:3] == ["gcp-batch", "UNAVAILABLE", "cpu"]
+
+        # Switching views and back returns to the same selected row.
+        await pilot.press("u")
+        await _settled(pilot)
+        await pilot.press("u")
+        await _settled(pilot)
+        assert table.cursor_row == 5
+
+
+@pytest.mark.asyncio
+async def test_utilization_marks_draining_probing_and_backing_off_runtimes():
+    snapshot = _utilization_snapshot()
+    snapshot["overflow_pools"][0]["probe_run_id"] = "check-probe"
+    snapshot["overflow_pools"][0]["probe_at"] = None
+    snapshot["overflow_pools"][1]["budget"]["remaining_cpu_hours"] = 5.0
+    snapshot["overflow_pools"][1]["budget"]["used_cpu_hours"] = 5.0
+    snapshot["overflow_pools"][1]["capacity_backoff"] = {
+        "reason": "overflow-start-wait-exceeded",
+        "until": "2026-08-30T21:10:00.000Z",
+    }
+    client = FakeClient(snapshot)
+    app = build_app(lambda: client, refresh_interval=60)
+
+    async with app.run_test(size=(110, 24)) as pilot:
+        await _settled(pilot)
+        await pilot.press("u")
+        await _settled(pilot)
+        lines = _utilization_lines(app)
+        assert lines[4].startswith("gcp-batch UNAVAILABLE probing jobs")
+        assert lines[9].startswith("lan-box BACKOFF til 21:10:00Z jobs")
+
+        draining = deepcopy(snapshot)
+        draining["maintenance"] = {
+            "state": "draining",
+            "drain_id": "drain-0123456789ab",
+            "reason": "native host upgrade",
+            "started_at": "2026-08-30T20:47:00+00:00",
+            "protocol": NATIVE_PROTOCOL,
+            "live": 2,
+            "broker_pid": 4001,
+        }
+        client.result = draining
+        await pilot.press("r")
+        await _settled(pilot)
+        lines = _utilization_lines(app)
+        assert lines[0].startswith("local DRAINING jobs")
+        assert lines[4].startswith("gcp-batch DRAINING jobs")
+        assert lines[9].startswith("lan-box DRAINING jobs")
+        assert "3 draining" in _widget_text(app.query_one("#gate-subject", Static))
+
+
+@pytest.mark.asyncio
+async def test_utilization_shows_local_capacity_when_no_pool_or_waiting_claims_are_reported():
+    # The default fixture has no overflow pool and no waiting claims in its snapshot.
+    app = build_app(lambda: FakeClient(_snapshot()), refresh_interval=60)
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settled(pilot)
+        await pilot.press("u")
+        await _settled(pilot)
+        assert _utilization_cells(app) == [
+            ["local", "OK", "jobs", "1", "2", _meter("██░░", 50), "1", "—"],
+            ["local", "OK", "cpu", "1", "4", _meter("█░░░", 25), "3", "—"],
+            ["local", "OK", "browser", "1", "1", _meter("████", 100), "0", "—"],
+        ]
+        assert "utilization · 1 runtime ·" in _widget_text(
+            app.query_one("#gate-subject", Static)
+        )
+

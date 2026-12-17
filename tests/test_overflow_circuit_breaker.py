@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 
 from conftest import RunningCoordinator, caller_environment, wait_for
 from agcoord.tui import _overflow_pools_summary
@@ -476,6 +477,18 @@ exec "$@"
         )
         requeued = client.status(prestart_id)
         assert requeued["status"] == "queued", requeued
+
+        # The snapshot says when the open breaker lets a probe through: one `probe_after`
+        # cooldown after the failure that opened it, with no probe out yet.
+        tripped = client.snapshot()["overflow_pools"][0]
+
+        def instant(value: str) -> datetime:
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+        cooldown = instant(tripped["probe_at"]) - instant(tripped["unavailable_since"])
+        assert abs(cooldown.total_seconds() - 3600) < 1, tripped
+        assert tripped["probe_run_id"] is None
 
         holder_release.touch()
         wait_for(
