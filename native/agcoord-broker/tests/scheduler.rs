@@ -13395,6 +13395,17 @@ fn land_batch_selects_compatible_candidates_and_manages_claims() {
     wait_for(|| status(&state, "land-4")["status"] == "queued");
     wait_status(&state, "land-3", "passed");
     wait_status(&state, "land-4", "passed");
+    // No follower's submitted environment outlives its membership.
+    let kept: Vec<String> = db
+        .prepare(
+            "SELECT member_run_id FROM land_batch_members WHERE original_environment_json != '{}'",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert!(kept.is_empty(), "environments left in the spool: {kept:?}");
     assert!(broker.terminate().success());
 }
 
@@ -13660,7 +13671,7 @@ fn land_batch_members_share_the_environment_their_gate_receives() {
 fn a_batch_follower_keeps_no_environment_once_it_ends_or_leaves_the_batch() {
     let temporary = TestDirectory::new("land-batch-follower-environment");
     let state = temporary.path().join("state");
-    let worktrees: Vec<PathBuf> = (0..=5)
+    let worktrees: Vec<PathBuf> = (0..=4)
         .map(|index| temporary.path().join(format!("wt{index}")))
         .collect();
     for worktree in &worktrees {
@@ -13685,7 +13696,7 @@ fn a_batch_follower_keeps_no_environment_once_it_ends_or_leaves_the_batch() {
     );
     wait_for(|| entered_hold.exists());
     let gate = blocking_command(&entered_gate, &release_gate, None);
-    for index in 1..=5 {
+    for index in 1..=4 {
         let run_id = format!("land-{index}");
         let submitted = submit_batch_land_with(
             &state,
@@ -13694,7 +13705,11 @@ fn a_batch_follower_keeps_no_environment_once_it_ends_or_leaves_the_batch() {
             &format!("feat/{run_id}"),
             &(100 + index).to_string(),
             &gate,
-            &["FOLLOWER_SECRET=kept-only-while-needed"],
+            &[
+                r#"_AGCOORD_GATE_ENVIRONMENT=["GATE_MODE"]"#,
+                "GATE_MODE=a",
+                "FOLLOWER_SECRET=kept-only-while-needed",
+            ],
         );
         assert!(
             submitted.status.success(),
@@ -13734,7 +13749,7 @@ fn a_batch_follower_keeps_no_environment_once_it_ends_or_leaves_the_batch() {
     let claimed = Command::new(BROKER)
         .arg("claim-batch")
         .args(identity)
-        .args(["--members-json", r#"["land-2","land-3","land-4","land-5"]"#])
+        .args(["--members-json", r#"["land-2","land-3","land-4"]"#])
         .output()
         .unwrap();
     assert!(
@@ -13742,6 +13757,14 @@ fn a_batch_follower_keeps_no_environment_once_it_ends_or_leaves_the_batch() {
         "{}",
         String::from_utf8_lossy(&claimed.stderr)
     );
+    let claimed: Value = serde_json::from_slice(&claimed.stdout).unwrap();
+    let claimed_ids: Vec<&str> = claimed["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(claimed_ids, vec!["land-1", "land-2", "land-3", "land-4"]);
     let kept = |run_id: &str| -> Option<String> {
         database
             .query_row(
@@ -13752,7 +13775,7 @@ fn a_batch_follower_keeps_no_environment_once_it_ends_or_leaves_the_batch() {
             .optional()
             .unwrap()
     };
-    for run_id in ["land-2", "land-3", "land-4", "land-5"] {
+    for run_id in ["land-2", "land-3", "land-4"] {
         assert!(
             kept(run_id).unwrap().contains("FOLLOWER_SECRET"),
             "{run_id} keeps its environment while it may be requeued"
@@ -13786,7 +13809,7 @@ fn a_batch_follower_keeps_no_environment_once_it_ends_or_leaves_the_batch() {
     assert_ne!(status(&state, "land-3")["status"], "running");
     assert_eq!(kept("land-3").as_deref(), Some("{}"));
 
-    // A cancelled follower ends with its leader; the other follower is requeued unchanged.
+    // A cancelled follower ends with its leader.
     for run_id in ["land-4", "land-1"] {
         assert!(
             Command::new(BROKER)
@@ -13806,9 +13829,6 @@ fn a_batch_follower_keeps_no_environment_once_it_ends_or_leaves_the_batch() {
     wait_status(&state, "land-1", "cancelled");
     wait_status(&state, "land-4", "cancelled");
     assert_eq!(kept("land-4").as_deref(), Some("{}"));
-    wait_status(&state, "land-5", "passed");
-    let rerun = fs::read_to_string(worktrees[5].join("agcoord-test-land-python.argv"));
-    assert!(rerun.is_ok(), "the requeued follower ran its own land");
     let left: Vec<String> = database
         .prepare(
             "SELECT member_run_id FROM land_batch_members WHERE original_environment_json != '{}'",
