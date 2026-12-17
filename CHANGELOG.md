@@ -9,6 +9,13 @@ versioning; dates use ISO 8601.
   cgroup lifecycle suite and the opt-in real-cgroup tests, replacing the retired Python test
   files, and say why the real-cgroup tests run from a host shell inside the delegation rather
   than through `agc run`. #542 — The contributor guide names retired Python cgroup test files.
+- This repository's own gate now tests only the tree it gates. Its configured command
+  imports Python from the gate tree's `src` and clears `AGCOORD_TEST_NATIVE_BROKER`, so
+  `agc full` and `agc land` no longer test a prebuilt broker or another checkout's Python
+  taken from the submitter's environment. The contributor guide says the prebuilt-broker
+  override is for local runs only. #518 — The repository's gate honours a prebuilt-broker
+  override from the submitter's environment, so a gate can test a broker built from another
+  tree.
 
 ## 0.15.0 — 2026-12-17
 
