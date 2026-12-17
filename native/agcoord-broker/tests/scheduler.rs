@@ -8502,9 +8502,12 @@ fn migration_requires_a_complete_wal_checkpoint_before_backup() {
     let temporary = TestDirectory::new("migration-checkpoint");
     let state = temporary.path().join("state");
     fs::create_dir(&state).unwrap();
-    fs::write(state.join("config.json"), r#"{"database_timeout":0.05}"#).unwrap();
+    // The bootstrap broker runs under the default busy bound, because the test's own snapshot
+    // polls open the spool while the broker is still creating it. Only the migration below,
+    // which the test expects to be refused, gets the short bound.
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
     assert!(broker.terminate().success());
+    fs::write(state.join("config.json"), r#"{"database_timeout":0.05}"#).unwrap();
     let database = state.join("queue.sqlite3");
     let setup = Connection::open(&database).unwrap();
     setup
