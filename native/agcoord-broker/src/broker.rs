@@ -6,13 +6,14 @@ use crate::platform::{
     signal_process_group, worker_identity_conflicts,
 };
 use crate::store::{
-    LiveSchedulerState, Paths, RunRecord, configured_preempt_after, configured_stop_grace, connect,
-    has_running_work_to_stop, initialize_native, load_live_runs, load_live_scheduler_state,
-    load_run, load_running_state, load_runs, local_allocations, local_blockers,
-    maintain_child_cpu_leases, maintenance_record, map_database_error, mark_maintenance_drained,
-    now, parse_land_options, publication_failure_reason, reconcile_batch_on_leader_exit,
-    retry_pending_batch_logs, select_land_batch_candidates, starving_row,
-    validate_child_cpu_leases,
+    LAND_GATE_ENVIRONMENT_ENV, LiveSchedulerState, OVERFLOW_GATE_ENVIRONMENT_ENV, Paths, RunRecord,
+    configured_preempt_after, configured_stop_grace, connect, has_running_work_to_stop,
+    initialize_native, load_live_runs, load_live_scheduler_state, load_run, load_running_state,
+    load_runs, local_allocations, local_blockers, maintain_child_cpu_leases, maintenance_record,
+    map_database_error, mark_maintenance_drained, narrow_gate_environment, now,
+    parse_gate_environment, parse_land_options, publication_failure_reason,
+    reconcile_batch_on_leader_exit, record_gate_environment, retry_pending_batch_logs,
+    select_land_batch_candidates, starving_row, validate_child_cpu_leases,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
 use crate::{cgroup, overflow, preempt, project_quota, resources, socket};
@@ -2880,66 +2881,111 @@ impl Broker {
                     format!("cannot open worker log: {error}"),
                 )
             })?;
-        let mut environment = current.environment.clone();
-        environment.retain(|name, _value| {
-            !name.starts_with("_AGCOORD_") && !name.starts_with("AGCOORD_OVERFLOW_")
-        });
-        if pool.is_none() {
-            // Variables meant only for a run on this machine, such as a workstation
-            // credential, fill in names the submitter left unset. A placed run's executor
-            // never receives them, so they cannot travel to another machine. Submission
-            // refused an invalid entry, so there is nothing else to report here.
-            let local = overflow::parse_local_environment(&current.environment).unwrap_or_default();
-            for (name, value) in local {
-                environment.entry(name).or_insert(value);
+        // A gate whose repository declares its environment receives only those submitter
+        // variables. On this machine a full gate is the worker itself, while a land worker
+        // keeps the whole environment for its Git and forge commands and is handed the
+        // gate's. In a pool the executor keeps the whole environment, which holds its own
+        // credentials, and is told the declared names so that it passes on no others.
+        let declared_gate = match current.kind.as_str() {
+            "full" | "land" => parse_gate_environment(&current.environment)?,
+            _ => None,
+        };
+        let narrowed = declared_gate
+            .as_ref()
+            .filter(|_names| pool.is_none())
+            .map(|names| narrow_gate_environment(&current.environment, names));
+        let coordinator_environment = |mut environment: BTreeMap<String, String>| {
+            environment.retain(|name, _value| {
+                !name.starts_with("_AGCOORD_") && !name.starts_with("AGCOORD_OVERFLOW_")
+            });
+            environment.remove(LAND_GATE_ENVIRONMENT_ENV);
+            if pool.is_none() {
+                // Variables meant only for a run on this machine, such as a workstation
+                // credential, fill in names the submitter left unset. A placed run's executor
+                // never receives them, so they cannot travel to another machine. Submission
+                // refused an invalid entry, so there is nothing else to report here.
+                let local =
+                    overflow::parse_local_environment(&current.environment).unwrap_or_default();
+                for (name, value) in local {
+                    environment.entry(name).or_insert(value);
+                }
             }
-        }
-        environment
-            .entry("PATH".to_owned())
-            .or_insert_with(|| "/usr/bin:/bin".to_owned());
-        environment.insert("AGCOORD_RUN_ID".to_owned(), current.run_id.clone());
-        environment.insert("AGCOORD_RUN_KIND".to_owned(), current.kind.clone());
-        environment.insert(
-            "AGCOORD_STATE_DIR".to_owned(),
-            self.paths.state_dir.to_string_lossy().into_owned(),
-        );
-        if let Some(pool) = pool {
-            environment.insert("AGCOORD_OVERFLOW_POOL".to_owned(), pool.name.clone());
+            environment
+                .entry("PATH".to_owned())
+                .or_insert_with(|| "/usr/bin:/bin".to_owned());
+            environment.insert("AGCOORD_RUN_ID".to_owned(), current.run_id.clone());
+            environment.insert("AGCOORD_RUN_KIND".to_owned(), current.kind.clone());
             environment.insert(
-                "AGCOORD_OVERFLOW_MAX_RUNTIME".to_owned(),
-                pool.max_runtime.to_string(),
+                "AGCOORD_STATE_DIR".to_owned(),
+                self.paths.state_dir.to_string_lossy().into_owned(),
             );
-            environment.insert(
-                "AGCOORD_OVERFLOW_MAX_START_WAIT".to_owned(),
-                pool.max_start_wait.to_string(),
-            );
-            environment.insert(
-                "AGCOORD_OVERFLOW_RESOURCES".to_owned(),
-                serde_json::to_string(&current.resources).unwrap(),
-            );
-            environment.insert(
-                "AGCOORD_OVERFLOW_CONTRACT".to_owned(),
-                serde_json::to_string(&current.resource_contract).unwrap(),
-            );
-            environment.insert(
-                overflow::OVERFLOW_PRIVILEGED_ENV.to_owned(),
-                if pool.privileged { "1" } else { "0" }.to_owned(),
-            );
-        }
-        for name in ["TMPDIR", "TMP", "TEMP"] {
-            environment.remove(name);
-        }
-        if let Some(tmpfs) = &worker_setup.tmpfs {
-            let target = tmpfs.tmpdir().to_string_lossy().into_owned();
-            environment.insert("TMPDIR".to_owned(), target.clone());
-            environment.insert("TMP".to_owned(), target.clone());
-            environment.insert("TEMP".to_owned(), target);
-        }
-        if let Some(project_quota) = &worker_setup.project_quota {
-            let target = project_quota.to_string_lossy().into_owned();
-            environment.insert("TMPDIR".to_owned(), target.clone());
-            environment.insert("TMP".to_owned(), target.clone());
-            environment.insert("TEMP".to_owned(), target);
+            if let Some(pool) = pool {
+                environment.insert("AGCOORD_OVERFLOW_POOL".to_owned(), pool.name.clone());
+                environment.insert(
+                    "AGCOORD_OVERFLOW_MAX_RUNTIME".to_owned(),
+                    pool.max_runtime.to_string(),
+                );
+                environment.insert(
+                    "AGCOORD_OVERFLOW_MAX_START_WAIT".to_owned(),
+                    pool.max_start_wait.to_string(),
+                );
+                environment.insert(
+                    "AGCOORD_OVERFLOW_RESOURCES".to_owned(),
+                    serde_json::to_string(&current.resources).unwrap(),
+                );
+                environment.insert(
+                    "AGCOORD_OVERFLOW_CONTRACT".to_owned(),
+                    serde_json::to_string(&current.resource_contract).unwrap(),
+                );
+                environment.insert(
+                    overflow::OVERFLOW_PRIVILEGED_ENV.to_owned(),
+                    if pool.privileged { "1" } else { "0" }.to_owned(),
+                );
+                if let Some(names) = &declared_gate {
+                    environment.insert(
+                        OVERFLOW_GATE_ENVIRONMENT_ENV.to_owned(),
+                        serde_json::to_string(names).unwrap(),
+                    );
+                }
+            }
+            for name in ["TMPDIR", "TMP", "TEMP"] {
+                environment.remove(name);
+            }
+            if let Some(tmpfs) = &worker_setup.tmpfs {
+                let target = tmpfs.tmpdir().to_string_lossy().into_owned();
+                environment.insert("TMPDIR".to_owned(), target.clone());
+                environment.insert("TMP".to_owned(), target.clone());
+                environment.insert("TEMP".to_owned(), target);
+            }
+            if let Some(project_quota) = &worker_setup.project_quota {
+                let target = project_quota.to_string_lossy().into_owned();
+                environment.insert("TMPDIR".to_owned(), target.clone());
+                environment.insert("TMP".to_owned(), target.clone());
+                environment.insert("TEMP".to_owned(), target);
+            }
+            environment
+        };
+        let environment = match (current.kind.as_str(), narrowed) {
+            ("full", Some(narrowed)) => coordinator_environment(narrowed),
+            (_, narrowed) => {
+                let mut environment = coordinator_environment(current.environment.clone());
+                if let Some(narrowed) = narrowed {
+                    // The worker's own scratch variables are the ones that follow what
+                    // was really mounted, so the gate takes those from the worker.
+                    let mut gate = coordinator_environment(narrowed);
+                    for name in ["TMPDIR", "TMP", "TEMP"] {
+                        gate.remove(name);
+                    }
+                    environment.insert(
+                        LAND_GATE_ENVIRONMENT_ENV.to_owned(),
+                        serde_json::to_string(&gate).unwrap(),
+                    );
+                }
+                environment
+            }
+        };
+        if matches!(current.kind.as_str(), "full" | "land") {
+            record_gate_environment(&connection, &current, pool.is_none())?;
         }
         let worker_command = self.worker_command(&connection, &current, pool)?;
         let mut pending = match PendingWorker::spawn(

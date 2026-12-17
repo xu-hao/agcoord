@@ -52,7 +52,7 @@ Canonical contracts, schemas, and architecture. Guides link here for exact rules
 - [Contributor workflow](contributing.md) — tracking, isolation, validation, landing, and cleanup.
 - [Packaging and release](releasing.md) — distribution identity, validation, and publication.
 - [Session handoff format](session_handoff_format.md) — report changed work and open decisions.
-- [Asset sources](assets/README.md) — mascot provenance and reuse requirements.
+- [Asset sources](assets/README.md) — mascot provenance, the terminal UI screenshots, and the command that regenerates them.
 
 ```{toctree}
 :hidden:

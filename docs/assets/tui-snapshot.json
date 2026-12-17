@@ -1,0 +1,735 @@
+{
+  "protocol": 5,
+  "broker_pid": 3437656,
+  "captured_at": "2026-09-05T09:41:12+00:00",
+  "capacities": {
+    "jobs": 4,
+    "cpu": 8,
+    "memory": 25769803776,
+    "tmpfs": 8589934592
+  },
+  "allocations": {
+    "jobs": 2,
+    "cpu": 6,
+    "memory": 12884901888,
+    "tmpfs": 6442450944
+  },
+  "waiting": {
+    "jobs": 2,
+    "cpu": 6,
+    "memory": 12884901888,
+    "tmpfs": 6442450944
+  },
+  "resource_bindings": {},
+  "resource_capabilities": {},
+  "maintenance": null,
+  "local_runtime": {
+    "privileged": false,
+    "capabilities": []
+  },
+  "overflow_pools": [
+    {
+      "name": "gcp-batch",
+      "capacities": {
+        "jobs": 4,
+        "cpu": 32
+      },
+      "allocations": {
+        "jobs": 1,
+        "cpu": 8
+      },
+      "waiting": {
+        "jobs": 2,
+        "cpu": 6
+      },
+      "max_claim": {},
+      "wait_threshold": 60,
+      "max_start_wait": 900,
+      "max_runtime": 3600,
+      "capabilities": [],
+      "privileged": false,
+      "available": true,
+      "unavailable_since": null,
+      "probe_at": null,
+      "probe_run_id": null,
+      "last_error": null,
+      "consecutive_prestart_failures": 0,
+      "failure_threshold": 3,
+      "probe_after": 900,
+      "capacity_backoff": null,
+      "consecutive_start_wait_timeouts": 0,
+      "budget": {
+        "cpu_hours_per_day": 120.0,
+        "used_cpu_hours": 41.5,
+        "remaining_cpu_hours": 78.5,
+        "reserved_cpu_hours": 10.0,
+        "rollover_utc": "00:00"
+      },
+      "cpu_hour_price": 0.04
+    }
+  ],
+  "active": [
+    {
+      "run_id": "land-8c1f2a9d4e07",
+      "sequence": 1,
+      "status": "running",
+      "kind": "land",
+      "label": "land PR 57: retry budget",
+      "agent": "claude-a",
+      "repository_id": "repo-api",
+      "repository": "github.com/acme/api",
+      "worktree_id": "worktree-1",
+      "checkout": "/work/api-issue-57-retry-budget",
+      "branch": "issue-57-retry-budget",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "barrier": true,
+      "resources": {
+        "jobs": 1,
+        "cpu": 4,
+        "memory": 8589934592,
+        "tmpfs": 4294967296
+      },
+      "resource_contract": {
+        "jobs": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "cpu": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "memory": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "tmpfs": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        }
+      },
+      "resource_receipt": {
+        "requested": {
+          "jobs": 1,
+          "cpu": 4,
+          "memory": 8589934592,
+          "tmpfs": 4294967296
+        },
+        "applied": {},
+        "peak": {},
+        "events": []
+      },
+      "blocked_by": [],
+      "pool": null,
+      "gate_run_id": null,
+      "publication": {
+        "adapter": "github",
+        "request": 57
+      },
+      "batch": null,
+      "failure_reason": null,
+      "phase": "gating",
+      "gate_exit_status": null,
+      "caller_pid": 40001,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "created_at": "2026-09-05T09:37:56+00:00",
+      "started_at": "2026-09-05T09:37:59+00:00",
+      "finished_at": null,
+      "exit_status": null,
+      "worker_pid": 50001,
+      "cancel_requested": false,
+      "log_bytes": 32768,
+      "position": null
+    },
+    {
+      "run_id": "check-5d2e77b1c3a9",
+      "sequence": 2,
+      "status": "running",
+      "kind": "check",
+      "label": "issue-61 unit tests",
+      "agent": "claude-c",
+      "repository_id": "repo-web",
+      "repository": "github.com/acme/web",
+      "worktree_id": "worktree-2",
+      "checkout": "/work/web-issue-61-tablist-arrows",
+      "branch": "issue-61-tablist-arrows",
+      "head_sha": null,
+      "barrier": false,
+      "resources": {
+        "jobs": 1,
+        "cpu": 2,
+        "memory": 4294967296,
+        "tmpfs": 2147483648
+      },
+      "resource_contract": {
+        "jobs": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "cpu": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "memory": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "tmpfs": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        }
+      },
+      "resource_receipt": {
+        "requested": {
+          "jobs": 1,
+          "cpu": 2,
+          "memory": 4294967296,
+          "tmpfs": 2147483648
+        },
+        "applied": {},
+        "peak": {},
+        "events": []
+      },
+      "blocked_by": [],
+      "pool": null,
+      "gate_run_id": null,
+      "publication": null,
+      "batch": null,
+      "failure_reason": null,
+      "phase": "running",
+      "gate_exit_status": null,
+      "caller_pid": 40002,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "created_at": "2026-09-05T09:40:24+00:00",
+      "started_at": "2026-09-05T09:40:27+00:00",
+      "finished_at": null,
+      "exit_status": null,
+      "worker_pid": 50002,
+      "cancel_requested": false,
+      "log_bytes": 32768,
+      "position": null
+    },
+    {
+      "run_id": "check-3c9e8d7f6a51",
+      "sequence": 9,
+      "status": "running",
+      "kind": "check",
+      "label": "issue-65 integration tests",
+      "agent": "codex-b",
+      "repository_id": "repo-api",
+      "repository": "github.com/acme/api",
+      "worktree_id": "worktree-9",
+      "checkout": "/work/api-issue-65-audit-log",
+      "branch": "issue-65-audit-log",
+      "head_sha": null,
+      "barrier": false,
+      "resources": {
+        "jobs": 1,
+        "cpu": 8
+      },
+      "resource_contract": {
+        "jobs": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "cpu": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        }
+      },
+      "resource_receipt": {
+        "requested": {
+          "jobs": 1,
+          "cpu": 8
+        },
+        "applied": {},
+        "peak": {},
+        "events": []
+      },
+      "blocked_by": [],
+      "pool": "gcp-batch",
+      "gate_run_id": null,
+      "publication": null,
+      "batch": null,
+      "failure_reason": null,
+      "phase": "running",
+      "gate_exit_status": null,
+      "caller_pid": 40009,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "created_at": "2026-09-05T09:39:37+00:00",
+      "started_at": "2026-09-05T09:39:40+00:00",
+      "finished_at": null,
+      "exit_status": null,
+      "worker_pid": 50009,
+      "cancel_requested": false,
+      "log_bytes": 32768,
+      "position": null
+    }
+  ],
+  "queued": [
+    {
+      "run_id": "full-0a3b6c9d2e5f",
+      "sequence": 3,
+      "status": "queued",
+      "kind": "full",
+      "label": "full repository suite",
+      "agent": "codex-b",
+      "repository_id": "repo-api",
+      "repository": "github.com/acme/api",
+      "worktree_id": "worktree-3",
+      "checkout": "/work/api-issue-63-cache-headers",
+      "branch": "issue-63-cache-headers",
+      "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "barrier": false,
+      "resources": {
+        "jobs": 1,
+        "cpu": 4,
+        "memory": 8589934592,
+        "tmpfs": 4294967296
+      },
+      "resource_contract": {
+        "jobs": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "cpu": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "memory": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "tmpfs": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        }
+      },
+      "resource_receipt": {
+        "requested": {
+          "jobs": 1,
+          "cpu": 4,
+          "memory": 8589934592,
+          "tmpfs": 4294967296
+        },
+        "applied": {},
+        "peak": {},
+        "events": []
+      },
+      "blocked_by": [],
+      "pool": null,
+      "gate_run_id": null,
+      "publication": null,
+      "batch": null,
+      "failure_reason": null,
+      "phase": "queued",
+      "gate_exit_status": null,
+      "caller_pid": 40003,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "created_at": "2026-09-05T09:40:41+00:00",
+      "started_at": null,
+      "finished_at": null,
+      "exit_status": null,
+      "worker_pid": null,
+      "cancel_requested": false,
+      "log_bytes": 0,
+      "position": 1
+    },
+    {
+      "run_id": "check-e4f5a6b7c8d9",
+      "sequence": 4,
+      "status": "queued",
+      "kind": "check",
+      "label": "issue-64 frontend build",
+      "agent": "claude-c",
+      "repository_id": "repo-web",
+      "repository": "github.com/acme/web",
+      "worktree_id": "worktree-4",
+      "checkout": "/work/web-issue-64-settings-panel",
+      "branch": "issue-64-settings-panel",
+      "head_sha": null,
+      "barrier": false,
+      "resources": {
+        "jobs": 1,
+        "cpu": 2,
+        "memory": 4294967296,
+        "tmpfs": 2147483648
+      },
+      "resource_contract": {
+        "jobs": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "cpu": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "memory": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "tmpfs": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        }
+      },
+      "resource_receipt": {
+        "requested": {
+          "jobs": 1,
+          "cpu": 2,
+          "memory": 4294967296,
+          "tmpfs": 2147483648
+        },
+        "applied": {},
+        "peak": {},
+        "events": []
+      },
+      "blocked_by": [],
+      "pool": null,
+      "gate_run_id": null,
+      "publication": null,
+      "batch": null,
+      "failure_reason": null,
+      "phase": "queued",
+      "gate_exit_status": null,
+      "caller_pid": 40004,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "created_at": "2026-09-05T09:41:00+00:00",
+      "started_at": null,
+      "finished_at": null,
+      "exit_status": null,
+      "worker_pid": null,
+      "cancel_requested": false,
+      "log_bytes": 0,
+      "position": 2
+    }
+  ],
+  "recent": [
+    {
+      "run_id": "land-2b7d41c0a9e8",
+      "sequence": 5,
+      "status": "passed",
+      "kind": "land",
+      "label": "land PR 55: pagination",
+      "agent": "claude-a",
+      "repository_id": "repo-api",
+      "repository": "github.com/acme/api",
+      "worktree_id": "worktree-5",
+      "checkout": "/work/api-issue-55-pagination",
+      "branch": "issue-55-pagination",
+      "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+      "barrier": true,
+      "resources": {
+        "jobs": 1,
+        "cpu": 2
+      },
+      "resource_contract": {
+        "jobs": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "cpu": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        }
+      },
+      "resource_receipt": {
+        "requested": {
+          "jobs": 1,
+          "cpu": 2
+        },
+        "applied": {},
+        "peak": {},
+        "events": []
+      },
+      "blocked_by": [],
+      "pool": null,
+      "gate_run_id": null,
+      "publication": {
+        "adapter": "github",
+        "request": 55
+      },
+      "batch": null,
+      "failure_reason": null,
+      "phase": "complete",
+      "gate_exit_status": null,
+      "caller_pid": 40005,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "created_at": "2026-09-05T09:26:52+00:00",
+      "started_at": "2026-09-05T09:26:55+00:00",
+      "finished_at": "2026-09-05T09:33:05+00:00",
+      "exit_status": 0,
+      "worker_pid": null,
+      "cancel_requested": false,
+      "log_bytes": 32768,
+      "position": null
+    },
+    {
+      "run_id": "check-9a8b7c6d5e4f",
+      "sequence": 6,
+      "status": "failed",
+      "kind": "check",
+      "label": "issue-61 unit tests",
+      "agent": "claude-c",
+      "repository_id": "repo-web",
+      "repository": "github.com/acme/web",
+      "worktree_id": "worktree-6",
+      "checkout": "/work/web-issue-61-tablist-arrows",
+      "branch": "issue-61-tablist-arrows",
+      "head_sha": null,
+      "barrier": false,
+      "resources": {
+        "jobs": 1,
+        "cpu": 2
+      },
+      "resource_contract": {
+        "jobs": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "cpu": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        }
+      },
+      "resource_receipt": {
+        "requested": {
+          "jobs": 1,
+          "cpu": 2
+        },
+        "applied": {},
+        "peak": {},
+        "events": []
+      },
+      "blocked_by": [],
+      "pool": null,
+      "gate_run_id": null,
+      "publication": null,
+      "batch": null,
+      "failure_reason": "gate-exit",
+      "phase": "complete",
+      "gate_exit_status": 1,
+      "caller_pid": 40006,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "created_at": "2026-09-05T09:31:32+00:00",
+      "started_at": "2026-09-05T09:31:35+00:00",
+      "finished_at": "2026-09-05T09:32:45+00:00",
+      "exit_status": 1,
+      "worker_pid": null,
+      "cancel_requested": false,
+      "log_bytes": 32768,
+      "position": null
+    },
+    {
+      "run_id": "check-7f4c90a1b2e3",
+      "sequence": 7,
+      "status": "passed",
+      "kind": "check",
+      "label": "issue-63 endpoint tests",
+      "agent": "codex-b",
+      "repository_id": "repo-api",
+      "repository": "github.com/acme/api",
+      "worktree_id": "worktree-7",
+      "checkout": "/work/api-issue-63-cache-headers",
+      "branch": "issue-63-cache-headers",
+      "head_sha": null,
+      "barrier": false,
+      "resources": {
+        "jobs": 1,
+        "cpu": 8
+      },
+      "resource_contract": {
+        "jobs": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "cpu": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        }
+      },
+      "resource_receipt": {
+        "requested": {
+          "jobs": 1,
+          "cpu": 8
+        },
+        "applied": {},
+        "peak": {},
+        "events": []
+      },
+      "blocked_by": [],
+      "pool": "gcp-batch",
+      "gate_run_id": null,
+      "publication": null,
+      "batch": null,
+      "failure_reason": null,
+      "phase": "complete",
+      "gate_exit_status": null,
+      "caller_pid": 40007,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "created_at": "2026-09-05T09:20:07+00:00",
+      "started_at": "2026-09-05T09:20:10+00:00",
+      "finished_at": "2026-09-05T09:22:40+00:00",
+      "exit_status": 0,
+      "worker_pid": null,
+      "cancel_requested": false,
+      "log_bytes": 32768,
+      "position": null
+    },
+    {
+      "run_id": "land-6e5d4c3b2a19",
+      "sequence": 8,
+      "status": "failed",
+      "kind": "land",
+      "label": "land PR 52: rate limits",
+      "agent": "claude-a",
+      "repository_id": "repo-api",
+      "repository": "github.com/acme/api",
+      "worktree_id": "worktree-8",
+      "checkout": "/work/api-issue-52-rate-limits",
+      "branch": "issue-52-rate-limits",
+      "head_sha": "dddddddddddddddddddddddddddddddddddddddd",
+      "barrier": true,
+      "resources": {
+        "jobs": 1,
+        "cpu": 2
+      },
+      "resource_contract": {
+        "jobs": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        },
+        "cpu": {
+          "backend": null,
+          "kind": "generic",
+          "mode": "admission-only",
+          "unit": "admission-unit"
+        }
+      },
+      "resource_receipt": {
+        "requested": {
+          "jobs": 1,
+          "cpu": 2
+        },
+        "applied": {},
+        "peak": {},
+        "events": []
+      },
+      "blocked_by": [],
+      "pool": null,
+      "gate_run_id": null,
+      "publication": {
+        "adapter": "github",
+        "request": 52
+      },
+      "batch": null,
+      "failure_reason": "stale-main",
+      "phase": "complete",
+      "gate_exit_status": null,
+      "caller_pid": 40008,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "created_at": "2026-09-05T09:03:12+00:00",
+      "started_at": "2026-09-05T09:03:15+00:00",
+      "finished_at": "2026-09-05T09:08:35+00:00",
+      "exit_status": 1,
+      "worker_pid": null,
+      "cancel_requested": false,
+      "log_bytes": 32768,
+      "position": null
+    }
+  ]
+}

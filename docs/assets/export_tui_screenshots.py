@@ -1,0 +1,78 @@
+"""Regenerate the terminal UI screenshots from the kept synthetic snapshot.
+
+Run from a checkout with the package and its Textual dependency installed:
+
+    python docs/assets/export_tui_screenshots.py
+
+The command starts the current `agc tui` application against the fixed in-memory snapshot in
+`tui-snapshot.json` (neutral repositories, agents, labels, and timestamps; no broker,
+credentials, or network), drives it through Textual's test pilot, and writes two SVG exports
+next to the snapshot: `agcoord-tui.svg` (the jobs view with the second row selected) and
+`agcoord-tui-utilization.svg` (the utilization view). `--output-dir` writes them elsewhere.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+
+HERE = Path(__file__).resolve().parent
+SNAPSHOT = HERE / "tui-snapshot.json"
+SIZE = (100, 24)
+JOBS_IMAGE = "agcoord-tui.svg"
+UTILIZATION_IMAGE = "agcoord-tui-utilization.svg"
+
+
+class SnapshotClient:
+    """The read-only client surface the application uses, answered from one snapshot."""
+
+    def __init__(self, snapshot: dict) -> None:
+        self._snapshot = snapshot
+
+    def snapshot(self, **_filters: object) -> dict:
+        return deepcopy(self._snapshot)
+
+
+async def _settled(pilot) -> None:
+    for _ in range(10):
+        await pilot.pause()
+        if not list(pilot.app.workers):
+            break
+        await pilot.app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+async def export(snapshot_path: Path, output_dir: Path) -> list[Path]:
+    from agcoord.tui import build_app
+
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    app = build_app(lambda: SnapshotClient(snapshot), refresh_interval=3600)
+    written = []
+    async with app.run_test(size=SIZE) as pilot:
+        await _settled(pilot)
+        await pilot.press("down")
+        await _settled(pilot)
+        written.append(Path(app.save_screenshot(JOBS_IMAGE, str(output_dir))))
+        await pilot.press("u")
+        await _settled(pilot)
+        written.append(Path(app.save_screenshot(UTILIZATION_IMAGE, str(output_dir))))
+    return written
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--snapshot", type=Path, default=SNAPSHOT)
+    parser.add_argument("--output-dir", type=Path, default=HERE)
+    arguments = parser.parse_args(argv)
+    for path in asyncio.run(export(arguments.snapshot, arguments.output_dir)):
+        print(path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

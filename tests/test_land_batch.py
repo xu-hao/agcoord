@@ -1085,11 +1085,13 @@ def test_land_batch_records_publish_failure_reuse_full_and_requeued_follower_reb
     bin_dir2 = _install_stateful_gh(tmp_path / "bin-rq", remote2, state_file2, tmp_path / "gh-rq.jsonl")
     gate_entered = tmp_path / "rq-entered"
     gate_release = tmp_path / "rq-release"
+    # Members of one batch share their gate environment, so a file arms the pause.
+    gate_armed = tmp_path / "rq-armed"
     gate_cmd = _python(
         """
 import os, sys, time
 from pathlib import Path
-if os.environ.get("PAUSE_FIRST") == "1" and not Path(sys.argv[1]).exists():
+if Path(sys.argv[3]).exists() and not Path(sys.argv[1]).exists():
     Path(sys.argv[1]).touch()
     while not Path(sys.argv[2]).exists():
         time.sleep(0.02)
@@ -1098,6 +1100,7 @@ if Path("bad63.txt").exists():
 """,
         gate_entered,
         gate_release,
+        gate_armed,
     )
     # First record a passed `full` receipt for PR #62 with identical gate command!
     full62 = client.submit(
@@ -1110,13 +1113,14 @@ if Path("bad63.txt").exists():
         environment=_env_with_gh(bin_dir2),
     )
     _wait_terminal(client, full62, "passed")
+    gate_armed.touch()
 
     hold_rq, release_rq = _submit_hold(client, tmp_path, checkouts2[61], "rq")
     r61 = client.submit_land(
         "github", 61, gate_cmd, checkout=str(checkouts2[61]),
         label="land #61 cancelled leader",
         resources={"jobs": 1}, caller_pid=os.getpid(),
-        environment=_env_with_gh(bin_dir2, {"PAUSE_FIRST": "1"}),
+        environment=_env_with_gh(bin_dir2),
     )
     r62 = client.submit_land(
         "github", 62, gate_cmd, checkout=str(checkouts2[62]),

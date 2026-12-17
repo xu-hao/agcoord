@@ -36,6 +36,22 @@ versioning; dates use ISO 8601.
   one is unavailable. The broker digest changes with the toolchain and is pinned at the next
   release. #541 — Pin the native broker C toolchain so Ubuntu point updates cannot break the
   build.
+- A repository can declare its gate environment: `environment = ["NAME", ...]` under `[gate]`
+  in `agcoord.toml` or `[tool.agcoord]`. An `agc full` or `agc land` gate on this machine
+  then receives only those variables from the submitting shell, besides what AGCoord sets for
+  the job, so its verdict no longer depends on a tool override, a `PATH` without a toolchain,
+  or another worktree's virtual environment. `agc repo-config` prints the list and refuses a
+  malformed one, and `CoordinatorClient.submit` and `submit_land` accept it as
+  `gate_environment`. Queued `land` requests are now gated together only when their gates
+  receive identical submitter variables: the declared ones when the repository declares them,
+  otherwise the whole captured environment. A batch gate or bisection slice previously ran
+  every member under the leader's environment. Repositories without a declaration batch only
+  from identical shells until they add one. In an overflow pool the built-in executors forward
+  a `--env` variable to such a gate only when the repository also declares it.
+  `agc land --reuse-full` now reuses a full verdict only from an identical gate environment,
+  and not one recorded before this release. Upgrade the client and the host broker together:
+  an older broker ignores the declaration. #519 — A batched land gate runs every member under
+  the leader's captured environment, not each submitter's.
 
 ## 0.15.0 — 2026-12-17
 

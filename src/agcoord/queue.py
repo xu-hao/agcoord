@@ -86,6 +86,25 @@ LAND_AVOID_ENV = "_AGCOORD_LAND_AVOID"
 LAND_REUSE_ENV = "_AGCOORD_LAND_REUSE_FULL"
 LAND_DEDUCTIVE_BISECT_ENV = "_AGCOORD_LAND_DEDUCTIVE_BISECT"
 BATCH_ATTRIBUTION_FILE_ENV = "AGCOORD_BATCH_ATTRIBUTION_FILE"
+#: The names a repository declares as its gate environment, sent with the submission.
+GATE_ENVIRONMENT_ENV = "_AGCOORD_GATE_ENVIRONMENT"
+#: The complete environment the broker hands a land worker for a declared gate.
+LAND_GATE_ENVIRONMENT_ENV = "AGCOORD_LAND_GATE_ENVIRONMENT"
+_GATE_ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+#: Variables AGCoord sets for every job, which a submitter's value can never reach.
+_COORDINATOR_SET_NAMES = frozenset(
+    {
+        RUN_ID_ENV,
+        RUN_KIND_ENV,
+        STATE_DIR_ENV,
+        BATCH_ATTRIBUTION_FILE_ENV,
+        LAND_GATE_ENVIRONMENT_ENV,
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+    }
+)
+_COORDINATOR_SET_PREFIXES = ("_AGCOORD_", "AGCOORD_OVERFLOW_")
 RUN_KINDS = frozenset({"check", "full", "merge", "land"})
 RUN_PHASES = frozenset({
     "queued", "running", "preflight", "gating", "publishing", "complete",
@@ -651,6 +670,43 @@ def _validate_avoid_commits(value: object) -> tuple[str, ...]:
         if sha not in selected:
             selected.append(sha)
     return tuple(selected)
+
+
+def validate_gate_environment(names: object) -> tuple[str, ...] | None:
+    """Return a declared gate environment as sorted variable names, or ``None`` for none.
+
+    A declaration is a list of distinct names. A name AGCoord sets for the job itself is
+    refused, because the gate would never see the submitter's value for it.
+    """
+    if names is None:
+        return None
+    if not isinstance(names, (list, tuple)):
+        raise CoordinatorError("gate environment must be a list of variable names")
+    selected: list[str] = []
+    for name in names:
+        if not isinstance(name, str) or _GATE_ENVIRONMENT_NAME.fullmatch(name) is None:
+            raise CoordinatorError(
+                f"gate environment: {name!r} is not a valid variable name "
+                "(letters, digits, and underscores, not starting with a digit)"
+            )
+        if name in _COORDINATOR_SET_NAMES or name.startswith(_COORDINATOR_SET_PREFIXES):
+            raise CoordinatorError(
+                f"gate environment: {name!r} is set by AGCoord for every job and cannot "
+                "come from the submitter"
+            )
+        if name in selected:
+            raise CoordinatorError(f"gate environment: names {name!r} twice")
+        selected.append(name)
+    return tuple(sorted(selected))
+
+
+def _declare_gate_environment(
+    environment: dict[str, str], names: tuple[str, ...] | None,
+) -> None:
+    if GATE_ENVIRONMENT_ENV in environment:
+        raise CoordinatorError(f"gate environment uses the reserved {GATE_ENVIRONMENT_ENV} name")
+    if names is not None:
+        environment[GATE_ENVIRONMENT_ENV] = json.dumps(list(names), separators=(",", ":"))
 
 
 def _validate_environment(environment: Mapping[str, str] | None) -> dict[str, str]:
@@ -1639,13 +1695,20 @@ class CoordinatorClient:
         require_capabilities: Sequence[str] | None = None,
         runtimes: Sequence[str] | None = None,
         preempt: bool = True,
+        gate_environment: Sequence[str] | None = None,
     ) -> str:
         """Submit a check or a full gate and return its run ID.
 
         ``preempt=False`` opts a check out of preemption: the broker then never stops it
         to let an older starving row start. A full gate is never preempted either way.
+
+        ``gate_environment`` names the only variables of ``environment`` that a full gate
+        run on this machine receives; ``None`` gives it the whole environment.
         """
         selected_command = _validate_command(command)
+        selected_gate_environment = validate_gate_environment(gate_environment)
+        if selected_gate_environment is not None and kind != "full":
+            raise CoordinatorError("only a full or land gate takes a gate environment")
         if not isinstance(preempt, bool):
             raise CoordinatorError("preempt must be boolean")
         if kind not in RUN_KINDS:
@@ -1691,6 +1754,7 @@ class CoordinatorClient:
             require_capabilities=selected_capabilities,
             runtimes=selected_runtimes,
             preempt=preempt,
+            gate_environment=selected_gate_environment,
         )
 
     def _prepare_submission(
@@ -1752,6 +1816,7 @@ class CoordinatorClient:
         require_capabilities: Sequence[str] = (),
         runtimes: Sequence[str] = (),
         preempt: bool = True,
+        gate_environment: tuple[str, ...] | None = None,
     ) -> str:
         environment, effective_overflow = _placement_environment(
             prepared.environment,
@@ -1761,6 +1826,7 @@ class CoordinatorClient:
             require_capabilities=require_capabilities,
             runtimes=runtimes,
         )
+        _declare_gate_environment(environment, gate_environment)
         if NO_PREEMPT_ENV in environment:
             raise CoordinatorError(f"gate environment uses the reserved {NO_PREEMPT_ENV} name")
         if kind == "check" and not preempt:
@@ -1973,8 +2039,10 @@ class CoordinatorClient:
         overflow: bool | None = None,
         require_capabilities: Sequence[str] | None = None,
         runtimes: Sequence[str] | None = None,
+        gate_environment: Sequence[str] | None = None,
     ) -> str:
         selected_command = _validate_command(command)
+        selected_gate_environment = validate_gate_environment(gate_environment)
         if adapter != "github":
             raise CoordinatorError(f"unknown publication adapter {adapter!r}")
         if not isinstance(request, int) or isinstance(request, bool) or request <= 0:
@@ -2029,6 +2097,7 @@ class CoordinatorClient:
             overflow=overflow,
             require_capabilities=selected_capabilities,
             runtimes=selected_runtimes,
+            gate_environment=selected_gate_environment,
         )
 
     def _native_submit_land(
@@ -2049,6 +2118,7 @@ class CoordinatorClient:
         overflow: bool | None = None,
         require_capabilities: Sequence[str] = (),
         runtimes: Sequence[str] = (),
+        gate_environment: tuple[str, ...] | None = None,
     ) -> str:
         selected_environment, effective_overflow = _placement_environment(
             prepared.environment,
@@ -2058,6 +2128,7 @@ class CoordinatorClient:
             require_capabilities=require_capabilities,
             runtimes=runtimes,
         )
+        _declare_gate_environment(selected_environment, gate_environment)
         selected_avoid = _validate_avoid_commits(avoid_commits)
         if LAND_TARGET_SYNC_ENV in selected_environment:
             raise CoordinatorError(
