@@ -20,6 +20,13 @@ environment.
   every member under the leader's environment. Repositories without a declaration batch only
   from identical shells until they add one. #519 — A batched land gate runs every member under
   the leader's captured environment, not each submitter's.
+- This repository's own gate now tests only the tree it gates. Its configured command
+  imports Python from the gate tree's `src` and clears `AGCOORD_TEST_NATIVE_BROKER`, so
+  `agc full` and `agc land` no longer test a prebuilt broker or another checkout's Python
+  taken from the submitter's environment. The contributor guide says the prebuilt-broker
+  override is for local runs only. #518 — The repository's gate honours a prebuilt-broker
+  override from the submitter's environment, so a gate can test a broker built from another
+  tree.
 
 ## 0.15.0 — 2026-12-17
 
