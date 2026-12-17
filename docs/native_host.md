@@ -173,17 +173,30 @@ from that directory. The same commands apply to SSH, Batch, and Cloud Run entrie
 1. **Drain the selected spool.** The drain guard closes new submissions and waits for
    queued and running work to finish. At `state: "drained"` and `live: 0`, the outgoing
    broker releases `broker.lock`. The managed service stays stopped (`Restart=on-failure`).
+   Waiting for a long queue can take hours. With `cancel_queued=1` set, the commands drain
+   with [`agc drain --cancel-queued`](coordinator.md#durable-maintenance-drain) instead:
+   running work still finishes, and every row still queued ends `cancelled` with exit
+   status `130` and the drain's reason appended to its log, to be submitted again after the
+   update. The commands print each cancelled run ID.
 2. **Back up and atomically replace the configuration.** Keep the printed spool, drain ID,
-   and backup path. The mode-`0600` replacement preserves the order of existing pools.
+   and backup path. The mode-`0600` replacement preserves the order of existing pools and
+   replaces a pool of the same name in place. The broker tries pools from first to last, so
+   decide where a new pool belongs: it is appended unless `pool_index` is set, where
+   `pool_index=0` inserts it first and `pool_index=1` after the first existing pool. A
+   machine that costs nothing to use usually goes before pools that bill for use.
 3. **Verify the pool while drained.** With no live owner, `agc --json list` reads the
    edited configuration through the native snapshot and checks the pool schema. The
    update commands also check the drain ID and the requested pool settings.
 4. **Resume that drain and verify the new broker.** A drained spool refuses startup
    with `broker-drained`. Resume requires the exact ID and a released lock
    (`broker-resume-owner-live`). The commands then restart the managed user service
-   and check its live snapshot for the same pool.
+   and poll its live snapshot for the same pool for up to 60 seconds, because a
+   restarted broker takes some seconds to publish one. A check made once, straight
+   after the restart, can fail although the update succeeded.
 
-If the edit or drained snapshot fails, the drain guard remains in place. For a startup
+If the edit or drained snapshot fails, the drain guard remains in place. If the final
+poll gives up, the configuration is replaced and the drain resumed; restore only after
+confirming that the broker failed to start. For a startup
 failure, inspect `journalctl --user -u agcoord-broker.service` and `broker.log` in the
 printed spool. If a broker already owns the spool again, drain it before restoring the
 backup and use the new drain ID.
@@ -212,8 +225,16 @@ no owner, set `drain_id` to an empty string. Run the restore in Bash.
   if [[ $managed == true ]]; then
     systemctl --user restart agcoord-broker.service
   fi
-  agc --state-dir "$state_dir" --json list | jq -es '
-    length == 1 and (.[0] | .broker_pid != null and .maintenance == null)'
+  deadline=$((SECONDS + 60))
+  until agc --state-dir "$state_dir" --json list 2>/dev/null | jq -es '
+    length == 1 and (.[0] | .broker_pid != null and .maintenance == null)' >/dev/null; do
+    if ((SECONDS >= deadline)); then
+      printf 'The restored broker did not publish a snapshot within 60 seconds\n' >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  printf 'The broker serves the restored configuration\n'
 )
 ```
 

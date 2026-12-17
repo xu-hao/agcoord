@@ -55,6 +55,57 @@ command -v timeout
 Keep host administration separate from running builds; the remote build user does not
 need AGCoord or forge credentials.
 
+### Keep the destination reachable
+
+The broker places a job whenever the pool has room, so the destination must answer SSH
+at any hour under one name:
+
+- **Stay awake.** A desktop or laptop distribution may suspend an idle machine. Disable
+  that on the destination:
+
+  ```bash
+  sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+  ```
+
+- **Keep one address.** Give the destination a DHCP reservation or a name that always
+  resolves to it. The enrolled host key in step 2 is recorded under the name or address
+  in the pool's destination, so a destination that moves fails strict host-key checking
+  as well as the connection.
+- **Prefer a wired link.** The executor streams the toolchain image and every job's source
+  over SSH. A destination that drops off during a transfer stalls that job's preparation
+  until the pool's `max_start_wait` ends it, and the job is then requeued. Adding
+  `--ssh-option ServerAliveInterval=15` in step 4 makes `ssh` give up on a silent
+  connection after about 45 seconds instead.
+
+### User namespaces on an Ubuntu destination
+
+Skip this section unless the pool will set `"privileged": true` so that jobs can use
+nested sandbox tools such as `bwrap`. A privileged pool advertises the `userns`
+capability, but the destination's kernel policy still decides whether a process in the
+container may create a user namespace.
+
+Ubuntu sets `kernel.apparmor_restrict_unprivileged_userns=1`. With it, a process that
+is root in the privileged container can create a user namespace, but one running as a
+non-root image `USER` cannot: `bwrap` fails with
+`setting up uid map: Permission denied`. Keep the sysctl on; it protects every other
+program on the destination. Instead, as the destination's administrator, install an
+AppArmor profile that attaches to the sandbox tool's path and grants it `userns`. The
+profile attaches by path inside the container too, so name the path the toolchain image
+installs the tool at, usually `/usr/bin/bwrap`. Ubuntu publishes such a profile for
+`bwrap`, named `bwrap-userns-restrict`, among AppArmor's extra profiles (the
+`apparmor-profiles` package installs them under `/usr/share/apparmor/extra-profiles/`).
+Copy it into `/etc/apparmor.d/` and load it:
+
+```bash
+sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
+Files in `/etc/apparmor.d/` are loaded again at boot. The profile applies to that path
+for every user of the destination, not only to overflow jobs.
+[Step 5](#verify-user-namespaces-on-a-privileged-pool) checks the result with the job's
+own container options.
+
 ## Step 2: Configure non-interactive SSH
 
 Perform the local setup as **the user that runs the broker**. In user mode this is the
@@ -171,7 +222,9 @@ Put **all executor options before the destination**. Add repeated `--ssh-option`
 entries for options such as `Port=2222` or `IdentitiesOnly=yes`. `--remote-runtime podman`
 selects remote Podman; `--runtime podman` selects local Podman. Add `--env CHECK_MODE`
 to forward that variable from the submitting environment; the container does not
-otherwise inherit it. `privileged: true` enables privileged execution and implies
+otherwise inherit it, and
+[no credential file reaches it](#credentials-and-a-shared-result-cache).
+`privileged: true` enables privileged execution and implies
 `userns`; review the [shared capability guidance](overflow.md#3-choose-capabilities-and-defaults)
 before changing it. Prefer the pool flag over an executor-only `--privileged` flag,
 so the scheduler knows what the pool provides.
@@ -192,9 +245,21 @@ with `jq` and Python 3 available. If you normally pass `--state-dir`, set
 `$HOME/.local/state/agcoord`. For the packaged managed service, select the user
 manager's `%S/agcoord` spool.
 
-Drain waits for accepted work to finish. The edit replaces a pool in its original
-position or appends a new pool. Order matters because the broker tries pools from
-first to last.
+Drain waits for accepted work to finish, queued rows included. On a busy host that can
+take as long as the whole queue. Set `cancel_queued=1` before the block to drain with
+`agc drain --cancel-queued` instead: running jobs still finish, while every row still
+queued ends `cancelled` with exit status 130 and the drain's reason appended to its log.
+Their submitters must submit them again after the update. The block prints the cancelled
+run IDs.
+
+Order matters because the broker tries pools from first to last. The edit replaces a
+pool that already has this name in its original position. A new pool is appended unless
+you set `pool_index` before the block: `pool_index=0` inserts it first, and
+`pool_index=1` after the first existing pool. A machine you already own usually belongs
+before pools that bill for use.
+
+Starting a broker takes a few seconds, so the last check polls the new broker's
+snapshot for up to 60 seconds rather than reading it once.
 
 ```bash
 (
@@ -206,20 +271,32 @@ first to last.
   config=$state_dir/config.json
   managed=$(jq -r '.native_broker.managed_service // false' "$config")
   pool=$(jq -ces 'select(length == 1) | .[0] | select(.name | strings | length > 0)' pool.json)
+  pool_index=${pool_index-}
+  if [[ -n $pool_index && ! $pool_index =~ ^[0-9]+$ ]]; then
+    printf 'pool_index must be empty or a whole number\n' >&2
+    exit 1
+  fi
 
-  drain_json=$(agc --state-dir "$state_dir" --json drain --reason "update overflow pool")
+  drain_options=(--reason "update overflow pool")
+  if [[ ${cancel_queued-} == 1 ]]; then
+    drain_options+=(--cancel-queued)
+  fi
+  drain_json=$(agc --state-dir "$state_dir" --json drain "${drain_options[@]}")
   drain_id=$(jq -ers 'select(length == 1) | .[0] | select(.state == "drained" and .live == 0)
                       | .drain_id | strings | select(length > 0)' <<<"$drain_json")
   printf 'Drained %s (ID %s)\n' "$state_dir" "$drain_id"
+  jq -rs '.[0].cancelled_queued_ids // [] | .[] | "Cancelled queued run \(.)"' <<<"$drain_json"
 
   backup=$(mktemp "$config.bak.XXXXXX")
   cp "$config" "$backup"
   printf 'Saved configuration to %s\n' "$backup"
   pool_tmp=$(mktemp "$config.XXXXXX")
   trap 'rm -f "$pool_tmp"' EXIT
-  jq -e --argjson pool "$pool" '
+  jq -e --argjson pool "$pool" --argjson at "${pool_index:-null}" '
     .overflow_pools |= ((. // []) | (map(.name) | index($pool.name)) as $i
-                        | .[$i // length] = $pool)
+                        | if $i != null then .[$i] = $pool
+                          elif $at == null then . + [$pool]
+                          else .[:$at] + [$pool] + .[$at:] end)
   ' "$config" >"$pool_tmp"
   mv "$pool_tmp" "$config"
   jq -e --argjson pool "$pool" 'any(.overflow_pools[]; . == $pool)' "$config" >/dev/null
@@ -238,7 +315,17 @@ first to last.
   if [[ $managed == true ]]; then
     systemctl --user restart agcoord-broker.service
   fi
-  pool_snapshot | jq -e '.broker_pid != null and .maintenance == null'
+  deadline=$((SECONDS + 60))
+  live='.broker_pid != null and .maintenance == null'
+  until pool_snapshot 2>/dev/null | jq -e "$live" >/dev/null; do
+    if ((SECONDS >= deadline)); then
+      printf 'The new broker did not publish the pool within 60 seconds\n' >&2
+      pool_snapshot | jq -e "$live" || true
+      exit 1
+    fi
+    sleep 1
+  done
+  printf 'The broker serves pool %s\n' "$(jq -r '.name' <<<"$pool")"
 )
 ```
 
@@ -246,11 +333,81 @@ The on-disk entry must match `pool.json` in full. While drained, `list` reads th
 configuration through the broker's native snapshot. The snapshot must report the
 requested name, exact capacities, ordered executor arguments, and the timing and
 privilege settings supplied above. A failed edit or check leaves the spool drained.
-After resume, the final check verifies the running broker's snapshot. Use the
+After resume, the final check waits up to 60 seconds for the running broker's snapshot
+to show the pool. If it gives up, the configuration is already in place and the drain
+already resumed: inspect the service before restoring anything. Use the
 printed spool, drain ID, and backup path for
 [recovery](native_host.md#updating-configuration-and-overflow-pools-on-a-live-host).
 
+### Credentials and a shared result cache
+
+An SSH job holds no credentials of the submitting machine or of a cloud project:
+
+- `--env NAME` forwards a variable's value and nothing else. A variable that names a
+  file, such as `GOOGLE_APPLICATION_CREDENTIALS`, would carry only a path on the
+  submitting machine.
+- The executor mounts no files or directories into the container. The job sees the
+  toolchain image and the repository's source.
+- A workstation's [result-cache key](coordinator.md#gcp-result-cache) is given only to
+  jobs admitted on that workstation. It never reaches a placed job's executor.
+
+A repository whose cache tool reads a [shared result cache](overflow_gcp.md#gcp-result-cache)
+therefore finds no identity in an SSH job, even when `--env` forwards the cache's URL.
+The tool cannot read or add entries, so the job computes every result again; make sure
+the tool treats a missing identity as a cache miss rather than a failure.
+
+Access to the cache's bucket is an operator's grant, independent of AGCoord. The
+`gcp-result-cache` module's `runners` map takes any service-account email under a label
+of your choosing, so a service account created for the destination can be listed beside
+the cloud pools' job service accounts. Listing it grants both read and add; the module
+has no read-only form. Entries a destination adds are served to every other machine that
+uses the cache, so list only destinations whose results you trust. A key for that
+account kept on the destination stays valid until you revoke it with
+`gcloud iam service-accounts keys delete`, and anyone who controls the destination's
+build user or its container daemon can read it.
+
+The grant alone does not connect a job to the cache: the executor has no option that
+delivers a key file into the job's container.
+[Issue #534](https://github.com/xu-hao/agcoord/issues/534) tracks that mount. Until it
+exists, SSH jobs run without the shared cache.
+
 ## Step 5: Smoke-test placement and cleanup
+
+### Send the toolchain image ahead of the first job
+
+Before it sends a toolchain image, the executor asks the destination for it with
+`docker image inspect` (or `podman image inspect`) and reuses the image it finds.
+Otherwise the first job that needs the image sends all of it inside that job's
+preparation, which for a multi-gigabyte image on a slow link can take longer than
+`max_start_wait`. Sending it once yourself lets the first job start in seconds.
+
+For a repository that declares a `dockerfile`, the executor names the image
+`agcoord-toolchain:` followed by the first 24 hexadecimal digits of the built image's
+ID. From the repository root, build it with the local container tool the executor uses,
+give it that name, and send it with the SSH options from step 2. Replace
+`.agcoord/Dockerfile` and the context directory `.agcoord` with the repository's
+declared `dockerfile` and `context`:
+
+```bash
+(
+  set -euo pipefail
+  image_id=$(docker build -q -f .agcoord/Dockerfile .agcoord)
+  image_id=${image_id#sha256:}
+  toolchain=agcoord-toolchain:${image_id:0:24}
+  docker tag "$image_id" "$toolchain"
+  docker save "$toolchain" | ssh -o BatchMode=yes -i "$HOME/.ssh/agcoord_overflow" \
+    -o UserKnownHostsFile="$HOME/.ssh/agcoord_overflow_known_hosts" \
+    builder@build-host docker load
+  printf 'Sent %s\n' "$toolchain"
+)
+```
+
+A repository that declares an `image` uses that reference unchanged: `docker save` and
+load it the same way. A job that still has to send the image logs
+`sending toolchain image agcoord-toolchain:TAG`; that line names the image to send
+after the toolchain changes.
+
+### Run a job on the pool
 
 From the prepared repository, submit a real job restricted to this pool:
 
@@ -294,6 +451,26 @@ The `agcoord-toolchain` cache is expected to remain. Cancellation hands cleanup 
 detached SSH process, so allow it to finish. If connectivity prevented cleanup, restore
 SSH and remove only the exact attempt's container and image, never prune other jobs.
 
+### Verify user namespaces on a privileged pool
+
+The smoke test runs a trivial command, so it passes on a destination that refuses user
+namespaces. If the pool sets `"privileged": true`, run the sandbox tool on the
+destination with the options the executor gives a privileged job's container, in the
+toolchain image and therefore as the image's own `USER`. Use the `agcoord-toolchain`
+tag that `docker image ls agcoord-toolchain` lists there:
+
+```bash
+ssh -o BatchMode=yes -i "$HOME/.ssh/agcoord_overflow" \
+  -o UserKnownHostsFile="$HOME/.ssh/agcoord_overflow_known_hosts" \
+  builder@build-host docker run --rm --privileged --security-opt=no-new-privileges \
+  agcoord-toolchain:TAG bwrap --unshare-user --ro-bind / / true
+```
+
+It must exit zero and print nothing. `setting up uid map: Permission denied` means the
+destination restricts unprivileged user namespaces: follow
+[User namespaces on an Ubuntu destination](#user-namespaces-on-an-ubuntu-destination).
+The check needs `bwrap` in the toolchain image; substitute the sandbox tool your jobs use.
+
 ## Step 6: Common pitfalls and recovery
 
 | Symptom | Check and recovery |
@@ -304,7 +481,11 @@ SSH and remove only the exact attempt's container and image, never prune other j
 | Missing repository opt-in | Add the declaration from [repository preparation](overflow.md). Default submissions stay local without it; `--overflow` or an overflow-only runtime selection refuses the missing declaration. |
 | SSH works in a shell but fails in the managed service | Verify the service user, ownership and mode of the private key and known-hosts file, explicit paths, non-interactive runtime access, and current group membership. Do not rely on an interactive SSH agent. |
 | Pool is marked unavailable | Fix the underlying failure, then run `agc pool reset ssh-build` to clear its pre-start circuit breaker. The default is three consecutive pre-start failures; automatic recovery admits a probe after the default 300-second cooldown. A job interrupted after exhausting its own pre-start retries needs a fresh submission. |
-| Preparation times out on the first large image | Inspect the log and `max_start_wait`; increase the bound through a configuration update if the image transfer legitimately needs longer. `max_runtime` is a separate running-command limit. |
+| Preparation times out on the first large image | The log's last line is `sending toolchain image …`. [Send the image ahead of the job](#send-the-toolchain-image-ahead-of-the-first-job), so that later jobs find it on the destination. Increase `max_start_wait` through a configuration update only if preparation legitimately needs longer with the image already there. `max_runtime` is a separate running-command limit. |
+| Preparation stalls or jobs are requeued at some hours only | The destination suspended, changed address, or dropped off a wireless link. Follow [Keep the destination reachable](#keep-the-destination-reachable), then `agc pool reset ssh-build` if the pool was marked unavailable. |
+| `bwrap: setting up uid map: Permission denied` in a job on a privileged pool | The destination restricts unprivileged user namespaces for the image's non-root user. Follow [User namespaces on an Ubuntu destination](#user-namespaces-on-an-ubuntu-destination) and repeat the [privileged check](#verify-user-namespaces-on-a-privileged-pool). Do not turn the host-wide sysctl off. |
+| A cache tool finds no credentials, or every result is recomputed, only in SSH jobs | An SSH job receives no key or credential file. See [Credentials and a shared result cache](#credentials-and-a-shared-result-cache). |
+| The pool update ends with `The new broker did not publish the pool within 60 seconds` | The configuration is replaced and the drain resumed, but no broker serves the spool with that pool yet. Read the error printed after that line, `systemctl --user status agcoord-broker.service`, and `broker.log` in the spool before deciding to [restore](native_host.md#updating-configuration-and-overflow-pools-on-a-live-host). |
 
 See [troubleshooting](troubleshooting.md) for general refusals and
 [the SSH executor reference](coordinator.md#ssh-executor) for exact flags and lifecycle.
