@@ -10,37 +10,19 @@ if [[ "$target" != x86_64-unknown-linux-musl ]]; then
     exit 2
 fi
 
-rustc_version=$(rustc --version)
-cargo_version=$(cargo --version)
+# Rust, the C compiler, and the musl headers that build the bundled C sources are all build
+# inputs. They come from the builder image native/build-toolchain.json names by digest, never from
+# this machine, so a package update here cannot change or refuse the build (#250, #541).
+toolchain=$("$repository/scripts/native-toolchain" describe)
+if ! "$repository/scripts/native-toolchain" check - <<<"$toolchain"; then
+    printf '%s\n' \
+        'native broker builds require the toolchain declared in native/build-toolchain.json' >&2
+    exit 2
+fi
+rustc_version=$(jq -r '.rustc' <<<"$toolchain")
+cargo_version=$(jq -r '.cargo' <<<"$toolchain")
 if [[ "$rustc_version" != "rustc 1.94.1 "* ]] || [[ "$cargo_version" != "cargo 1.94.1 "* ]]; then
     printf 'native broker builds require the pinned Rust 1.94.1 toolchain\n' >&2
-    exit 2
-fi
-
-musl_cc=${AGCOORD_MUSL_CC:-}
-if [[ -z "$musl_cc" ]]; then
-    musl_cc=$(command -v x86_64-linux-musl-gcc || true)
-fi
-if [[ -z "$musl_cc" ]]; then
-    musl_cc=$(command -v musl-gcc || true)
-fi
-if [[ -z "$musl_cc" ]] || ! command -v "$musl_cc" >/dev/null 2>&1; then
-    printf '%s\n' \
-        'musl-gcc is required; set AGCOORD_MUSL_CC only for an audited compatible compiler' >&2
-    exit 2
-fi
-musl_cc_path=$(command -v "$musl_cc")
-# The C compiler and musl headers build the bundled C sources, so they are build inputs declared in
-# native/build-toolchain.json (#250). AGCOORD_MUSL_CC remains a local compatibility escape hatch:
-# such a build records its actual toolchain, and the reproducibility check and release verifier
-# refuse it.
-toolchain=$("$repository/scripts/native-toolchain" describe "$musl_cc")
-musl_cc_version=$(jq -r '.c_compiler_version' <<<"$toolchain")
-musl_version=$(jq -r '.musl_version' <<<"$toolchain")
-if [[ -z ${AGCOORD_MUSL_CC:-} ]] \
-    && ! "$repository/scripts/native-toolchain" check - <<<"$toolchain"; then
-    printf '%s\n' \
-        'native broker builds require the C toolchain declared in native/build-toolchain.json' >&2
     exit 2
 fi
 
@@ -48,35 +30,35 @@ output_directory=${1:-"$repository/dist/native"}
 mkdir -p "$output_directory"
 output_directory=$(CDPATH= cd -- "$output_directory" && pwd)
 target_directory=${CARGO_TARGET_DIR:-"$repository/target/native-release"}
+# Crate sources are downloaded once per target directory and verified against Cargo.lock.
+mkdir -p "$target_directory/cargo-registry"
+target_directory=$(CDPATH= cd -- "$target_directory" && pwd)
 source_id=$("$repository/scripts/native-source-id")
 build_id="sha256:$source_id"
+source_date_epoch=${SOURCE_DATE_EPOCH:-0}
 
-# Dependency sources live under the builder's Cargo home and their paths are embedded as panic
-# locations, so remap that home as well as the checkout; the artifact then does not depend on
-# where either lives (#249).
-cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
-cargo_home=$(CDPATH= cd -- "$cargo_home" && pwd)
-cargo_home_physical=$(CDPATH= cd -- "$cargo_home" && pwd -P)
-remap_flags="--remap-path-prefix=$repository=/usr/src/agcoord"
-remap_flags+=" --remap-path-prefix=$cargo_home=/usr/local/cargo"
-prefix_maps="-ffile-prefix-map=$repository=/usr/src/agcoord"
-prefix_maps+=" -ffile-prefix-map=$cargo_home=/usr/local/cargo"
-if [[ "$cargo_home_physical" != "$cargo_home" ]]; then
-    remap_flags+=" --remap-path-prefix=$cargo_home_physical=/usr/local/cargo"
-    prefix_maps+=" -ffile-prefix-map=$cargo_home_physical=/usr/local/cargo"
-fi
-
-export AGCOORD_BUILD_ID=$build_id
-export CARGO_INCREMENTAL=0
-export CARGO_TARGET_DIR=$target_directory
-export CC_x86_64_unknown_linux_musl=$musl_cc
-export CFLAGS_x86_64_unknown_linux_musl="$prefix_maps"
-export LC_ALL=C
-export RUSTFLAGS="$remap_flags -C link-arg=-Wl,--build-id=sha1"
-export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
-export TZ=UTC
-
-cargo build --frozen --release --target "$target" --package agcoord-broker
+# The checkout, the Cargo home, and the target directory sit at the same paths in every build, so
+# the paths the compilers embed do not depend on where any of them is on the builder (#249).
+mounts=(
+    --volume "$repository:/usr/src/agcoord:ro"
+    --volume "$target_directory/cargo-registry:/usr/local/cargo/registry"
+    --volume "$target_directory:/target"
+    --workdir /usr/src/agcoord
+    --env CARGO_TARGET_DIR=/target
+)
+"$repository/scripts/native-toolchain" run "${mounts[@]}" -- \
+    cargo fetch --locked --target "$target"
+# Compiling has no network: every input is the image, the checkout, or a locked crate.
+"$repository/scripts/native-toolchain" run "${mounts[@]}" \
+    --network none \
+    --env "AGCOORD_BUILD_ID=$build_id" \
+    --env CARGO_INCREMENTAL=0 \
+    --env CC_x86_64_unknown_linux_musl=gcc \
+    --env LC_ALL=C \
+    --env "RUSTFLAGS=-C link-arg=-Wl,--build-id=sha1" \
+    --env "SOURCE_DATE_EPOCH=$source_date_epoch" \
+    --env TZ=UTC \
+    -- cargo build --frozen --release --target "$target" --package agcoord-broker
 
 artifact_name="agcoord-broker-$target"
 artifact="$output_directory/$artifact_name"
@@ -101,27 +83,24 @@ jq -n \
     --arg artifact "$artifact_name" \
     --arg artifact_sha256 "$artifact_sha256" \
     --arg build "$build_id" \
-    --arg c_compiler "$musl_cc_path" \
-    --arg c_compiler_version "$musl_cc_version" \
-    --arg cargo "$cargo_version" \
     --argjson identity "$identity" \
-    --arg musl_version "$musl_version" \
-    --arg rustc "$rustc_version" \
-    --arg source_date_epoch "$SOURCE_DATE_EPOCH" \
+    --arg source_date_epoch "$source_date_epoch" \
     --arg source_sha256 "$source_id" \
     --arg target "$target" \
+    --argjson toolchain "$toolchain" \
     '{
         artifact: $artifact,
         artifact_sha256: $artifact_sha256,
         build: $build,
-        c_compiler: $c_compiler,
-        c_compiler_version: $c_compiler_version,
-        cargo: $cargo,
+        builder_image: $toolchain.builder_image,
+        c_compiler: "gcc",
+        c_compiler_version: $toolchain.c_compiler_version,
+        cargo: $toolchain.cargo,
         identity: $identity,
         license_inventory: "THIRD_PARTY_LICENSES.tsv",
-        musl_version: $musl_version,
+        musl_version: $toolchain.musl_version,
         protocol: 5,
-        rustc: $rustc,
+        rustc: $toolchain.rustc,
         source_date_epoch: $source_date_epoch,
         source_sha256: $source_sha256,
         target: $target
