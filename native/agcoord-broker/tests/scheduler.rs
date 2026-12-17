@@ -2167,6 +2167,87 @@ fn a_busy_protocol_read_is_refused_as_retryable_contention() {
     assert_eq!(refusal["code"], "broker-database-busy", "{refusal}");
 }
 
+/// A served and stopped spool returned to SQLite's rollback journal, as every new spool is
+/// until its first owner switches it to WAL, with `database_timeout` as its busy bound.
+///
+/// While another connection holds the spool's write lock, the switch to WAL is one of the
+/// waits SQLite answers with `SQLITE_BUSY` at once instead of through the busy timeout.
+fn rollback_journal_spool(name: &str, database_timeout: Duration) -> (TestDirectory, PathBuf) {
+    let temporary = TestDirectory::new(name);
+    let state = temporary.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(
+        state.join("config.json"),
+        json!({"database_timeout": database_timeout.as_secs_f64()}).to_string(),
+    )
+    .unwrap();
+    let mut bootstrap = RunningBroker::start(&state, &[("jobs", 1)]);
+    assert!(bootstrap.terminate().success());
+    let journal: String = Connection::open(state.join("queue.sqlite3"))
+        .unwrap()
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal, "delete");
+    (temporary, state)
+}
+
+fn journal_mode(state: &Path) -> String {
+    Connection::open(state.join("queue.sqlite3"))
+        .unwrap()
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn a_starting_broker_waits_for_a_spool_lock_released_within_its_busy_bound() {
+    // The bound is the hang guard, so only the release, never the bound, can end the wait.
+    const HOLD: Duration = Duration::from_secs(1);
+    let (_temporary, state) = rollback_journal_spool("startup-busy-wait", HANG_GUARD);
+    let holder = Connection::open(state.join("queue.sqlite3")).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let release = thread::spawn(move || {
+        thread::sleep(HOLD);
+        holder.execute_batch("ROLLBACK").unwrap();
+    });
+
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    release.join().unwrap();
+
+    assert_eq!(journal_mode(&state), "wal");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_starting_broker_refuses_a_busy_spool_only_once_its_busy_bound_is_spent() {
+    const BOUND: Duration = Duration::from_secs(1);
+    let (_temporary, state) = rollback_journal_spool("startup-busy-refusal", BOUND);
+    let holder = Connection::open(state.join("queue.sqlite3")).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let started = Instant::now();
+    let refused = run(&[
+        "serve",
+        "--state-dir",
+        state_argument(&state),
+        "--idle-timeout",
+        "30",
+        "--capacity",
+        "jobs=1",
+    ]);
+    let waited = started.elapsed();
+    holder.execute_batch("ROLLBACK").unwrap();
+    drop(holder);
+
+    assert!(!refused.status.success());
+    let refusal: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(refusal["code"], "broker-database-busy", "{refusal}");
+    assert!(
+        waited >= BOUND,
+        "the broker refused after {waited:?}, before its {BOUND:?} busy bound was spent"
+    );
+    assert_eq!(journal_mode(&state), "delete");
+}
+
 #[test]
 fn a_serving_broker_never_closes_the_last_spool_connection() {
     // When the last connection to a WAL database closes, SQLite checkpoints and deletes the WAL
@@ -6528,7 +6609,9 @@ fn running_owner_retains_the_configuration_loaded_at_startup() {
     let state = temporary.path().join("state");
     let checkout = temporary.path().join("checkout");
     fs::create_dir(&state).unwrap();
-    fs::write(state.join("config.json"), r#"{"database_timeout":0.05}"#).unwrap();
+    // Any valid bound other than the default; a short one would make this test's own snapshot
+    // polls during startup a real busy refusal on a loaded host.
+    fs::write(state.join("config.json"), r#"{"database_timeout":30}"#).unwrap();
     fs::create_dir(&checkout).unwrap();
     let entered = temporary.path().join("entered");
     let release = temporary.path().join("release");

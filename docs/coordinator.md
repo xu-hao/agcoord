@@ -305,7 +305,10 @@ it owns the spool. Closing the last connection to a WAL database checkpoints and
 WAL under an exclusive lock that every opening reader must wait behind, so an owner whose own
 short-lived connections were the last would stall clients on a slow disk. The configured
 timeout bounds each remaining lock wait, and a lock that outlasts it is reported as the
-retryable `broker-database-busy`, never as a schema fault;
+retryable `broker-database-busy`, never as a schema fault. A starting broker applies the same
+bound to its whole spool setup, including waits SQLite does not put under the timeout, such as
+switching a spool into WAL mode while another connection writes: it repeats the setup until it
+succeeds and exits with `broker-database-busy` only once one `database_timeout` has passed;
 transient busy or locked results in the broker pump and idle health check are retried, and a
 contended best-effort activity heartbeat never changes an already successful public operation
 into an apparent failure.

@@ -336,7 +336,10 @@ running.
 
 `serve` validates the complete schema and every stored run before changing activity metadata,
 puts new and migrated databases in WAL mode, and uses `database_timeout` and
-`land_gate_reuse_max_age` from the state directory's strict `config.json`. Busy or locked pump transactions are retried. Other structural
+`land_gate_reuse_max_age` from the state directory's strict `config.json`. Busy or locked pump transactions are retried.
+Startup repeats its whole spool setup (schema, WAL mode, recovery, and reconciliation) while the
+spool is busy, including on the waits SQLite answers at once rather than under the busy timeout,
+and refuses with `broker-database-busy` only once `database_timeout` has passed. Other structural
 errors stop the owner with a stable JSON refusal; one executable that cannot be spawned fails
 only its owning row.
 

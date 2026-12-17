@@ -13,7 +13,7 @@ use crate::store::{
     map_database_error, mark_maintenance_drained, narrow_gate_environment, now,
     parse_gate_environment, parse_land_options, publication_failure_reason,
     reconcile_batch_on_leader_exit, record_gate_environment, retry_pending_batch_logs,
-    select_land_batch_candidates, starving_row, validate_child_cpu_leases,
+    select_land_batch_candidates, starving_row, validate_child_cpu_leases, within_busy_bound,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
 use crate::{cgroup, overflow, preempt, project_quota, resources, socket};
@@ -374,45 +374,12 @@ impl Broker {
         if options.crash_after.as_deref() == Some("owner-lock") {
             std::process::exit(86);
         }
-        let connection = initialize_native(&paths, &capacities)?;
-        crate::recovery::record(&connection)?;
+        let (connection, runs) =
+            within_busy_bound(&paths, |attempt| Self::open_spool(attempt, &capacities))?;
+        // The anchor outlives startup; give it the whole bound back for every later wait.
         connection
-            .execute_batch("BEGIN IMMEDIATE")
+            .busy_timeout(paths.busy_bound())
             .map_err(map_database_error)?;
-        let runs = load_runs(&connection)?;
-        if let Some(maintenance) = maintenance_record(&connection)? {
-            let live = runs
-                .iter()
-                .filter(|run| matches!(run.status.as_str(), "queued" | "running"))
-                .count();
-            if maintenance.state == "drained" && live != 0 {
-                return Err(AppError::new(
-                    "broker-maintenance-invalid",
-                    "coordinator maintenance state is drained but live rows remain",
-                ));
-            }
-            if live == 0 && maintenance.state != "recovering" {
-                mark_maintenance_drained(&connection)?;
-                connection
-                    .execute_batch("COMMIT")
-                    .map_err(map_database_error)?;
-                return Err(AppError::new(
-                    "broker-drained",
-                    format!(
-                        "coordinator is drained as {}; resume it before starting a broker",
-                        maintenance.drain_id
-                    ),
-                ));
-            }
-        }
-        connection
-            .execute_batch("COMMIT")
-            .map_err(map_database_error)?;
-        preempt::recover(&connection)?;
-        crate::store::recover_land_batch_environments(&connection)?;
-        overflow::recover(&connection)?;
-        validate_child_cpu_leases(&connection)?;
-        maintain_child_cpu_leases(&connection)?;
         if cgroup_backend.is_none()
             && runs
                 .iter()
@@ -575,6 +542,56 @@ impl Broker {
             preempt_after,
             idle_since: None,
         })
+    }
+
+    /// Open, migrate, and reconcile the spool an owner is starting on, and read its rows.
+    ///
+    /// Every step is idempotent, so a busy spool that interrupts it leaves nothing a
+    /// repeat cannot finish: `start` runs it whole within the spool's busy bound.
+    fn open_spool(
+        paths: &Paths,
+        capacities: &BTreeMap<String, u64>,
+    ) -> Result<(Connection, Vec<RunRecord>)> {
+        let connection = initialize_native(paths, capacities)?;
+        crate::recovery::record(&connection)?;
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(map_database_error)?;
+        let runs = load_runs(&connection)?;
+        if let Some(maintenance) = maintenance_record(&connection)? {
+            let live = runs
+                .iter()
+                .filter(|run| matches!(run.status.as_str(), "queued" | "running"))
+                .count();
+            if maintenance.state == "drained" && live != 0 {
+                return Err(AppError::new(
+                    "broker-maintenance-invalid",
+                    "coordinator maintenance state is drained but live rows remain",
+                ));
+            }
+            if live == 0 && maintenance.state != "recovering" {
+                mark_maintenance_drained(&connection)?;
+                connection
+                    .execute_batch("COMMIT")
+                    .map_err(map_database_error)?;
+                return Err(AppError::new(
+                    "broker-drained",
+                    format!(
+                        "coordinator is drained as {}; resume it before starting a broker",
+                        maintenance.drain_id
+                    ),
+                ));
+            }
+        }
+        connection
+            .execute_batch("COMMIT")
+            .map_err(map_database_error)?;
+        preempt::recover(&connection)?;
+        crate::store::recover_land_batch_environments(&connection)?;
+        overflow::recover(&connection)?;
+        validate_child_cpu_leases(&connection)?;
+        maintain_child_cpu_leases(&connection)?;
+        Ok((connection, runs))
     }
 
     fn crash(&self, point: &str) {

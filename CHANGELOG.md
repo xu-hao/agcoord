@@ -5,6 +5,13 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- A starting native broker waits for a busy spool for up to `database_timeout`, as any other
+  write does, instead of sometimes exiting at once with `broker-database-busy`. SQLite refuses
+  some lock waits without consulting the busy timeout, among them switching a spool into WAL
+  mode while another connection writes, which a new spool's first owner does while its
+  starting clients already open it. The broker now repeats its whole spool setup until it
+  succeeds and refuses only once the bound is spent. #555 — A native broker start can exit
+  with broker-database-busy instead of waiting for the lock.
 - A batch follower's submitted environment no longer stays in the spool after the follower is
   published, fails, or is cancelled, or after its leader ends without requeueing it. The
   transaction that ends the follower or its membership clears the copy, and a starting broker
