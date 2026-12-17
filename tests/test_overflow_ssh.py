@@ -518,3 +518,134 @@ def test_a_requeued_attempt_never_shares_a_remote_name_with_the_attempt_before_i
         f"agcoord-{attempt}",
         f"agcoord-run:{attempt}",
     }
+
+
+FAKE_KEY = "FAKE-KEY-CONTENTS-THAT-NEVER-LEAVE-THE-DESTINATION"
+
+
+def _destination_file(destination: Destination) -> Path:
+    """A file kept on the destination, which here shares the test's file system."""
+    kept = destination.state.parent / "kept"
+    kept.mkdir(mode=0o700)
+    path = kept / "cache-key.json"
+    path.write_text(FAKE_KEY, encoding="utf-8")
+    path.chmod(0o644)
+    return path
+
+
+@pytest.mark.parametrize("remote_runtime", ["docker", "podman"])
+def test_a_destination_file_is_mounted_read_only_and_named_by_its_variable(
+    destination: Destination, remote_runtime: str
+):
+    if remote_runtime != "docker":
+        tool = destination.bin / remote_runtime
+        tool.write_bytes((destination.bin / "docker").read_bytes())
+        tool.chmod(0o755)
+    key = _destination_file(destination)
+    other = key.with_name("other.pem")
+    other.write_text(FAKE_KEY, encoding="utf-8")
+
+    completed = destination.run(
+        "true",
+        options=(
+            f"--remote-runtime={remote_runtime}",
+            "--env=CI",
+            f"--destination-file=CACHE_KEY_FILE={key}",
+            "--destination-file",
+            f"OTHER_FILE={other}",
+        ),
+        CI="1",
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    (run,) = [call for call in destination.calls(remote=True) if call[0] == "run"]
+    flags = run[: run.index(f"agcoord-run:{run[2].removeprefix('--name=agcoord-')}")]
+    for name, path in (("CACHE_KEY_FILE", key), ("OTHER_FILE", other)):
+        assert (
+            f"--mount=type=bind,source={path},target=/run/agcoord/files/{name},readonly" in flags
+        )
+        assert [flag for flag in flags if flag.startswith(f"--env={name}=")] == [
+            f"--env={name}=/run/agcoord/files/{name}"
+        ]
+    assert "--env=CI=1" in flags
+    # The executor delivers the file by path alone: its contents are in nothing the
+    # executor printed and in no command it gave the container tool.
+    assert FAKE_KEY not in completed.stdout + completed.stderr
+    assert FAKE_KEY not in destination.state.joinpath("docker.log").read_text()
+
+
+@pytest.mark.parametrize("problem", ["missing", "directory", "unreadable"])
+def test_a_destination_file_that_cannot_be_read_ends_not_started_before_any_build(
+    destination: Destination, problem: str
+):
+    key = _destination_file(destination)
+    if problem == "missing":
+        key.unlink()
+    elif problem == "directory":
+        key.unlink()
+        key.mkdir()
+    else:
+        if os.geteuid() == 0:
+            pytest.skip("root reads a file whatever its mode")
+        key.chmod(0o000)
+
+    completed = destination.run("true", options=(f"--destination-file=CACHE_KEY_FILE={key}",))
+
+    assert completed.returncode == 123, completed.stderr
+    assert "CACHE_KEY_FILE" in completed.stderr
+    assert str(key) in completed.stderr
+    assert FAKE_KEY not in completed.stdout + completed.stderr
+    # Nothing was built here or on the destination, and nothing ran.
+    assert destination.calls(remote=False) == []
+    assert destination.calls(remote=True) == []
+
+
+def test_an_unreachable_destination_cannot_confirm_a_destination_file(destination: Destination):
+    key = _destination_file(destination)
+    destination.state.joinpath("ssh-fails").touch()
+
+    completed = destination.run("true", options=(f"--destination-file=CACHE_KEY_FILE={key}",))
+
+    assert completed.returncode == 123
+    assert "SSH" in completed.stderr
+    assert destination.calls(remote=False) == []
+    assert destination.calls(remote=True) == []
+
+
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    [
+        (("--destination-file=1KEY=/srv/keys/cache.json",), "environment variable name"),
+        (("--destination-file=CACHE-KEY=/srv/keys/cache.json",), "environment variable name"),
+        (("--destination-file==/srv/keys/cache.json",), "environment variable name"),
+        (("--destination-file=/srv/keys/cache.json",), "NAME=PATH"),
+        (("--destination-file=CACHE_KEY_FILE=keys/cache.json",), "absolute"),
+        (("--destination-file=CACHE_KEY_FILE=",), "absolute"),
+        (
+            (
+                "--destination-file=CACHE_KEY_FILE=/srv/keys/cache.json",
+                "--destination-file=CACHE_KEY_FILE=/srv/keys/other.json",
+            ),
+            "more than once",
+        ),
+        (
+            ("--env=CACHE_KEY_FILE", "--destination-file=CACHE_KEY_FILE=/srv/keys/cache.json"),
+            "--env",
+        ),
+        (
+            ("--destination-file=CACHE_KEY_FILE=/srv/keys/cache.json", "--env=CACHE_KEY_FILE"),
+            "--env",
+        ),
+    ],
+)
+def test_an_invalid_duplicate_or_colliding_destination_file_is_refused(
+    destination: Destination, options: tuple[str, ...], reason: str
+):
+    completed = destination.run("true", options=options, CACHE_KEY_FILE="/elsewhere")
+
+    assert completed.returncode == 2, completed.stderr
+    assert "--destination-file" in completed.stderr
+    assert reason in completed.stderr
+    assert destination.calls(remote=False) == []
+    assert destination.calls(remote=True) == []
+    assert not destination.state.joinpath("destinations").exists()
