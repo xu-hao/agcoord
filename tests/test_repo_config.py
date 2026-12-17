@@ -202,6 +202,31 @@ def test_claiming_a_resource_fills_the_companion_default_it_requires(
     assert chosen["resources"]["tmpfs_inodes"] == 77
 
 
+@pytest.mark.parametrize("verb", ["full", "land"])
+def test_a_gate_submits_the_declared_gate_environment(submissions, capsys, tmp_path, verb):
+    declared = _repository(
+        tmp_path / "declared",
+        {"agcoord.toml": "[gate]\ncommand = 'true'\nenvironment = ['PATH', 'HOME']\n"},
+    )
+    empty = _repository(
+        tmp_path / "empty", {"agcoord.toml": "[gate]\ncommand = 'true'\nenvironment = []\n"}
+    )
+    undeclared = _repository(tmp_path / "undeclared", {"agcoord.toml": POLICY})
+
+    assert _submit(submissions, verb, declared)["gate_environment"] == ["HOME", "PATH"]
+    # A command typed on the command line is still this repository's gate.
+    assert _submit(submissions, verb, declared, "--", "false")["gate_environment"] == [
+        "HOME",
+        "PATH",
+    ]
+    assert _submit(submissions, verb, empty)["gate_environment"] == []
+    assert _submit(submissions, verb, undeclared)["gate_environment"] is None
+    assert "gate_environment" not in _submit(submissions, "run", declared, "--", "true")
+    assert _repo_config(capsys, declared)["gate"]["environment"] == ["HOME", "PATH"]
+    assert _repo_config(capsys, empty)["gate"]["environment"] == []
+    assert _repo_config(capsys, undeclared)["gate"]["environment"] is None
+
+
 def test_run_takes_run_defaults_and_never_the_gate_section(submissions, tmp_path):
     checkout = _repository(tmp_path / "checkout", {"agcoord.toml": POLICY})
 
@@ -582,6 +607,21 @@ def test_outside_git_the_checkout_itself_holds_the_policy(
         ("[gate]\ncommand = \"say 'open\"\n", "[gate] command cannot be split"),
         ("[gate]\ndocs_command = []\n", "[gate] docs_command must be a non-empty"),
         ("[gate]\nno_overflow = 'yes'\n", "[gate] no_overflow must be a boolean"),
+        ("[gate]\nenvironment = 'PATH'\n", "[gate] environment must be a list"),
+        ("[gate]\nenvironment = ['PATH', 1]\n", "[gate] environment: 1 is not a valid"),
+        ("[gate]\nenvironment = ['MY-VAR']\n", "'MY-VAR' is not a valid variable name"),
+        ("[gate]\nenvironment = ['A=B']\n", "'A=B' is not a valid variable name"),
+        ("[gate]\nenvironment = ['PATH', 'PATH']\n", "[gate] environment: names 'PATH' twice"),
+        ("[gate]\nenvironment = ['TMPDIR']\n", "'TMPDIR' is set by AGCoord"),
+        (
+            "[gate]\nenvironment = ['AGCOORD_STATE_DIR']\n",
+            "'AGCOORD_STATE_DIR' is set by AGCoord",
+        ),
+        (
+            "[gate]\nenvironment = ['_AGCOORD_LAND_AVOID']\n",
+            "'_AGCOORD_LAND_AVOID' is set by AGCoord",
+        ),
+        ("[run]\nenvironment = ['PATH']\n", "[run] has unknown keys: environment"),
         ("[run]\nno_overflow = 1\n", "[run] no_overflow must be a boolean"),
         (
             "[run]\nallow_undeclared_resources = 'no'\n",
