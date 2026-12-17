@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- This repository's own gate now runs every CI check that a source change can break and an
+  ordinary host can run, cheapest first: `cargo fmt --all --check`, `cargo clippy` with
+  warnings denied, the conformance manifest's coverage check, the Python suite, and the native
+  cargo suites. A change that only CI used to catch, such as a clippy warning, is now refused
+  before `agc land` publishes it. The contributor guide lists the CI checks that stay CI-only
+  and why. #559 — The land gate runs only the Python suite, so format, lint and native-test
+  failures that CI catches reach main.
+
 - A starting native broker waits for a busy spool for up to `database_timeout`, as any other
   write does, instead of sometimes exiting at once with `broker-database-busy`. SQLite refuses
   some lock waits without consulting the busy timeout, among them switching a spool into WAL

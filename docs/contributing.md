@@ -93,6 +93,45 @@ agc full --label "standalone full validation"
 submitter's Python environment has installed, nor a broker built from another tree. Do not
 replace it with a command of your own.
 
+### What the gate runs and what stays in CI
+
+`agc land` publishes on its own gate's verdict without waiting for CI, so the gate runs every
+CI check that a source change can break and that an ordinary development host can run. It
+runs them cheapest first and stops at the first failure:
+
+1. `cargo fmt --all --check`.
+2. `cargo clippy --frozen --workspace --all-targets -- -D warnings`.
+3. `scripts/check-conformance --coverage-only`, which validates the
+   [conformance manifest](conformance.md) and confirms that every native selector it names is
+   collected.
+4. The Python suite, `python -m pytest -q`.
+5. The native suites, `cargo test --frozen --workspace -- --test-threads=1`, with the single
+   test thread the conformance contract requires.
+
+Together, steps 3 to 5 are what CI's `scripts/check-conformance` step runs. Every cargo step
+builds with four jobs, one for each CPU the gate claims, into the gate tree's `target`
+directory, so the Python suite's broker build and the native suites reuse what clippy and the
+coverage check already compiled. A gate tree keeps that directory between gates on the same
+branch; the first gate on a branch starts cold. Steps 1 to 3 add about half a minute to a cold
+gate. The native suites add about eight minutes on four CPUs, over half again the Python
+suite's time. They run in the gate anyway: they pass within the gate's existing claims, under
+its enforced four-CPU quota and with a memory peak near 1 GiB of its 8 GiB, and a failure
+only they catch would otherwise reach main.
+
+These CI checks stay CI-only, because they need something an ordinary host does not provide:
+
+| CI check | Why it stays in CI |
+| --- | --- |
+| `scripts/build-native-broker`, `scripts/check-native-reproducible` | They build in the builder image that `native/build-toolchain.json` pins by digest, which they pull from the network. |
+| `scripts/audit-native-broker`, `scripts/check-native-licenses`, `scripts/build-native-host-package` | They inspect or package the static musl broker that the builder image produced. |
+| The `native-host enforcement` job | It installs the host package as root, starts a systemd user manager and the managed service, and needs an AppArmor host that restricts unprivileged user namespaces. |
+| The `test` job's Python 3.11 and 3.13 runs | The gate runs the suite on the submitter's one interpreter. |
+| The `artifacts` job (`python -m build`, `twine check`) and the `release-candidate` job | The build downloads its build backend into an isolated environment, and the release candidate needs every artifact above. |
+
+The opt-in native tests (`real_cgroup_*`, block I/O, and the real ext4 project quota) return
+without exercising anything unless their variables are set, in the gate and in CI alike;
+run them as described below.
+
 The Python suite drives a test-owned native broker rather than an in-process reference.
 `tests/conftest.py` builds it on first use with `cargo build --locked -p agcoord-broker` and
 stages one private mode-0755 copy for the session, so a fresh checkout needs the pinned Rust
