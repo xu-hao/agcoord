@@ -1,5 +1,6 @@
 {
-  "format": 1,
-  "c_compiler_version": "x86_64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
-  "musl_version": "1.2.4"
+  "format": 2,
+  "builder_image": "docker.io/library/rust@sha256:7c094ad1afb45a61e28dd007a2add9d8ac171fd3a268e5f8f74b8aebe6c723ae",
+  "c_compiler_version": "gcc (Alpine 15.2.0) 15.2.0",
+  "musl_version": "1.2.5"
 }

@@ -24,18 +24,44 @@ have a native CI runner and the same kernel conformance coverage.
 
 Build inputs are pinned by `rust-toolchain.toml`, `Cargo.lock`, exact direct dependency
 requirements, `native/build-toolchain.json`, and the source digest produced by
-`scripts/native-source-id`. The C compiler and musl headers compile the bundled SQLite, so they
-are build inputs too: `native/build-toolchain.json` declares the exact C compiler version line and
-musl version, and it is part of the source digest. `scripts/native-toolchain describe CC` reports
-the toolchain a compiler provides. `build-native-broker` refuses an undeclared C toolchain, and both
+`scripts/native-source-id`. The Rust release, the C compiler, and the musl headers that compile
+the bundled SQLite all come from one builder image, which `native/build-toolchain.json` names by
+content digest:
+
+```json
+{
+  "format": 2,
+  "builder_image": "docker.io/library/rust@sha256:<digest>",
+  "c_compiler_version": "<first line of gcc --version in the image>",
+  "musl_version": "<musl version in the image>"
+}
+```
+
+`build-native-broker` compiles inside that image with Docker, so nothing installed on the build
+machine enters the build except Docker itself, `jq`, and the core utilities: a package update on
+a maintainer host or a new hosted runner image can neither change the broker nor refuse the
+build. The compile step runs without network access, from the read-only checkout and the crates
+`Cargo.lock` names. A digest names the same bytes in every registry, so when the declared
+registry is unavailable the same image can be pulled from another repository that serves it:
+
+```bash
+AGCOORD_NATIVE_BUILDER_MIRROR=mirror.gcr.io/library/rust ./scripts/build-native-broker
+```
+
+A failed pull is retried twice before the build stops and names that setting. An image that is
+already present is not pulled again.
+
+`scripts/native-toolchain describe` reports the toolchain the declared image carries.
+`build-native-broker` refuses to compile when that differs from the declaration, and both
 `check-native-reproducible` and the release-candidate verifier refuse a broker whose provenance
-records one, so a different compiler or musl can never silently change a pinned digest. Changing the
-C toolchain is a deliberate source change: update the declaration, which gives a new build
-identity, and re-pin. The artifact embeds the source digest as its build identity and reports
-protocol, implementation, target, and bundled SQLite version through `identity --json`. The
-declared toolchain is Ubuntu 24.04's: install Rust 1.94.1 with the declared musl target and
-`musl=1.2.4-2 musl-dev=1.2.4-2 musl-tools=1.2.4-2` on Ubuntu 24.04, as the native CI and tag
-jobs do on their fixed `ubuntu-24.04` runner, then run:
+records another image, compiler, or musl, so none of them can silently change a pinned digest.
+The declaration is part of the source digest. Changing the toolchain is a deliberate source
+change: choose an image that carries the Rust release `rust-toolchain.toml` pins, a C compiler,
+and musl; put its digest and the two versions `native-toolchain describe` reports in the
+declaration, which gives a new build identity; and re-pin at the next release. The artifact
+embeds the source digest as its build identity and reports protocol, implementation, target, and
+bundled SQLite version through `identity --json`. On any x86_64 Linux machine with Docker, as in
+the native CI and tag jobs, run:
 
 ```bash
 ./scripts/build-native-broker
@@ -56,18 +82,15 @@ checksum, and an exact release identity from an empty environment. Bundled SQLit
 that ELF. The dependency graph must exactly match `native/THIRD_PARTY_LICENSES.tsv`, use only
 the crates.io registry or workspace source, and contain only the reviewed license expressions.
 
-Reproducibility CI builds two fresh checkout copies with separate Cargo target directories,
-path remapping, disabled incremental compilation, a fixed source epoch, and the same recorded
-toolchains; their executable bytes must match. The build remaps both the checkout and the Cargo
-home (where dependency sources live), so the artifact does not depend on where either sits on
-the builder, and the check refuses an artifact that still embeds the builder's Cargo home,
-checkout, or temporary build path. This proves reproducibility for the declared compiler inputs:
-the same Rust toolchain, `musl` package, and C compiler produce the same bytes on a maintainer
-host as on the release runner. It does not claim byte identity across different C compilers or
-host toolchain builds; the declaration makes that limit explicit rather than leaving it to the
-runner image. `AGCOORD_MUSL_CC=cc` is an explicit local compatibility escape hatch for an audited
-x86_64 compiler when `musl-gcc` cannot be installed: such a build records its actual toolchain and
-is never accepted by the reproducibility check or the release verifier; release CI never uses it.
+Reproducibility CI builds two fresh checkout copies with separate Cargo target directories and
+crate downloads, disabled incremental compilation, a fixed source epoch, and the declared
+builder image; their executable bytes must match. Inside the image the checkout, the Cargo home,
+and the target directory always sit at the same paths, so the artifact does not depend on where
+any of them is on the builder, and the check refuses an artifact that embeds the builder's
+checkout or temporary build path. Because every compiler input is the image, the checkout, or a
+locked crate, a maintainer host and the release runner produce the same bytes whatever packages
+either has installed. The build has no host-compiler mode: a broker compiled outside the
+declared image is never accepted by the reproducibility check or the release verifier.
 
 The host-package build emits a deterministic root-owned tar archive, package checker, staged
 installer, enforced-host probe, and their SHA-256 sidecars under `dist/host/`. CI retains these
@@ -181,7 +204,9 @@ version set in step 1; there is no separate setting to move.
    ```
 
    The digest is the reproducible checksum `./scripts/check-native-reproducible` prints, which
-   equals `sha256sum dist/native/agcoord-broker-x86_64-unknown-linux-musl`. Because that build is
+   equals `sha256sum dist/native/agcoord-broker-x86_64-unknown-linux-musl`. A second machine
+   must report it too before it is pinned: the `native-broker` CI job prints the same line for
+   the same native source, so compare the two. Because that build is
    reproducible and the pin file is not an input to `scripts/native-source-id`, the digest can be
    computed before the release commit exists and recording it does not change the broker it
    names. Between releases `broker_sha256` may remain at the previous release's pin or `null`
