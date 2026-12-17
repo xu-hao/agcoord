@@ -5,6 +5,11 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- The contributor guide and release checklist name the native commands for the deterministic
+  cgroup lifecycle suite and the opt-in real-cgroup tests, replacing the retired Python test
+  files, and say why the real-cgroup tests run from a host shell inside the delegation rather
+  than through `agc run`. #542 — The contributor guide names retired Python cgroup test files.
+
 ## 0.15.0 — 2026-12-17
 
 Upgrade the client and the host broker together. The 0.15 client requires a broker from
