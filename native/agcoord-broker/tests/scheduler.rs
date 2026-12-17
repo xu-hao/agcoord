@@ -13626,6 +13626,17 @@ fn land_batch_selects_compatible_candidates_and_manages_claims() {
     wait_for(|| status(&state, "land-4")["status"] == "queued");
     wait_status(&state, "land-3", "passed");
     wait_status(&state, "land-4", "passed");
+    // No follower's submitted environment outlives its membership.
+    let kept: Vec<String> = db
+        .prepare(
+            "SELECT member_run_id FROM land_batch_members WHERE original_environment_json != '{}'",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert!(kept.is_empty(), "environments left in the spool: {kept:?}");
     assert!(broker.terminate().success());
 }
 
@@ -13885,6 +13896,192 @@ fn land_batch_members_share_the_environment_their_gate_receives() {
         )
         .unwrap();
     assert_eq!(leader_record, "{}");
+}
+
+#[test]
+fn a_batch_follower_keeps_no_environment_once_it_ends_or_leaves_the_batch() {
+    let temporary = TestDirectory::new("land-batch-follower-environment");
+    let state = temporary.path().join("state");
+    let worktrees: Vec<PathBuf> = (0..=4)
+        .map(|index| temporary.path().join(format!("wt{index}")))
+        .collect();
+    for worktree in &worktrees {
+        fs::create_dir(worktree).unwrap();
+    }
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    let entered_hold = temporary.path().join("hold-entered");
+    let release_hold = temporary.path().join("hold-release");
+    let entered_gate = temporary.path().join("gate-entered");
+    let release_gate = temporary.path().join("gate-release");
+    let _releases = ReleaseFiles(vec![release_hold.clone(), release_gate.clone()]);
+    submit_ok(
+        &state,
+        &Submission {
+            run_id: "hold-slot",
+            kind: "check",
+            repository: "repo-hold",
+            checkout: &worktrees[0],
+            command: blocking_command(&entered_hold, &release_hold, None),
+            gate_run_id: None,
+        },
+    );
+    wait_for(|| entered_hold.exists());
+    let gate = blocking_command(&entered_gate, &release_gate, None);
+    for index in 1..=4 {
+        let run_id = format!("land-{index}");
+        let submitted = submit_batch_land_with(
+            &state,
+            &run_id,
+            &worktrees[index],
+            &format!("feat/{run_id}"),
+            &(100 + index).to_string(),
+            &gate,
+            &[
+                r#"_AGCOORD_GATE_ENVIRONMENT=["GATE_MODE"]"#,
+                "GATE_MODE=a",
+                "FOLLOWER_SECRET=kept-only-while-needed",
+            ],
+        );
+        assert!(
+            submitted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&submitted.stderr)
+        );
+    }
+    fs::write(&release_hold, "release").unwrap();
+    wait_for(|| entered_gate.exists());
+
+    let leader = status(&state, "land-1");
+    let pid = leader["worker_pid"].as_u64().unwrap().to_string();
+    let database = rusqlite::Connection::open(state.join("queue.sqlite3")).unwrap();
+    let token: String = database
+        .query_row(
+            "SELECT worker_start_token FROM runs WHERE run_id = 'land-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let checkout = leader["checkout"].as_str().unwrap().to_owned();
+    let head = leader["head_sha"].as_str().unwrap().to_owned();
+    let identity = [
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-1",
+        "--worker-pid",
+        &pid,
+        "--worker-start-token",
+        &token,
+        "--checkout",
+        &checkout,
+        "--head",
+        &head,
+    ];
+    let claimed = Command::new(BROKER)
+        .arg("claim-batch")
+        .args(identity)
+        .args(["--members-json", r#"["land-2","land-3","land-4"]"#])
+        .output()
+        .unwrap();
+    assert!(
+        claimed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&claimed.stderr)
+    );
+    let claimed: Value = serde_json::from_slice(&claimed.stdout).unwrap();
+    let claimed_ids: Vec<&str> = claimed["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(claimed_ids, vec!["land-1", "land-2", "land-3", "land-4"]);
+    let kept = |run_id: &str| -> Option<String> {
+        database
+            .query_row(
+                "SELECT original_environment_json FROM land_batch_members WHERE member_run_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+    };
+    for run_id in ["land-2", "land-3", "land-4"] {
+        assert!(
+            kept(run_id).unwrap().contains("FOLLOWER_SECRET"),
+            "{run_id} keeps its environment while it may be requeued"
+        );
+    }
+    let finish = |member: &str, exit_status: &str| {
+        let finished = Command::new(BROKER)
+            .arg("batch-finish")
+            .args(identity)
+            .args([
+                "--member-run-id",
+                member,
+                "--exit-status",
+                exit_status,
+                "--gate-exit-status",
+                exit_status,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            finished.status.success(),
+            "{}",
+            String::from_utf8_lossy(&finished.stderr)
+        );
+    };
+    // Published and failed followers end inside the batch.
+    finish("land-2", "0");
+    assert_eq!(status(&state, "land-2")["status"], "passed");
+    assert_eq!(kept("land-2").as_deref(), Some("{}"));
+    finish("land-3", "1");
+    assert_ne!(status(&state, "land-3")["status"], "running");
+    assert_eq!(kept("land-3").as_deref(), Some("{}"));
+
+    // A cancelled follower ends with its leader.
+    for run_id in ["land-4", "land-1"] {
+        assert!(
+            Command::new(BROKER)
+                .args([
+                    "cancel",
+                    "--state-dir",
+                    state_argument(&state),
+                    "--run-id",
+                    run_id
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(&release_gate, "release").unwrap();
+    wait_status(&state, "land-1", "cancelled");
+    wait_status(&state, "land-4", "cancelled");
+    assert_eq!(kept("land-4").as_deref(), Some("{}"));
+    let left: Vec<String> = database
+        .prepare(
+            "SELECT member_run_id FROM land_batch_members WHERE original_environment_json != '{}'",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert!(left.is_empty(), "environments left in the spool: {left:?}");
+
+    // A spool written before this rule is cleared when the next broker starts.
+    database
+        .execute(
+            "UPDATE land_batch_members SET original_environment_json = '{\"FOLLOWER_SECRET\":\"stale\"}'
+             WHERE member_run_id = 'land-2'",
+            [],
+        )
+        .unwrap();
+    assert!(broker.terminate().success());
+    let _restarted = RunningBroker::start(&state, &[("jobs", 1)]);
+    wait_for(|| kept("land-2").as_deref() == Some("{}"));
 }
 
 #[test]

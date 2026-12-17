@@ -12,6 +12,11 @@ versioning; dates use ISO 8601.
   starting clients already open it. The broker now repeats its whole spool setup until it
   succeeds and refuses only once the bound is spent. #555 — A native broker start can exit
   with broker-database-busy instead of waiting for the lock.
+- A batch follower's submitted environment no longer stays in the spool after the follower is
+  published, fails, or is cancelled, or after its leader ends without requeueing it. The
+  transaction that ends the follower or its membership clears the copy, and a starting broker
+  clears copies an earlier version left behind. #551 — A finished batch follower's submitted
+  environment stays in the spool.
 
 - Add a resource utilization view to `agc tui`, opened with `u` or `Tab`: one row per runtime
   and resource (this machine, then each overflow pool) with units used, capacity, a
