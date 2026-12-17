@@ -1,0 +1,422 @@
+"""A declared gate environment narrows what a gate receives and keys land batching."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from agcoord.queue import CoordinatorError
+
+from conftest import ROOT, caller_environment
+from test_land_batch import (
+    _env_with_gh,
+    _install_stateful_gh,
+    _python,
+    _setup_remote_and_worktrees,
+    _submit_hold,
+    _wait_terminal,
+)
+from test_repo_config import _agc, _repository
+
+# Appends the environment each gate ran with, and the files it gated, to the file named
+# by its first argument. A second argument names a file whose presence fails the gate.
+RECORDING_GATE = """
+import json, os, sys
+from pathlib import Path
+
+files = sorted(p.name for p in Path.cwd().iterdir() if p.name != ".git")
+with Path(sys.argv[1]).open("a", encoding="utf-8") as stream:
+    stream.write(json.dumps({"environment": dict(os.environ), "files": files}) + "\\n")
+if len(sys.argv) > 2 and {"left.txt", sys.argv[2]} <= set(files):
+    raise SystemExit(5)
+"""
+
+
+def _gates(log: Path) -> list[dict]:
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _pull_requests(tmp_path: Path, files: dict[int, str]):
+    remote, state_file, checkouts, _ = _setup_remote_and_worktrees(
+        tmp_path,
+        [
+            {"pr": pr, "base": "main", "branch": f"feat/p{pr}", "files": {name: "x\n"}}
+            for pr, name in files.items()
+        ],
+    )
+    bin_dir = _install_stateful_gh(tmp_path, remote, state_file, tmp_path / "gh.jsonl")
+    return remote, checkouts, bin_dir
+
+
+def _land(client, pr: int, checkout: Path, gate: list[str], environment, declared):
+    return client.submit_land(
+        "github",
+        pr,
+        gate,
+        checkout=str(checkout),
+        label=f"land #{pr} gate environment",
+        resources={"jobs": 1},
+        caller_pid=os.getpid(),
+        environment=environment,
+        gate_environment=declared,
+    )
+
+
+def test_a_full_gate_receives_only_its_declared_environment(coordinator, tmp_path: Path):
+    _broker, client = coordinator
+    checkout = _repository(tmp_path / "checkout", {})
+    log = tmp_path / "gates.jsonl"
+
+    def gate_environment(declared) -> dict[str, str]:
+        log.unlink(missing_ok=True)
+        run_id = client.submit(
+            _python(RECORDING_GATE, log),
+            kind="full",
+            checkout=str(checkout),
+            label="full gate environment",
+            resources={"jobs": 1},
+            caller_pid=os.getpid(),
+            environment={
+                **caller_environment(),
+                "GATE_KEPT": "kept",
+                "GATE_DROPPED": "dropped",
+                "AGCOORD_TEST_OVERRIDE": "submitter",
+            },
+            gate_environment=declared,
+        )
+        _wait_terminal(client, run_id, "passed")
+        (gate,) = _gates(log)
+        return gate["environment"]
+
+    undeclared = gate_environment(None)
+    assert undeclared["GATE_KEPT"] == "kept"
+    assert undeclared["GATE_DROPPED"] == "dropped"
+    assert undeclared["AGCOORD_TEST_OVERRIDE"] == "submitter"
+
+    declared = gate_environment(["GATE_KEPT", "GATE_NEVER_SET"])
+    assert declared["GATE_KEPT"] == "kept"
+    assert declared["AGCOORD_RUN_KIND"] == "full"
+    assert declared["AGCOORD_STATE_DIR"] == str(client.paths.state_dir)
+    assert declared["AGCOORD_RUN_ID"].startswith("full-")
+    # A declaration that leaves PATH out gets the coordinator's fixed search path.
+    assert declared["PATH"] == "/usr/bin:/bin"
+    # Everything else here is what the coordinator or the gate's interpreter adds by
+    # itself: without a locale, Python sets LC_CTYPE for its own process.
+    submitted = set(caller_environment()) | {"GATE_DROPPED", "AGCOORD_TEST_OVERRIDE"}
+    assert not (set(declared) & submitted) - {"PATH", "LC_CTYPE"}
+
+    assert gate_environment([]).get("GATE_KEPT") is None
+
+
+def test_a_land_gate_receives_only_its_declared_environment(coordinator, tmp_path: Path):
+    _broker, client = coordinator
+    remote, checkouts, bin_dir = _pull_requests(tmp_path, {1: "one.txt"})
+    log = tmp_path / "gates.jsonl"
+    # The land worker still finds the forge client through the submitter's PATH, which
+    # the declaration leaves out of the gate.
+    environment = _env_with_gh(
+        bin_dir,
+        {
+            "GATE_KEPT": "kept",
+            "GATE_DROPPED": "dropped",
+            "HOME": str(tmp_path),
+            "TMPDIR": "/submitter/tmp",
+        },
+    )
+
+    run_id = _land(
+        client, 1, checkouts[1], _python(RECORDING_GATE, log), environment, ["GATE_KEPT"]
+    )
+    _wait_terminal(client, run_id, "passed")
+
+    (gate,) = _gates(log)
+    received = gate["environment"]
+    assert received["GATE_KEPT"] == "kept"
+    assert received["AGCOORD_RUN_ID"] == run_id
+    assert received["AGCOORD_RUN_KIND"] == "land"
+    assert received["PATH"] == "/usr/bin:/bin"
+    # No scratch was claimed, so the gate has no scratch directory either.
+    assert "TMPDIR" not in received
+    # Without a locale, the gate's interpreter sets LC_CTYPE for its own process.
+    assert not (set(received) & set(environment)) - {"GATE_KEPT", "PATH", "LC_CTYPE"}
+    assert "one.txt" in subprocess.run(
+        ["git", "-C", str(remote), "ls-tree", "--name-only", "refs/heads/main"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+@pytest.mark.parametrize("declared", [None, ["GATE_MODE"]], ids=["undeclared", "declared"])
+def test_lands_with_different_gate_environments_never_share_a_gate(
+    coordinator, tmp_path: Path, declared
+):
+    _broker, client = coordinator
+    _remote, checkouts, bin_dir = _pull_requests(tmp_path, {1: "one.txt", 2: "two.txt"})
+    log = tmp_path / "gates.jsonl"
+    gate = _python(RECORDING_GATE, log)
+    hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "split")
+
+    run_ids = {
+        pr: _land(
+            client,
+            pr,
+            checkouts[pr],
+            gate,
+            _env_with_gh(bin_dir, {"GATE_MODE": f"submitter-{pr}"}),
+            declared,
+        )
+        for pr in (1, 2)
+    }
+    hold_release.touch()
+    _wait_terminal(client, hold_id, "passed")
+    results = {pr: _wait_terminal(client, run_id, "passed") for pr, run_id in run_ids.items()}
+
+    assert [(entry["environment"]["GATE_MODE"], entry["files"]) for entry in _gates(log)] == [
+        ("submitter-1", ["base.txt", "one.txt"]),
+        ("submitter-2", ["base.txt", "one.txt", "two.txt"]),
+    ]
+    assert results[1]["batch"] is None
+    assert results[2]["batch"] is None
+
+
+def test_lands_with_one_declared_gate_environment_batch_and_bisect_under_it(
+    coordinator, tmp_path: Path
+):
+    _broker, client = coordinator
+    remote, checkouts, bin_dir = _pull_requests(
+        tmp_path, {21: "p21.txt", 22: "left.txt", 23: "right_boom.txt", 24: "p24.txt"}
+    )
+    log = tmp_path / "gates.jsonl"
+    # The gate fails only on a tree that holds both left.txt and right_boom.txt.
+    gate = _python(RECORDING_GATE, log, "right_boom.txt")
+    hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[21], "bisect")
+
+    # Each submitter's shell differs outside the declaration, which must not matter.
+    run_ids = {
+        pr: _land(
+            client,
+            pr,
+            checkouts[pr],
+            gate,
+            _env_with_gh(bin_dir, {"GATE_MODE": "shared", "GATE_NOISE": f"submitter-{pr}"}),
+            ["GATE_MODE", "GATE_NEVER_SET"],
+        )
+        for pr in (21, 22, 23, 24)
+    }
+    hold_release.touch()
+    _wait_terminal(client, hold_id, "passed")
+    rows = {
+        pr: _wait_terminal(client, run_ids[pr], "failed" if pr == 23 else "passed")
+        for pr in run_ids
+    }
+
+    for pr, row in rows.items():
+        assert row["batch"] is not None, pr
+        assert row["batch"]["leader_run_id"] == run_ids[21]
+        assert [member["run_id"] for member in row["batch"]["members"]] == list(run_ids.values())
+    gates = _gates(log)
+    # All four, then the left pair, then each of the right pair alone: the last two
+    # slices do not contain the leader.
+    assert [entry["files"] for entry in gates] == [
+        ["base.txt", "left.txt", "p21.txt", "p24.txt", "right_boom.txt"],
+        ["base.txt", "left.txt", "p21.txt"],
+        ["base.txt", "left.txt", "p21.txt", "right_boom.txt"],
+        ["base.txt", "left.txt", "p21.txt", "p24.txt"],
+    ]
+    for entry in gates:
+        assert entry["environment"]["GATE_MODE"] == "shared"
+        assert "GATE_NOISE" not in entry["environment"]
+        assert "GATE_NEVER_SET" not in entry["environment"]
+    assert set(
+        subprocess.run(
+            ["git", "-C", str(remote), "ls-tree", "--name-only", "refs/heads/main"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+    ) == {"base.txt", "p21.txt", "left.txt", "p24.txt"}
+
+
+def test_lands_declaring_different_names_never_share_a_gate(coordinator, tmp_path: Path):
+    _broker, client = coordinator
+    _remote, checkouts, bin_dir = _pull_requests(tmp_path, {1: "one.txt", 2: "two.txt"})
+    log = tmp_path / "gates.jsonl"
+    gate = _python(RECORDING_GATE, log)
+    hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "names")
+    environment = _env_with_gh(bin_dir, {"GATE_MODE": "shared", "GATE_EXTRA": "extra"})
+
+    first = _land(client, 1, checkouts[1], gate, environment, ["GATE_MODE"])
+    second = _land(client, 2, checkouts[2], gate, environment, ["GATE_MODE", "GATE_EXTRA"])
+    hold_release.touch()
+    _wait_terminal(client, hold_id, "passed")
+    assert _wait_terminal(client, first, "passed")["batch"] is None
+    assert _wait_terminal(client, second, "passed")["batch"] is None
+
+    assert [entry["environment"].get("GATE_EXTRA") for entry in _gates(log)] == [None, "extra"]
+
+
+def test_a_land_reuses_a_full_verdict_only_from_the_same_gate_environment(
+    coordinator, tmp_path: Path
+):
+    _broker, client = coordinator
+    _remote, checkouts, bin_dir = _pull_requests(tmp_path, {1: "one.txt", 2: "two.txt"})
+    log = tmp_path / "gates.jsonl"
+    gate = _python(RECORDING_GATE, log)
+    declared = ["GATE_MODE"]
+
+    def full(pr: int, mode: str) -> str:
+        run_id = client.submit(
+            gate,
+            kind="full",
+            checkout=str(checkouts[pr]),
+            label=f"full #{pr}",
+            resources={"jobs": 1},
+            caller_pid=os.getpid(),
+            environment=_env_with_gh(bin_dir, {"GATE_MODE": mode}),
+            gate_environment=declared,
+        )
+        _wait_terminal(client, run_id, "passed")
+        return run_id
+
+    def land(pr: int, mode: str, noise: str) -> dict[str, object]:
+        run_id = client.submit_land(
+            "github",
+            pr,
+            gate,
+            checkout=str(checkouts[pr]),
+            label=f"land #{pr}",
+            resources={"jobs": 1},
+            caller_pid=os.getpid(),
+            environment=_env_with_gh(bin_dir, {"GATE_MODE": mode, "GATE_NOISE": noise}),
+            gate_environment=declared,
+            reuse_full=True,
+        )
+        return _wait_terminal(client, run_id, "passed")
+
+    # A verdict reached under another declared value is not this land's verdict.
+    full(1, "lenient")
+    strict = land(1, "strict", "a")
+    assert strict["gate_run_id"] is None
+    assert [entry["environment"]["GATE_MODE"] for entry in _gates(log)] == ["lenient", "strict"]
+
+    # The same declared value is, whatever else differs in the two shells. The second
+    # land's head is its submitted one only while the target has not moved, so the
+    # receipt is taken on a fresh pull request.
+    remote, checkouts, bin_dir = _pull_requests(tmp_path / "second", {3: "three.txt"})
+    log.unlink()
+    receipt = full(3, "strict")
+    reused = land(3, "strict", "b")
+    assert reused["gate_run_id"] == receipt
+    assert len(_gates(log)) == 1
+
+
+@pytest.mark.parametrize(
+    ("names", "message"),
+    [
+        ("GATE_MODE", "must be a list"),
+        (["GATE_MODE", 3], "not a valid variable name"),
+        ([""], "not a valid variable name"),
+        (["GATE=MODE"], "not a valid variable name"),
+        (["1GATE"], "not a valid variable name"),
+        (["GATE_MODE", "GATE_MODE"], "names 'GATE_MODE' twice"),
+        (["AGCOORD_RUN_ID"], "'AGCOORD_RUN_ID' is set by AGCoord"),
+        (["TMPDIR"], "'TMPDIR' is set by AGCoord"),
+        (["_AGCOORD_OVERFLOW"], "'_AGCOORD_OVERFLOW' is set by AGCoord"),
+        (["AGCOORD_OVERFLOW_POOL"], "'AGCOORD_OVERFLOW_POOL' is set by AGCoord"),
+    ],
+)
+def test_the_client_refuses_a_malformed_gate_environment(
+    coordinator, tmp_path: Path, names, message
+):
+    _broker, client = coordinator
+    checkout = _repository(tmp_path / "checkout", {})
+
+    with pytest.raises(CoordinatorError) as refused:
+        client.submit(
+            ["true"],
+            kind="full",
+            checkout=str(checkout),
+            label="malformed",
+            resources={"jobs": 1},
+            environment=caller_environment(),
+            gate_environment=names,
+        )
+
+    assert message in str(refused.value)
+    assert client.snapshot()["recent"] == []
+
+
+def test_only_a_gate_takes_a_gate_environment(coordinator, tmp_path: Path):
+    _broker, client = coordinator
+    checkout = _repository(tmp_path / "checkout", {})
+
+    with pytest.raises(CoordinatorError, match="only a full or land gate"):
+        client.submit(
+            ["true"],
+            kind="check",
+            checkout=str(checkout),
+            label="check",
+            resources={"jobs": 1},
+            environment=caller_environment(),
+            gate_environment=["GATE_MODE"],
+        )
+    with pytest.raises(CoordinatorError, match="reserved _AGCOORD_GATE_ENVIRONMENT"):
+        client.submit(
+            ["true"],
+            kind="full",
+            checkout=str(checkout),
+            label="reserved",
+            resources={"jobs": 1},
+            environment={**caller_environment(), "_AGCOORD_GATE_ENVIRONMENT": "[]"},
+        )
+
+
+def test_agc_full_applies_the_repository_gate_environment(coordinator, tmp_path: Path):
+    _broker, client = coordinator
+    log = tmp_path / "gates.jsonl"
+    gate = _python(RECORDING_GATE, log)
+    checkout = _repository(
+        tmp_path / "checkout",
+        {
+            "agcoord.toml": (
+                f"[gate]\ncommand = {json.dumps(gate)}\nno_overflow = true\n"
+                'environment = ["GATE_KEPT", "HOME"]\n'
+            )
+        },
+    )
+
+    gated = subprocess.run(
+        [
+            *_python("from agcoord.cli import main; raise SystemExit(main())"),
+            "--state-dir",
+            str(client.paths.state_dir),
+            "--json",
+            "full",
+            "--label",
+            "repository gate environment",
+            "--checkout",
+            str(checkout),
+        ],
+        env={
+            **caller_environment(),
+            "PYTHONPATH": str(ROOT / "src"),
+            "GATE_KEPT": "kept",
+            "GATE_DROPPED": "dropped",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+    assert gated.returncode == 0, gated.stdout + gated.stderr
+    (entry,) = _gates(log)
+    assert entry["environment"]["GATE_KEPT"] == "kept"
+    assert entry["environment"]["HOME"] == os.environ["HOME"]
+    assert "GATE_DROPPED" not in entry["environment"]
+    assert "PYTHONPATH" not in entry["environment"]

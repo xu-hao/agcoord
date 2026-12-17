@@ -1565,6 +1565,7 @@ def _execute_batch_if_applicable(
     publisher: MergePublisher,
     target_sync: bool,
     avoid_commits: dict[str, str],
+    gate_environment: dict[str, str],
 ) -> int | None:
     if not args.batch_candidates_json:
         return None
@@ -1737,7 +1738,7 @@ def _execute_batch_if_applicable(
         worker_pid=os.getpid(),
         checkout=checkout_path,
         gate_command=_command(command),
-        environment=_environment(os.environ),
+        environment=gate_environment,
         metadata_client=metadata_client,
         publisher=publisher,
         out=sys.stdout,
@@ -1812,7 +1813,32 @@ def main(argv: list[str] | None = None) -> int:
 
     from .avoid import resolve_avoid_commits
     from .github import GitHubMergePublisher, GitHubMetadataClient
-    from .queue import CoordinatorClient, CoordinatorError, LAND_TARGET_SYNC_ENV
+    from .queue import (
+        CoordinatorClient,
+        CoordinatorError,
+        LAND_GATE_ENVIRONMENT_ENV,
+        LAND_TARGET_SYNC_ENV,
+    )
+
+    # For a declared gate the broker hands over the gate's complete environment. This
+    # worker and the Git and forge commands it runs keep the submitter's own.
+    declared_gate = os.environ.pop(LAND_GATE_ENVIRONMENT_ENV, None)
+    try:
+        gate_environment = _environment(
+            os.environ if declared_gate is None else json.loads(declared_gate)
+        )
+        if declared_gate is not None:
+            # This worker's own scratch variables follow what was really mounted.
+            for name in ("TMPDIR", "TMP", "TEMP"):
+                gate_environment.pop(name, None)
+                if name in os.environ:
+                    gate_environment[name] = os.environ[name]
+    except (AttributeError, TypeError, ValueError) as exc:
+        print(
+            f"Land coordinator: REFUSED (merge-error) — invalid gate environment: {exc}",
+            file=sys.stderr,
+        )
+        return EXIT_MERGE_ERROR
 
     client = CoordinatorClient(
         state_dir=args.state_dir,
@@ -1870,6 +1896,7 @@ def main(argv: list[str] | None = None) -> int:
             publisher=publisher,
             target_sync=(target_sync == "1"),
             avoid_commits=avoid_commits,
+            gate_environment=gate_environment,
         )
         if batch_result is not None:
             if batch_result != 130:
@@ -1890,7 +1917,7 @@ def main(argv: list[str] | None = None) -> int:
             checkout=args.checkout,
             branch=args.branch,
             head_sha=args.head_sha,
-            environment=os.environ,
+            environment=gate_environment,
             metadata_client=metadata_client,
             publisher=publisher,
             out=sys.stdout,

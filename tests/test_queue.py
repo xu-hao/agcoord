@@ -139,6 +139,7 @@ def _submit(
     label: str = "test job",
     resources: dict[str, int] | None = None,
     agent: str | None = "pytest",
+    gate_environment: list[str] | None = None,
 ) -> str:
     return client.submit(
         command,
@@ -149,6 +150,7 @@ def _submit(
         agent=agent,
         caller_pid=os.getpid(),
         environment=caller_environment(),
+        gate_environment=gate_environment,
     )
 
 
@@ -3114,6 +3116,8 @@ def test_a_client_call_reports_a_persistent_spool_lock_only_after_the_timeout(
         holder.close()
 
 
+# The reuse tests below declare one empty gate environment for the full gate and the land,
+# so that their differing shells do not decide whether a receipt is reused.
 def _counting_gate(ledger: Path, tag: str) -> list[str]:
     """One gate whose every execution appends a line, so reuse is countable."""
     return _python(
@@ -3164,7 +3168,7 @@ def test_land_reuses_a_passed_full_receipt_for_the_same_exact_head(
     ledger = tmp_path / "gate-executions"
     gate = _counting_gate(ledger, "shared")
 
-    receipt_id = _submit(client, gate, checkout, kind="full", label="pre-barrier gate")
+    receipt_id = _submit(client, gate, checkout, kind="full", gate_environment=[], label="pre-barrier gate")
     receipt = _row(client, receipt_id, "passed")
     assert receipt["head_sha"] == head_sha
     assert _executions(ledger) == ["shared"]
@@ -3186,6 +3190,7 @@ def test_land_reuses_a_passed_full_receipt_for_the_same_exact_head(
         label="land #123 reused receipt",
         resources={"jobs": 1},
         caller_pid=os.getpid(),
+        gate_environment=[],
         environment=environment,
         reuse_full=True,
     )
@@ -3212,7 +3217,7 @@ def test_land_reuse_gates_normally_when_the_target_advanced(
     ledger = tmp_path / "gate-executions"
     gate = _counting_gate(ledger, "shared")
 
-    receipt_id = _submit(client, gate, checkout, kind="full", label="pre-barrier gate")
+    receipt_id = _submit(client, gate, checkout, kind="full", gate_environment=[], label="pre-barrier gate")
     _row(client, receipt_id, "passed")
     assert _executions(ledger) == ["shared"]
 
@@ -3248,6 +3253,7 @@ def test_land_reuse_gates_normally_when_the_target_advanced(
         label="land #123 synchronized target",
         resources={"jobs": 1},
         caller_pid=os.getpid(),
+        gate_environment=[],
         environment=environment,
         reuse_full=True,
     )
@@ -3266,7 +3272,7 @@ def test_land_reuse_ignores_a_full_receipt_that_failed(coordinator, tmp_path: Pa
     ledger = tmp_path / "gate-executions"
     failing = _failing_gate(ledger, "red")
 
-    receipt_id = _submit(client, failing, checkout, kind="full", label="red gate")
+    receipt_id = _submit(client, failing, checkout, kind="full", gate_environment=[], label="red gate")
     _row(client, receipt_id, "failed")
     assert _executions(ledger) == ["red"]
 
@@ -3287,6 +3293,7 @@ def test_land_reuse_ignores_a_full_receipt_that_failed(coordinator, tmp_path: Pa
         label="land #123 failed receipt",
         resources={"jobs": 1},
         caller_pid=os.getpid(),
+        gate_environment=[],
         environment=environment,
         reuse_full=True,
     )
@@ -3313,6 +3320,7 @@ def test_land_reuse_ignores_a_receipt_for_a_different_command(
         _counting_gate(ledger, "other"),
         checkout,
         kind="full",
+        gate_environment=[],
         label="a different gate",
     )
     _row(client, receipt_id, "passed")
@@ -3334,6 +3342,7 @@ def test_land_reuse_ignores_a_receipt_for_a_different_command(
         label="land #123 different command",
         resources={"jobs": 1},
         caller_pid=os.getpid(),
+        gate_environment=[],
         environment=environment,
         reuse_full=True,
     )
@@ -3372,6 +3381,7 @@ def test_land_reuse_never_accepts_a_check_receipt(coordinator, tmp_path: Path):
         label="land #123 check source",
         resources={"jobs": 1},
         caller_pid=os.getpid(),
+        gate_environment=[],
         environment=environment,
         reuse_full=True,
     )
@@ -3392,7 +3402,7 @@ def test_land_without_the_opt_in_never_consults_a_full_receipt(
     ledger = tmp_path / "gate-executions"
     gate = _counting_gate(ledger, "shared")
 
-    receipt_id = _submit(client, gate, checkout, kind="full", label="pre-barrier gate")
+    receipt_id = _submit(client, gate, checkout, kind="full", gate_environment=[], label="pre-barrier gate")
     _row(client, receipt_id, "passed")
 
     bin_dir = _install_land_gh(tmp_path)
@@ -3412,6 +3422,7 @@ def test_land_without_the_opt_in_never_consults_a_full_receipt(
         label="land #123 default no reuse",
         resources={"jobs": 1},
         caller_pid=os.getpid(),
+        gate_environment=[],
         environment=environment,
     )
     row = _row(client, land_id, "passed")
@@ -3454,6 +3465,7 @@ def _reuse_land(
         label=f"land #123 reuse {tag}",
         resources={"jobs": 1},
         caller_pid=os.getpid(),
+        gate_environment=[],
         environment=_land_environment(
             bin_dir,
             branch=branch,
@@ -3477,7 +3489,7 @@ def test_land_gate_reuse_is_disabled_by_a_zero_configured_maximum_age(tmp_path: 
         gate = _counting_gate(ledger, "shared")
         _row(
             client,
-            _submit(client, gate, checkout, kind="full", label="pre-barrier gate"),
+            _submit(client, gate, checkout, kind="full", gate_environment=[], label="pre-barrier gate"),
             "passed",
         )
 

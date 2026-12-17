@@ -5804,6 +5804,9 @@ fn cgroup_tmpfs_mount_failure_obeys_required_or_no_scratch_mode() {
         ("check", "best-effort", "passed", "unapplied", true),
         ("full", "required", "failed", "failed", false),
         ("full", "best-effort", "passed", "unapplied", true),
+        // A declared land gate takes its scratch variables from its worker, which has
+        // none when the scratch was not mounted.
+        ("land", "best-effort", "passed", "unapplied", true),
     ] {
         let state = temporary.path().join(format!("state-{kind}-{mode}"));
         let root = temporary.path().join(format!("delegated-{kind}-{mode}"));
@@ -5850,7 +5853,7 @@ fn cgroup_tmpfs_mount_failure_obeys_required_or_no_scratch_mode() {
             command: vec![
                 "/usr/bin/python3".to_owned(),
                 "-c".to_owned(),
-                "import json,os,pathlib,sys; pathlib.Path(sys.argv[1]).write_text(json.dumps({**{name: os.environ.get(name) for name in ('TMPDIR','TMP','TEMP')}, 'checkout': os.getcwd()}), encoding='ascii')".to_owned(),
+                "import json,os,pathlib,sys; gate = json.loads(os.environ.get('AGCOORD_LAND_GATE_ENVIRONMENT', '{}')); pathlib.Path(sys.argv[1]).write_text(json.dumps({**{name: os.environ.get(name) for name in ('TMPDIR','TMP','TEMP')}, 'checkout': os.getcwd(), 'gate': sorted(set(gate) - {'AGCOORD_RUN_ID', 'AGCOORD_RUN_KIND', 'AGCOORD_STATE_DIR'})}), encoding='ascii')".to_owned(),
                 report.to_string_lossy().into_owned(),
             ],
             gate_run_id: None,
@@ -5864,6 +5867,12 @@ fn cgroup_tmpfs_mount_failure_obeys_required_or_no_scratch_mode() {
                     ("TMPDIR", "/caller/tmp"),
                     ("TMP", "/caller/tmp"),
                     ("TEMP", "/caller/tmp"),
+                    ("KEPT", "kept"),
+                    if kind == "land" {
+                        ("_AGCOORD_GATE_ENVIRONMENT", r#"["KEPT"]"#)
+                    } else {
+                        ("UNRELATED", "1")
+                    },
                 ],
             )
             .status
@@ -5872,12 +5881,18 @@ fn cgroup_tmpfs_mount_failure_obeys_required_or_no_scratch_mode() {
         let finished = wait_status(&state, submission.run_id, expected_status);
         assert_eq!(report.exists(), user_code_runs);
         if user_code_runs {
+            // The stand-in land worker sees what a real one is handed for its gate.
+            let gate = if kind == "land" {
+                json!(["KEPT", "PATH"])
+            } else {
+                json!([])
+            };
             assert_eq!(
                 serde_json::from_str::<Value>(&fs::read_to_string(&report).unwrap()).unwrap(),
-                json!({"TMPDIR": null, "TMP": null, "TEMP": null, "checkout": finished["checkout"]})
+                json!({"TMPDIR": null, "TMP": null, "TEMP": null, "checkout": finished["checkout"], "gate": gate})
             );
         }
-        if kind == "full" && user_code_runs {
+        if kind != "check" && user_code_runs {
             assert_ne!(finished["checkout"], checkout.to_string_lossy().as_ref());
         }
         assert_eq!(
@@ -13393,6 +13408,24 @@ fn submit_batch_land(
     request: &str,
     command: &[String],
 ) {
+    let output = submit_batch_land_with(state, run_id, worktree, branch, request, command, &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Submit one land whose stand-in worker records its arguments and then runs the gate.
+fn submit_batch_land_with(
+    state: &Path,
+    run_id: &str,
+    worktree: &Path,
+    branch: &str,
+    request: &str,
+    command: &[String],
+    environment: &[&str],
+) -> std::process::Output {
     for args in [
         vec!["init", "-q", "-b", branch],
         vec!["config", "user.name", "AGCoord test"],
@@ -13424,7 +13457,7 @@ fn submit_batch_land(
     let passthrough = worktree.join("agcoord-test-land-python");
     fs::write(
         &passthrough,
-        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$0.argv\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
     )
     .unwrap();
     fs::set_permissions(&passthrough, fs::Permissions::from_mode(0o755)).unwrap();
@@ -13463,14 +13496,369 @@ fn submit_batch_land(
         request,
         "--env",
         &land_python,
-        "--",
     ];
+    for entry in environment {
+        arguments.extend(["--env", entry]);
+    }
+    arguments.push("--");
     arguments.extend(command.iter().map(String::as_str));
-    let output = Command::new(BROKER).args(arguments).output().unwrap();
+    Command::new(BROKER).args(arguments).output().unwrap()
+}
+
+#[test]
+fn land_batch_members_share_the_environment_their_gate_receives() {
+    let temporary = TestDirectory::new("land-batch-gate-environment");
+    let state = temporary.path().join("state");
+    let worktrees: Vec<PathBuf> = (0..=6)
+        .map(|index| temporary.path().join(format!("wt{index}")))
+        .collect();
+    for worktree in &worktrees {
+        fs::create_dir(worktree).unwrap();
+    }
+    let _broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    let entered_hold = temporary.path().join("hold-entered");
+    let release_hold = temporary.path().join("hold-release");
+    let entered_gate = temporary.path().join("gate-entered");
+    let release_gate = temporary.path().join("gate-release");
+    let _releases = ReleaseFiles(vec![release_hold.clone(), release_gate.clone()]);
+    submit_ok(
+        &state,
+        &Submission {
+            run_id: "hold-slot",
+            kind: "check",
+            repository: "repo-hold",
+            checkout: &worktrees[0],
+            command: blocking_command(&entered_hold, &release_hold, None),
+            gate_run_id: None,
+        },
+    );
+    wait_for(|| entered_hold.exists());
+
+    let gate = blocking_command(&entered_gate, &release_gate, None);
+    let declared = r#"_AGCOORD_GATE_ENVIRONMENT=["GATE_MODE","GATE_UNSET"]"#;
+    let submissions: [(&str, &[&str]); 6] = [
+        ("land-1", &[declared, "GATE_MODE=a", "NOISE=1"]),
+        // The same declared values: what differs is not declared.
+        ("land-2", &[declared, "GATE_MODE=a", "NOISE=2"]),
+        // A different declared value.
+        ("land-3", &[declared, "GATE_MODE=b", "NOISE=1"]),
+        // A declared variable the leader leaves unset.
+        ("land-4", &[declared, "GATE_MODE=a", "GATE_UNSET="]),
+        // Another declaration with the same values.
+        (
+            "land-5",
+            &[r#"_AGCOORD_GATE_ENVIRONMENT=["GATE_MODE"]"#, "GATE_MODE=a"],
+        ),
+        // No declaration: this gate would receive NOISE too.
+        ("land-6", &["GATE_MODE=a", "NOISE=1"]),
+    ];
+    for (index, (run_id, environment)) in submissions.into_iter().enumerate() {
+        let submitted = submit_batch_land_with(
+            &state,
+            run_id,
+            &worktrees[index + 1],
+            &format!("feat/{run_id}"),
+            &(101 + index).to_string(),
+            &gate,
+            environment,
+        );
+        assert!(
+            submitted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&submitted.stderr)
+        );
+    }
+    fs::write(&release_hold, "release").unwrap();
+    wait_for(|| entered_gate.exists());
+
+    let recorded = fs::read_to_string(worktrees[1].join("agcoord-test-land-python.argv")).unwrap();
+    let arguments: Vec<&str> = recorded.lines().collect();
+    let offered = arguments
+        .iter()
+        .position(|argument| *argument == "--batch-candidates-json")
+        .expect("the leader is offered its compatible candidates");
+    let candidates: Value = serde_json::from_str(arguments[offered + 1]).unwrap();
+    let offered_ids: Vec<&str> = candidates
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered_ids, vec!["land-2"]);
+
+    // A claim is held to the same rule, whatever the worker asks for.
+    let leader = status(&state, "land-1");
+    let pid = leader["worker_pid"].as_u64().unwrap().to_string();
+    let token: String = rusqlite::Connection::open(state.join("queue.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT worker_start_token FROM runs WHERE run_id = 'land-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let claimed = Command::new(BROKER)
+        .args([
+            "claim-batch",
+            "--state-dir",
+            state_argument(&state),
+            "--run-id",
+            "land-1",
+            "--worker-pid",
+            &pid,
+            "--worker-start-token",
+            &token,
+            "--checkout",
+            leader["checkout"].as_str().unwrap(),
+            "--head",
+            leader["head_sha"].as_str().unwrap(),
+            "--members-json",
+            r#"["land-3","land-4","land-5","land-6","land-2"]"#,
+        ])
+        .output()
+        .unwrap();
     assert!(
-        output.status.success(),
+        claimed.status.success(),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&claimed.stderr)
+    );
+    let claimed: Value = serde_json::from_slice(&claimed.stdout).unwrap();
+    let claimed_ids: Vec<&str> = claimed["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(claimed_ids, vec!["land-1", "land-2"]);
+    for run_id in ["land-3", "land-4", "land-5", "land-6"] {
+        assert_eq!(status(&state, run_id)["status"], "queued", "{run_id}");
+    }
+
+    // Only a digest of the compared variables is kept, never a value.
+    let database = rusqlite::Connection::open(state.join("queue.sqlite3")).unwrap();
+    let digest: String = database
+        .query_row(
+            "SELECT digest FROM gate_environment_digests WHERE run_id = 'land-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let leader_record: String = database
+        .query_row(
+            "SELECT original_environment_json FROM land_batch_members
+             WHERE member_run_id = 'land-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(leader_record, "{}");
+}
+
+#[test]
+fn a_declared_gate_in_a_pool_names_its_variables_to_the_executor_and_batches_on_them() {
+    let temporary = TestDirectory::new("pool-gate-environment");
+    let state = temporary.path().join("state");
+    let worktrees: Vec<PathBuf> = (0..=4)
+        .map(|index| temporary.path().join(format!("wt{index}")))
+        .collect();
+    for worktree in &worktrees {
+        fs::create_dir(worktree).unwrap();
+    }
+    // The executor records its own environment and then runs the carried command.
+    let executor = temporary.path().join("agcoord-test-executor");
+    fs::write(
+        &executor,
+        "#!/bin/sh\nenv >\"$0.$AGCOORD_RUN_ID.environment\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "elsewhere",
+            "capacities": {"jobs": 1},
+            "executor": [executor.to_str().unwrap()],
+            "wait_threshold": 0,
+            "max_runtime": 60,
+        }),
+    );
+    let _broker = RunningBroker::start(&state, &[("jobs", 4)]);
+    let entered_hold = temporary.path().join("hold-entered");
+    let release_hold = temporary.path().join("hold-release");
+    let entered_gate = temporary.path().join("gate-entered");
+    let release_gate = temporary.path().join("gate-release");
+    let _releases = ReleaseFiles(vec![release_hold.clone(), release_gate.clone()]);
+    let pool_only = [
+        ("_AGCOORD_OVERFLOW", "1"),
+        ("_AGCOORD_RUNTIMES", r#"["elsewhere"]"#),
+    ];
+    let hold = Submission {
+        run_id: "hold-pool",
+        kind: "check",
+        repository: "repo-hold",
+        checkout: &worktrees[0],
+        command: blocking_command(&entered_hold, &release_hold, None),
+        gate_run_id: None,
+    };
+    assert_submitted(
+        &hold,
+        submit_in_worktree(&state, &hold, &[], &pool_only, None),
+    );
+    wait_for(|| entered_hold.exists());
+
+    let gate = blocking_command(&entered_gate, &release_gate, None);
+    let declared = r#"_AGCOORD_GATE_ENVIRONMENT=["GATE_MODE"]"#;
+    let placed = ["_AGCOORD_OVERFLOW=1", r#"_AGCOORD_RUNTIMES=["elsewhere"]"#];
+    let submissions: [(&str, [&str; 3]); 4] = [
+        ("land-1", [declared, "GATE_MODE=a", "CHECK_MODE=strict"]),
+        ("land-2", [declared, "GATE_MODE=a", "CHECK_MODE=lenient"]),
+        ("land-3", [declared, "GATE_MODE=b", "CHECK_MODE=strict"]),
+        (
+            "land-4",
+            ["UNDECLARED=1", "GATE_MODE=a", "CHECK_MODE=strict"],
+        ),
+    ];
+    for (index, (run_id, environment)) in submissions.into_iter().enumerate() {
+        let environment: Vec<&str> = environment.into_iter().chain(placed).collect();
+        let submitted = submit_batch_land_with(
+            &state,
+            run_id,
+            &worktrees[index + 1],
+            &format!("feat/{run_id}"),
+            &(101 + index).to_string(),
+            &gate,
+            &environment,
+        );
+        assert!(
+            submitted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&submitted.stderr)
+        );
+    }
+    fs::write(&release_hold, "release").unwrap();
+    wait_for(|| entered_gate.exists());
+    assert_eq!(status(&state, "land-1")["pool"], "elsewhere");
+
+    // The executor keeps the submitter's whole environment, which holds its credentials,
+    // and learns which names the repository declares.
+    let seen = fs::read_to_string(
+        temporary
+            .path()
+            .join("agcoord-test-executor.land-1.environment"),
+    )
+    .unwrap();
+    let seen: Vec<&str> = seen.lines().collect();
+    assert!(
+        seen.contains(&r#"AGCOORD_OVERFLOW_GATE_ENVIRONMENT=["GATE_MODE"]"#),
+        "{seen:?}"
+    );
+    assert!(seen.contains(&"GATE_MODE=a"));
+    assert!(seen.contains(&"CHECK_MODE=strict"));
+
+    // Only the request with the same declared values may share the gate.
+    let recorded = fs::read_to_string(worktrees[1].join("agcoord-test-land-python.argv")).unwrap();
+    let arguments: Vec<&str> = recorded.lines().collect();
+    let offered = arguments
+        .iter()
+        .position(|argument| *argument == "--batch-candidates-json")
+        .expect("the leader is offered its compatible candidate");
+    let candidates: Value = serde_json::from_str(arguments[offered + 1]).unwrap();
+    let offered_ids: Vec<&str> = candidates
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered_ids, vec!["land-2"]);
+
+    for run_id in ["land-4", "land-3", "land-2", "land-1"] {
+        json_output(&[
+            "cancel",
+            "--state-dir",
+            state_argument(&state),
+            "--run-id",
+            run_id,
+        ]);
+    }
+    wait_for(|| status(&state, "land-1")["status"] == "cancelled");
+}
+
+#[test]
+fn a_malformed_or_misplaced_gate_environment_is_refused_at_submission() {
+    let temporary = TestDirectory::new("gate-environment-refusals");
+    let state = temporary.path().join("state");
+    let worktree = temporary.path().join("wt");
+    fs::create_dir(&worktree).unwrap();
+    let _broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    let gate = vec!["/bin/true".to_owned()];
+    for (index, declared) in [
+        "not json",
+        r#"{"GATE_MODE":"a"}"#,
+        r#"["GATE_MODE",1]"#,
+        r#"["B","A"]"#,
+        r#"["A","A"]"#,
+        r#"["1A"]"#,
+        r#"["A=B"]"#,
+        r#"[""]"#,
+        r#"["TMPDIR"]"#,
+        r#"["AGCOORD_RUN_ID"]"#,
+        r#"["_AGCOORD_OVERFLOW"]"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = submit_batch_land_with(
+            &state,
+            &format!("land-{index}"),
+            &worktree,
+            "feat/refused",
+            "101",
+            &gate,
+            &[&format!("_AGCOORD_GATE_ENVIRONMENT={declared}")],
+        );
+        assert!(!refused.status.success(), "{declared}");
+        let message = String::from_utf8_lossy(&refused.stderr);
+        assert!(message.contains("broker-submission-invalid"), "{message}");
+        assert!(message.contains("gate environment must be"), "{message}");
+    }
+    let misplaced = Command::new(BROKER)
+        .args([
+            "submit",
+            "--state-dir",
+            state_argument(&state),
+            "--run-id",
+            "check-1",
+            "--kind",
+            "check",
+            "--label",
+            "check",
+            "--repository-id",
+            "repo",
+            "--repository",
+            "repo",
+            "--worktree-id",
+            "worktree",
+            "--checkout",
+            worktree.to_str().unwrap(),
+            "--branch",
+            "feat/refused",
+            "--resource",
+            "jobs=1",
+            "--caller-pid",
+            &std::process::id().to_string(),
+            "--env",
+            r#"_AGCOORD_GATE_ENVIRONMENT=["GATE_MODE"]"#,
+            "--",
+            "/bin/true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!misplaced.status.success());
+    assert!(
+        String::from_utf8_lossy(&misplaced.stderr)
+            .contains("only a full or land gate takes a gate environment")
     );
 }
 

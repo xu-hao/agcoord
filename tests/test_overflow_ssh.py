@@ -277,6 +277,34 @@ def test_scratch_mount_and_environment_reach_ssh(destination: Destination, execu
     assert "--env=CI=1" in run
 
 
+def test_a_declared_gate_environment_limits_what_the_container_receives(
+    destination: Destination,
+):
+    options = ("--env=CI", "--env=CHECK_MODE", "--env=GATE_MODE")
+    submitter = {"CI": "1", "CHECK_MODE": "strict", "GATE_MODE": "a", "GATE_ONLY_DECLARED": "x"}
+
+    def passed(**placement: str) -> list[str]:
+        completed = destination.run("true", options=options, **submitter, **placement)
+        assert completed.returncode == 0, completed.stderr
+        run = [call for call in destination.calls(remote=True) if call[0] == "run"][-1]
+        return sorted(argument for argument in run if argument.startswith("--env="))
+
+    # Without a declaration the pool's names decide alone.
+    assert passed() == ["--env=CHECK_MODE=strict", "--env=CI=1", "--env=GATE_MODE=a"]
+    # With one, a name must be both passed by the pool and declared by the repository.
+    assert passed(
+        AGCOORD_OVERFLOW_GATE_ENVIRONMENT='["GATE_MODE", "GATE_ONLY_DECLARED"]'
+    ) == ["--env=GATE_MODE=a"]
+    assert passed(AGCOORD_OVERFLOW_GATE_ENVIRONMENT="[]") == []
+
+    refused = destination.run(
+        "true", options=options, **submitter, AGCOORD_OVERFLOW_GATE_ENVIRONMENT="GATE_MODE"
+    )
+    assert refused.returncode != 0
+    assert "AGCOORD_OVERFLOW_GATE_ENVIRONMENT is not a list of names" in refused.stderr
+    assert len([call for call in destination.calls(remote=True) if call[0] == "run"]) == 3
+
+
 def test_the_command_exit_status_is_the_executor_exit_status(destination: Destination):
     destination.state.joinpath("run-status").write_text("3")
 

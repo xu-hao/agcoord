@@ -1784,6 +1784,7 @@ The only top-level tables are `gate` and `run`, and every key is optional.
 | --- | --- |
 | `[gate] command` | The gate for `agc full` and `agc land` when the command line gives none. A list is used as written. A string is split with Python's `shlex.split`; no shell interprets it, so pipes, `&&`, variables, and globs need an explicit `["bash", "-ec", "..."]`. It must name an executable. |
 | `[gate] docs_command` | The repository's documentation-only gate, in the same two forms. `agc` validates it and prints it from `agc repo-config` for people and tools that choose it; no `agc` submission selects it. |
+| `[gate] environment` | The [declared gate environment](#declared-gate-environment): a list of variable names, the only ones a `full` or `land` gate on this machine receives from the submitter. Absent, the gate receives the submitter's whole environment. |
 | `no_overflow` (`[gate]`, `[run]`) | `true` submits as if `--no-overflow` were passed whenever neither `--overflow` nor `--no-overflow` is on the command line. `false` or absent keeps the ordinary [overflow default](#repository-opt-in-and-the-job-image). |
 | `require_capabilities` (`[gate]`, `[run]`) | Capabilities added to those from `--require-capability`. The command line cannot remove one. |
 | `[run] allow_undeclared_resources` | Defaults to `true`. `false` makes `agc run` refuse a claim on a name that `[run.resources]` does not declare. A rule there may then require only declared names. |
@@ -1828,12 +1829,13 @@ only overflow runtimes with `--runtime` conflicts with a `no_overflow = true` de
 with the flag; pass `--overflow` to override the default.
 
 The file is applied by the `agc` command alone, once, when it submits. The broker receives an
-ordinary command, claim set, and placement selection, so the file needs no broker upgrade, and
-an admitted or queued row never rereads it: a later edit, including one that arrives through
-target synchronization, does not change a row already submitted. For `full` and `land`, the
-clean exact-head requirement means a tracked `agcoord.toml` is the committed copy. The Python
-`CoordinatorClient` applies none of it. An `agc` release without the `repo-config` command
-ignores the file.
+ordinary command, claim set, and placement selection, plus the names of a
+[declared gate environment](#declared-gate-environment), which is the one key that needs a
+broker of the same release. An admitted or queued row never rereads the file: a later edit,
+including one that arrives through target synchronization, does not change a row already
+submitted. For `full` and `land`, the clean exact-head requirement means a tracked
+`agcoord.toml` is the committed copy. The Python `CoordinatorClient` applies none of it. An
+`agc` release without the `repo-config` command ignores the file.
 
 Validate the file, and print what `agc` will use, without a broker or a state directory:
 
@@ -1858,6 +1860,73 @@ includes a malformed `pyproject.toml` when there is no `agcoord.toml`, because `
 tell whether it declares `[tool.agcoord]`. A submission whose merged claims break a rule is
 refused the same way with `repo-config-resource-refused`; the message names the resource, the
 section, and the file.
+
+### Declared gate environment
+
+By default a gate runs with the environment of the shell that submitted it, so its verdict
+can depend on that shell: a tool override, a `PATH` without a toolchain, or a virtual
+environment that points at another worktree. A repository removes that dependence by listing
+the variables its gate needs:
+
+```toml
+[gate]
+command = ["python", "-m", "pytest", "-q"]
+environment = ["HOME", "PATH"]
+```
+
+With `environment` present, an `agc full` or `agc land` gate that runs on this machine receives:
+
+- each listed variable that the submitter's captured environment sets, with the submitter's
+  value. A listed variable the submitter leaves unset stays unset;
+- what AGCoord sets for every job: the
+  [admission context](#admission-context-for-repository-wrappers), `TMPDIR`, `TMP`, and
+  `TEMP` only when scratch was really mounted for the job, `AGCOORD_BATCH_ATTRIBUTION_FILE` in a
+  batch slice, and a variable AGCoord supplies to jobs on this machine, such as the location
+  of the [result-cache key](#gcp-result-cache), when the narrowed environment does not hold
+  that name;
+- `PATH=/usr/bin:/bin` when the list leaves `PATH` out or the submitter has none. This is
+  the same fallback every worker without a `PATH` gets.
+
+Nothing else from the submitter's shell reaches the gate. An empty list is a valid declaration
+that passes nothing. The declaration belongs to the repository, so it applies whether the gate
+command comes from `[gate] command`, the command line, or `--script`. It never applies to
+`agc run`.
+
+The declaration narrows only the gate process. A `land` worker keeps the submitter's whole
+environment for its own Git and forge commands, such as credentials and the forge client on
+`PATH`; the broker hands it the gate's environment separately and it starts the gate with
+exactly that, adding the scratch variables of its own environment, which are the ones that
+follow what was mounted. A `full` gate is its worker, so the broker starts it with the narrowed
+environment directly. Both are built by the same broker code, so the two kinds of gate see the
+same variables for the same declaration.
+
+A gate placed in an [overflow pool](#overflow-pools) is narrowed at its container. The pool's
+executor is AGCoord's own process and keeps the submitter's whole environment, which holds the
+credentials it reaches the pool with. The broker tells it the declared names in
+`AGCOORD_OVERFLOW_GATE_ENVIRONMENT`, and the built-in executors (`agc overflow-ssh`,
+`agc overflow-gcp-run`, `agc overflow-gcp-batch`) then forward a variable into the container
+only when the pool passes it with `--env` and the repository declares it. A pool that passes
+`--env CHECK_MODE` therefore gives a gate that declares `["HOME", "PATH"]` no `CHECK_MODE`.
+What the executor itself provides, such as the container's scratch variables or a
+`--destination-file` name, is unaffected. An executor of your own must apply the same rule.
+
+`environment` must be a list of distinct names made of letters, digits, and underscores that
+do not start with a digit. A name that AGCoord sets itself is refused, because the submitter's
+value could never reach the gate: `AGCOORD_RUN_ID`, `AGCOORD_RUN_KIND`, `AGCOORD_STATE_DIR`,
+`AGCOORD_BATCH_ATTRIBUTION_FILE`, `AGCOORD_LAND_GATE_ENVIRONMENT`, `TMPDIR`, `TMP`, `TEMP`,
+and every name that starts with `_AGCOORD_` or `AGCOORD_OVERFLOW_`. Each of these is a
+`repo-config-invalid` refusal that names the entry. `agc repo-config --json` prints the
+sorted list as `gate.environment`, or `null` when the repository declares none.
+
+`CoordinatorClient.submit(kind="full", ...)` and `submit_land` take the same list as
+`gate_environment`, with the same refusals; a check refuses it. The client sends the sorted
+names with the submission in the reserved `_AGCOORD_GATE_ENVIRONMENT` variable, which the
+broker validates again (`broker-submission-invalid`) and never passes to a job. A broker older
+than this key ignores it and runs the gate with the whole environment, so upgrade the client
+and the host broker together.
+
+The declaration also decides which land requests may be
+[gated together](#batching-and-bisecting-queued-lands).
 
 ## Running checks and standalone full gates
 
@@ -2106,7 +2175,9 @@ before-OID checks, so lag cannot admit a real concurrent source change.
 A merge conflict is aborted before the gate, restores the exact clean gate tree, and
 reports the conflicting paths. A concurrent source update or rejected push also fails before
 the gate; the lease prevents overwriting another writer. Once preflight succeeds, the worker
-runs the gate once with the captured environment and combined transcript. A red gate records
+runs the gate once with the captured environment, or with only the
+[declared gate environment](#declared-gate-environment) when the repository lists one, and a
+combined transcript. A red gate records
 its actual shell status with `failure_reason=gate-failed` and never calls the publisher. A green
 gate transitions the same row directly to `publishing` while retaining the repository barrier
 and every resource allocation. No same-worktree job, gate, or second landing in that lane can
@@ -2176,7 +2247,8 @@ waits for publishing and records its authoritative result.
 ### Batching and bisecting queued lands
 
 When an admitted `land` row starts while other queued `land` rows target the same repository,
-target branch, normalized gate command, and compatible resource envelope, the coordinator bounds the
+target branch, normalized gate command, compatible resource envelope, and
+[identical gate environment](#one-gate-environment-per-batch), the coordinator bounds the
 batch to an adaptive power-of-two size $B = 2^k$ (clamped by `land_max_batch_size`, default `8`)
 from the sliding window of the last 16 gate-bearing `land` outcomes on that `repository_id`
 (`status = 'passed'`, plus `status = 'failed'` rows whose `failure_reason` is a genuine gate or
@@ -2254,6 +2326,39 @@ $\le \min(Q, B)$ (leaving trailing requests queued for the next batch):
    remaining unblamed members proceed in a fresh slice (`known_bad=False`). Missing, malformed,
    zero-match, or multi-member-match receipts fall back safely to deductive binary splitting.
 
+#### One gate environment per batch
+
+A batch gate and every bisection slice run in the leader's worker, so a request joins a batch
+only when its gate would receive exactly the submitter variables the leader's gate receives.
+No request is ever gated under another member's environment. The broker compares, for the
+candidate and the leader:
+
+- when the request carries a [declared gate environment](#declared-gate-environment): the
+  sorted list of declared names, and the value of each declared name, where an unset name
+  differs from an empty one. Two requests that declare different lists never share a gate,
+  even with equal values, and a declared request never shares one with an undeclared request.
+  This holds on this machine and in an overflow pool, whose container receives a subset of
+  the declared names;
+- otherwise: the whole captured environment, name by name.
+
+Variables that AGCoord always sets or consumes itself are left out of the whole-environment
+comparison, because the submitter's value never reaches a gate: the admission context,
+`TMPDIR`, `TMP`, `TEMP`, and every name that starts with `_AGCOORD_` or
+`AGCOORD_OVERFLOW_`, which include each request's own land options.
+`AGCOORD_BATCH_ATTRIBUTION_FILE` is compared: AGCoord replaces it only in a slice of two or
+more requests, so an undeclared `full` gate, an unbatched land, and a single-request slice
+receive the submitter's value. For a gate on this machine, a variable AGCoord supplies to
+local jobs is compared with the value it would have in that request's gate. Submitters of an
+undeclared repository therefore batch only from identical shells, which different worktrees
+or virtual environments rarely are; declare the gate environment to batch across them.
+
+The broker applies the rule when it offers candidates to a starting leader and again when the
+leader claims them, so a claim cannot add a request the rule excludes. A row drops its
+environment once its worker exists, so when a `full` or `land` worker starts the broker
+records a SHA-256 digest of the compared names and values, and compares digests afterwards.
+No variable value is kept for this. A request left out stays queued and leads or joins a
+later batch.
+
 While a batch slice's gate runs, the leader's `admitted_run_status` and `agc --json show`
 include `batch_slice`: its exact `gating_head_sha` and an ordered `members` array containing
 each member's `run_id`, `branch`, `head_sha`, `original_checkout`, and `publication`.
@@ -2299,6 +2404,11 @@ verdict the durable record already holds. A candidate must satisfy every one of:
   not accepted here;
 - `head_sha` equal to the head preflight reached, not the head that was submitted;
 - an identical gate command;
+- an identical gate environment, by the
+  [same comparison that forms a batch](#one-gate-environment-per-batch): a verdict reached
+  under `GATE_MODE=lenient` is not reused by a land submitted with `GATE_MODE=strict` when the
+  repository declares `GATE_MODE`, and an undeclared repository reuses only a receipt from an
+  identical shell. A receipt recorded by a broker that kept no digest is never reused;
 - `finished_at` no older than `land_gate_reuse_max_age`.
 
 On a hit the row moves to `gating` with gate exit status `0`, its `gate_run_id` names the receipt,

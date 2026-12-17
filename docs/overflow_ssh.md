@@ -223,7 +223,9 @@ Put **all executor options before the destination**. Add repeated `--ssh-option`
 entries for options such as `Port=2222` or `IdentitiesOnly=yes`. `--remote-runtime podman`
 selects remote Podman; `--runtime podman` selects local Podman. Add `--env CHECK_MODE`
 to forward that variable from the submitting environment; the container does not
-otherwise inherit it. Add `--destination-file NAME=PATH` to mount a file kept on the
+otherwise inherit it. A `full` or `land` gate of a repository with a
+[declared gate environment](coordinator.md#declared-gate-environment) receives it only when
+the repository also declares it. Add `--destination-file NAME=PATH` to mount a file kept on the
 destination, such as a key, into each job; see
 [Credentials and a shared result cache](#credentials-and-a-shared-result-cache).
 `privileged: true` enables privileged execution and implies
