@@ -4241,6 +4241,14 @@ pub(crate) fn validate_submit(request: &SubmitRequest, owner: &OwnerInfo) -> Res
         ));
     }
     crate::overflow::parse_local_environment(&request.environment)?;
+    if parse_gate_environment(&request.environment)?.is_some()
+        && !matches!(request.kind.as_str(), "full" | "land")
+    {
+        return Err(AppError::new(
+            "broker-submission-invalid",
+            "only a full or land gate takes a gate environment",
+        ));
+    }
     let (allowed_runtimes, required_capabilities) =
         crate::overflow::parse_placement_constraints(&request.environment)?;
     if let Some(allowed) = &allowed_runtimes {
@@ -5551,6 +5559,127 @@ pub fn parse_land_options(environment: &BTreeMap<String, String>) -> Result<Pars
     })
 }
 
+/// The names a repository declares as its gate environment, as the client submits them.
+pub const GATE_ENVIRONMENT_ENV: &str = "_AGCOORD_GATE_ENVIRONMENT";
+/// The complete environment of a declared gate, which only a land worker receives.
+pub const LAND_GATE_ENVIRONMENT_ENV: &str = "AGCOORD_LAND_GATE_ENVIRONMENT";
+
+/// Whether the coordinator sets or consumes this variable itself, so that a submitter's
+/// value for it never reaches a gate.
+pub fn coordinator_sets(name: &str) -> bool {
+    name.starts_with("_AGCOORD_")
+        || name.starts_with("AGCOORD_OVERFLOW_")
+        || matches!(
+            name,
+            "AGCOORD_RUN_ID"
+                | "AGCOORD_RUN_KIND"
+                | "AGCOORD_STATE_DIR"
+                | "AGCOORD_BATCH_ATTRIBUTION_FILE"
+                | LAND_GATE_ENVIRONMENT_ENV
+                | "TMPDIR"
+                | "TMP"
+                | "TEMP"
+        )
+}
+
+/// Read the gate environment a submission declares: `None` when it declares none.
+pub fn parse_gate_environment(
+    environment: &BTreeMap<String, String>,
+) -> Result<Option<BTreeSet<String>>> {
+    let Some(raw) = environment.get(GATE_ENVIRONMENT_ENV) else {
+        return Ok(None);
+    };
+    let invalid = || {
+        AppError::new(
+            "broker-submission-invalid",
+            "gate environment must be a sorted JSON list of distinct variable names that \
+             the coordinator does not set",
+        )
+    };
+    let names: Vec<String> = serde_json::from_str(raw).map_err(|_| invalid())?;
+    let name_valid = |name: &String| {
+        name.bytes().enumerate().all(|(index, byte)| {
+            byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit())
+        }) && !name.is_empty()
+            && !coordinator_sets(name)
+    };
+    if !names.iter().all(name_valid) || !names.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Err(invalid());
+    }
+    Ok(Some(names.into_iter().collect()))
+}
+
+/// Keep only the declared variables of a submitted environment.
+pub fn narrow_gate_environment(
+    environment: &BTreeMap<String, String>,
+    declared: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    environment
+        .iter()
+        .filter(|(name, _value)| declared.contains(*name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+/// What two land requests must share to be gated together: every submitter variable the
+/// gate process receives. A declaration narrows only a gate that runs on this machine, so
+/// in an overflow pool the whole submitted environment is compared.
+pub fn gate_environment_key(environment: &BTreeMap<String, String>, local: bool) -> Result<Value> {
+    let declared = if local {
+        parse_gate_environment(environment)?
+    } else {
+        None
+    };
+    let received: BTreeMap<String, String> = match &declared {
+        Some(names) => narrow_gate_environment(environment, names),
+        None => environment
+            .iter()
+            .filter(|(name, _value)| !coordinator_sets(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+    };
+    Ok(json!({"declared": declared, "environment": received}))
+}
+
+/// Record the running land leader's key, because its row drops the environment once its
+/// worker exists. The record ends with the leader, like the rest of its batch state.
+pub fn record_land_gate_environment(
+    connection: &Connection,
+    leader: &RunRecord,
+    source_checkout: &Path,
+    local: bool,
+) -> Result<()> {
+    ensure_land_batch_schema(connection)?;
+    let key = gate_environment_key(&leader.environment, local)?.to_string();
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO land_batch_members
+             (leader_run_id, member_run_id, position, active, original_checkout, original_environment_json)
+             VALUES (?1, ?1, 0, 0, ?2, ?3)",
+            params![leader.run_id, source_checkout.to_string_lossy(), key],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
+fn recorded_land_gate_environment(
+    connection: &Connection,
+    leader_run_id: &str,
+) -> Result<Option<Value>> {
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT original_environment_json FROM land_batch_members
+             WHERE leader_run_id = ?1 AND member_run_id = ?1",
+            params![leader_run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_database_error)?;
+    Ok(raw
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(|key| key.get("environment").is_some()))
+}
+
 pub fn normalize_gate_command(command: &[String]) -> Vec<String> {
     command
         .iter()
@@ -5588,6 +5717,8 @@ fn resource_envelope_compatible(candidate: &RunRecord, leader: &RunRecord) -> bo
 
 struct BatchSelectionContext<'a> {
     leader: &'a RunRecord,
+    /// `None` when the leader's key is unknown, which makes no candidate eligible.
+    leader_gate_environment: Option<Value>,
     leader_command: Vec<String>,
     same_active: Vec<&'a RunRecord>,
     repo_queued: Vec<&'a RunRecord>,
@@ -5599,9 +5730,11 @@ impl<'a> BatchSelectionContext<'a> {
         leader: &'a RunRecord,
         live: &'a [RunRecord],
         target_runtime: &'a crate::overflow::Runtime,
+        leader_gate_environment: Option<Value>,
     ) -> Self {
         Self {
             leader,
+            leader_gate_environment,
             leader_command: normalize_gate_command(&leader.command),
             same_active: live
                 .iter()
@@ -5637,6 +5770,9 @@ impl<'a> BatchSelectionContext<'a> {
             || seen_requests.contains(&candidate.publication_request)
             || normalize_gate_command(&candidate.command) != self.leader_command
             || !resource_envelope_compatible(candidate, self.leader)
+            || self.leader_gate_environment.is_none()
+            || gate_environment_key(&candidate.environment, !on_overflow_pool).ok()
+                != self.leader_gate_environment
             || (on_overflow_pool && !overflow_candidate(&candidate.kind, &candidate.environment))
             || allowed_runtimes
                 .as_ref()
@@ -5705,7 +5841,13 @@ pub fn select_land_batch_candidates(
         return Ok((1, Vec::new()));
     }
     let live = load_live_runs(connection)?;
-    let context = BatchSelectionContext::from_live(leader, &live, target_runtime);
+    let local = target_runtime.name == crate::overflow::LOCAL_RUNTIME;
+    let context = BatchSelectionContext::from_live(
+        leader,
+        &live,
+        target_runtime,
+        Some(gate_environment_key(&leader.environment, local)?),
+    );
     let mut seen_branches = BTreeSet::new();
     seen_branches.insert(leader.branch.clone());
     let mut seen_requests = vec![leader.publication_request.clone()];
@@ -6278,7 +6420,12 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
         }
         None => adaptive_max,
     };
-    let context = BatchSelectionContext::from_live(&leader, &live, &target_runtime);
+    let context = BatchSelectionContext::from_live(
+        &leader,
+        &live,
+        &target_runtime,
+        recorded_land_gate_environment(&connection, &leader.run_id)?,
+    );
     let started_at = now(&connection)?;
     let leader_env_json: String = connection
         .query_row(

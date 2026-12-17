@@ -1134,6 +1134,7 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 overflow=overflow,
                 require_capabilities=selected_capabilities,
                 runtimes=selected_runtimes,
+                gate_environment=repository_config.gate.environment,
             )
         else:
             run_id = client.submit(
@@ -1148,6 +1149,11 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 require_capabilities=selected_capabilities,
                 runtimes=selected_runtimes,
                 preempt=getattr(args, "preempt", True),
+                **(
+                    {"gate_environment": repository_config.gate.environment}
+                    if args.command == "full"
+                    else {}
+                ),
             )
     except TmpfsClaimError as exc:
         defaults = (claims.keys() - explicit_claims.keys()) & exc.claims.keys()

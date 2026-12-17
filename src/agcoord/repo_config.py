@@ -21,7 +21,13 @@ import subprocess
 import tomllib
 from typing import Any, Mapping
 
-from .queue import CoordinatorError, TmpfsClaimError, parse_name_selectors, validate_tmpfs_claims
+from .queue import (
+    CoordinatorError,
+    TmpfsClaimError,
+    parse_name_selectors,
+    validate_gate_environment,
+    validate_tmpfs_claims,
+)
 
 
 REPO_CONFIG_FILENAME = "agcoord.toml"
@@ -37,7 +43,14 @@ _BYTE_COUNT = re.compile(r"([0-9]{1,19})([KMGT]?)")
 _BYTE_SCALE = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
 _SECTIONS = ("gate", "run")
 _GATE_KEYS = frozenset(
-    {"command", "docs_command", "no_overflow", "require_capabilities", "resources"}
+    {
+        "command",
+        "docs_command",
+        "environment",
+        "no_overflow",
+        "require_capabilities",
+        "resources",
+    }
 )
 _RUN_KEYS = frozenset(
     {"no_overflow", "require_capabilities", "allow_undeclared_resources", "resources"}
@@ -64,6 +77,8 @@ class GateConfig:
 
     command: tuple[str, ...] | None = None
     docs_command: tuple[str, ...] | None = None
+    #: The only submitter variables a gate receives, sorted; ``None`` when undeclared.
+    environment: tuple[str, ...] | None = None
     no_overflow: bool | None = None
     require_capabilities: tuple[str, ...] = ()
     resources: Mapping[str, ResourceRule] = field(default_factory=dict)
@@ -316,6 +331,7 @@ def _parse(root: Path, path: Path, document: object, *, prefix: str) -> RepoConf
         gate=GateConfig(
             command=_command(path, gate, "command", dotted("gate")),
             docs_command=_command(path, gate, "docs_command", dotted("gate")),
+            environment=_gate_environment(path, gate, dotted("gate")),
             no_overflow=_boolean(path, gate, "no_overflow", f"[{dotted('gate')}]"),
             require_capabilities=_capabilities(path, gate, dotted("gate")),
             resources=_resources(path, gate, dotted("gate"), scalars=True),
@@ -361,6 +377,21 @@ def _command(
             "that names an executable",
         )
     return tuple(words)
+
+
+def _gate_environment(
+    path: Path, table: Mapping[str, Any], section: str,
+) -> tuple[str, ...] | None:
+    if "environment" not in table:
+        return None
+    value = table["environment"]
+    if not isinstance(value, list):
+        raise _invalid(path, f"[{section}] environment must be a list of variable names")
+    try:
+        return validate_gate_environment(value)
+    except CoordinatorError as exc:
+        detail = str(exc).removeprefix("gate environment: ")
+        raise _invalid(path, f"[{section}] environment: {detail}") from exc
 
 
 def _capabilities(path: Path, table: Mapping[str, Any], section: str) -> tuple[str, ...]:

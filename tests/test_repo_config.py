@@ -213,13 +213,11 @@ def test_a_gate_submits_the_declared_gate_environment(submissions, capsys, tmp_p
     )
     undeclared = _repository(tmp_path / "undeclared", {"agcoord.toml": POLICY})
 
-    assert _submit(submissions, verb, declared)["gate_environment"] == ["HOME", "PATH"]
+    assert list(_submit(submissions, verb, declared)["gate_environment"]) == ["HOME", "PATH"]
     # A command typed on the command line is still this repository's gate.
-    assert _submit(submissions, verb, declared, "--", "false")["gate_environment"] == [
-        "HOME",
-        "PATH",
-    ]
-    assert _submit(submissions, verb, empty)["gate_environment"] == []
+    typed = _submit(submissions, verb, declared, "--", "false")
+    assert list(typed["gate_environment"]) == ["HOME", "PATH"]
+    assert list(_submit(submissions, verb, empty)["gate_environment"]) == []
     assert _submit(submissions, verb, undeclared)["gate_environment"] is None
     assert "gate_environment" not in _submit(submissions, "run", declared, "--", "true")
     assert _repo_config(capsys, declared)["gate"]["environment"] == ["HOME", "PATH"]
