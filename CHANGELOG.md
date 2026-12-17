@@ -5,6 +5,12 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- A batch follower's submitted environment no longer stays in the spool after the follower is
+  published, fails, or is cancelled, or after its leader ends without requeueing it. The
+  transaction that ends the follower or its membership clears the copy, and a starting broker
+  clears copies an earlier version left behind. #551 — A finished batch follower's submitted
+  environment stays in the spool.
+
 - Add a resource utilization view to `agc tui`, opened with `u` or `Tab`: one row per runtime
   and resource (this machine, then each overflow pool) with units used, capacity, a
   percentage bar, free units, and the claims of queued jobs the runtime could hold, plus each

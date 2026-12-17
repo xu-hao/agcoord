@@ -409,6 +409,7 @@ impl Broker {
             .execute_batch("COMMIT")
             .map_err(map_database_error)?;
         preempt::recover(&connection)?;
+        crate::store::recover_land_batch_environments(&connection)?;
         overflow::recover(&connection)?;
         validate_child_cpu_leases(&connection)?;
         maintain_child_cpu_leases(&connection)?;

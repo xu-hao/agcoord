@@ -5126,6 +5126,26 @@ fn land_batch_schema_present(connection: &Connection) -> Result<bool> {
     Ok(has_max_size == 1 && has_attributed == 1)
 }
 
+/// Clear any follower environment kept for a membership that can no longer be requeued.
+///
+/// An owner that ends a follower or its membership clears the copy in the same transaction;
+/// one that predates that rule left it behind in an inactive row.
+pub fn recover_land_batch_environments(connection: &Connection) -> Result<()> {
+    if !land_batch_schema_present(connection)? {
+        return Ok(());
+    }
+    connection
+        .execute(
+            "UPDATE land_batch_members SET original_environment_json = '{}'
+             WHERE original_environment_json != '{}'
+               AND (active = 0 OR member_run_id NOT IN
+                    (SELECT run_id FROM runs WHERE status = 'running'))",
+            [],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
 /// Ensure the coordinator-private tables tracking active and historical land batches exist.
 pub fn ensure_land_batch_schema(connection: &Connection) -> Result<()> {
     if land_batch_schema_present(connection)? {
@@ -7028,7 +7048,8 @@ pub fn finish_batch_member(
         .map_err(map_database_error)?;
     connection
         .execute(
-            "UPDATE land_batch_members SET active = 0 WHERE member_run_id = ?1",
+            "UPDATE land_batch_members SET active = 0, original_environment_json = '{}'
+             WHERE member_run_id = ?1",
             params![member.run_id],
         )
         .map_err(map_database_error)?;
@@ -7161,7 +7182,8 @@ pub fn reconcile_batch_on_leader_exit(
         if member.status != "running" {
             connection
                 .execute(
-                    "UPDATE land_batch_members SET active = 0 WHERE member_run_id = ?1",
+                    "UPDATE land_batch_members SET active = 0, original_environment_json = '{}'
+             WHERE member_run_id = ?1",
                     params![member_id],
                 )
                 .map_err(map_database_error)?;
@@ -7255,7 +7277,8 @@ fn record_reconciled_batch_member(
         .map_err(map_database_error)?;
     connection
         .execute(
-            "UPDATE land_batch_members SET active = 0 WHERE member_run_id = ?1",
+            "UPDATE land_batch_members SET active = 0, original_environment_json = '{}'
+             WHERE member_run_id = ?1",
             params![member_id],
         )
         .map_err(map_database_error)?;
