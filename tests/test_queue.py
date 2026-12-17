@@ -85,8 +85,10 @@ SNAPSHOT_KEYS = {
     "captured_at",
     "capacities",
     "allocations",
+    "waiting",
     "resource_bindings",
     "resource_capabilities",
+    "local_runtime",
     "overflow_pools",
     "maintenance",
     "available_filters",
@@ -426,6 +428,8 @@ def test_submit_and_snapshot_have_the_strict_generic_schema(coordinator, tmp_pat
     assert snapshot["protocol"] == NATIVE_PROTOCOL
     assert snapshot["capacities"] == {"jobs": 2}
     assert snapshot["allocations"] == {"jobs": 0}
+    assert snapshot["waiting"] == {"jobs": 0}
+    assert set(snapshot["local_runtime"]) == {"privileged", "capabilities"}
     assert row["kind"] == "check"
     assert row["label"] == "small check"
     assert row["agent"] == "pytest"

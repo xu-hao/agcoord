@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import re
 import shlex
@@ -45,6 +45,9 @@ _COMPACT_LABEL_WIDTH = 12
 _WIDE_POOL_WIDTH = 9
 _WIDE_BRANCH_WIDTH = 27
 _LEGACY_PID_AGENT = re.compile(r"pid:[1-9][0-9]*\Z")
+_JOBS_VIEW_ACTIONS = frozenset(
+    {"log", "cancel", "history", "kind", "repository", "pool", "agent"}
+)
 
 
 def _flexible_widths(viewport_width: int) -> tuple[int, int, int]:
@@ -226,6 +229,525 @@ def _overflow_pools_summary(snapshot: dict) -> str:
     return " · ".join(parts)
 
 
+_UTILIZATION_COLUMNS = (
+    ("RUNTIME", 10),
+    ("STATUS", 13),
+    ("RESOURCE", 8),
+    ("USED", 5),
+    ("CAP", 5),
+    ("%USED", 9),
+    ("FREE", 5),
+    ("WAITING", 7),
+)
+_WIDE_RUNTIME_WIDTH = 16
+_WIDE_RESOURCE_WIDTH = 14
+_WIDE_STATUS_WIDTH = 25
+# Resources counted in bytes when the machine binds no unit to their name.
+_BYTE_RESOURCES = frozenset({"memory", "memory-high", "swap", "tmpfs", "storage"})
+_RUNTIME_STATUS_STYLES = {
+    "OK": "bold green",
+    "UNAVAILABLE": "bold red",
+    "NO BUDGET": "bold red",
+    "BACKOFF": "bold yellow",
+}
+_MAINTENANCE_STYLE = "bold magenta"
+_METER_CELLS = 4
+
+
+def _utilization_widths(viewport_width: int) -> tuple[int, int, int]:
+    """Grow RUNTIME, then RESOURCE, then STATUS to their useful caps above 80 columns."""
+    extra = max(0, viewport_width - _COMPACT_TABLE_WIDTH)
+    runtime_extra = min(extra, _WIDE_RUNTIME_WIDTH - _UTILIZATION_COLUMNS[0][1])
+    extra -= runtime_extra
+    resource_extra = min(extra, _WIDE_RESOURCE_WIDTH - _UTILIZATION_COLUMNS[2][1])
+    extra -= resource_extra
+    status_extra = min(extra, _WIDE_STATUS_WIDTH - _UTILIZATION_COLUMNS[1][1])
+    return (
+        _UTILIZATION_COLUMNS[0][1] + runtime_extra,
+        _UTILIZATION_COLUMNS[2][1] + resource_extra,
+        _UTILIZATION_COLUMNS[1][1] + status_extra,
+    )
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _counts_bytes(snapshot: dict, resource: str) -> bool:
+    binding = (snapshot.get("resource_bindings") or {}).get(resource)
+    if isinstance(binding, dict) and binding.get("unit"):
+        return binding["unit"] == "bytes"
+    return resource in _BYTE_RESOURCES
+
+
+def _units(value: float, *, in_bytes: bool) -> str:
+    """Render a resource amount in at most five cells: GiB for bytes, else a count."""
+    if in_bytes and value:
+        gibibytes = value / 2**30
+        return f"{gibibytes:.1f}G" if gibibytes < 99.95 else f"{gibibytes:.0f}G"
+    if value < 100_000:
+        return f"{value:g}"
+    if value < 999_500:
+        return f"{value / 1000:.0f}k"
+    return f"{value / 1_000_000:.1f}M"
+
+
+def _hours(value: float) -> str:
+    return f"{value:.1f}" if value < 999.95 else f"{value:.0f}"
+
+
+def _money(value: float) -> str:
+    return f"{value:.2f}" if value < 99.995 else f"{value:.0f}"
+
+
+def _percent(used: float, capacity: float) -> float | None:
+    return 100.0 * used / capacity if capacity > 0 else None
+
+
+def _meter(percent: float | None) -> Text:
+    """A four-cell bar and the percentage, coloured by how full the resource is."""
+    if percent is None:
+        return _compact_cell("—")
+    filled = max(0, min(_METER_CELLS, round(percent / 100 * _METER_CELLS)))
+    if percent > 0 and filled == 0:
+        filled = 1
+    style = "red" if percent >= 90 else ("yellow" if percent >= 70 else "green")
+    cell = Text(no_wrap=True, overflow="ellipsis")
+    cell.append("█" * filled, style=style)
+    cell.append("░" * (_METER_CELLS - filled), style="dim")
+    cell.append(f"{round(percent):>4d}%", style=f"bold {style}" if percent >= 70 else "")
+    return cell
+
+
+def _countdown(seconds: float) -> str:
+    seconds = max(0, round(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    return f"{minutes}m{seconds:02d}s"
+
+
+def _span(seconds: object) -> str:
+    value = _number(seconds)
+    if value is None:
+        return "—"
+    return _countdown(value)
+
+
+def _budget_resets_in(budget: dict, now: datetime) -> float | None:
+    """Seconds from `now` to the next `rollover_utc`, when the budget day ends."""
+    rollover = budget.get("rollover_utc")
+    if not isinstance(rollover, str) or not re.fullmatch(r"[0-2][0-9]:[0-5][0-9]", rollover):
+        return None
+    now = now.astimezone(timezone.utc)
+    reset = now.replace(
+        hour=int(rollover[:2]), minute=int(rollover[3:]), second=0, microsecond=0
+    )
+    if reset <= now:
+        reset += timedelta(days=1)
+    return (reset - now).total_seconds()
+
+
+def _budget_exhausted(pool: dict) -> bool:
+    """Whether what is left of the budget day cannot cover even a one-CPU reservation."""
+    budget = pool.get("budget")
+    if not isinstance(budget, dict):
+        return False
+    remaining = _number(budget.get("remaining_cpu_hours"))
+    if remaining is None:
+        return False
+    start_wait = _number(pool.get("max_start_wait")) or 0.0
+    runtime = _number(pool.get("max_runtime")) or 0.0
+    return remaining <= 0 or remaining < (start_wait + runtime) / 3600.0
+
+
+def _runtimes(snapshot: dict) -> list[dict]:
+    """This machine and each overflow pool in placement order, with a display status."""
+    maintenance = snapshot.get("maintenance")
+    draining = (
+        str(maintenance.get("state") or "draining").upper()
+        if isinstance(maintenance, dict)
+        else None
+    )
+    local = snapshot.get("local_runtime")
+    now = _moment(snapshot.get("captured_at")) or datetime.now(timezone.utc)
+    selected = [
+        {
+            "now": now,
+            "name": "local",
+            "status": draining or "OK",
+            "capacities": snapshot.get("capacities") or {},
+            "allocations": snapshot.get("allocations") or {},
+            "waiting": snapshot.get("waiting"),
+            "pool": None,
+            "local": local if isinstance(local, dict) else {},
+        }
+    ]
+    for pool in snapshot.get("overflow_pools") or ():
+        if not isinstance(pool, dict) or not pool.get("name"):
+            continue
+        backoff = pool.get("capacity_backoff")
+        if draining:
+            status = draining
+        elif pool.get("available") is False:
+            status = "UNAVAILABLE"
+        elif isinstance(backoff, dict) and backoff.get("until"):
+            status = "BACKOFF"
+        elif _budget_exhausted(pool):
+            status = "NO BUDGET"
+        else:
+            status = "OK"
+        selected.append(
+            {
+                "now": now,
+                "name": str(pool["name"]),
+                "status": status,
+                "capacities": pool.get("capacities") or {},
+                "allocations": pool.get("allocations") or {},
+                "waiting": pool.get("waiting"),
+                "pool": pool,
+                "local": {},
+            }
+        )
+    return selected
+
+
+def _clock_time(value: object) -> str | None:
+    """The UTC time of day of a snapshot timestamp, for a narrow status cell."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).strftime("%H:%M:%SZ")
+
+
+def _probe_due(pool: dict, now: datetime) -> bool:
+    """Whether the breaker's cooldown has passed and it waits for a job it can probe with."""
+    value = pool.get("probe_at")
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        probe = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if probe.tzinfo is None:
+        probe = probe.replace(tzinfo=timezone.utc)
+    return probe <= now
+
+
+def _status_until(runtime: dict) -> str | None:
+    """When an unavailable or backing-off pool may next take work, if the snapshot says."""
+    pool = runtime["pool"]
+    if pool is None:
+        return None
+    if runtime["status"] == "UNAVAILABLE":
+        if pool.get("probe_run_id"):
+            return "probing"
+        if _probe_due(pool, runtime["now"]):
+            return "probe due"
+        probe = _clock_time(pool.get("probe_at"))
+        return f"til {probe}" if probe else None
+    if runtime["status"] == "BACKOFF":
+        until = _clock_time((pool.get("capacity_backoff") or {}).get("until"))
+        return f"til {until}" if until else None
+    return None
+
+
+def _status_cell(runtime: dict, width: int) -> Text:
+    status = runtime["status"]
+    style = _RUNTIME_STATUS_STYLES.get(status, _MAINTENANCE_STYLE)
+    until = _status_until(runtime)
+    if until and len(status) + 1 + len(until) <= width:
+        return _compact_cell(f"{status} {until}", style=style)
+    return _compact_cell(status, style=style)
+
+
+def _waiting_cell(runtime: dict, resource: str, *, in_bytes: bool) -> Text:
+    waiting = runtime["waiting"]
+    units = _number(waiting.get(resource)) if isinstance(waiting, dict) else None
+    if units is None:
+        return _compact_cell("—")
+    return _compact_cell(
+        _units(units, in_bytes=in_bytes), style="bold yellow" if units > 0 else "dim"
+    )
+
+
+def _utilization_rows(
+    snapshot: dict, *, status_width: int = _UTILIZATION_COLUMNS[1][1]
+) -> list[tuple[str, str, tuple[Text, ...]]]:
+    """One keyed row per runtime and resource, then a pool's budget rows."""
+    now = _moment(snapshot.get("captured_at")) or datetime.now(timezone.utc)
+    rows: list[tuple[str, str, tuple[Text, ...]]] = []
+    for runtime in _runtimes(snapshot):
+        name = runtime["name"]
+        for resource, raw_capacity in runtime["capacities"].items():
+            capacity = _number(raw_capacity) or 0.0
+            used = _number(runtime["allocations"].get(resource)) or 0.0
+            in_bytes = _counts_bytes(snapshot, resource)
+            rows.append(
+                (
+                    f"{name}/resource:{resource}",
+                    name,
+                    (
+                        _compact_cell(name),
+                        _status_cell(runtime, status_width),
+                        _compact_cell(resource),
+                        _compact_cell(_units(used, in_bytes=in_bytes)),
+                        _compact_cell(_units(capacity, in_bytes=in_bytes)),
+                        _meter(_percent(used, capacity)),
+                        _compact_cell(_units(max(0.0, capacity - used), in_bytes=in_bytes)),
+                        _waiting_cell(runtime, resource, in_bytes=in_bytes),
+                    ),
+                )
+            )
+        pool = runtime["pool"]
+        budget = pool.get("budget") if pool is not None else None
+        if not isinstance(budget, dict):
+            continue
+        limit = _number(budget.get("cpu_hours_per_day"))
+        remaining = _number(budget.get("remaining_cpu_hours"))
+        if limit is None or remaining is None:
+            continue
+        used = _number(budget.get("used_cpu_hours"))
+        if used is None:
+            used = max(0.0, limit - remaining)
+        resets_in = _budget_resets_in(budget, now)
+        resets = (
+            _compact_cell(f"RESETS {_countdown(resets_in)}")
+            if resets_in is not None
+            else _compact_cell("")
+        )
+        blank = _compact_cell("—")
+        rows.append(
+            (
+                f"{name}/budget:cpu-hours",
+                name,
+                (
+                    _compact_cell(name),
+                    resets,
+                    _compact_cell("cpu-h"),
+                    _compact_cell(_hours(used)),
+                    _compact_cell(_hours(limit)),
+                    _meter(_percent(used, limit)),
+                    _compact_cell(_hours(remaining)),
+                    blank,
+                ),
+            )
+        )
+        reserved = _number(budget.get("reserved_cpu_hours"))
+        if reserved is not None:
+            rows.append(
+                (
+                    f"{name}/budget:reserved",
+                    name,
+                    (
+                        _compact_cell(name),
+                        _compact_cell(""),
+                        _compact_cell("reserved"),
+                        _compact_cell(_hours(reserved)),
+                        _compact_cell(_hours(limit)),
+                        _meter(_percent(reserved, limit)),
+                        blank,
+                        blank,
+                    ),
+                )
+            )
+        price = _number(pool.get("cpu_hour_price"))
+        if price is not None:
+            rows.append(
+                (
+                    f"{name}/budget:cost",
+                    name,
+                    (
+                        _compact_cell(name),
+                        _compact_cell(""),
+                        _compact_cell("cost $"),
+                        _compact_cell(_money(used * price)),
+                        _compact_cell(_money(limit * price)),
+                        _meter(_percent(used, limit)),
+                        _compact_cell(_money(remaining * price)),
+                        blank,
+                    ),
+                )
+            )
+    return rows
+
+
+def _runtime_jobs(snapshot: dict, name: str) -> list[dict]:
+    return [row for row in snapshot.get("active") or () if _pool_label(row) == name]
+
+
+def _amounts(snapshot: dict, values: object) -> str:
+    if not isinstance(values, dict) or not values:
+        return "—"
+    return ", ".join(
+        f"{resource}={_units(_number(units) or 0.0, in_bytes=_counts_bytes(snapshot, resource))}"
+        for resource, units in values.items()
+    )
+
+
+def _breaker_text(runtime: dict) -> str:
+    pool = runtime["pool"]
+    if pool is None:
+        return "not applicable (this machine)"
+    failures = pool.get("consecutive_prestart_failures", 0)
+    threshold = pool.get("failure_threshold", "—")
+    if pool.get("available") is False:
+        if pool.get("probe_run_id"):
+            probe = f"probe {pool['probe_run_id']} is out"
+        elif "probe_at" not in pool:
+            probe = "next probe time not reported"
+        elif not pool["probe_at"]:
+            probe = "next probe after the jobs running here end"
+        elif _probe_due(pool, runtime["now"]):
+            probe = (
+                f"probe due since {pool['probe_at']}, with the next job this pool can take"
+            )
+        else:
+            probe = f"next probe at {pool['probe_at']}"
+        text = (
+            f"open since {pool.get('unavailable_since') or 'unknown'} · {probe} · "
+            f"{failures} pre-start failures in a row (threshold {threshold})"
+        )
+        if pool.get("last_error"):
+            text += f" · last error: {pool['last_error']}"
+        return text
+    text = f"closed · {failures} pre-start failures in a row (threshold {threshold})"
+    backoff = pool.get("capacity_backoff")
+    if isinstance(backoff, dict) and backoff.get("until"):
+        text += (
+            f" · capacity backoff until {backoff['until']} after "
+            f"{pool.get('consecutive_start_wait_timeouts', 0)} start-wait timeouts"
+        )
+    return text
+
+
+def _budget_text(runtime: dict, now: datetime) -> str:
+    pool = runtime["pool"]
+    budget = pool.get("budget") if pool is not None else None
+    if not isinstance(budget, dict):
+        return "none"
+    limit = _number(budget.get("cpu_hours_per_day"))
+    remaining = _number(budget.get("remaining_cpu_hours"))
+    if limit is None or remaining is None:
+        return "none"
+    used = _number(budget.get("used_cpu_hours"))
+    if used is None:
+        used = max(0.0, limit - remaining)
+
+    def share(value: float) -> str:
+        percent = _percent(value, limit)
+        return f"{round(percent)}%" if percent is not None else "—"
+
+    text = f"{_hours(used)} of {_hours(limit)} CPU-hours used ({share(used)})"
+    reserved = _number(budget.get("reserved_cpu_hours"))
+    if reserved is not None:
+        text += f", {_hours(reserved)} of them reserved by live jobs ({share(reserved)})"
+    text += f", {_hours(remaining)} left ({share(remaining)})"
+    price = _number(pool.get("cpu_hour_price"))
+    if price is not None:
+        text += f" · est. cost ${_money(used * price)} of ${_money(limit * price)}"
+    resets_in = _budget_resets_in(budget, now)
+    if resets_in is not None:
+        text += f" · resets in {_countdown(resets_in)} at {budget['rollover_utc']} UTC"
+    return text
+
+
+def _runtime_detail(snapshot: dict, name: str | None) -> str:
+    """The persistent pane for the runtime of the selected utilization row."""
+    runtime = next((r for r in _runtimes(snapshot) if r["name"] == name), None)
+    if runtime is None:
+        return "no runtime selected"
+    now = _moment(snapshot.get("captured_at")) or datetime.now(timezone.utc)
+    pool = runtime["pool"]
+    kind = "this machine" if pool is None else "overflow pool"
+    until = _status_until(runtime)
+    status = runtime["status"] + (f" {until}" if until else "")
+    jobs = _runtime_jobs(snapshot, runtime["name"])
+    running = ", ".join(str(row["run_id"]) for row in jobs) or "—"
+    capabilities = (pool if pool is not None else runtime["local"]).get("capabilities")
+    bounds = (
+        "no single-claim, start-wait, or runtime bound"
+        if pool is None
+        else (
+            f"max claim: {_amounts(snapshot, pool.get('max_claim'))} · "
+            f"start wait: {_span(pool.get('max_start_wait'))} · "
+            f"runtime: {_span(pool.get('max_runtime'))}"
+        )
+    )
+    return (
+        f"{runtime['name']} · {kind} · {status}\n"
+        f"capacities: {_amounts(snapshot, runtime['capacities'])}\n"
+        f"in use: {_amounts(snapshot, runtime['allocations'])}\n"
+        f"waiting: {_amounts(snapshot, runtime['waiting'])}\n"
+        f"{bounds}\n"
+        f"capabilities: {', '.join(capabilities) if capabilities else '—'}\n"
+        f"breaker: {_breaker_text(runtime)}\n"
+        f"budget: {_budget_text(runtime, now)}\n"
+        f"running: {running}"
+    )
+
+
+def _runtime_modal_detail(snapshot: dict, name: str) -> str:
+    """Every field the snapshot holds for one runtime, and the jobs running on it."""
+    runtime = next((r for r in _runtimes(snapshot) if r["name"] == name), None)
+    if runtime is None:
+        return f"{name} is no longer a configured runtime"
+    now = _moment(snapshot.get("captured_at")) or datetime.now(timezone.utc)
+    pool = runtime["pool"]
+    until = _status_until(runtime)
+    source = pool if pool is not None else runtime["local"]
+    capabilities = source.get("capabilities")
+    privileged = source.get("privileged")
+    lines = [
+        f"Runtime: {runtime['name']} ({'this machine' if pool is None else 'overflow pool'})",
+        f"Status: {runtime['status']}" + (f" {until}" if until else ""),
+        f"Capacities: {json.dumps(runtime['capacities'], sort_keys=True)}",
+        f"In use: {json.dumps(runtime['allocations'], sort_keys=True)}",
+        "Waiting: "
+        + (
+            json.dumps(runtime["waiting"], sort_keys=True)
+            if isinstance(runtime["waiting"], dict)
+            else "—"
+        ),
+    ]
+    if pool is not None:
+        lines += [
+            f"Max claim: {json.dumps(pool.get('max_claim') or {}, sort_keys=True)}",
+            f"Wait threshold: {_span(pool.get('wait_threshold'))}",
+            f"Max start wait: {_span(pool.get('max_start_wait'))}",
+            f"Max runtime: {_span(pool.get('max_runtime'))}",
+        ]
+    else:
+        lines += ["Max claim: {}", "Max start wait: —", "Max runtime: —"]
+    lines += [
+        f"Capabilities: {', '.join(capabilities) if capabilities else '—'}",
+        "Privileged: "
+        + ("—" if privileged is None else ("yes" if privileged else "no")),
+        f"Circuit breaker: {_breaker_text(runtime)}",
+        f"Budget: {_budget_text(runtime, now)}",
+    ]
+    jobs = _runtime_jobs(snapshot, runtime["name"])
+    lines.append("")
+    lines.append(f"Running here ({len(jobs)}):")
+    for row in jobs:
+        resources = ", ".join(f"{key}={units}" for key, units in row["resources"].items())
+        lines.append(
+            f"  {row['run_id']} · {row['kind']} · {row['label']} · {resources} · "
+            f"{_duration(row, now)}"
+        )
+    if not jobs:
+        lines.append("  —")
+    return "\n".join(lines)
+
+
 def _compact_batch_detail(row: dict) -> tuple[str, str]:
     batch = row.get("batch")
     if not isinstance(batch, dict):
@@ -389,12 +911,14 @@ def build_app(
             *,
             wide: bool = False,
             detail_run_id: str | None = None,
+            detail_runtime: str | None = None,
         ) -> None:
             super().__init__()
             self.title_text = title
             self.body_text = body
             self.wide = wide
             self.detail_run_id = detail_run_id
+            self.detail_runtime = detail_runtime
 
         def compose(self) -> ComposeResult:
             with Vertical(id="show", classes="wide" if self.wide else ""):
@@ -551,8 +1075,11 @@ def build_app(
     class RunTable(DataTable):
         # Keep Enter owned by DataTable.RowSelected while making its actual meaning visible
         # in the one-line Footer. An App-level Enter binding would double-fire selection.
+        # Tab is bound here, on the focused table, so it switches views without taking the
+        # key from a modal picker, where it moves between the search field and the choices.
         BINDINGS = [
             Binding("enter", "select_cursor", "details"),
+            Binding("tab", "app.view", "switch view", show=False),
             *DataTable.BINDINGS[1:],
         ]
         resize_callback: Callable[[], None] | None = None
@@ -565,6 +1092,7 @@ def build_app(
         TITLE = "AGCoord"
         CSS = frame.CSS + """
         #gates { height: 1fr; }
+        #utilization { height: 1fr; display: none; }
         #gate-detail { height: 9; min-height: 9; max-height: 9; }
         #gate-status { height: auto; max-height: 2; }
         #filter-picker { width: 76%; max-width: 96; height: 80%; max-height: 32;
@@ -586,6 +1114,7 @@ def build_app(
             Binding("p", "repository", "repository filter"),
             Binding("o", "pool", "pool filter"),
             Binding("a", "agent", "agent filter"),
+            Binding("u", "view", "utilization/jobs"),
             Binding("r", "refresh", "refresh"),
             Binding("q", "quit", "quit"),
             Binding("question_mark", "keys", "keys"),
@@ -613,6 +1142,10 @@ def build_app(
             self._refresh_pending = False
             self._refresh_timer = None
             self._log_reads_in_flight = 0
+            self._view = "jobs"
+            self._jobs_subject = "MACHINE │ AGCOORD │ loading"
+            self._utilization_subject = "MACHINE │ AGCOORD │ utilization · loading"
+            self._utilization_runtimes: dict[str, str] = {}
 
         def compose(self) -> ComposeResult:
             with Vertical():
@@ -623,6 +1156,7 @@ def build_app(
                     id="gate-subject",
                 )
                 yield RunTable(id="gates", cursor_type="row")
+                yield RunTable(id="utilization", cursor_type="row")
                 yield Static("", markup=False, classes="detail-rule", id="gate-rule")
                 yield Static(
                     "loading AGCoord …",
@@ -655,6 +1189,11 @@ def build_app(
                 ("DUR", 4),
             ):
                 table.add_column(label, width=width)
+            utilization = self.query_one("#utilization", RunTable)
+            utilization.resize_callback = self._render_resized_table
+            utilization.cell_padding = 1
+            for label, width in _UTILIZATION_COLUMNS:
+                utilization.add_column(label, width=width)
             self.action_refresh()
 
         def _render_resized_table(self) -> None:
@@ -743,12 +1282,98 @@ def build_app(
             else:
                 self._schedule_refresh()
 
-        def _selected_id(self) -> str | None:
-            table = self.query_one("#gates", DataTable)
+        def _cursor_key(self, table: DataTable) -> str | None:
             if table.row_count == 0 or table.cursor_row is None:
                 return None
             key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
             return str(key.value)
+
+        def _selected_id(self) -> str | None:
+            return self._cursor_key(self.query_one("#gates", DataTable))
+
+        def _selected_runtime(self) -> str | None:
+            selected = self._cursor_key(self.query_one("#utilization", DataTable))
+            return self._utilization_runtimes.get(selected) if selected else None
+
+        def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+            # The job actions and filters act on the jobs table only.
+            if action in _JOBS_VIEW_ACTIONS:
+                return self._view == "jobs"
+            return True
+
+        def action_view(self) -> None:
+            self._view = "utilization" if self._view == "jobs" else "jobs"
+            jobs = self.query_one("#gates", RunTable)
+            utilization = self.query_one("#utilization", RunTable)
+            jobs.display = self._view == "jobs"
+            utilization.display = self._view == "utilization"
+            (jobs if self._view == "jobs" else utilization).focus()
+            self.refresh_bindings()
+            self._update_subject()
+            self._update_detail()
+
+        def _update_subject(self) -> None:
+            self.query_one("#gate-subject", Static).update(
+                self._jobs_subject if self._view == "jobs" else self._utilization_subject
+            )
+
+        def _render_utilization(self, snapshot: dict) -> None:
+            table = self.query_one("#utilization", DataTable)
+            selected = self._cursor_key(table)
+            viewport = (table.scroll_x, table.scroll_y)
+            runtime_width, resource_width, status_width = _utilization_widths(
+                table.size.width
+            )
+            columns = table.ordered_columns
+            columns[0].width = runtime_width
+            columns[1].width = status_width
+            columns[2].width = resource_width
+            table.virtual_size = table.virtual_size.with_width(
+                sum(column.get_render_width(table) for column in columns)
+            )
+            rows = _utilization_rows(snapshot, status_width=status_width)
+            desired = [key for key, _runtime, _cells in rows]
+            self._utilization_runtimes = {key: runtime for key, runtime, _cells in rows}
+            existing = [str(row.key.value) for row in table.ordered_rows]
+            if existing == desired:
+                # The usual refresh: the same runtimes and resources with new numbers.
+                for key, _runtime, cells in rows:
+                    for column, old, new in zip(columns, table.get_row(key), cells):
+                        if not _cell_equal(old, new):
+                            table.update_cell(key, column.key, new)
+            else:
+                # Rows change only with the broker's configuration or a budget, so a
+                # rebuild is rare; it still returns the cursor and viewport below.
+                table.clear()
+                for key, _runtime, cells in rows:
+                    table.add_row(*cells, key=key)
+                if selected in desired:
+                    table.move_cursor(row=desired.index(selected), scroll=False)
+                table.call_after_refresh(
+                    table.scroll_to,
+                    x=viewport[0],
+                    y=viewport[1],
+                    animate=False,
+                    force=True,
+                    immediate=True,
+                )
+            statuses = [runtime["status"] for runtime in _runtimes(snapshot)]
+            troubled = [
+                f"{count} {status.lower()}"
+                for status, count in sorted(
+                    {
+                        status: statuses.count(status)
+                        for status in statuses
+                        if status != "OK"
+                    }.items()
+                )
+            ]
+            self._utilization_subject = (
+                f"MACHINE │ AGCOORD │ utilization · {len(statuses)} "
+                f"{'runtime' if len(statuses) == 1 else 'runtimes'}"
+                + "".join(f" · {item}" for item in troubled)
+                + " · u jobs"
+            )
 
         def _selected(self) -> dict | None:
             selected = self._selected_id()
@@ -809,6 +1434,7 @@ def build_app(
                 self._schedule_refresh()
 
         def _render_snapshot(self, snapshot: dict) -> None:
+            self._render_utilization(snapshot)
             selected = self._selected_id()
             table = self.query_one("#gates", DataTable)
             viewport = (table.scroll_x, table.scroll_y)
@@ -940,10 +1566,11 @@ def build_app(
                 )
             agent = self._agent_filter or "all agents"
             pool = self._pool_filter or "all pools"
-            self.query_one("#gate-subject", Static).update(
+            self._jobs_subject = (
                 f"MACHINE │ AGCOORD │ {active_summary} · {queued} queued · "
                 f"{kind} · {repository} · {agent} · {pool} · history {history}"
             )
+            self._update_subject()
             allocation = ", ".join(
                 f"{name} {snapshot['allocations'].get(name, 0)}/{capacity}"
                 for name, capacity in snapshot["capacities"].items()
@@ -1063,11 +1690,30 @@ def build_app(
 
         def _update_detail(self) -> None:
             row = self._selected()
-            rule = "── no gate selected"
-            if row is not None:
-                rule = f"── {row['label']} · {row['run_id']}"
-            self.query_one("#gate-rule", Static).update(rule)
-            self.query_one("#gate-detail", Static).update(_detail(row))
+            if self._view == "utilization":
+                runtime = self._selected_runtime()
+                self.query_one("#gate-rule", Static).update(
+                    f"── runtime {runtime}" if runtime else "── no runtime selected"
+                )
+                self.query_one("#gate-detail", Static).update(
+                    _runtime_detail(self._snapshot, runtime)
+                    if self._snapshot is not None
+                    else "loading AGCoord …"
+                )
+            else:
+                rule = "── no gate selected"
+                if row is not None:
+                    rule = f"── {row['label']} · {row['run_id']}"
+                self.query_one("#gate-rule", Static).update(rule)
+                self.query_one("#gate-detail", Static).update(_detail(row))
+            if (
+                isinstance(self.screen, Show)
+                and self.screen.detail_runtime is not None
+                and self._snapshot is not None
+            ):
+                self.screen.update_body(
+                    _runtime_modal_detail(self._snapshot, self.screen.detail_runtime)
+                )
             if isinstance(self.screen, Show) and self.screen.detail_run_id is not None:
                 target_id = self.screen.detail_run_id
                 modal_row = self._rows.get(target_id)
@@ -1099,6 +1745,17 @@ def build_app(
             # fixed-id modal; this event is the app's single activation boundary.
             if event.data_table.id == "gates":
                 self.action_detail()
+            elif event.data_table.id == "utilization":
+                runtime = self._selected_runtime()
+                if runtime is not None and self._snapshot is not None:
+                    self.push_screen(
+                        Show(
+                            f"Runtime {runtime}",
+                            _runtime_modal_detail(self._snapshot, runtime),
+                            wide=True,
+                            detail_runtime=runtime,
+                        )
+                    )
 
         def action_detail(self) -> None:
             row = self._selected()
@@ -1131,6 +1788,7 @@ def build_app(
             self.push_screen(Show(
                 "Keys",
                 "\n".join(lines)
+                + "\ntab  utilization/jobs"
                 + "\n\nmerge  cancellable only while queued"
                 + "\nland   cancellable until publishing",
             ))
