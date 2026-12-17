@@ -630,11 +630,11 @@ def test_an_unreachable_destination_cannot_confirm_a_destination_file(destinatio
         ),
         (
             ("--env=CACHE_KEY_FILE", "--destination-file=CACHE_KEY_FILE=/srv/keys/cache.json"),
-            "--env",
+            "also passed with --env",
         ),
         (
             ("--destination-file=CACHE_KEY_FILE=/srv/keys/cache.json", "--env=CACHE_KEY_FILE"),
-            "--env",
+            "also passed with --env",
         ),
     ],
 )
