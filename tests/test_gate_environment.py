@@ -119,7 +119,13 @@ def test_a_land_gate_receives_only_its_declared_environment(coordinator, tmp_pat
     # The land worker still finds the forge client through the submitter's PATH, which
     # the declaration leaves out of the gate.
     environment = _env_with_gh(
-        bin_dir, {"GATE_KEPT": "kept", "GATE_DROPPED": "dropped", "HOME": str(tmp_path)}
+        bin_dir,
+        {
+            "GATE_KEPT": "kept",
+            "GATE_DROPPED": "dropped",
+            "HOME": str(tmp_path),
+            "TMPDIR": "/submitter/tmp",
+        },
     )
 
     run_id = _land(
@@ -133,6 +139,8 @@ def test_a_land_gate_receives_only_its_declared_environment(coordinator, tmp_pat
     assert received["AGCOORD_RUN_ID"] == run_id
     assert received["AGCOORD_RUN_KIND"] == "land"
     assert received["PATH"] == "/usr/bin:/bin"
+    # No scratch was claimed, so the gate has no scratch directory either.
+    assert "TMPDIR" not in received
     # Without a locale, the gate's interpreter sets LC_CTYPE for its own process.
     assert not (set(received) & set(environment)) - {"GATE_KEPT", "PATH", "LC_CTYPE"}
     assert "one.txt" in subprocess.run(
@@ -250,6 +258,61 @@ def test_lands_declaring_different_names_never_share_a_gate(coordinator, tmp_pat
     assert _wait_terminal(client, second, "passed")["batch"] is None
 
     assert [entry["environment"].get("GATE_EXTRA") for entry in _gates(log)] == [None, "extra"]
+
+
+def test_a_land_reuses_a_full_verdict_only_from_the_same_gate_environment(
+    coordinator, tmp_path: Path
+):
+    _broker, client = coordinator
+    _remote, checkouts, bin_dir = _pull_requests(tmp_path, {1: "one.txt", 2: "two.txt"})
+    log = tmp_path / "gates.jsonl"
+    gate = _python(RECORDING_GATE, log)
+    declared = ["GATE_MODE"]
+
+    def full(pr: int, mode: str) -> str:
+        run_id = client.submit(
+            gate,
+            kind="full",
+            checkout=str(checkouts[pr]),
+            label=f"full #{pr}",
+            resources={"jobs": 1},
+            caller_pid=os.getpid(),
+            environment=_env_with_gh(bin_dir, {"GATE_MODE": mode}),
+            gate_environment=declared,
+        )
+        _wait_terminal(client, run_id, "passed")
+        return run_id
+
+    def land(pr: int, mode: str, noise: str) -> dict[str, object]:
+        run_id = client.submit_land(
+            "github",
+            pr,
+            gate,
+            checkout=str(checkouts[pr]),
+            label=f"land #{pr}",
+            resources={"jobs": 1},
+            caller_pid=os.getpid(),
+            environment=_env_with_gh(bin_dir, {"GATE_MODE": mode, "GATE_NOISE": noise}),
+            gate_environment=declared,
+            reuse_full=True,
+        )
+        return _wait_terminal(client, run_id, "passed")
+
+    # A verdict reached under another declared value is not this land's verdict.
+    full(1, "lenient")
+    strict = land(1, "strict", "a")
+    assert strict["gate_run_id"] is None
+    assert [entry["environment"]["GATE_MODE"] for entry in _gates(log)] == ["lenient", "strict"]
+
+    # The same declared value is, whatever else differs in the two shells. The second
+    # land's head is its submitted one only while the target has not moved, so the
+    # receipt is taken on a fresh pull request.
+    remote, checkouts, bin_dir = _pull_requests(tmp_path / "second", {3: "three.txt"})
+    log.unlink()
+    receipt = full(3, "strict")
+    reused = land(3, "strict", "b")
+    assert reused["gate_run_id"] == receipt
+    assert len(_gates(log)) == 1
 
 
 @pytest.mark.parametrize(

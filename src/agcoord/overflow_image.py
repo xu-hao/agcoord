@@ -317,8 +317,21 @@ def container_environment(
     passed_environment: Sequence[str],
     limits: ContainerLimits,
 ) -> dict[str, str]:
-    """Forward selected variables, advertising applied scratch at its container path."""
+    """Forward selected variables, advertising applied scratch at its container path.
+
+    When the placement carries a declared gate environment, only the passed names that
+    the repository also declares are forwarded.
+    """
     selected = {name: environment[name] for name in passed_environment if name in environment}
+    declared = environment.get(OVERFLOW_GATE_ENVIRONMENT_ENV)
+    if declared is not None:
+        try:
+            names = json.loads(declared)
+        except ValueError:
+            names = None
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise PlacementRefused(f"{OVERFLOW_GATE_ENVIRONMENT_ENV} is not a list of names")
+        selected = {name: value for name, value in selected.items() if name in names}
     if limits.tmpfs is not None:
         selected.update({name: "/tmp" for name in ("TMPDIR", "TMP", "TEMP")})
     return selected
@@ -541,6 +554,8 @@ def container_limits(
 
 
 OVERFLOW_PRIVILEGED_ENV = "AGCOORD_OVERFLOW_PRIVILEGED"
+#: The declared gate environment of a placed full or land gate: a JSON list of names.
+OVERFLOW_GATE_ENVIRONMENT_ENV = "AGCOORD_OVERFLOW_GATE_ENVIRONMENT"
 
 
 @dataclass(frozen=True)

@@ -26,7 +26,10 @@ versioning; dates use ISO 8601.
   receive identical submitter variables: the declared ones when the repository declares them,
   otherwise the whole captured environment. A batch gate or bisection slice previously ran
   every member under the leader's environment. Repositories without a declaration batch only
-  from identical shells until they add one. Upgrade the client and the host broker together:
+  from identical shells until they add one. In an overflow pool the built-in executors forward
+  a `--env` variable to such a gate only when the repository also declares it.
+  `agc land --reuse-full` now reuses a full verdict only from an identical gate environment,
+  and not one recorded before this release. Upgrade the client and the host broker together:
   an older broker ignores the declaration. #519 — A batched land gate runs every member under
   the leader's captured environment, not each submitter's.
 

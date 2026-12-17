@@ -5561,6 +5561,8 @@ pub fn parse_land_options(environment: &BTreeMap<String, String>) -> Result<Pars
 
 /// The names a repository declares as its gate environment, as the client submits them.
 pub const GATE_ENVIRONMENT_ENV: &str = "_AGCOORD_GATE_ENVIRONMENT";
+/// The declared names, which the executor of a gate placed in an overflow pool receives.
+pub const OVERFLOW_GATE_ENVIRONMENT_ENV: &str = "AGCOORD_OVERFLOW_GATE_ENVIRONMENT";
 /// The complete environment of a declared gate, which only a land worker receives.
 pub const LAND_GATE_ENVIRONMENT_ENV: &str = "AGCOORD_LAND_GATE_ENVIRONMENT";
 
@@ -5621,20 +5623,20 @@ pub fn narrow_gate_environment(
         .collect()
 }
 
-/// What two land requests must share to be gated together: every submitter variable the
-/// gate process receives. A declaration narrows only a gate that runs on this machine, so
-/// in an overflow pool the whole submitted environment is compared.
+/// What two requests must share for one gate verdict to stand for both: every submitter
+/// variable the gate may receive. In an overflow pool the executor passes on a subset of
+/// these, and `local` adds what the client resolved for jobs on this machine.
 pub fn gate_environment_key(environment: &BTreeMap<String, String>, local: bool) -> Result<Value> {
-    let declared = if local {
-        parse_gate_environment(environment)?
-    } else {
-        None
-    };
+    let declared = parse_gate_environment(environment)?;
     let mut received: BTreeMap<String, String> = match &declared {
         Some(names) => narrow_gate_environment(environment, names),
         None => environment
             .iter()
-            .filter(|(name, _value)| !coordinator_sets(name))
+            // An undeclared gate outside a multi-request slice keeps the submitter's
+            // attribution file, so that one is compared.
+            .filter(|(name, _value)| {
+                !coordinator_sets(name) || name.as_str() == "AGCOORD_BATCH_ATTRIBUTION_FILE"
+            })
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
     };
@@ -5647,43 +5649,56 @@ pub fn gate_environment_key(environment: &BTreeMap<String, String>, local: bool)
     Ok(json!({"declared": declared, "environment": received}))
 }
 
-/// Record the running land leader's key, because its row drops the environment once its
-/// worker exists. The record ends with the leader, like the rest of its batch state.
-pub fn record_land_gate_environment(
+/// A digest of [`gate_environment_key`], so that no variable outlives its row's environment.
+pub fn gate_environment_digest(
+    environment: &BTreeMap<String, String>,
+    local: bool,
+) -> Result<String> {
+    let key = gate_environment_key(environment, local)?.to_string();
+    Ok(crate::cgroup::sha256_prefix(key.as_bytes(), 32))
+}
+
+fn ensure_gate_environment_schema(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS gate_environment_digests (
+                run_id TEXT PRIMARY KEY,
+                digest TEXT NOT NULL
+            )",
+        )
+        .map_err(map_database_error)
+}
+
+/// Record a starting gate's digest, because its row drops the environment once its worker
+/// exists. A later batch claim or gate reuse compares against it.
+pub fn record_gate_environment(
     connection: &Connection,
-    leader: &RunRecord,
-    source_checkout: &Path,
+    run: &RunRecord,
     local: bool,
 ) -> Result<()> {
-    ensure_land_batch_schema(connection)?;
-    let key = gate_environment_key(&leader.environment, local)?.to_string();
+    ensure_gate_environment_schema(connection)?;
     connection
         .execute(
-            "INSERT OR REPLACE INTO land_batch_members
-             (leader_run_id, member_run_id, position, active, original_checkout, original_environment_json)
-             VALUES (?1, ?1, 0, 0, ?2, ?3)",
-            params![leader.run_id, source_checkout.to_string_lossy(), key],
+            "INSERT OR REPLACE INTO gate_environment_digests (run_id, digest) VALUES (?1, ?2)",
+            params![
+                run.run_id,
+                gate_environment_digest(&run.environment, local)?
+            ],
         )
         .map_err(map_database_error)?;
     Ok(())
 }
 
-fn recorded_land_gate_environment(
-    connection: &Connection,
-    leader_run_id: &str,
-) -> Result<Option<Value>> {
-    let raw: Option<String> = connection
+fn recorded_gate_environment(connection: &Connection, run_id: &str) -> Result<Option<String>> {
+    ensure_gate_environment_schema(connection)?;
+    connection
         .query_row(
-            "SELECT original_environment_json FROM land_batch_members
-             WHERE leader_run_id = ?1 AND member_run_id = ?1",
-            params![leader_run_id],
+            "SELECT digest FROM gate_environment_digests WHERE run_id = ?1",
+            params![run_id],
             |row| row.get(0),
         )
         .optional()
-        .map_err(map_database_error)?;
-    Ok(raw
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .filter(|key| key.get("environment").is_some()))
+        .map_err(map_database_error)
 }
 
 pub fn normalize_gate_command(command: &[String]) -> Vec<String> {
@@ -5723,8 +5738,8 @@ fn resource_envelope_compatible(candidate: &RunRecord, leader: &RunRecord) -> bo
 
 struct BatchSelectionContext<'a> {
     leader: &'a RunRecord,
-    /// `None` when the leader's key is unknown, which makes no candidate eligible.
-    leader_gate_environment: Option<Value>,
+    /// `None` when the leader's digest is unknown, which makes no candidate eligible.
+    leader_gate_environment: Option<String>,
     leader_command: Vec<String>,
     same_active: Vec<&'a RunRecord>,
     repo_queued: Vec<&'a RunRecord>,
@@ -5736,7 +5751,7 @@ impl<'a> BatchSelectionContext<'a> {
         leader: &'a RunRecord,
         live: &'a [RunRecord],
         target_runtime: &'a crate::overflow::Runtime,
-        leader_gate_environment: Option<Value>,
+        leader_gate_environment: Option<String>,
     ) -> Self {
         Self {
             leader,
@@ -5777,7 +5792,7 @@ impl<'a> BatchSelectionContext<'a> {
             || normalize_gate_command(&candidate.command) != self.leader_command
             || !resource_envelope_compatible(candidate, self.leader)
             || self.leader_gate_environment.is_none()
-            || gate_environment_key(&candidate.environment, !on_overflow_pool).ok()
+            || gate_environment_digest(&candidate.environment, !on_overflow_pool).ok()
                 != self.leader_gate_environment
             || (on_overflow_pool && !overflow_candidate(&candidate.kind, &candidate.environment))
             || allowed_runtimes
@@ -5852,7 +5867,7 @@ pub fn select_land_batch_candidates(
         leader,
         &live,
         target_runtime,
-        Some(gate_environment_key(&leader.environment, local)?),
+        Some(gate_environment_digest(&leader.environment, local)?),
     );
     let mut seen_branches = BTreeSet::new();
     seen_branches.insert(leader.branch.clone());
@@ -6430,7 +6445,7 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
         &leader,
         &live,
         &target_runtime,
-        recorded_land_gate_environment(&connection, &leader.run_id)?,
+        recorded_gate_environment(&connection, &leader.run_id)?,
     );
     let started_at = now(&connection)?;
     let leader_env_json: String = connection
@@ -6739,6 +6754,24 @@ fn try_reuse_gate_for_run(
         )
     })?;
     let horizon = format!("-{} seconds", max_age.as_secs_f64());
+    // A batch member is gated in its leader's worker, under the environment they share.
+    let gating_run_id: String = if land_batch_schema_present(connection)? {
+        connection
+            .query_row(
+                "SELECT leader_run_id FROM land_batch_members
+                 WHERE member_run_id = ?1 AND active = 1",
+                params![run.run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_database_error)?
+    } else {
+        None
+    }
+    .unwrap_or_else(|| run.run_id.clone());
+    let Some(gate_environment) = recorded_gate_environment(connection, &gating_run_id)? else {
+        return Ok(json!({"reused": false, "run_id": Value::Null, "reason": "no-receipt"}));
+    };
     let candidate = connection
         .query_row(
             "SELECT run_id, finished_at FROM runs
@@ -6747,13 +6780,17 @@ fn try_reuse_gate_for_run(
                AND head_sha = ?3 AND command_json = ?4
                AND finished_at IS NOT NULL
                AND finished_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?5)
+               AND EXISTS (SELECT 1 FROM gate_environment_digests
+                           WHERE gate_environment_digests.run_id = runs.run_id
+                             AND gate_environment_digests.digest = ?6)
              ORDER BY sequence DESC LIMIT 1",
             params![
                 run.repository_id,
                 run.worktree_id,
                 head_sha,
                 command_json,
-                horizon
+                horizon,
+                gate_environment
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )

@@ -1827,6 +1827,12 @@ def main(argv: list[str] | None = None) -> int:
         gate_environment = _environment(
             os.environ if declared_gate is None else json.loads(declared_gate)
         )
+        if declared_gate is not None:
+            # This worker's own scratch variables follow what was really mounted.
+            for name in ("TMPDIR", "TMP", "TEMP"):
+                gate_environment.pop(name, None)
+                if name in os.environ:
+                    gate_environment[name] = os.environ[name]
     except (AttributeError, TypeError, ValueError) as exc:
         print(
             f"Land coordinator: REFUSED (merge-error) — invalid gate environment: {exc}",

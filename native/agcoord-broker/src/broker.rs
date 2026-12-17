@@ -6,14 +6,14 @@ use crate::platform::{
     signal_process_group, worker_identity_conflicts,
 };
 use crate::store::{
-    LAND_GATE_ENVIRONMENT_ENV, LiveSchedulerState, Paths, RunRecord, configured_preempt_after,
-    configured_stop_grace, connect, has_running_work_to_stop, initialize_native, load_live_runs,
-    load_live_scheduler_state, load_run, load_running_state, load_runs, local_allocations,
-    local_blockers, maintain_child_cpu_leases, maintenance_record, map_database_error,
-    mark_maintenance_drained, narrow_gate_environment, now, parse_gate_environment,
-    parse_land_options, publication_failure_reason, reconcile_batch_on_leader_exit,
-    record_land_gate_environment, retry_pending_batch_logs, select_land_batch_candidates,
-    starving_row, validate_child_cpu_leases,
+    LAND_GATE_ENVIRONMENT_ENV, LiveSchedulerState, OVERFLOW_GATE_ENVIRONMENT_ENV, Paths, RunRecord,
+    configured_preempt_after, configured_stop_grace, connect, has_running_work_to_stop,
+    initialize_native, load_live_runs, load_live_scheduler_state, load_run, load_running_state,
+    load_runs, local_allocations, local_blockers, maintain_child_cpu_leases, maintenance_record,
+    map_database_error, mark_maintenance_drained, narrow_gate_environment, now,
+    parse_gate_environment, parse_land_options, publication_failure_reason,
+    reconcile_batch_on_leader_exit, record_gate_environment, retry_pending_batch_logs,
+    select_land_batch_candidates, starving_row, validate_child_cpu_leases,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
 use crate::{cgroup, overflow, preempt, project_quota, resources, socket};
@@ -2881,15 +2881,18 @@ impl Broker {
                     format!("cannot open worker log: {error}"),
                 )
             })?;
-        // A gate on this machine whose repository declares its environment receives only
-        // those submitter variables. A full gate is the worker itself. A land worker keeps
-        // the whole environment for its Git and forge commands and is handed the gate's.
-        let declared_gate = match (pool, current.kind.as_str()) {
-            (None, "full" | "land") => parse_gate_environment(&current.environment)?,
+        // A gate whose repository declares its environment receives only those submitter
+        // variables. On this machine a full gate is the worker itself, while a land worker
+        // keeps the whole environment for its Git and forge commands and is handed the
+        // gate's. In a pool the executor keeps the whole environment, which holds its own
+        // credentials, and is told the declared names so that it passes on no others.
+        let declared_gate = match current.kind.as_str() {
+            "full" | "land" => parse_gate_environment(&current.environment)?,
             _ => None,
         };
         let narrowed = declared_gate
             .as_ref()
+            .filter(|_names| pool.is_none())
             .map(|names| narrow_gate_environment(&current.environment, names));
         let coordinator_environment = |mut environment: BTreeMap<String, String>| {
             environment.retain(|name, _value| {
@@ -2938,6 +2941,12 @@ impl Broker {
                     overflow::OVERFLOW_PRIVILEGED_ENV.to_owned(),
                     if pool.privileged { "1" } else { "0" }.to_owned(),
                 );
+                if let Some(names) = &declared_gate {
+                    environment.insert(
+                        OVERFLOW_GATE_ENVIRONMENT_ENV.to_owned(),
+                        serde_json::to_string(names).unwrap(),
+                    );
+                }
             }
             for name in ["TMPDIR", "TMP", "TEMP"] {
                 environment.remove(name);
@@ -2961,18 +2970,22 @@ impl Broker {
             (_, narrowed) => {
                 let mut environment = coordinator_environment(current.environment.clone());
                 if let Some(narrowed) = narrowed {
+                    // The worker's own scratch variables are the ones that follow what
+                    // was really mounted, so the gate takes those from the worker.
+                    let mut gate = coordinator_environment(narrowed);
+                    for name in ["TMPDIR", "TMP", "TEMP"] {
+                        gate.remove(name);
+                    }
                     environment.insert(
                         LAND_GATE_ENVIRONMENT_ENV.to_owned(),
-                        serde_json::to_string(&coordinator_environment(narrowed)).unwrap(),
+                        serde_json::to_string(&gate).unwrap(),
                     );
                 }
                 environment
             }
         };
-        if current.kind == "land"
-            && let Some(tree) = &worker_setup.gate_tree
-        {
-            record_land_gate_environment(&connection, &current, &tree.source, pool.is_none())?;
+        if matches!(current.kind.as_str(), "full" | "land") {
+            record_gate_environment(&connection, &current, pool.is_none())?;
         }
         let worker_command = self.worker_command(&connection, &current, pool)?;
         let mut pending = match PendingWorker::spawn(

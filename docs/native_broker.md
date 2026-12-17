@@ -403,9 +403,12 @@ and an invalid setting is refused at submission. A
 [declared gate environment](coordinator.md#declared-gate-environment) arrives the same way, as
 a sorted JSON list of names in `_AGCOORD_GATE_ENVIRONMENT`. For a gate on this machine the
 broker starts a `full` worker with only those submitted variables plus its own, and gives a
-`land` worker the gate's complete environment as a JSON object in
+`land` worker the gate's environment, without scratch variables, as a JSON object in
 `AGCOORD_LAND_GATE_ENVIRONMENT`, which that worker removes from its own environment before it
-runs anything. A submission's local-only variables, carried in
+runs anything. A placed run's executor keeps the whole submitted environment and receives the
+declared names in `AGCOORD_OVERFLOW_GATE_ENVIRONMENT`. When a `full` or `land` worker starts,
+the broker records a SHA-256 digest of the variables its gate may receive in
+`gate_environment_digests`; batch claims and gate reuse compare that digest. A submission's local-only variables, carried in
 `_AGCOORD_LOCAL_ENVIRONMENT` as a JSON object of ordinary names (none in AGCoord's own
 `AGCOORD_` or `_AGCOORD_` namespaces) to strings, are added to a run admitted on this machine
 wherever the submitter left the name unset, and never to a placed run's executor; an invalid
