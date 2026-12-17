@@ -83,17 +83,22 @@ agc run \
   --label "focused tests" \
   --resource cpu=1 \
   -- python -m pytest -q tests/test_area.py
-agc full \
-  --label "standalone full validation" \
-  --resource cpu=4 \
-  -- python -m pytest -q
+agc full --label "standalone full validation"
 ```
+
+`agc full` and `agc land` take their command and claims from this repository's
+`agcoord.toml`. That gate tests the gate tree only: it imports Python from the gate tree's
+`src` and clears `AGCOORD_TEST_NATIVE_BROKER`, so it never tests another checkout that the
+submitter's Python environment has installed, nor a broker built from another tree. Do not
+replace it with a command of your own.
 
 The Python suite drives a test-owned native broker rather than an in-process reference.
 `tests/conftest.py` builds it on first use with `cargo build --locked -p agcoord-broker` and
 stages one private mode-0755 copy for the session, so a fresh checkout needs the pinned Rust
 toolchain; set `AGCOORD_TEST_NATIVE_BROKER` to an absolute prebuilt executable to skip the
-build. Every test starts and stops the brokers it creates.
+build. The override is for local runs only: a prebuilt broker goes stale as soon as the
+tree it was built from changes, and the repository's gate ignores it. Every test starts and
+stops the brokers it creates.
 
 When one admitted gate starts multiple worker-owning tools concurrently, each controller
 must acquire a [child CPU lease](coordinator.md#child-cpu-leases-for-parallel-tools) and use
@@ -104,27 +109,50 @@ built-in optional [pytest-xdist adapter](coordinator.md#optional-pytest-xdist-ad
 this contract for positive `-n` modes; use `--maxprocesses` when several automatic controllers
 should reserve room for one another.
 
-The cgroup lifecycle and compute suites use real subprocesses with a deterministic, test-owned
-kernel seam by default, so they are safe on hosts whose cgroup hierarchy is not delegated. To
-exercise the real kernel boundary and CPU/PID controllers, provision an exclusive disposable
-subtree that satisfies the
-[delegated cgroup contract](coordinator.md#delegated-cgroup-v2-lifecycle), set
-`AGCOORD_TEST_CGROUP_ROOT` to it, run the test process inside that delegation boundary, and run
-`tests/test_cgroup.py tests/test_cgroup_compute.py`. The tests remove only their own owner and run
-leaves; they never create, change ownership of, or remove the configured root. Exercise the Rust
-owner against the same delegation with:
+The cgroup lifecycle suite is the native broker's `cgroup::tests` unit tests and the
+`scheduler` integration tests whose names contain `cgroup`. It uses real subprocesses with a
+deterministic, test-owned kernel seam, so it is safe on hosts whose cgroup hierarchy is not
+delegated. Run it with:
 
 ```bash
-AGCOORD_TEST_CGROUP_ROOT=/sys/fs/cgroup/path/to/exclusive-delegation \
-  agc run --label "native real cgroup tests" --resource cpu=1 -- \
-  cargo test -p agcoord-broker --test scheduler real_cgroup_ --offline
+agc run --label "native cgroup lifecycle tests" -- \
+  cargo test --locked -p agcoord-broker --bin agcoord-broker --test scheduler cgroup \
+  -- --test-threads=1
 ```
 
-To additionally exercise block-I/O enforcement as init-namespace root, set
-`AGCOORD_TEST_CGROUP_IO=1`. The Python and Rust I/O tests each format and mount their own
-loop-backed ext4 image, run buffered and direct workloads, and unmount only that test-owned
-filesystem. The native test covers symmetric and directional bandwidth and IOPS units plus I/O
-weight.
+That selection includes the opt-in `real_cgroup_*` tests, which return without exercising
+anything unless `AGCOORD_TEST_CGROUP_ROOT` names a delegated subtree. To exercise the real kernel
+boundary and the CPU, PID, memory, and tmpfs controllers, give them an exclusive, disposable
+subtree that satisfies the
+[delegated cgroup contract](coordinator.md#delegated-cgroup-v2-lifecycle) and run the test
+process inside it. Run them from a host shell, not through `agc run`: an admitted job sees only
+its own cgroup namespace and cannot create the nested namespaces the tests need. On a systemd
+host, a delegated user scope provides the subtree; the script moves itself into a leaf so the
+scope can enable controllers for its children, and systemd removes the scope when the command
+ends:
+
+```bash
+systemd-run --user --scope -p Delegate=yes -- sh -c '
+  root=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
+  mkdir "$root/runner"
+  echo $$ > "$root/runner/cgroup.procs"
+  echo "+cpu +memory +pids" > "$root/cgroup.subtree_control"
+  AGCOORD_TEST_CGROUP_ROOT="$root" cargo test --locked -p agcoord-broker \
+    --test scheduler real_cgroup_ -- --test-threads=1
+'
+```
+
+The tests remove only their own owner and run leaves; they never create, change ownership of, or
+remove the configured root. They start the broker built in the checkout, which no AppArmor
+profile confines, so they need unprivileged user namespaces. On a host that restricts them, as
+Ubuntu does by default (`kernel.apparmor_restrict_unprivileged_userns=1`), every run they start
+fails with `namespace-mapping-failed`.
+
+To additionally exercise block-I/O enforcement, run the same command as init-namespace root with
+`systemd-run --scope` (without `--user`) and `AGCOORD_TEST_CGROUP_IO=1` set beside
+`AGCOORD_TEST_CGROUP_ROOT`. The I/O test formats and mounts its own loop-backed ext4 image, runs
+buffered and direct workloads, and unmounts only that test-owned filesystem. It covers symmetric
+and directional bandwidth and IOPS units plus I/O weight.
 
 Exercise the native persistent-scratch owner against a real ext4 project-quota filesystem with:
 
@@ -200,10 +228,7 @@ whose gate validates that exact clean 40-character head and publishes it without
 releasing the repository lane or declared resources:
 
 ```bash
-agc land <request> \
-  --label "gate and publish" \
-  --resource cpu=4 \
-  -- python -m pytest -q
+agc land <request> --label "gate and publish"
 ```
 
 Do not use a direct target-branch push, a forge merge command, a separate
