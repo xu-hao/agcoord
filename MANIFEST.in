@@ -8,6 +8,7 @@ include LICENSE
 include rust-toolchain.toml
 recursive-include conformance *.json
 recursive-include docs *.md *.png
+include docs/assets/*.svg docs/assets/*.json docs/assets/export_tui_screenshots.py
 recursive-include native *.rs *.toml *.tsv
 include native/build-toolchain.json
 recursive-include packaging *

@@ -2529,6 +2529,8 @@ allocations and used/limit daily CPU-hour budgets (with estimated used/limit cos
 `cpu_hour_price` is configured). The jobs view is the default; `u` or `Tab` switches to the
 [utilization view](#utilization-view) and back.
 
+![agc tui jobs view: a landing in its gating phase, two running checks (one on an overflow pool), two queued jobs, recent history, the selected check's detail, and the capacity footer](assets/agcoord-tui.svg)
+
 The expected key map is:
 
 | Key | Action |
@@ -2595,6 +2597,8 @@ and `l` reads one combined gate-and-publication transcript rather than separate 
 then each configured overflow pool in placement order. Press it again to return to the jobs
 view, which keeps its own selection and scroll position. The view is drawn from the same
 snapshot as the jobs view, so both refresh together.
+
+![agc tui utilization view: this machine's jobs, cpu, memory, and tmpfs and an overflow pool's jobs, cpu, and daily budget rows, each with used, capacity, a percentage bar, free units, and waiting claims](assets/agcoord-tui-utilization.svg)
 
 ```text
 RUNTIME     STATUS         RESOURCE  USED   CAP    %USED      FREE   WAITING
