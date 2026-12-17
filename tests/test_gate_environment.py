@@ -104,9 +104,10 @@ def test_a_full_gate_receives_only_its_declared_environment(coordinator, tmp_pat
     assert declared["AGCOORD_RUN_ID"].startswith("full-")
     # A declaration that leaves PATH out gets the coordinator's fixed search path.
     assert declared["PATH"] == "/usr/bin:/bin"
-    # Everything else here is what the interpreter or the coordinator adds by itself.
+    # Everything else here is what the coordinator or the gate's interpreter adds by
+    # itself: without a locale, Python sets LC_CTYPE for its own process.
     submitted = set(caller_environment()) | {"GATE_DROPPED", "AGCOORD_TEST_OVERRIDE"}
-    assert not (set(declared) & submitted) - {"PATH"}
+    assert not (set(declared) & submitted) - {"PATH", "LC_CTYPE"}
 
     assert gate_environment([]).get("GATE_KEPT") is None
 
@@ -132,7 +133,8 @@ def test_a_land_gate_receives_only_its_declared_environment(coordinator, tmp_pat
     assert received["AGCOORD_RUN_ID"] == run_id
     assert received["AGCOORD_RUN_KIND"] == "land"
     assert received["PATH"] == "/usr/bin:/bin"
-    assert not (set(received) & set(environment)) - {"GATE_KEPT", "PATH"}
+    # Without a locale, the gate's interpreter sets LC_CTYPE for its own process.
+    assert not (set(received) & set(environment)) - {"GATE_KEPT", "PATH", "LC_CTYPE"}
     assert "one.txt" in subprocess.run(
         ["git", "-C", str(remote), "ls-tree", "--name-only", "refs/heads/main"],
         check=True,
