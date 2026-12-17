@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tomllib
 
+import pytest
+
 from conftest import NATIVE_BROKER_ENV, ROOT
 
 
@@ -22,10 +24,32 @@ import agcoord
 
 
 def test_record_what_the_gate_tests():
+    with open(os.environ["GATE_STEPS"], "a") as steps:
+        steps.write("pytest\\n")
     Path("observed.json").write_text(
         json.dumps({"package": agcoord.__file__, "broker": os.environ.get("%s")})
     )
+    assert os.environ["FAILING_STEP"] != "pytest"
 """ % NATIVE_BROKER_ENV
+
+# Stand-ins for cargo and the conformance checker. Each records its step and arguments in
+# `GATE_STEPS` and fails when `FAILING_STEP` names it, so the gate's order and its refusal on a
+# failed step are observable without a Rust workspace.
+CARGO_STUB = """\
+#!/bin/sh
+printf '%s %s\\n' "$1" "$*" >>"$GATE_STEPS"
+printf '%s %s\\n' "$PYTHONPATH" "${NATIVE_BROKER_ENV-unset}" >>"$GATE_STEPS.environment"
+[ "$1" = "$FAILING_STEP" ] && exit 1
+exit 0
+""".replace("NATIVE_BROKER_ENV", NATIVE_BROKER_ENV)
+CONFORMANCE_STUB = """\
+import os
+import sys
+
+with open(os.environ["GATE_STEPS"], "a") as steps:
+    steps.write(" ".join(["check-conformance", *sys.argv[1:]]) + "\\n")
+sys.exit(1 if os.environ["FAILING_STEP"] == "check-conformance" else 0)
+"""
 
 
 def _configured_gate_command() -> list[str]:
@@ -42,16 +66,25 @@ def _package(source: Path) -> Path:
     return package
 
 
-def test_the_configured_gate_ignores_a_submitters_prebuilt_broker_and_other_checkout(
-    tmp_path: Path,
-) -> None:
+def _gate_tree(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+    """A gate tree with a probe test, beside another checkout and a submitter's prebuilt broker.
+
+    `cargo` on the gate's PATH and the tree's conformance checker are stand-ins that record
+    each step in `steps`, as the probe test does.
+    """
     gate_tree = tmp_path / "gate-tree"
     gate_package = _package(gate_tree / "src")
     (gate_tree / "tests").mkdir()
     (gate_tree / "tests" / "test_probe.py").write_text(PROBE)
+    (gate_tree / "scripts").mkdir()
+    (gate_tree / "scripts" / "check-conformance").write_text(CONFORMANCE_STUB)
     _package(tmp_path / "other-checkout" / "src")
     prebuilt = tmp_path / "other-checkout" / "agcoord-broker"
     prebuilt.write_text("")
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    (stubs / "cargo").write_text(CARGO_STUB)
+    (stubs / "cargo").chmod(0o755)
 
     environment = {
         name: value for name, value in os.environ.items() if not name.startswith("PYTEST_")
@@ -59,14 +92,23 @@ def test_the_configured_gate_ignores_a_submitters_prebuilt_broker_and_other_chec
     environment.update(
         {
             "PATH": os.pathsep.join(
-                [str(Path(sys.executable).parent), environment.get("PATH", os.defpath)]
+                [
+                    str(stubs),
+                    str(Path(sys.executable).parent),
+                    environment.get("PATH", os.defpath),
+                ]
             ),
             "PYTHONPATH": str(tmp_path / "other-checkout" / "src"),
             NATIVE_BROKER_ENV: str(prebuilt),
+            "GATE_STEPS": str(tmp_path / "steps"),
+            "FAILING_STEP": "",
         }
     )
+    return gate_tree, gate_package, environment
 
-    completed = subprocess.run(
+
+def _run_gate(gate_tree: Path, environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         _configured_gate_command(),
         cwd=gate_tree,
         env=environment,
@@ -75,6 +117,52 @@ def test_the_configured_gate_ignores_a_submitters_prebuilt_broker_and_other_chec
         timeout=120,
     )
 
+
+def _steps(tmp_path: Path) -> list[list[str]]:
+    steps = tmp_path / "steps"
+    if not steps.exists():
+        return []
+    return [line.split() for line in steps.read_text().splitlines()]
+
+
+def test_the_configured_gate_ignores_a_submitters_prebuilt_broker_and_other_checkout(
+    tmp_path: Path,
+) -> None:
+    gate_tree, gate_package, environment = _gate_tree(tmp_path)
+
+    completed = _run_gate(gate_tree, environment)
+
     assert completed.returncode == 0, completed.stdout + completed.stderr
     observed = json.loads((gate_tree / "observed.json").read_text())
     assert observed == {"package": str(gate_package / "__init__.py"), "broker": None}
+    cargo_environments = (tmp_path / "steps.environment").read_text().splitlines()
+    assert cargo_environments == [f"{gate_tree / 'src'} unset"] * 3
+
+
+def test_the_configured_gate_runs_cheap_checks_before_the_suites(tmp_path: Path) -> None:
+    gate_tree, _, environment = _gate_tree(tmp_path)
+
+    completed = _run_gate(gate_tree, environment)
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    steps = _steps(tmp_path)
+    assert [step[0] for step in steps] == ["fmt", "clippy", "check-conformance", "pytest", "test"]
+    fmt, clippy, conformance, _, native = steps
+    assert fmt[2:] == ["--all", "--check"]
+    assert "--all-targets" in clippy and clippy[-3:] == ["--", "-D", "warnings"]
+    assert conformance[1:] == ["--coverage-only"]
+    assert "--workspace" in native and native[-1] == "--test-threads=1"
+
+
+@pytest.mark.parametrize("failing", ["fmt", "clippy", "check-conformance", "pytest"])
+def test_a_failing_step_refuses_the_gate_without_running_later_steps(
+    tmp_path: Path, failing: str
+) -> None:
+    order = ["fmt", "clippy", "check-conformance", "pytest", "test"]
+    gate_tree, _, environment = _gate_tree(tmp_path)
+    environment["FAILING_STEP"] = failing
+
+    completed = _run_gate(gate_tree, environment)
+
+    assert completed.returncode != 0
+    assert [step[0] for step in _steps(tmp_path)] == order[: order.index(failing) + 1]
