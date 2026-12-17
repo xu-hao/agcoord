@@ -134,7 +134,7 @@ impl RunningBroker {
                 .status()
                 .unwrap();
             assert!(signaled.success());
-            child.wait().unwrap()
+            wait_for_broker_exit(&mut child)
         };
         let stderr = child_stderr(&mut child);
         (status, stderr)
@@ -162,10 +162,51 @@ impl RunningBroker {
     }
 
     fn wait(&mut self) -> std::process::ExitStatus {
-        let status = self.child.as_mut().unwrap().wait().unwrap();
+        let status = wait_for_broker_exit(self.child.as_mut().unwrap());
         self.child = None;
         status
     }
+}
+
+/// Waits for a broker the test has stopped, or one set to crash, to exit. A graceful stop
+/// waits for running work, and test-owned jobs never end by themselves, so a broker that
+/// ignores its stop would otherwise keep this wait open until its stop grace elapses or
+/// forever; reaching `HANG_GUARD` kills it and fails the test instead.
+fn wait_for_broker_exit(child: &mut Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + HANG_GUARD;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the broker did not exit within {HANG_GUARD:?}; its stderr:\n{}",
+                written_stderr(child)
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What an exited broker wrote to its captured stderr, read without waiting for the pipe to
+/// close: a job the broker started may hold its end open for as long as the job runs.
+fn written_stderr(child: &mut Child) -> String {
+    let Some(pipe) = child.stderr.as_mut() else {
+        return "<stderr was not captured>".to_owned();
+    };
+    // SAFETY: fcntl receives the live descriptor of the pipe that `child` owns.
+    unsafe {
+        let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+    let mut written = Vec::new();
+    let mut buffer = [0; 8192];
+    while let Ok(count @ 1..) = pipe.read(&mut buffer) {
+        written.extend_from_slice(&buffer[..count]);
+    }
+    String::from_utf8_lossy(&written).into_owned()
 }
 
 fn start_crashing_broker(state_dir: &Path, crash_after: &str) -> Child {
@@ -333,10 +374,44 @@ fn signal_process(pid: u32, signal: &str) {
 }
 
 fn run(arguments: &[&str]) -> Output {
-    Command::new(BROKER)
-        .args(arguments)
-        .output()
-        .expect("run native broker command")
+    output_within_hang_guard(Command::new(BROKER).args(arguments))
+}
+
+/// Like `Command::output`, but a command still running at `HANG_GUARD` is killed and fails
+/// the test. A broker command such as `serve` that should refuse to start would otherwise
+/// wait, if it started after all, for as long as a held job runs: forever.
+fn output_within_hang_guard(command: &mut Command) -> Output {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run native broker command");
+    let read = |mut pipe: Box<dyn Read + Send>| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).map(|_| bytes)
+        })
+    };
+    let stdout = read(Box::new(child.stdout.take().unwrap()));
+    let stderr = read(Box::new(child.stderr.take().unwrap()));
+    let deadline = Instant::now() + HANG_GUARD;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{command:?} did not finish within {HANG_GUARD:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    Output {
+        status,
+        stdout: stdout.join().unwrap().unwrap(),
+        stderr: stderr.join().unwrap().unwrap(),
+    }
 }
 
 fn run_after_transient_database_busy(arguments: &[&str]) -> (Output, usize) {
@@ -810,14 +885,44 @@ fn assert_submitted(submission: &Submission<'_>, result: Output) {
     );
 }
 
+/// A shell loop that ends once `release`, a shell word such as `"$2"`, names an existing path
+/// or this test process has exited. A test-owned job holds its claim with it and has no timer
+/// of its own: a timer would end it at a moment the test did not choose, however slow the
+/// host, while the test still asserts it is queued or running. The test releases each such job
+/// itself, usually through `ReleaseFiles`.
+fn hold_until_released(release: &str) -> String {
+    format!(
+        "while [ ! -e {release} ] && {}; do sleep 0.02; done",
+        shell_test_alive()
+    )
+}
+
+/// A shell condition that holds while this test process runs.
+fn shell_test_alive() -> String {
+    format!("kill -0 {} 2>/dev/null", std::process::id())
+}
+
+/// `script` with each `SHELL_TEST_ALIVE` replaced by `shell_test_alive()` and each
+/// `PYTHON_TEST_ALIVE` by a Python expression, for scripts that import `os`, that holds while
+/// this test process runs. A job script that waits for a file or until it is stopped also
+/// checks one of them, so it never outlives a test that crashed before releasing it.
+fn with_test_alive(script: &str) -> String {
+    script
+        .replace("SHELL_TEST_ALIVE", &shell_test_alive())
+        .replace(
+            "PYTHON_TEST_ALIVE",
+            &format!("os.path.exists('/proc/{}')", std::process::id()),
+        )
+}
+
+/// A job that touches `entered`, appends one line to `started` if given, and then runs until
+/// `release` exists or this test process has exited.
 fn blocking_command(entered: &Path, release: &Path, started: Option<&Path>) -> Vec<String> {
     let mut script = "touch \"$1\"; ".to_owned();
     if started.is_some() {
         script.push_str("printf 'started\\n' >>\"$3\"; ");
     }
-    script.push_str(
-        "i=0; while [ ! -e \"$2\" ] && [ \"$i\" -lt 500 ]; do sleep 0.02; i=$((i + 1)); done",
-    );
+    script.push_str(&hold_until_released("\"$2\""));
     let mut command = vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
@@ -2395,10 +2500,15 @@ fn a_second_stop_signal_interrupts_running_work_without_waiting_for_the_grace() 
     let temporary = TestDirectory::new("shutdown-second-signal");
     let state = temporary.path().join("state");
     let checkout = temporary.path().join("checkout");
+    // The grace outlasts the hang guard on the broker's exit, and the job never ends by
+    // itself, so only the second signal lets the broker exit before that guard fails the test.
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.json"), r#"{"stop_grace":3600}"#).unwrap();
     fs::create_dir(&checkout).unwrap();
     let entered = temporary.path().join("entered");
     let release = temporary.path().join("release");
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    let _release = ReleaseFiles(vec![release.clone()]);
     submit_ok(
         &state,
         &Submission {
@@ -2420,8 +2530,6 @@ fn a_second_stop_signal_interrupts_running_work_without_waiting_for_the_grace() 
     assert_eq!(status(&state, "shutdown-forced")["status"], "running");
     broker.signal_terminate();
     assert!(broker.wait().success());
-    // A broker that waited for the job would have let it end by itself and pass, so an
-    // interrupted row shows that the second signal stopped it.
     let row = status(&state, "shutdown-forced");
     assert_eq!(row["status"], "interrupted");
     assert_eq!(row["exit_status"], 125);
@@ -3267,7 +3375,9 @@ fn project_quota_fixture_keeps_parallel_allocations_distinct() {
         &[("jobs", 2), ("disk", 8 * 1024 * 1024), ("disk_inodes", 128)],
         &["--project-quota-fixture", fixture.to_str().unwrap()],
     );
-    let script = "import os,pathlib,sys,time; target=pathlib.Path(os.environ['TMPDIR']); (target/'payload').write_bytes(b'x'*4096); pathlib.Path(sys.argv[1]).write_text(str(target)); release=pathlib.Path(sys.argv[2]);\nwhile not release.exists(): time.sleep(.01)";
+    let script = with_test_alive(
+        "import os,pathlib,sys,time; target=pathlib.Path(os.environ['TMPDIR']); (target/'payload').write_bytes(b'x'*4096); pathlib.Path(sys.argv[1]).write_text(str(target)); release=pathlib.Path(sys.argv[2]);\nwhile not release.exists() and PYTHON_TEST_ALIVE: time.sleep(.01)",
+    );
     let mut submissions = Vec::new();
     for (name, repository) in [
         ("quota-parallel-a", "repo-a"),
@@ -3350,7 +3460,9 @@ fn project_quota_cancellation_retains_terminal_usage_before_cleanup() {
         command: vec![
             "/usr/bin/python3".to_owned(),
             "-c".to_owned(),
-            "import os,pathlib,sys,time; target=pathlib.Path(os.environ['TMPDIR']); (target/'payload').write_bytes(b'x'*8192); pathlib.Path(sys.argv[1]).write_text(str(target));\nwhile True: time.sleep(1)".to_owned(),
+            with_test_alive(
+                "import os,pathlib,sys,time; target=pathlib.Path(os.environ['TMPDIR']); (target/'payload').write_bytes(b'x'*8192); pathlib.Path(sys.argv[1]).write_text(str(target));\nwhile PYTHON_TEST_ALIVE: time.sleep(1)",
+            ),
             report.to_str().unwrap().to_owned(),
         ],
         gate_run_id: None,
@@ -3432,7 +3544,9 @@ fn replacement_recovers_live_project_quota_state_and_cleans_owned_data() {
         command: vec![
             "/usr/bin/python3".to_owned(),
             "-c".to_owned(),
-            "import os,pathlib,sys,time; target=pathlib.Path(os.environ['TMPDIR']); (target/'survives').write_bytes(b'x'*8192); pathlib.Path(sys.argv[1]).write_text(str(target)); release=pathlib.Path(sys.argv[2]);\nwhile not release.exists(): time.sleep(.01)".to_owned(),
+            with_test_alive(
+                "import os,pathlib,sys,time; target=pathlib.Path(os.environ['TMPDIR']); (target/'survives').write_bytes(b'x'*8192); pathlib.Path(sys.argv[1]).write_text(str(target)); release=pathlib.Path(sys.argv[2]);\nwhile not release.exists() and PYTHON_TEST_ALIVE: time.sleep(.01)",
+            ),
             entered.to_str().unwrap().to_owned(),
             release.to_str().unwrap().to_owned(),
         ],
@@ -3686,7 +3800,9 @@ fn project_quota_cleanup_refuses_a_replaced_tree_without_removing_it() {
         command: vec![
             "/usr/bin/python3".to_owned(),
             "-c".to_owned(),
-            "import os,pathlib,sys,time; target=pathlib.Path(os.environ['TMPDIR']); (target/'owned').write_text('owned'); pathlib.Path(sys.argv[1]).write_text(str(target)); release=pathlib.Path(sys.argv[2]);\nwhile not release.exists(): time.sleep(.01)".to_owned(),
+            with_test_alive(
+                "import os,pathlib,sys,time; target=pathlib.Path(os.environ['TMPDIR']); (target/'owned').write_text('owned'); pathlib.Path(sys.argv[1]).write_text(str(target)); release=pathlib.Path(sys.argv[2]);\nwhile not release.exists() and PYTHON_TEST_ALIVE: time.sleep(.01)",
+            ),
             entered.to_str().unwrap().to_owned(),
             release.to_str().unwrap().to_owned(),
         ],
@@ -3889,7 +4005,9 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({'created':created,'limited':lim
             .any(|event| event["code"] == "storage-inode-limit-hit")
     );
 
-    let parallel_script = "import fcntl,json,os,pathlib,struct,sys,time; target=pathlib.Path(os.environ['TMPDIR']); (target/'payload').write_bytes(b'x'*(1024*1024)); raw=bytearray(28); descriptor=os.open(target,os.O_RDONLY|os.O_DIRECTORY); fcntl.ioctl(descriptor,(2<<30)|(28<<16)|(ord('X')<<8)|31,raw,True); os.close(descriptor); project_id=struct.unpack_from('I',raw,12)[0]; pathlib.Path(sys.argv[1]).write_text(json.dumps({'target':str(target),'project_id':project_id})); release=pathlib.Path(sys.argv[2]);\nwhile not release.exists(): time.sleep(.01)";
+    let parallel_script = with_test_alive(
+        "import fcntl,json,os,pathlib,struct,sys,time; target=pathlib.Path(os.environ['TMPDIR']); (target/'payload').write_bytes(b'x'*(1024*1024)); raw=bytearray(28); descriptor=os.open(target,os.O_RDONLY|os.O_DIRECTORY); fcntl.ioctl(descriptor,(2<<30)|(28<<16)|(ord('X')<<8)|31,raw,True); os.close(descriptor); project_id=struct.unpack_from('I',raw,12)[0]; pathlib.Path(sys.argv[1]).write_text(json.dumps({'target':str(target),'project_id':project_id})); release=pathlib.Path(sys.argv[2]);\nwhile not release.exists() and PYTHON_TEST_ALIVE: time.sleep(.01)",
+    );
     let mut parallel = Vec::new();
     for (name, repository) in [("real-quota-a", "repo-a"), ("real-quota-b", "repo-b")] {
         let report = temporary.path().join(format!("{name}.path"));
@@ -3996,7 +4114,9 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({'created':created,'limited':lim
         command: vec![
             "/usr/bin/python3".to_owned(),
             "-c".to_owned(),
-            "import os,pathlib,sys,time; target=pathlib.Path(os.environ['TMPDIR']); (target/'survives').write_bytes(b'x'*8192); pathlib.Path(sys.argv[1]).write_text(str(target)); release=pathlib.Path(sys.argv[2]);\nwhile not release.exists(): time.sleep(.01)".to_owned(),
+            with_test_alive(
+                "import os,pathlib,sys,time; target=pathlib.Path(os.environ['TMPDIR']); (target/'survives').write_bytes(b'x'*8192); pathlib.Path(sys.argv[1]).write_text(str(target)); release=pathlib.Path(sys.argv[2]);\nwhile not release.exists() and PYTHON_TEST_ALIVE: time.sleep(.01)",
+            ),
             crash_entered.to_str().unwrap().to_owned(),
             crash_release.to_str().unwrap().to_owned(),
         ],
@@ -4377,7 +4497,8 @@ fn cgroup_fixture_cancellation_kills_descendants_and_cleans_the_exact_leaf() {
         &[("jobs", 1), ("cgroup_slot", 1)],
         &["--cgroup-fixture", root.to_str().unwrap()],
     );
-    let script = r#"
+    let script = with_test_alive(
+        r#"
 import os
 from pathlib import Path
 import sys
@@ -4392,13 +4513,15 @@ if first == 0:
         pending = target.with_name(target.name + '.pending')
         pending.write_text(str(os.getpid()), encoding='ascii')
         pending.replace(target)
-        while True:
+        while PYTHON_TEST_ALIVE:
             time.sleep(1)
+        os._exit(0)
     time.sleep(0.5)
     os._exit(0)
-while True:
+while PYTHON_TEST_ALIVE:
     time.sleep(1)
-"#;
+"#,
+    );
     let submission = Submission {
         run_id: "cgroup-tree-cancel",
         kind: "check",
@@ -4620,6 +4743,7 @@ fn replacement_refuses_a_recreated_cgroup_root_while_its_worker_is_live() {
     let checkout = temporary.path().join("checkout");
     let entered = temporary.path().join("entered");
     let release = temporary.path().join("release");
+    let _release = ReleaseFiles(vec![release.clone()]);
     for path in [&state, &root, &checkout] {
         fs::create_dir(path).unwrap();
     }
@@ -6239,13 +6363,15 @@ fn real_cgroup_io_covers_combined_directional_and_weight_units() {
         true
     );
 
-    let workload = r#"
+    let workload = with_test_alive(
+        r#"
 set -eu
 touch "$1"
-while [ ! -e "$2" ]; do sleep 0.01; done
+while [ ! -e "$2" ] && SHELL_TEST_ALIVE; do sleep 0.01; done
 dd if="$IO_SCRATCH/input" of=/dev/null bs=65536 count=64 iflag=direct status=none
 dd if=/dev/zero of="$IO_SCRATCH/$3" bs=65536 count=64 oflag=direct conv=fsync status=none
-"#;
+"#,
+    );
     let find_leaf = || {
         let owners: Vec<_> = fs::read_dir(&root)
             .unwrap()
@@ -6924,7 +7050,7 @@ fn ownership_and_admission_commit_crashes_recover_without_duplicate_work() {
             gate_run_id: None,
         },
     );
-    assert_eq!(crashing.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut crashing).code(), Some(86));
     assert_eq!(status(&state, "admission-crash")["status"], "running");
     assert!(!marker.exists());
     let mut replacement = RunningBroker::start(&state, &[("jobs", 1)]);
@@ -6953,7 +7079,7 @@ fn worker_identity_and_terminal_commit_crashes_recover_durably() {
             gate_run_id: None,
         },
     );
-    assert_eq!(crashing.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut crashing).code(), Some(86));
     thread::sleep(Duration::from_millis(250));
     assert!(
         !marker.exists(),
@@ -6980,7 +7106,7 @@ fn worker_identity_and_terminal_commit_crashes_recover_durably() {
             gate_run_id: None,
         },
     );
-    assert_eq!(terminal_crash.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut terminal_crash).code(), Some(86));
     assert_eq!(
         status(&terminal_state, "terminal-crash")["status"],
         "passed"
@@ -7022,7 +7148,7 @@ fn worker_identity_and_terminal_commit_crashes_recover_durably() {
             gate_run_id: None,
         },
     );
-    assert_eq!(cleanup_crash.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut cleanup_crash).code(), Some(86));
     assert_eq!(status(&cleanup_state, "cleanup-crash")["status"], "passed");
     let mut cleanup_replacement = RunningBroker::start(&cleanup_state, &[("jobs", 1)]);
     assert_eq!(status(&cleanup_state, "cleanup-crash")["status"], "passed");
@@ -7049,7 +7175,7 @@ fn setup_and_final_release_crashes_preserve_exactly_once_execution() {
             gate_run_id: None,
         },
     );
-    assert_eq!(setup_crash.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut setup_crash).code(), Some(86));
     thread::sleep(Duration::from_millis(250));
     assert!(!setup_marker.exists());
     let mut setup_replacement = RunningBroker::start(&setup_state, &[("jobs", 1)]);
@@ -7073,7 +7199,7 @@ fn setup_and_final_release_crashes_preserve_exactly_once_execution() {
             gate_run_id: None,
         },
     );
-    assert_eq!(release_crash.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut release_crash).code(), Some(86));
     wait_for(|| entered.exists());
     let original_pid = status(&release_state, "release-crash")["worker_pid"].clone();
     let mut release_replacement = RunningBroker::start(&release_state, &[("jobs", 1)]);
@@ -7095,7 +7221,8 @@ fn admitted_command_enters_with_no_privilege_or_inherited_broker_descriptors() {
     let checkout = temporary.path().join("checkout");
     fs::create_dir(&checkout).unwrap();
     let report = temporary.path().join("privilege.json");
-    let script = r#"
+    let script = with_test_alive(
+        r#"
 import fcntl
 import json
 import os
@@ -7124,9 +7251,10 @@ pathlib.Path(sys.argv[1]).write_text(
     }),
     encoding='ascii',
 )
-while not pathlib.Path(sys.argv[2]).exists():
+while not pathlib.Path(sys.argv[2]).exists() and PYTHON_TEST_ALIVE:
     time.sleep(0.01)
-"#;
+"#,
+    );
     let release = temporary.path().join("release");
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
     let submission = Submission {
@@ -7224,13 +7352,17 @@ fn cancellation_drains_the_complete_owned_process_group_before_terminal_state() 
     fs::create_dir(&checkout).unwrap();
     let child_pid = temporary.path().join("child.pid");
     let entered = temporary.path().join("entered");
-    let script = r#"
-/bin/sh -c 'trap "" TERM; i=0; while [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done' agcoord-descendant &
+    // The descendant ignores SIGTERM and, like the job itself, has no timer of its own: only
+    // the cancellation's SIGKILL, or this test process exiting, ends it.
+    let script = format!(
+        r#"
+/bin/sh -c 'trap "" TERM; while kill -0 {test} 2>/dev/null; do sleep 0.1; done' agcoord-descendant &
 printf '%s\n' "$!" >"$1"
 touch "$2"
-i=0
-while [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
-"#;
+while kill -0 {test} 2>/dev/null; do sleep 0.1; done
+"#,
+        test = std::process::id()
+    );
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
     submit_ok(
         &state,
@@ -7242,7 +7374,7 @@ while [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
             command: vec![
                 "/bin/sh".to_owned(),
                 "-c".to_owned(),
-                script.to_owned(),
+                script,
                 "agcoord-tree".to_owned(),
                 child_pid.to_str().unwrap().to_owned(),
                 entered.to_str().unwrap().to_owned(),
@@ -7276,6 +7408,8 @@ fn stale_worker_identity_never_signals_an_unrelated_reused_process_group() {
     let temporary = TestDirectory::new("worker-pid-reuse");
     let state = temporary.path().join("state");
     let checkout = temporary.path().join("checkout");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.json"), r#"{"stop_grace":0}"#).unwrap();
     fs::create_dir(&checkout).unwrap();
     let entered = temporary.path().join("entered");
     let release = temporary.path().join("release");
@@ -7305,7 +7439,11 @@ fn stale_worker_identity_never_signals_an_unrelated_reused_process_group() {
         },
     );
     assert_eq!(status(&state, "stale-worker")["status"], "queued");
+    // With no stop grace, the stop ends the blocker at once instead of waiting for it, and a
+    // stopping owner admits nothing new, so the stale row stays queued.
     assert!(bootstrap.terminate().success());
+    assert_eq!(status(&state, "capacity-blocker")["status"], "interrupted");
+    assert_eq!(status(&state, "stale-worker")["status"], "queued");
 
     let mut unrelated_command = Command::new("/bin/sleep");
     unrelated_command.arg("30").process_group(0);
@@ -8695,16 +8833,16 @@ fn a_configuration_that_misuses_exec_is_refused_naming_the_binding() {
             serde_json::to_vec(&json!({"bindings": bindings, "cgroup_root": root})).unwrap(),
         )
         .unwrap();
-        let output = Command::new(BROKER)
-            .arg("serve")
-            .arg("--state-dir")
-            .arg(&state)
-            .arg("--idle-timeout")
-            .arg("5")
-            .arg("--capacity")
-            .arg("jobs=1")
-            .output()
-            .expect("start native broker");
+        let output = output_within_hang_guard(
+            Command::new(BROKER)
+                .arg("serve")
+                .arg("--state-dir")
+                .arg(&state)
+                .arg("--idle-timeout")
+                .arg("5")
+                .arg("--capacity")
+                .arg("jobs=1"),
+        );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success(),
@@ -8865,13 +9003,15 @@ fn retained_environments(state: &Path) -> Vec<String> {
 }
 
 /// A check that appends one line to `starts` on every attempt and then holds its claim until
-/// `release` exists, for up to a minute.
+/// `release` exists or this test process has exited.
 fn attempt_command(starts: &Path, release: &Path) -> Vec<String> {
     vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        "printf 'started\\n' >>\"$1\"; i=0; while [ ! -e \"$2\" ] && [ \"$i\" -lt 3000 ]; do sleep 0.02; i=$((i + 1)); done"
-            .to_owned(),
+        format!(
+            "printf 'started\\n' >>\"$1\"; {}",
+            hold_until_released("\"$2\"")
+        ),
         "agcoord-test".to_owned(),
         starts.to_str().unwrap().to_owned(),
         release.to_str().unwrap().to_owned(),
@@ -8884,8 +9024,10 @@ fn stubborn_attempt_command(starts: &Path, release: &Path, later_exit: u8) -> Ve
     vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        "printf 'started\\n' >>\"$1\"; if [ \"$(wc -l <\"$1\")\" -gt 1 ]; then exit \"$3\"; fi; trap '' TERM; i=0; while [ ! -e \"$2\" ] && [ \"$i\" -lt 3000 ]; do sleep 0.02; i=$((i + 1)); done"
-            .to_owned(),
+        format!(
+            "printf 'started\\n' >>\"$1\"; if [ \"$(wc -l <\"$1\")\" -gt 1 ]; then exit \"$3\"; fi; trap '' TERM; {}",
+            hold_until_released("\"$2\"")
+        ),
         "agcoord-test".to_owned(),
         starts.to_str().unwrap().to_owned(),
         release.to_str().unwrap().to_owned(),
@@ -8899,8 +9041,10 @@ fn verdict_command(starts: &Path, release: &Path, exit: u8) -> Vec<String> {
     vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        "printf 'started\\n' >>\"$1\"; i=0; while [ ! -e \"$2\" ] && [ \"$i\" -lt 3000 ]; do sleep 0.02; i=$((i + 1)); done; exit \"$3\""
-            .to_owned(),
+        format!(
+            "printf 'started\\n' >>\"$1\"; {}; exit \"$3\"",
+            hold_until_released("\"$2\"")
+        ),
         "agcoord-test".to_owned(),
         starts.to_str().unwrap().to_owned(),
         release.to_str().unwrap().to_owned(),
@@ -9954,9 +10098,11 @@ fn an_overflow_only_claim_never_preempts_local_work() {
 
 /// A check whose first attempt leaves a zombie in its process group: a child that already
 /// exited and that only a holder outside the group can reap.  Stopping the group therefore
-/// cannot empty it until `release` exists.  Every later attempt exits at once.
+/// cannot empty it until `release` exists or this test process exits.  Every later attempt
+/// exits at once.
 fn lingering_group_command(starts: &Path, ready: &Path, release: &Path) -> Vec<String> {
-    let script = r#"
+    let script = with_test_alive(
+        r#"
 import os
 import sys
 import time
@@ -9974,14 +10120,14 @@ if holder == 0:
         os._exit(0)
     os.setpgid(0, 0)
     open(ready, "w", encoding="ascii").close()
-    deadline = time.monotonic() + 45
-    while not os.path.exists(release) and time.monotonic() < deadline:
+    while not os.path.exists(release) and PYTHON_TEST_ALIVE:
         time.sleep(0.02)
     os.waitpid(zombie, 0)
     os._exit(0)
-while True:
+while PYTHON_TEST_ALIVE:
     time.sleep(0.05)
-"#;
+"#,
+    );
     vec![
         "/usr/bin/python3".to_owned(),
         "-c".to_owned(),
@@ -10219,7 +10365,7 @@ fn a_replacement_owner_completes_a_requested_preemption() {
     // The owner dies right after it durably requested the stop and before it signalled
     // the victim, which therefore still runs.
     fs::write(path("holder-release"), "release").unwrap();
-    assert_eq!(crashing.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut crashing).code(), Some(86));
     let database = Connection::open(state.join("queue.sqlite3")).unwrap();
     let (run_status, reason, worker_pid): (String, Option<String>, i64) = database
         .query_row(
@@ -11448,7 +11594,7 @@ fn write_reporting_executor(directory: &Path, go: &Path, attempts: &Path) -> Pat
             "#!/bin/sh\n\
              echo \"$AGCOORD_RUN_ID\" >>'{attempts}'\n\
              trap 'exit 123' TERM\n\
-             while [ ! -e '{go}' ]; do sleep 0.02; done\n\
+             while [ ! -e '{go}' ]; do {test_alive} || exit 123; sleep 0.02; done\n\
              token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)\n\
              '{broker}' overflow-stage --state-dir \"$AGCOORD_STATE_DIR\" \
              --run-id \"$AGCOORD_RUN_ID\" --stage running --owner-pid $$ \
@@ -11459,6 +11605,7 @@ fn write_reporting_executor(directory: &Path, go: &Path, attempts: &Path) -> Pat
              exec \"$@\"\n",
             attempts = attempts.display(),
             go = go.display(),
+            test_alive = shell_test_alive(),
             broker = BROKER,
             report = report.display(),
         ),
@@ -11678,7 +11825,7 @@ fn write_submitting_executor(
              --run-id \"$AGCOORD_RUN_ID\" --stage \"$1\" --owner-pid $$ \
              --owner-start-token \"$token\" >/dev/null || exit 125; }}\n\
              report submitted\n\
-             while [ ! -e '{go}' ]; do sleep 0.02; done\n\
+             while [ ! -e '{go}' ]; do {test_alive} || exit 123; sleep 0.02; done\n\
              report running\n\
              trap - TERM\n\
              while [ \"$1\" != -- ]; do shift; done\n\
@@ -11686,6 +11833,7 @@ fn write_submitting_executor(
              exec \"$@\"\n",
             attempts = attempts.display(),
             go = go.display(),
+            test_alive = shell_test_alive(),
             broker = BROKER,
             on_stop = on_stop,
         ),
@@ -12882,7 +13030,7 @@ fn pending_gate_setup_is_nonblocking_cancellable_and_recoverable() {
     wait_for(|| status(&state, "full-recovery")["worker_pid"].is_number());
     // Simulate owner loss while the authenticated launcher is still waiting on setup.
     broker.child.as_mut().unwrap().kill().unwrap();
-    broker.child.as_mut().unwrap().wait().unwrap();
+    wait_for_broker_exit(broker.child.as_mut().unwrap());
     broker.child.take();
     let mut replacement = RunningBroker::start(&state, &[("jobs", 3)]);
     let recovered = wait_status(&state, "full-recovery", "interrupted");
@@ -13909,9 +14057,10 @@ fn exercise_batch_member_log_retry(restart_broker: bool) {
     let gate = vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        "echo 'combined gate output'; touch \"$1\"; i=0; \
-         while [ ! -e \"$2\" ] && [ \"$i\" -lt 500 ]; do sleep 0.02; i=$((i + 1)); done; exit 3"
-            .to_owned(),
+        format!(
+            "echo 'combined gate output'; touch \"$1\"; {}; exit 3",
+            hold_until_released("\"$2\"")
+        ),
         "agcoord-test".to_owned(),
         entered_gate.to_str().unwrap().to_owned(),
         release_gate.to_str().unwrap().to_owned(),
@@ -14130,11 +14279,11 @@ fn exercise_batch_member_log_retry(restart_broker: bool) {
     let stopped_stderr = if restart_broker {
         broker.signal_terminate();
         signal_process(owner_pid, "-CONT");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + HANG_GUARD;
         while broker.is_running() {
             assert!(
                 Instant::now() < deadline,
-                "graceful stop hung waiting for a deferred log"
+                "graceful stop hung waiting for a deferred log for {HANG_GUARD:?}"
             );
             thread::sleep(Duration::from_millis(20));
         }
@@ -15561,18 +15710,15 @@ fn socket_recovers_stale_socket_and_refuses_obstruction() {
     assert!(!sock_path.exists());
 
     fs::create_dir(&sock_path).unwrap();
-    let output = Command::new(BROKER)
-        .args([
-            "serve",
-            "--state-dir",
-            state_argument(&state),
-            "--capacity",
-            "jobs=1",
-            "--idle-timeout",
-            "1",
-        ])
-        .output()
-        .unwrap();
+    let output = run(&[
+        "serve",
+        "--state-dir",
+        state_argument(&state),
+        "--capacity",
+        "jobs=1",
+        "--idle-timeout",
+        "1",
+    ]);
     assert!(!output.status.success());
     let refusal: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(refusal["code"], "broker-socket-failed");
@@ -15761,9 +15907,10 @@ fn replacement_recovers_host_oom_without_cgroup_oom_as_interrupted() {
             "/bin/sh".to_owned(),
             "-c".to_owned(),
             format!(
-                ": > '{}'; while [ ! -f '{}' ]; do sleep 0.01; done; exit 137",
+                ": > '{}'; while [ ! -f '{}' ] && {}; do sleep 0.01; done; exit 137",
                 entered.display(),
                 release.display(),
+                shell_test_alive(),
             ),
         ],
         gate_run_id: None,
@@ -15847,9 +15994,10 @@ fn cgroup_fixture_classifies_host_oom_without_cgroup_oom_as_interrupted() {
             "/bin/sh".to_owned(),
             "-c".to_owned(),
             format!(
-                ": > '{}'; while [ ! -f '{}' ]; do sleep 0.01; done; exit 137",
+                ": > '{}'; while [ ! -f '{}' ] && {}; do sleep 0.01; done; exit 137",
                 entered.display(),
                 release.display(),
+                shell_test_alive(),
             ),
         ],
         gate_run_id: None,
@@ -15928,9 +16076,10 @@ fn cgroup_fixture_classifies_cgroup_oom_with_oom_and_oom_kill_as_memory_oom() {
             "/bin/sh".to_owned(),
             "-c".to_owned(),
             format!(
-                ": > '{}'; while [ ! -f '{}' ]; do sleep 0.01; done; exit 137",
+                ": > '{}'; while [ ! -f '{}' ] && {}; do sleep 0.01; done; exit 137",
                 entered.display(),
                 release.display(),
+                shell_test_alive(),
             ),
         ],
         gate_run_id: None,
@@ -16008,17 +16157,14 @@ fn wait_finished(mut child: Child) -> Output {
     child.wait_with_output().unwrap()
 }
 
-/// A job that runs until `release` exists or this test process has exited. Unlike
-/// `blocking_command` it has no timer of its own, which would end it at a moment the test did
-/// not choose while the test still asserts it is queued or running.
+/// A job that runs until `release` exists or this test process has exited.
 fn held_until(release: &Path) -> Vec<String> {
     vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        "while [ ! -e \"$1\" ] && kill -0 \"$2\" 2>/dev/null; do sleep 0.02; done".to_owned(),
+        hold_until_released("\"$1\""),
         "agcoord-test".to_owned(),
         release.to_str().unwrap().to_owned(),
-        std::process::id().to_string(),
     ]
 }
 
