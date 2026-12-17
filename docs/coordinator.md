@@ -2359,6 +2359,11 @@ records a SHA-256 digest of the compared names and values, and compares digests 
 No variable value is kept for this. A request left out stays queued and leads or joins a
 later batch.
 
+A claimed follower's own submitted environment is kept in the owner-only spool only while it
+may be requeued unchanged: until it is published, fails, or is cancelled, or its leader ends.
+The transaction that ends the follower or its batch membership clears the copy, and a
+starting broker clears any copy it finds for a follower that is no longer running in a batch.
+
 While a batch slice's gate runs, the leader's `admitted_run_status` and `agc --json show`
 include `batch_slice`: its exact `gating_head_sha` and an ordered `members` array containing
 each member's `run_id`, `branch`, `head_sha`, `original_checkout`, and `publication`.
