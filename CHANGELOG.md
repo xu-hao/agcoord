@@ -16,6 +16,10 @@ versioning; dates use ISO 8601.
   and `budget.reserved_cpu_hours` on each overflow pool; upgrade the host broker with the
   client to see waiting claims, reservations, and probe times. #543 — Show how much of each
   runtime's capacity and budget is in use in a resource utilization view of the terminal UI.
+- The contributor guide and release checklist name the native commands for the deterministic
+  cgroup lifecycle suite and the opt-in real-cgroup tests, replacing the retired Python test
+  files, and say why the real-cgroup tests run from a host shell inside the delegation rather
+  than through `agc run`. #542 — The contributor guide names retired Python cgroup test files.
 - This repository's own gate now tests only the tree it gates. Its configured command
   imports Python from the gate tree's `src` and clears `AGCOORD_TEST_NATIVE_BROKER`, so
   `agc full` and `agc land` no longer test a prebuilt broker or another checkout's Python
