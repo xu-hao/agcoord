@@ -76,17 +76,22 @@ agc run \
   --label "focused tests" \
   --resource cpu=1 \
   -- python -m pytest -q tests/test_area.py
-agc full \
-  --label "standalone full validation" \
-  --resource cpu=4 \
-  -- python -m pytest -q
+agc full --label "standalone full validation"
 ```
+
+`agc full` and `agc land` take their command and claims from this repository's
+`agcoord.toml`. That gate tests the gate tree only: it imports Python from the gate tree's
+`src` and clears `AGCOORD_TEST_NATIVE_BROKER`, so it never tests another checkout that the
+submitter's Python environment has installed, nor a broker built from another tree. Do not
+replace it with a command of your own.
 
 The Python suite drives a test-owned native broker rather than an in-process reference.
 `tests/conftest.py` builds it on first use with `cargo build --locked -p agcoord-broker` and
 stages one private mode-0755 copy for the session, so a fresh checkout needs the pinned Rust
 toolchain; set `AGCOORD_TEST_NATIVE_BROKER` to an absolute prebuilt executable to skip the
-build. Every test starts and stops the brokers it creates.
+build. The override is for local runs only: a prebuilt broker goes stale as soon as the
+tree it was built from changes, and the repository's gate ignores it. Every test starts and
+stops the brokers it creates.
 
 When one admitted gate starts multiple worker-owning tools concurrently, each controller
 must acquire a [child CPU lease](coordinator.md#child-cpu-leases-for-parallel-tools) and use
@@ -193,10 +198,7 @@ whose gate validates that exact clean 40-character head and publishes it without
 releasing the repository lane or declared resources:
 
 ```bash
-agc land <request> \
-  --label "gate and publish" \
-  --resource cpu=4 \
-  -- python -m pytest -q
+agc land <request> --label "gate and publish"
 ```
 
 Do not use a direct target-branch push, a forge merge command, a separate
