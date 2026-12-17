@@ -5,6 +5,13 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Add `--destination-file NAME=PATH` to `agc overflow-ssh`: an SSH overflow pool can mount a
+  file kept on the destination, such as a result-cache key, read-only into each job's
+  container and name it through an environment variable. The file never passes through the
+  submitting machine. A file that is missing or unreadable on the destination ends the
+  placement as not started, before anything is built. #534 — Let an SSH overflow pool mount a
+  file kept on the destination into each job, so its jobs can carry a credential such as a
+  result-cache key.
 - Document what adding an SSH overflow pool to a live host takes: keeping the destination
   reachable, user namespaces on an Ubuntu destination and a check that exercises them, sending
   the toolchain image ahead of the first job, and what credentials an SSH job holds. The pool

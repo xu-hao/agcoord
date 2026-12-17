@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import argparse
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import shlex
 import signal
 import subprocess
@@ -54,6 +55,9 @@ STOP_GRACE = 10
 #: pause between attempts.
 RUNNING_REPORT_ATTEMPTS = 3
 RUNNING_REPORT_PAUSE_SECONDS = 1.0
+#: The directory in the container where files kept on the destination are mounted.
+DESTINATION_FILES = "/run/agcoord/files"
+_ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 class SshExecutor:
@@ -66,12 +70,14 @@ class SshExecutor:
         remote_tool: str,
         passed_environment: Sequence[str],
         privileged: bool = False,
+        destination_files: Sequence[tuple[str, str]] = (),
     ) -> None:
         self.ssh = ["ssh", "-o", "BatchMode=yes", *ssh_options, destination]
         self.local_tool = local_tool
         self.remote_tool = remote_tool
         self.passed_environment = list(passed_environment)
         self.privileged = privileged
+        self.destination_files = list(destination_files)
 
     def remote(self, arguments: Sequence[str], **options: object) -> subprocess.Popen[bytes]:
         """Start one command on the destination."""
@@ -85,6 +91,23 @@ class SshExecutor:
             stderr=subprocess.DEVNULL,
         )
         return process.wait()
+
+    def check_destination_files(self) -> None:
+        """Confirm each file to mount is a readable regular file on the destination.
+
+        The destination answers with an exit status alone; the file is never read here.
+        """
+        for name, path in self.destination_files:
+            status = self.remote_status(
+                ["sh", "-c", 'test -f "$1" && test -r "$1"', "agcoord", path]
+            )
+            if status == SSH_FAILED:
+                raise ExecutorError("cannot reach the overflow destination over SSH")
+            if status != 0:
+                raise ExecutorError(
+                    f"destination file {name} is not a readable regular file on the "
+                    f"destination: {path}"
+                )
 
     def ensure_toolchain(self, toolchain: str) -> None:
         """Send the toolchain image unless the destination already holds it."""
@@ -152,6 +175,15 @@ class SshExecutor:
                 *container_security_options(),
                 *limits.run_options(),
                 *(f"--env={name}={value}" for name, value in environment.items()),
+                *(
+                    option
+                    for variable, path in self.destination_files
+                    for option in (
+                        f"--mount=type=bind,source={path},"
+                        f"target={DESTINATION_FILES}/{variable},readonly",
+                        f"--env={variable}={DESTINATION_FILES}/{variable}",
+                    )
+                ),
                 image,
                 *wrapped_command,
             ],
@@ -189,6 +221,22 @@ def _say(message: str) -> None:
     print(f"agc overflow-ssh: {message}", file=sys.stderr, flush=True)
 
 
+def _destination_file(value: str) -> tuple[str, str]:
+    name, separator, path = value.partition("=")
+    if not separator:
+        raise argparse.ArgumentTypeError(f"expected NAME=PATH, not {value!r}")
+    if not _ENVIRONMENT_NAME.fullmatch(name):
+        raise argparse.ArgumentTypeError(f"{name!r} is not an environment variable name")
+    if not PurePosixPath(path).is_absolute():
+        raise argparse.ArgumentTypeError(
+            f"the path for {name} must be absolute on the destination, not {path!r}"
+        )
+    if "," in path:
+        # A comma would end the path inside the container tool's mount option.
+        raise argparse.ArgumentTypeError(f"the path for {name} must not contain a comma")
+    return name, path
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agc overflow-ssh",
@@ -223,12 +271,33 @@ def _parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="pass this environment variable into the container (repeatable)",
     )
+    parser.add_argument(
+        "--destination-file",
+        action="append",
+        default=[],
+        type=_destination_file,
+        metavar="NAME=PATH",
+        help=(
+            "mount the file at this absolute path on the destination read-only into the "
+            "container and set NAME to where it is mounted (repeatable)"
+        ),
+    )
     parser.add_argument("command", nargs=argparse.REMAINDER)
     return parser
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(arguments)
+    parser = _parser()
+    args = parser.parse_args(arguments)
+    file_names = [name for name, _ in args.destination_file]
+    for name in file_names:
+        if file_names.count(name) > 1:
+            parser.error(f"argument --destination-file: {name} is named more than once")
+        if name in args.env:
+            parser.error(
+                f"argument --destination-file: {name} is also passed with --env; "
+                "name it in one of the two"
+            )
     name = image = None
     executor = None
     started = False
@@ -247,7 +316,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
             remote_tool=args.remote_runtime,
             passed_environment=args.env,
             privileged=args.privileged or placed.privileged,
+            destination_files=args.destination_file,
         )
+        # Before anything is built: a pool whose file is missing fails as not started.
+        executor.check_destination_files()
         toolchain = build_toolchain(local_tool, root, config)
         executor.ensure_toolchain(toolchain)
         attempt = attempt_name(placed.run_id)
