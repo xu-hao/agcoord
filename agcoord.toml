@@ -3,7 +3,13 @@
 # `agc repo-config` validates this file; the coordinator guide describes every key.
 
 [gate]
-command = ["python", "-m", "pytest", "-q"]
+# The gate tests the gate tree only: it imports Python from this checkout's src and builds
+# its own broker, whatever checkout or prebuilt broker the submitter's environment names.
+command = [
+  "sh",
+  "-c",
+  'PYTHONPATH="$PWD/src" exec env -u AGCOORD_TEST_NATIVE_BROKER python -m pytest -q',
+]
 no_overflow = true
 
 [gate.resources]
