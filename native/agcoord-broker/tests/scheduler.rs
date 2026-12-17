@@ -168,10 +168,10 @@ impl RunningBroker {
     }
 }
 
-/// Waits for a broker the test has asked to stop. A graceful stop waits for running work, and
-/// test-owned jobs never end by themselves, so a broker that ignores its stop would otherwise
-/// keep this wait open until its stop grace elapses or forever; reaching `HANG_GUARD` kills it
-/// and fails the test instead.
+/// Waits for a broker the test has stopped, or one set to crash, to exit. A graceful stop
+/// waits for running work, and test-owned jobs never end by themselves, so a broker that
+/// ignores its stop would otherwise keep this wait open until its stop grace elapses or
+/// forever; reaching `HANG_GUARD` kills it and fails the test instead.
 fn wait_for_broker_exit(child: &mut Child) -> std::process::ExitStatus {
     let deadline = Instant::now() + HANG_GUARD;
     loop {
@@ -181,7 +181,7 @@ fn wait_for_broker_exit(child: &mut Child) -> std::process::ExitStatus {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("the broker did not exit within {HANG_GUARD:?} of being stopped");
+            panic!("the broker did not exit within {HANG_GUARD:?}");
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -6943,7 +6943,7 @@ fn ownership_and_admission_commit_crashes_recover_without_duplicate_work() {
             gate_run_id: None,
         },
     );
-    assert_eq!(crashing.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut crashing).code(), Some(86));
     assert_eq!(status(&state, "admission-crash")["status"], "running");
     assert!(!marker.exists());
     let mut replacement = RunningBroker::start(&state, &[("jobs", 1)]);
@@ -6972,7 +6972,7 @@ fn worker_identity_and_terminal_commit_crashes_recover_durably() {
             gate_run_id: None,
         },
     );
-    assert_eq!(crashing.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut crashing).code(), Some(86));
     thread::sleep(Duration::from_millis(250));
     assert!(
         !marker.exists(),
@@ -6999,7 +6999,7 @@ fn worker_identity_and_terminal_commit_crashes_recover_durably() {
             gate_run_id: None,
         },
     );
-    assert_eq!(terminal_crash.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut terminal_crash).code(), Some(86));
     assert_eq!(
         status(&terminal_state, "terminal-crash")["status"],
         "passed"
@@ -7041,7 +7041,7 @@ fn worker_identity_and_terminal_commit_crashes_recover_durably() {
             gate_run_id: None,
         },
     );
-    assert_eq!(cleanup_crash.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut cleanup_crash).code(), Some(86));
     assert_eq!(status(&cleanup_state, "cleanup-crash")["status"], "passed");
     let mut cleanup_replacement = RunningBroker::start(&cleanup_state, &[("jobs", 1)]);
     assert_eq!(status(&cleanup_state, "cleanup-crash")["status"], "passed");
@@ -7068,7 +7068,7 @@ fn setup_and_final_release_crashes_preserve_exactly_once_execution() {
             gate_run_id: None,
         },
     );
-    assert_eq!(setup_crash.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut setup_crash).code(), Some(86));
     thread::sleep(Duration::from_millis(250));
     assert!(!setup_marker.exists());
     let mut setup_replacement = RunningBroker::start(&setup_state, &[("jobs", 1)]);
@@ -7092,7 +7092,7 @@ fn setup_and_final_release_crashes_preserve_exactly_once_execution() {
             gate_run_id: None,
         },
     );
-    assert_eq!(release_crash.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut release_crash).code(), Some(86));
     wait_for(|| entered.exists());
     let original_pid = status(&release_state, "release-crash")["worker_pid"].clone();
     let mut release_replacement = RunningBroker::start(&release_state, &[("jobs", 1)]);
@@ -10254,7 +10254,7 @@ fn a_replacement_owner_completes_a_requested_preemption() {
     // The owner dies right after it durably requested the stop and before it signalled
     // the victim, which therefore still runs.
     fs::write(path("holder-release"), "release").unwrap();
-    assert_eq!(crashing.wait().unwrap().code(), Some(86));
+    assert_eq!(wait_for_broker_exit(&mut crashing).code(), Some(86));
     let database = Connection::open(state.join("queue.sqlite3")).unwrap();
     let (run_status, reason, worker_pid): (String, Option<String>, i64) = database
         .query_row(
@@ -12917,7 +12917,7 @@ fn pending_gate_setup_is_nonblocking_cancellable_and_recoverable() {
     wait_for(|| status(&state, "full-recovery")["worker_pid"].is_number());
     // Simulate owner loss while the authenticated launcher is still waiting on setup.
     broker.child.as_mut().unwrap().kill().unwrap();
-    broker.child.as_mut().unwrap().wait().unwrap();
+    wait_for_broker_exit(broker.child.as_mut().unwrap());
     broker.child.take();
     let mut replacement = RunningBroker::start(&state, &[("jobs", 3)]);
     let recovered = wait_status(&state, "full-recovery", "interrupted");
