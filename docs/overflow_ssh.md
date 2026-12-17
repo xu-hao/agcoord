@@ -97,6 +97,7 @@ installs the tool at, usually `/usr/bin/bwrap`. Ubuntu publishes such a profile 
 Copy it into `/etc/apparmor.d/` and load it:
 
 ```bash
+sudo apt-get install apparmor-profiles
 sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
 sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 ```
