@@ -5,6 +5,13 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Document what adding an SSH overflow pool to a live host takes: keeping the destination
+  reachable, user namespaces on an Ubuntu destination and a check that exercises them, sending
+  the toolchain image ahead of the first job, and what credentials an SSH job holds. The pool
+  update commands can cancel queued work, insert a new pool at a chosen position, and wait
+  for the restarted broker instead of checking it once. #535 — Document the destination
+  requirements and pool-update steps for adding an SSH overflow pool to a live host.
+
 ## 0.14.1 — 2026-12-12
 
 Patch release on the 0.14 line. Upgrade the client and host broker together.
