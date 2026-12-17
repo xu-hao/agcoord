@@ -2139,9 +2139,12 @@ fn a_busy_protocol_read_is_refused_as_retryable_contention() {
     let temporary = TestDirectory::new("busy-protocol-read");
     let state = temporary.path().join("state");
     fs::create_dir(&state).unwrap();
-    fs::write(state.join("config.json"), r#"{"database_timeout":0.05}"#).unwrap();
+    // The bootstrap broker runs under the default busy bound, because the test's own snapshot
+    // polls open the spool while the broker is still creating it. Only the read below, which
+    // the test expects to be refused, gets the short bound.
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
     assert!(broker.terminate().success());
+    fs::write(state.join("config.json"), r#"{"database_timeout":0.05}"#).unwrap();
 
     // An exclusive-mode writer holds the database file lock, so any reader must wait for it.
     let holder = Connection::open(state.join("queue.sqlite3")).unwrap();
@@ -13927,12 +13930,12 @@ fn a_batch_follower_keeps_no_environment_once_it_ends_or_leaves_the_batch() {
     );
     wait_for(|| entered_hold.exists());
     let gate = blocking_command(&entered_gate, &release_gate, None);
-    for index in 1..=4 {
+    for (index, worktree) in worktrees.iter().enumerate().skip(1) {
         let run_id = format!("land-{index}");
         let submitted = submit_batch_land_with(
             &state,
             &run_id,
-            &worktrees[index],
+            worktree,
             &format!("feat/{run_id}"),
             &(100 + index).to_string(),
             &gate,
