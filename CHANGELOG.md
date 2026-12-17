@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- A starting native broker waits for a busy spool for up to `database_timeout`, as any other
+  write does, instead of sometimes exiting at once with `broker-database-busy`. SQLite refuses
+  some lock waits without consulting the busy timeout, among them switching a spool into WAL
+  mode while another connection writes, which a new spool's first owner does while its
+  starting clients already open it. The broker now repeats its whole spool setup until it
+  succeeds and refuses only once the bound is spent. #555 — A native broker start can exit
+  with broker-database-busy instead of waiting for the lock.
+
 - Add a resource utilization view to `agc tui`, opened with `u` or `Tab`: one row per runtime
   and resource (this machine, then each overflow pool) with units used, capacity, a
   percentage bar, free units, and the claims of queued jobs the runtime could hold, plus each

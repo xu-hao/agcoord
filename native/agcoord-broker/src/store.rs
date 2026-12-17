@@ -17,12 +17,15 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub const PROTOCOL: u64 = 5;
 pub const SCHEMA_FINGERPRINT: &str = "agcoord-spool-v5";
 pub const MAINTENANCE_REFUSAL: &str = "agcoord-maintenance-draining";
 const DATABASE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pause between attempts of a step that SQLite refused as busy without waiting.
+const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const LAND_GATE_REUSE_MAX_AGE: Duration = Duration::from_secs(3600);
 const DEFAULT_LAND_MAX_BATCH_SIZE: u64 = 8;
 const MAX_LAND_MAX_BATCH_SIZE: u64 = 1024;
@@ -294,6 +297,42 @@ impl Paths {
     pub fn prepare(&self) -> Result<()> {
         prepare_private_directory(&self.state_dir)?;
         prepare_private_directory(&self.logs)
+    }
+
+    /// How long a connection waits for a spool lock before refusing with
+    /// `broker-database-busy`: the configured `database_timeout`.
+    pub fn busy_bound(&self) -> Duration {
+        self.database_timeout
+    }
+}
+
+/// Run `step` until it no longer meets a busy spool or the busy bound is spent.
+///
+/// The busy timeout of a connection does not cover every lock wait: SQLite answers some with
+/// `SQLITE_BUSY` at once, among them a journal-mode change, a read transaction that must
+/// become a write, and a write from a stale WAL snapshot.  A step that can meet one is
+/// therefore retried whole, on its own connections, until it succeeds or the bound measured
+/// from its first attempt is spent.  Each attempt connects with only what remains of the
+/// bound as its busy timeout, so a step refuses with `broker-database-busy` once one bound
+/// has passed, as a single write would, and never sooner.  `step` must leave the spool
+/// valid when it fails part way, and must connect only through the paths it is given.
+pub fn within_busy_bound<T>(paths: &Paths, mut step: impl FnMut(&Paths) -> Result<T>) -> Result<T> {
+    let deadline = Instant::now() + paths.database_timeout;
+    loop {
+        let attempt = Paths {
+            database_timeout: deadline.saturating_duration_since(Instant::now()),
+            ..paths.clone()
+        };
+        match step(&attempt) {
+            Err(error) if error.code == "broker-database-busy" => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                thread::sleep(BUSY_RETRY_INTERVAL.min(remaining));
+            }
+            outcome => return outcome,
+        }
     }
 }
 

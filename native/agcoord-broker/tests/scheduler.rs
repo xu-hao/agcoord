@@ -6609,7 +6609,9 @@ fn running_owner_retains_the_configuration_loaded_at_startup() {
     let state = temporary.path().join("state");
     let checkout = temporary.path().join("checkout");
     fs::create_dir(&state).unwrap();
-    fs::write(state.join("config.json"), r#"{"database_timeout":0.05}"#).unwrap();
+    // Any valid bound other than the default; a short one would make this test's own snapshot
+    // polls during startup a real busy refusal on a loaded host.
+    fs::write(state.join("config.json"), r#"{"database_timeout":30}"#).unwrap();
     fs::create_dir(&checkout).unwrap();
     let entered = temporary.path().join("entered");
     let release = temporary.path().join("release");
