@@ -5,6 +5,22 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+Upgrade the client and the host broker together: an older broker ignores a declared gate
+environment.
+
+- A repository can declare its gate environment: `environment = ["NAME", ...]` under `[gate]`
+  in `agcoord.toml` or `[tool.agcoord]`. An `agc full` or `agc land` gate on this machine
+  then receives only those variables from the submitting shell, besides what AGCoord sets for
+  the job, so its verdict no longer depends on a tool override, a `PATH` without a toolchain,
+  or another worktree's virtual environment. `agc repo-config` prints the list and refuses a
+  malformed one, and `CoordinatorClient.submit` and `submit_land` accept it as
+  `gate_environment`. Queued `land` requests are now gated together only when their gates
+  receive identical submitter variables: the declared ones when the repository declares them,
+  otherwise the whole captured environment. A batch gate or bisection slice previously ran
+  every member under the leader's environment. Repositories without a declaration batch only
+  from identical shells until they add one. #519 — A batched land gate runs every member under
+  the leader's captured environment, not each submitter's.
+
 ## 0.15.0 — 2026-12-17
 
 Upgrade the client and the host broker together. The 0.15 client requires a broker from

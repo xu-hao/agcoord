@@ -5,8 +5,8 @@ that file is absent, lets a repository state its gate command and resource claim
 of repeating them on every ``agc run``, ``agc full``, and ``agc land``.
 
 The policy is applied entirely by the submitting client, before submission: what reaches the
-broker is an ordinary command, claim mapping, and placement selection, so the client/broker
-protocol knows nothing about this file.  Anything the file cannot say unambiguously is a
+broker is an ordinary command, claim mapping, placement selection, and the names of a declared
+gate environment, so the client/broker protocol knows nothing about this file.  Anything the file cannot say unambiguously is a
 refusal rather than an ignored setting.
 """
 

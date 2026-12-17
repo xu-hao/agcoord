@@ -35,6 +35,20 @@ Choose capacities your broker offers; defaults describe a request, not new host 
 Start with `no_overflow = true` while the checks depend on local tools. Later,
 [prepare the repository for overflow](overflow.md) before allowing remote execution.
 
+Once the gate works, list the variables it needs so that its verdict no longer depends on
+the rest of the submitting shell:
+
+```toml
+[gate]
+environment = ["HOME", "PATH"]
+```
+
+A `full` or `land` gate on this machine then receives only those variables from the
+submitter, plus what AGCoord sets for the job, and queued `land` requests are gated together
+only when those variables are equal. Without the list, the gate inherits the whole shell and
+requests batch only from identical shells. The
+[declared gate environment](coordinator.md#declared-gate-environment) contract has the details.
+
 If you prefer `pyproject.toml`, use `[tool.agcoord.gate]`,
 `[tool.agcoord.gate.resources]`, `[tool.agcoord.run]`, and
 `[tool.agcoord.run.resources]` with the same contents. Use one location:

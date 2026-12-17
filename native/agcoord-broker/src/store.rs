@@ -5630,7 +5630,7 @@ pub fn gate_environment_key(environment: &BTreeMap<String, String>, local: bool)
     } else {
         None
     };
-    let received: BTreeMap<String, String> = match &declared {
+    let mut received: BTreeMap<String, String> = match &declared {
         Some(names) => narrow_gate_environment(environment, names),
         None => environment
             .iter()
@@ -5638,6 +5638,12 @@ pub fn gate_environment_key(environment: &BTreeMap<String, String>, local: bool)
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
     };
+    if local {
+        // What the client resolved for jobs on this machine depends on the submitter too.
+        for (name, value) in crate::overflow::parse_local_environment(environment)? {
+            received.entry(name).or_insert(value);
+        }
+    }
     Ok(json!({"declared": declared, "environment": received}))
 }
 
