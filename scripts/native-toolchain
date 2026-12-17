@@ -1,46 +1,137 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# A failure inside a command substitution, such as an image that cannot be pulled, ends the script.
+shopt -s inherit_errexit
 
-# The bundled C sources in the native broker are compiled by the musl C toolchain, so its compiler
-# and musl versions are build inputs alongside the pinned Rust toolchain. They are declared in
-# native/build-toolchain.json, which is part of the native source identity.
+# The native broker is compiled inside a builder image that carries the whole toolchain: the Rust
+# release, the C compiler, and the musl headers that build the bundled C sources. The image is
+# named by content digest in native/build-toolchain.json, which is part of the native source
+# identity, so no package update on a build machine can change or refuse the build (#541). The
+# compiler and musl versions the image carries are declared beside it and compared on every build.
 #
-#   native-toolchain describe CC   print the toolchain CC provides as JSON
+#   native-toolchain describe      print the toolchain the declared builder image carries as JSON
 #   native-toolchain check FILE    compare a JSON toolchain description or broker provenance
 #                                  ("-" for standard input) with the declaration
+#   native-toolchain run [OPTION...] -- COMMAND...
+#                                  run COMMAND in the declared builder image as the calling user;
+#                                  each OPTION is passed to "docker run"
+#
+# A digest names the same bytes in every registry. AGCOORD_NATIVE_BUILDER_MIRROR names another
+# repository to pull the declared digest from, such as mirror.gcr.io/library/rust, when the
+# declared registry is unavailable. A failed pull is retried
+# AGCOORD_NATIVE_BUILDER_PULL_ATTEMPTS times (default 3), AGCOORD_NATIVE_BUILDER_PULL_RETRY_DELAY
+# seconds apart (default 10).
 
 repository=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 declaration="$repository/native/build-toolchain.json"
+rust_pin="$repository/rust-toolchain.toml"
+fields='["builder_image", "c_compiler_version", "musl_version"]'
 
 usage() {
-    printf '%s\n' 'usage: native-toolchain describe CC | native-toolchain check FILE' >&2
+    printf '%s\n' \
+        'usage: native-toolchain describe | native-toolchain check FILE' \
+        '       native-toolchain run [OPTION...] -- COMMAND...' >&2
     exit 2
 }
 
+require_declaration() {
+    if ! jq -e '.format == 2
+            and (.builder_image | type == "string"
+                 and test("^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$"))
+            and (.c_compiler_version | type == "string")
+            and (.musl_version | type == "string")' "$declaration" >/dev/null; then
+        printf 'native build toolchain declaration is malformed: %s\n' "$declaration" >&2
+        exit 2
+    fi
+}
+
+# Print the reference to run the declared builder image by, pulling it first when it is absent.
+builder_image() {
+    local declared reference attempts retry_delay attempt
+    require_declaration
+    if ! command -v docker >/dev/null 2>&1; then
+        printf '%s\n' 'docker is required: the native broker is built in its declared image' >&2
+        exit 2
+    fi
+    declared=$(jq -r '.builder_image' "$declaration")
+    reference=$declared
+    if [[ -n ${AGCOORD_NATIVE_BUILDER_MIRROR:-} ]]; then
+        reference="$AGCOORD_NATIVE_BUILDER_MIRROR@${declared#*@}"
+    fi
+    if ! docker image inspect "$reference" >/dev/null 2>&1; then
+        attempts=${AGCOORD_NATIVE_BUILDER_PULL_ATTEMPTS:-3}
+        retry_delay=${AGCOORD_NATIVE_BUILDER_PULL_RETRY_DELAY:-10}
+        attempt=1
+        until docker pull "$reference" >&2; do
+            if ((attempt >= attempts)); then
+                printf '%s\n' \
+                    "could not pull the native builder image after $attempt attempts: $reference" \
+                    'The digest names the same image in every registry; set' \
+                    'AGCOORD_NATIVE_BUILDER_MIRROR to another repository that serves it.' >&2
+                exit 1
+            fi
+            printf 'pulling the native builder image failed; retrying (%d of %d)\n' \
+                "$attempt" "$attempts" >&2
+            attempt=$((attempt + 1))
+            sleep "$retry_delay"
+        done
+    fi
+    printf '%s\n' "$reference"
+}
+
+run() {
+    local -a options=()
+    while (($# > 0)) && [[ "$1" != -- ]]; do
+        options+=("$1")
+        shift
+    done
+    (($# > 1)) || usage
+    shift
+    local reference channel
+    reference=$(builder_image)
+    channel=$(sed -n 's/^channel *= *"\([^"]*\)"$/\1/p' "$rust_pin")
+    if [[ -z "$channel" ]]; then
+        printf 'cannot read the toolchain channel from %s\n' "$rust_pin" >&2
+        exit 2
+    fi
+    # Naming the installed toolchain keeps rustup from fetching the components
+    # rust-toolchain.toml lists for development, and fails when the image carries another release.
+    # The calling user owns what the command writes to a mounted directory.
+    docker run --rm --init \
+        --user "$(id -u):$(id -g)" \
+        --env "RUSTUP_TOOLCHAIN=$channel-x86_64-unknown-linux-musl" \
+        "${options[@]}" "$reference" "$@"
+}
+
 describe() {
-    local compiler=$1 compiler_version specs libc musl_version
-    if ! command -v "$compiler" >/dev/null 2>&1; then
-        printf 'C compiler is not executable: %s\n' "$compiler" >&2
+    local report
+    local -a lines
+    require_declaration
+    # musl's loader reports the library version when it is executed without a program.
+    report=$(run --network none -- sh -c '
+        gcc --version | head -n 1
+        { /lib/ld-musl-x86_64.so.1 2>&1 || true; } | sed -n "s/^Version \([0-9][0-9.]*\)$/\1/p"
+        rustc --version
+        cargo --version')
+    mapfile -t lines <<<"$report"
+    if ((${#lines[@]} != 4)); then
+        printf 'cannot determine the toolchain the native builder image carries:\n%s\n' \
+            "$report" >&2
         exit 2
     fi
-    compiler_version=$("$compiler" --version | head -n 1)
-    # The musl compiler wrapper names its specs file; musl's libc.so in that directory reports
-    # the library version when executed.
-    specs=$("$compiler" -v -x c -E - </dev/null 2>&1 \
-        | sed -n 's/^Reading specs from \(.*musl.*\.specs\)$/\1/p' | head -n 1)
-    if [[ -z "$specs" ]]; then
-        printf 'C compiler does not use a musl specs file: %s\n' "$compiler" >&2
-        exit 2
-    fi
-    libc="$(dirname -- "$specs")/libc.so"
-    musl_version=$({ "$libc" 2>&1 || true; } | sed -n 's/^Version \([0-9][0-9.]*\)$/\1/p' \
-        | head -n 1)
-    if [[ -z "$musl_version" ]]; then
-        printf 'cannot determine the musl version from %s\n' "$libc" >&2
-        exit 2
-    fi
-    jq -n --arg c_compiler_version "$compiler_version" --arg musl_version "$musl_version" \
-        '{c_compiler_version: $c_compiler_version, musl_version: $musl_version}'
+    jq -n \
+        --arg builder_image "$(jq -r '.builder_image' "$declaration")" \
+        --arg c_compiler_version "${lines[0]}" \
+        --arg musl_version "${lines[1]}" \
+        --arg rustc "${lines[2]}" \
+        --arg cargo "${lines[3]}" \
+        '{
+            builder_image: $builder_image,
+            c_compiler_version: $c_compiler_version,
+            musl_version: $musl_version,
+            rustc: $rustc,
+            cargo: $cargo
+        }'
 }
 
 check() {
@@ -50,26 +141,23 @@ check() {
     else
         actual=$(cat -- "$source")
     fi
-    if ! jq -e '.format == 1 and (.c_compiler_version | type == "string")
-            and (.musl_version | type == "string")' "$declaration" >/dev/null; then
-        printf 'native build toolchain declaration is malformed: %s\n' "$declaration" >&2
-        exit 2
-    fi
+    require_declaration
     local mismatches
-    mismatches=$(jq -r --slurpfile declared "$declaration" '
-        [ "c_compiler_version", "musl_version" ][] as $field
+    mismatches=$(jq -r --slurpfile declared "$declaration" --argjson fields "$fields" '
+        $fields[] as $field
         | select(.[$field] != $declared[0][$field])
         | "\($field): declared \($declared[0][$field] | tojson), built with \(.[$field] | tojson)"
     ' <<<"$actual")
     if [[ -n "$mismatches" ]]; then
-        printf 'native broker C toolchain differs from native/build-toolchain.json:\n%s\n' \
+        printf 'native broker toolchain differs from native/build-toolchain.json:\n%s\n' \
             "$mismatches" >&2
         exit 1
     fi
 }
 
 case "${1:-}" in
-    describe) (($# == 2)) || usage; describe "$2" ;;
+    describe) (($# == 1)) || usage; describe ;;
     check) (($# == 2)) || usage; check "$2" ;;
+    run) shift; run "$@" ;;
     *) usage ;;
 esac

@@ -3167,10 +3167,25 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
         "allocations": selected_allocations,
         "resource_bindings": resource_bindings,
         "resource_capabilities": resource_capabilities,
+        "waiting": crate::overflow::waiting_claims(&capacities, &all_queued, |run| {
+            crate::overflow::parse_placement_constraints(&run.environment).is_ok_and(
+                |(allowed, required)| {
+                    allowed
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(crate::overflow::LOCAL_RUNTIME))
+                        && local_runtime.satisfies(&run.resources, &required)
+                },
+            )
+        }),
+        "local_runtime": {
+            "privileged": local_runtime.privileged,
+            "capabilities": local_runtime.capabilities,
+        },
         "overflow_pools": crate::overflow::public_pools(
             &connection,
             &overflow_pools,
             &all_active,
+            &all_queued,
             &live_placed,
             &overflow_clock,
         )?,

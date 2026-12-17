@@ -10,8 +10,9 @@ permissions:
 jobs:
   native-broker:
     name: native-broker (x86_64-unknown-linux-musl)
-    # The C toolchain is a declared build input (native/build-toolchain.json), so the native
-    # build runs on a fixed image with exact musl packages rather than ubuntu-latest.
+    # The whole toolchain is a declared build input: scripts/build-native-broker compiles in the
+    # builder image native/build-toolchain.json names by digest, so the runner image's compiler
+    # and musl packages do not enter the build.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -23,8 +24,7 @@ jobs:
       - name: Install static-link audit prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends apparmor \
-            musl=1.2.4-2 musl-dev=1.2.4-2 musl-tools=1.2.4-2
+          sudo apt-get install --yes --no-install-recommends apparmor
       - name: Install pinned Rust toolchain
         run: ./scripts/install-rust-toolchain
       - run: cargo fetch --locked

@@ -5,6 +5,17 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Add a resource utilization view to `agc tui`, opened with `u` or `Tab`: one row per runtime
+  and resource (this machine, then each overflow pool) with units used, capacity, a
+  percentage bar, free units, and the claims of queued jobs the runtime could hold, plus each
+  pool's status (`OK`, `UNAVAILABLE`, `BACKOFF`, `NO BUDGET`, or the maintenance state) and
+  its daily budget: CPU-hours used, reserved by live jobs, and left, estimated cost, and the
+  time until the budget resets. `Enter` shows the selected runtime's limits, capabilities,
+  circuit-breaker state, and running jobs. The snapshot that `agc --json list` prints gains
+  `waiting` and `local_runtime` at the top level and `waiting`, `probe_at`, `probe_run_id`,
+  and `budget.reserved_cpu_hours` on each overflow pool; upgrade the host broker with the
+  client to see waiting claims, reservations, and probe times. #543 — Show how much of each
+  runtime's capacity and budget is in use in a resource utilization view of the terminal UI.
 - The contributor guide and release checklist name the native commands for the deterministic
   cgroup lifecycle suite and the opt-in real-cgroup tests, replacing the retired Python test
   files, and say why the real-cgroup tests run from a host shell inside the delegation rather
@@ -16,6 +27,15 @@ versioning; dates use ISO 8601.
   override is for local runs only. #518 — The repository's gate honours a prebuilt-broker
   override from the submitter's environment, so a gate can test a broker built from another
   tree.
+- Build the native broker inside a builder image named by content digest in
+  `native/build-toolchain.json`. The Rust release, C compiler, and musl now all come from that
+  image, so an Ubuntu package update on a maintainer host or a new hosted runner image can no
+  longer refuse or change the build. `./scripts/build-native-broker` needs Docker and no longer
+  needs Rust or `musl-tools` on the build machine; `AGCOORD_MUSL_CC` is removed, and
+  `AGCOORD_NATIVE_BUILDER_MIRROR` pulls the same digest from another registry when the declared
+  one is unavailable. The broker digest changes with the toolchain and is pinned at the next
+  release. #541 — Pin the native broker C toolchain so Ubuntu point updates cannot break the
+  build.
 
 ## 0.15.0 — 2026-12-17
 
