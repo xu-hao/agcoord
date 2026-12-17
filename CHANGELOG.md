@@ -5,9 +5,17 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
-Upgrade the client and the host broker together: an older broker ignores a declared gate
-environment.
-
+- The contributor guide and release checklist name the native commands for the deterministic
+  cgroup lifecycle suite and the opt-in real-cgroup tests, replacing the retired Python test
+  files, and say why the real-cgroup tests run from a host shell inside the delegation rather
+  than through `agc run`. #542 — The contributor guide names retired Python cgroup test files.
+- This repository's own gate now tests only the tree it gates. Its configured command
+  imports Python from the gate tree's `src` and clears `AGCOORD_TEST_NATIVE_BROKER`, so
+  `agc full` and `agc land` no longer test a prebuilt broker or another checkout's Python
+  taken from the submitter's environment. The contributor guide says the prebuilt-broker
+  override is for local runs only. #518 — The repository's gate honours a prebuilt-broker
+  override from the submitter's environment, so a gate can test a broker built from another
+  tree.
 - A repository can declare its gate environment: `environment = ["NAME", ...]` under `[gate]`
   in `agcoord.toml` or `[tool.agcoord]`. An `agc full` or `agc land` gate on this machine
   then receives only those variables from the submitting shell, besides what AGCoord sets for
@@ -18,15 +26,9 @@ environment.
   receive identical submitter variables: the declared ones when the repository declares them,
   otherwise the whole captured environment. A batch gate or bisection slice previously ran
   every member under the leader's environment. Repositories without a declaration batch only
-  from identical shells until they add one. #519 — A batched land gate runs every member under
+  from identical shells until they add one. Upgrade the client and the host broker together:
+  an older broker ignores the declaration. #519 — A batched land gate runs every member under
   the leader's captured environment, not each submitter's.
-- This repository's own gate now tests only the tree it gates. Its configured command
-  imports Python from the gate tree's `src` and clears `AGCOORD_TEST_NATIVE_BROKER`, so
-  `agc full` and `agc land` no longer test a prebuilt broker or another checkout's Python
-  taken from the submitter's environment. The contributor guide says the prebuilt-broker
-  override is for local runs only. #518 — The repository's gate honours a prebuilt-broker
-  override from the submitter's environment, so a gate can test a broker built from another
-  tree.
 
 ## 0.15.0 — 2026-12-17
 
