@@ -2297,10 +2297,15 @@ pub fn public_pools(
                         },
                     )
                     && pool.can_ever_fit(&run.resources)
+                    && budget_never_covers(pool, &run.resources).is_none()
             })),
         );
         let (probe_at, probe_run_id) = if has_state_table && unavailable_since.is_some() {
-            probe_state(connection, pool)?
+            // As in `unavailable_wait`: no probe is let through while one is out or while
+            // jobs still run in the pool, so no time can be promised then.
+            let (cooldown_ends, probe_run_id) = probe_state(connection, pool)?;
+            let probe_at = cooldown_ends.filter(|_| probe_run_id.is_none() && used.is_empty());
+            (probe_at, probe_run_id)
         } else {
             (None, None)
         };

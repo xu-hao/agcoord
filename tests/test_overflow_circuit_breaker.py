@@ -862,3 +862,124 @@ while :; do sleep 0.05; done
     finally:
         holder_release.touch()
         running.stop()
+
+
+def test_probe_time_is_reported_only_once_no_job_runs_in_the_unavailable_pool(
+    tmp_path: Path,
+):
+    checkout = _make_git_checkout(tmp_path)
+    mode = tmp_path / "mode"
+    mode.write_text("run", encoding="utf-8")
+    executor = _write_script(
+        tmp_path / "executor",
+        f"""#!/bin/sh
+if [ "$(cat '{mode}')" = "fail" ]; then
+  echo "executor refused before start" >&2
+  exit 123
+fi
+'{sys.executable}' -c 'import sys; from agcoord.overflow_image import report_stage; report_stage("running", sys.exit)'
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift
+    break
+  fi
+  shift
+done
+exec "$@"
+""",
+    )
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, mode=0o700)
+    (state_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "overflow_pools": [
+                    {
+                        "name": "busy",
+                        "capacities": {"jobs": 2, "cpu": 4},
+                        "executor": [str(executor)],
+                        "wait_threshold": 0,
+                        "max_runtime": 3600,
+                        "failure_threshold": 1,
+                        "probe_after": 3600,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    running = RunningCoordinator(state_dir, capacities={"jobs": 4, "cpu": 1})
+    client = running.start()
+    entered = tmp_path / "entered"
+    release = tmp_path / "release"
+
+    def submit(command: list[str], label: str) -> str:
+        return client.submit(
+            command,
+            checkout=str(checkout),
+            label=label,
+            resources={"cpu": 2},
+            overflow=True,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
+
+    try:
+        holder = submit(
+            [
+                sys.executable,
+                "-c",
+                "import pathlib,sys,time\n"
+                "pathlib.Path(sys.argv[1]).touch()\n"
+                "while not pathlib.Path(sys.argv[2]).exists():\n"
+                "    time.sleep(0.02)\n",
+                str(entered),
+                str(release),
+            ],
+            "runs in the pool",
+        )
+        wait_for(entered.exists, "the holder did not start in the pool")
+        assert client.status(holder)["pool"] == "busy"
+
+        mode.write_text("fail", encoding="utf-8")
+        second = submit([sys.executable, "-c", "pass"], "opens the breaker")
+        wait_for(
+            lambda: client.snapshot()["overflow_pools"][0]["available"] is False,
+            "the pre-start failure did not open the breaker",
+            timeout=20.0,
+        )
+        # The broker lets no probe through while the holder still runs in the pool, so
+        # the snapshot promises no probe time.
+        opened = client.snapshot()["overflow_pools"][0]
+        assert opened["allocations"]["cpu"] == 2, opened
+        assert opened["probe_at"] is None, opened
+        assert opened["probe_run_id"] is None, opened
+
+        release.touch()
+        wait_for(
+            lambda: client.status(holder)["status"] == "passed",
+            "the holder never finished",
+        )
+        # With the pool idle, the cooldown is all that keeps the probe back.
+        idle = wait_for(
+            lambda: (
+                pool
+                if (pool := client.snapshot()["overflow_pools"][0])["probe_at"] is not None
+                else None
+            ),
+            "the idle unavailable pool reported no probe time",
+        )
+        assert idle["available"] is False, idle
+
+        def instant(value: str) -> datetime:
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+        cooldown = instant(idle["probe_at"]) - instant(idle["unavailable_since"])
+        assert abs(cooldown.total_seconds() - 3600) < 1, idle
+        assert client.status(second)["status"] == "queued"
+        client.cancel(second)
+    finally:
+        release.touch()
+        running.stop()
+

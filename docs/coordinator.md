@@ -682,9 +682,13 @@ remotely on a pool resets that pool's consecutive counter to `0`. After `failure
 `unavailable_since` (UTC timestamp) and `last_error` (the executor's last diagnostic line), and
 stops placing jobs on that pool so waiting jobs run locally or on another available pool. Each
 entry in `snapshot["overflow_pools"]` (`agc list --json`) exposes `available`,
-`unavailable_since`, `last_error`, `consecutive_prestart_failures`, `probe_at` (the UTC
-timestamp at which the `probe_after` cooldown ends, or null while the pool is available), and
-`probe_run_id` (the probe placement that is out, or null); `agc list` prints an
+`unavailable_since`, `last_error`, `consecutive_prestart_failures`, `probe_at`, and
+`probe_run_id` (the probe placement that is out, or null). `probe_at` is the UTC timestamp
+at which the `probe_after` cooldown ends and the broker lets the next eligible job through
+as a probe. It is null while the pool is available, while a probe is out, and while jobs
+still run in the pool, because the broker lets no probe through until they end; a
+timestamp in the past means the cooldown is over and the pool waits for a job it can take.
+Also, `agc list` prints an
 `AGCoord: overflow pool <name> unavailable since <timestamp> — <last_error>` banner line for each
 unavailable pool; and `agc tui` marks unavailable pools in its status bar and in its
 [utilization view](#utilization-view). An unavailable pool
@@ -1678,7 +1682,9 @@ the nonnegative units currently held; `waiting` maps it to the units that queued
 and this machine could hold. A queued job counts toward a runtime's `waiting` when that
 runtime could ever run it, whatever is running now: its runtime selector allows the runtime,
 the runtime has every capability it requires, and each of its claims fits the runtime's
-capacity and `max_claim`. A pool additionally counts only jobs that allowed overflow. One job
+capacity and `max_claim`. A pool additionally counts only jobs that allowed overflow, never
+a `merge` job, and never a claim whose worst-case reservation exceeds the pool's whole daily
+budget. One job
 can therefore count toward several runtimes, and a server-side filter never changes
 `allocations` or `waiting`. `local_runtime` holds this machine's `privileged` flag and
 sorted `capabilities`. `resource_bindings` is the exact machine binding map
@@ -2620,12 +2626,14 @@ suffix. Other counts of 100,000 or more are shortened with `k` or `M`.
 | `DRAINING`, `DRAINED`, `RECOVERING` | the coordinator is in that [maintenance](#durable-maintenance-drain) state; every runtime shows it |
 | `UNAVAILABLE` | the pool's circuit breaker is open after consecutive pre-start failures |
 | `BACKOFF` | the pool is in [capacity backoff](#capacity-backoff) |
-| `NO BUDGET` | what is left of the pool's budget day cannot cover the worst-case reservation of a one-CPU job (`max_start_wait` plus `max_runtime`), so the pool can place nothing until jobs return reservations or the day rolls over |
+| `NO BUDGET` | what is left of the pool's budget day cannot cover the worst-case reservation of a job that claims one CPU (`max_start_wait` plus `max_runtime`), so the pool can place no job that claims `cpu` until jobs return reservations or the day rolls over; a job that claims no `cpu` reserves nothing and can still be placed |
 | `OK` | none of the above |
 
 Where the status cell is wide enough (terminals of about 110 columns or more), an unavailable
-pool also shows `til` and the UTC time of its next probe, or `probing` while a probe is out,
-and a pool in backoff shows `til` and the time the backoff ends. At 80 columns those times are
+pool also shows `til` and the UTC time from which the broker lets a probe through,
+`probe due` once that time has passed and the pool waits for a job it can take, or `probing`
+while a probe is out. It shows no time while jobs still run in the pool, because no probe is
+let through until they end. A pool in backoff shows `til` and the time the backoff ends. At 80 columns those times are
 in the detail pane instead.
 
 A pool with a `budget` adds budget rows after its resources. `cpu-h` shows the CPU-hours

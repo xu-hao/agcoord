@@ -1692,7 +1692,8 @@ def _utilization_snapshot() -> dict[str, object]:
             "privileged": True,
             "available": False,
             "unavailable_since": "2026-08-30T20:40:00.000Z",
-            "probe_at": "2026-08-30T20:55:00.000Z",
+            # No probe is let through while check-cloud still runs in the pool.
+            "probe_at": None,
             "probe_run_id": None,
             "last_error": "quota exceeded in the pool's region",
             "consecutive_prestart_failures": 3,
@@ -1825,7 +1826,7 @@ async def test_jobs_stay_the_default_view_and_u_or_tab_switches_to_utilization()
 async def test_utilization_rows_show_unavailable_pool_exhausted_budget_and_queued_claims():
     app = build_app(lambda: FakeClient(_utilization_snapshot()), refresh_interval=60)
 
-    # Fifteen rows in a 24-line terminal need the vertical scrollbar as well.
+    # Thirteen rows in a 24-line terminal need the vertical scrollbar as well.
     async with app.run_test(size=(80, 24)) as pilot:
         await _settled(pilot)
         await pilot.press("u")
@@ -1870,11 +1871,11 @@ async def test_utilization_rows_show_unavailable_pool_exhausted_budget_and_queue
         await pilot.pause()
         assert "runtime gcp-batch" in _widget_text(app.query_one("#gate-rule", Static))
         pane = _widget_text(app.query_one("#gate-detail", Static))
-        assert "gcp-batch · overflow pool · UNAVAILABLE til 20:55:00Z" in pane
+        assert "gcp-batch · overflow pool · UNAVAILABLE\n" in pane
         assert "waiting: jobs=1, cpu=4" in pane
         assert "max claim: cpu=16 · start wait: 15m00s · runtime: 1h00m" in pane
         assert "open since 2026-08-30T20:40:00.000Z" in pane
-        assert "next probe at 2026-08-30T20:55:00.000Z" in pane
+        assert "next probe after the jobs running here end" in pane
         assert "running: check-cloud" in pane
 
         await pilot.press("enter")
@@ -1910,12 +1911,12 @@ async def test_utilization_rows_show_unavailable_pool_exhausted_budget_and_queue
         await pilot.press("escape")
         await _settled(pilot)
 
-        # With more width the status cell also says when the pool is probed next.
+        # More width shows whole names; a pool with running jobs promises no probe time.
         await pilot.resize_terminal(110, 24)
         await _settled(pilot)
         assert table.max_scroll_x == 0
         wide = table.render_line(table.header_height + 4).text
-        assert re.search(r"\bgcp-batch +UNAVAILABLE til 20:55:00Z +jobs\b", wide), wide
+        assert re.search(r"\bgcp-batch +UNAVAILABLE +jobs\b", wide), wide
         assert "tmpfs_inodes" in table.render_line(table.header_height + 3).text
 
 
@@ -1991,7 +1992,6 @@ async def test_utilization_refresh_keeps_selection_viewport_and_open_runtime_det
 async def test_utilization_marks_draining_probing_and_backing_off_runtimes():
     snapshot = _utilization_snapshot()
     snapshot["overflow_pools"][0]["probe_run_id"] = "check-probe"
-    snapshot["overflow_pools"][0]["probe_at"] = None
     snapshot["overflow_pools"][1]["budget"]["remaining_cpu_hours"] = 5.0
     snapshot["overflow_pools"][1]["budget"]["used_cpu_hours"] = 5.0
     snapshot["overflow_pools"][1]["capacity_backoff"] = {
@@ -2046,4 +2046,62 @@ async def test_utilization_shows_local_capacity_when_no_pool_or_waiting_claims_a
         assert "utilization · 1 runtime ·" in _widget_text(
             app.query_one("#gate-subject", Static)
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("probe", "status", "detail"),
+    [
+        # The cooldown ends after the snapshot was captured at 20:48:00.
+        (
+            {"probe_at": "2026-08-30T20:55:00.000Z"},
+            "UNAVAILABLE til 20:55:00Z",
+            "next probe at 2026-08-30T20:55:00.000Z",
+        ),
+        # The cooldown is over and no queued job could probe the pool yet.
+        (
+            {"probe_at": "2026-08-30T20:45:00.000Z"},
+            "UNAVAILABLE probe due",
+            "probe due since 2026-08-30T20:45:00.000Z, with the next job this pool can take",
+        ),
+        # A broker that predates the field reports no probe time at all.
+        ({}, "UNAVAILABLE", "next probe time not reported"),
+    ],
+)
+async def test_utilization_says_when_an_idle_unavailable_pool_is_probed_next(
+    probe, status, detail
+):
+    snapshot = _utilization_snapshot()
+    snapshot["active"] = snapshot["active"][:1]
+    pool = snapshot["overflow_pools"][0]
+    pool["allocations"] = {"jobs": 0, "cpu": 0}
+    del pool["probe_at"]
+    pool.update(probe)
+    app = build_app(lambda: FakeClient(snapshot), refresh_interval=60)
+
+    async with app.run_test(size=(110, 24)) as pilot:
+        await _settled(pilot)
+        await pilot.press("u")
+        await _settled(pilot)
+        table = _utilization(app)
+        assert _utilization_cells(app)[4][:3] == ["gcp-batch", status, "jobs"]
+        table.move_cursor(row=4)
+        await pilot.pause()
+        pane = _widget_text(app.query_one("#gate-detail", Static))
+        assert f"gcp-batch · overflow pool · {status}\n" in pane
+        assert detail in pane
+
+
+@pytest.mark.asyncio
+async def test_utilization_header_does_not_count_jobs_the_jobs_filter_hides():
+    snapshot = _utilization_snapshot()
+    app = build_app(lambda: FakeClient(snapshot), refresh_interval=60)
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settled(pilot)
+        assert "1 queued" in _widget_text(app.query_one("#gate-subject", Static))
+        await pilot.press("u")
+        await _settled(pilot)
+        # WAITING covers every queued job, so the header quotes no filtered job count.
+        assert "queued" not in _widget_text(app.query_one("#gate-subject", Static))
 

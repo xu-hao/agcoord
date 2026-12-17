@@ -373,8 +373,10 @@ def _runtimes(snapshot: dict) -> list[dict]:
         else None
     )
     local = snapshot.get("local_runtime")
+    now = _moment(snapshot.get("captured_at")) or datetime.now(timezone.utc)
     selected = [
         {
+            "now": now,
             "name": "local",
             "status": draining or "OK",
             "capacities": snapshot.get("capacities") or {},
@@ -400,6 +402,7 @@ def _runtimes(snapshot: dict) -> list[dict]:
             status = "OK"
         selected.append(
             {
+                "now": now,
                 "name": str(pool["name"]),
                 "status": status,
                 "capacities": pool.get("capacities") or {},
@@ -425,6 +428,20 @@ def _clock_time(value: object) -> str | None:
     return moment.astimezone(timezone.utc).strftime("%H:%M:%SZ")
 
 
+def _probe_due(pool: dict, now: datetime) -> bool:
+    """Whether the breaker's cooldown has passed and it waits for a job it can probe with."""
+    value = pool.get("probe_at")
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        probe = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if probe.tzinfo is None:
+        probe = probe.replace(tzinfo=timezone.utc)
+    return probe <= now
+
+
 def _status_until(runtime: dict) -> str | None:
     """When an unavailable or backing-off pool may next take work, if the snapshot says."""
     pool = runtime["pool"]
@@ -433,6 +450,8 @@ def _status_until(runtime: dict) -> str | None:
     if runtime["status"] == "UNAVAILABLE":
         if pool.get("probe_run_id"):
             return "probing"
+        if _probe_due(pool, runtime["now"]):
+            return "probe due"
         probe = _clock_time(pool.get("probe_at"))
         return f"til {probe}" if probe else None
     if runtime["status"] == "BACKOFF":
@@ -581,11 +600,18 @@ def _breaker_text(runtime: dict) -> str:
     failures = pool.get("consecutive_prestart_failures", 0)
     threshold = pool.get("failure_threshold", "—")
     if pool.get("available") is False:
-        probe = (
-            f"probe {pool['probe_run_id']} is out"
-            if pool.get("probe_run_id")
-            else f"next probe at {pool.get('probe_at') or 'the end of running work'}"
-        )
+        if pool.get("probe_run_id"):
+            probe = f"probe {pool['probe_run_id']} is out"
+        elif "probe_at" not in pool:
+            probe = "next probe time not reported"
+        elif not pool["probe_at"]:
+            probe = "next probe after the jobs running here end"
+        elif _probe_due(pool, runtime["now"]):
+            probe = (
+                f"probe due since {pool['probe_at']}, with the next job this pool can take"
+            )
+        else:
+            probe = f"next probe at {pool['probe_at']}"
         text = (
             f"open since {pool.get('unavailable_since') or 'unknown'} · {probe} · "
             f"{failures} pre-start failures in a row (threshold {threshold})"
@@ -1346,7 +1372,7 @@ def build_app(
                 f"MACHINE │ AGCOORD │ utilization · {len(statuses)} "
                 f"{'runtime' if len(statuses) == 1 else 'runtimes'}"
                 + "".join(f" · {item}" for item in troubled)
-                + f" · {len(snapshot['queued'])} queued · u jobs"
+                + " · u jobs"
             )
 
         def _selected(self) -> dict | None:

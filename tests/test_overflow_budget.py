@@ -274,3 +274,62 @@ def test_the_snapshot_reports_reserved_budget_and_the_queued_claims_each_runtime
         release.touch()
         running.stop()
 
+
+def test_a_pool_does_not_count_a_waiting_claim_its_whole_budget_can_never_cover(
+    tmp_path: Path,
+):
+    checkout = _make_git_checkout(tmp_path)
+    state_dir = tmp_path / "state"
+    _write_pool(state_dir, _write_executor(tmp_path / "executor"))
+    running = RunningCoordinator(state_dir, capacities={"jobs": 4, "cpu": 3})
+    client = running.start()
+    entered = tmp_path / "entered"
+    release = tmp_path / "release"
+    try:
+        client.submit(
+            [
+                sys.executable,
+                "-c",
+                "import pathlib,sys,time\n"
+                "pathlib.Path(sys.argv[1]).touch()\n"
+                "while not pathlib.Path(sys.argv[2]).exists():\n"
+                "    time.sleep(0.02)\n",
+                str(entered),
+                str(release),
+            ],
+            checkout=str(checkout),
+            label="holds this machine",
+            resources={"cpu": 3},
+            overflow=False,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
+        wait_for(entered.exists, "the local job did not start")
+        # Three CPUs reserve 2 CPU-hours, more than the pool's whole 1.5 CPU-hour day, so
+        # only this machine can ever run the job even though it allowed overflow.
+        waiting = client.submit(
+            ["true"],
+            checkout=str(checkout),
+            label="too large for the pool budget",
+            resources={"cpu": 3},
+            overflow=True,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
+        wait_for(
+            lambda: client.status(waiting)["blocked_by"] == ["resource:cpu", "budget:paid"],
+            "the waiting job did not report the pool budget",
+        )
+        snapshot = client.snapshot()
+        assert snapshot["waiting"]["cpu"] == 3
+        assert snapshot["overflow_pools"][0]["waiting"] == {"jobs": 0, "cpu": 0}
+        release.touch()
+        wait_for(
+            lambda: client.status(waiting)["status"] == "passed",
+            "the waiting job did not run on this machine",
+        )
+        assert client.status(waiting)["pool"] is None
+    finally:
+        release.touch()
+        running.stop()
+
