@@ -2161,12 +2161,66 @@ pub fn stages_of(connection: &Connection, run: &RunRecord) -> Result<Value> {
     Ok(stages.unwrap_or(Value::Null))
 }
 
-/// The public record of each pool: its configuration, what its running rows hold,
-/// its availability state, and the state of its budget day.
+/// The claims of queued rows a runtime could hold, summed for each resource it offers.
+/// `could_hold` decides whether the runtime could ever run a row, whatever is running now.
+pub fn waiting_claims(
+    capacities: &BTreeMap<String, u64>,
+    queued: &[RunRecord],
+    could_hold: impl Fn(&RunRecord) -> bool,
+) -> BTreeMap<String, u64> {
+    let mut waiting: BTreeMap<String, u64> =
+        capacities.keys().map(|name| (name.clone(), 0)).collect();
+    for run in queued.iter().filter(|run| could_hold(run)) {
+        for (name, units) in &run.resources {
+            if let Some(entry) = waiting.get_mut(name) {
+                *entry = entry.saturating_add(*units);
+            }
+        }
+    }
+    waiting
+}
+
+/// The part of the pool's current budget day that live placements still reserve.
+fn budget_reserved(connection: &Connection, pool: &Pool) -> Result<u64> {
+    if !schema_present(connection)? {
+        return Ok(0);
+    }
+    let day = budget_day(connection, pool.budget.as_ref())?;
+    let reserved: i64 = connection
+        .query_row(
+            "SELECT COALESCE(SUM(cpu_seconds), 0) FROM overflow_placements
+             WHERE pool = ?1 AND budget_day = ?2 AND settled = 0",
+            params![pool.name, day],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    Ok(reserved.max(0) as u64)
+}
+
+/// When an unavailable pool's cooldown ends, and the probe placement that is out, if any.
+fn probe_state(connection: &Connection, pool: &Pool) -> Result<(Option<String>, Option<String>)> {
+    Ok(connection
+        .query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ',
+                             COALESCE(last_failure_at, unavailable_since), ?2),
+                    probe_run_id
+               FROM overflow_pool_state
+              WHERE pool = ?1 AND unavailable_since IS NOT NULL",
+            params![pool.name, format!("+{} seconds", pool.probe_after)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(map_database_error)?
+        .unwrap_or((None, None)))
+}
+
+/// The public record of each pool: its configuration, what its running rows hold, what
+/// queued rows it could hold, its availability state, and the state of its budget day.
 pub fn public_pools(
     connection: &Connection,
     pools: &[Pool],
     active: &[RunRecord],
+    queued: &[RunRecord],
     placed: &BTreeMap<String, String>,
     now: &str,
 ) -> Result<Value> {
@@ -2230,6 +2284,33 @@ pub fn public_pools(
             json!(start_wait_timeouts),
         );
         object.insert("allocations".to_owned(), json!(allocations));
+        object.insert(
+            "waiting".to_owned(),
+            json!(waiting_claims(&pool.capacities, queued, |run| {
+                crate::store::overflow_candidate(&run.kind, &run.environment)
+                    && parse_placement_constraints(&run.environment).is_ok_and(
+                        |(allowed, required)| {
+                            allowed
+                                .as_ref()
+                                .is_none_or(|allowed| allowed.contains(&pool.name))
+                                && required.is_subset(&pool.capabilities)
+                        },
+                    )
+                    && pool.can_ever_fit(&run.resources)
+                    && budget_never_covers(pool, &run.resources).is_none()
+            })),
+        );
+        let (probe_at, probe_run_id) = if has_state_table && unavailable_since.is_some() {
+            // As in `unavailable_wait`: no probe is let through while one is out or while
+            // jobs still run in the pool, so no time can be promised then.
+            let (cooldown_ends, probe_run_id) = probe_state(connection, pool)?;
+            let probe_at = cooldown_ends.filter(|_| probe_run_id.is_none() && used.is_empty());
+            (probe_at, probe_run_id)
+        } else {
+            (None, None)
+        };
+        object.insert("probe_at".to_owned(), json!(probe_at));
+        object.insert("probe_run_id".to_owned(), json!(probe_run_id));
         object.insert("available".to_owned(), json!(unavailable_since.is_none()));
         object.insert("unavailable_since".to_owned(), json!(unavailable_since));
         object.insert("last_error".to_owned(), json!(last_error));
@@ -2250,6 +2331,10 @@ pub fn public_pools(
             section.insert(
                 "remaining_cpu_hours".to_owned(),
                 json!(budget.cpu_seconds.saturating_sub(used_seconds) as f64 / 3600.0),
+            );
+            section.insert(
+                "reserved_cpu_hours".to_owned(),
+                json!(budget_reserved(connection, pool)? as f64 / 3600.0),
             );
         }
         selected.push(value);
