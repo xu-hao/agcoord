@@ -2426,10 +2426,15 @@ fn a_second_stop_signal_interrupts_running_work_without_waiting_for_the_grace() 
     let temporary = TestDirectory::new("shutdown-second-signal");
     let state = temporary.path().join("state");
     let checkout = temporary.path().join("checkout");
+    // The grace outlasts the hang guard on the broker's exit, and the job never ends by
+    // itself, so only the second signal lets the broker exit before that guard fails the test.
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.json"), r#"{"stop_grace":3600}"#).unwrap();
     fs::create_dir(&checkout).unwrap();
     let entered = temporary.path().join("entered");
     let release = temporary.path().join("release");
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    let _release = ReleaseFiles(vec![release.clone()]);
     submit_ok(
         &state,
         &Submission {
@@ -2451,8 +2456,6 @@ fn a_second_stop_signal_interrupts_running_work_without_waiting_for_the_grace() 
     assert_eq!(status(&state, "shutdown-forced")["status"], "running");
     broker.signal_terminate();
     assert!(broker.wait().success());
-    // A broker that waited for the job would have let it end by itself and pass, so an
-    // interrupted row shows that the second signal stopped it.
     let row = status(&state, "shutdown-forced");
     assert_eq!(row["status"], "interrupted");
     assert_eq!(row["exit_status"], 125);
@@ -7296,6 +7299,8 @@ fn stale_worker_identity_never_signals_an_unrelated_reused_process_group() {
     let temporary = TestDirectory::new("worker-pid-reuse");
     let state = temporary.path().join("state");
     let checkout = temporary.path().join("checkout");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("config.json"), r#"{"stop_grace":0}"#).unwrap();
     fs::create_dir(&checkout).unwrap();
     let entered = temporary.path().join("entered");
     let release = temporary.path().join("release");
@@ -7325,7 +7330,11 @@ fn stale_worker_identity_never_signals_an_unrelated_reused_process_group() {
         },
     );
     assert_eq!(status(&state, "stale-worker")["status"], "queued");
+    // With no stop grace, the stop ends the blocker at once instead of waiting for it, and a
+    // stopping owner admits nothing new, so the stale row stays queued.
     assert!(bootstrap.terminate().success());
+    assert_eq!(status(&state, "capacity-blocker")["status"], "interrupted");
+    assert_eq!(status(&state, "stale-worker")["status"], "queued");
 
     let mut unrelated_command = Command::new("/bin/sleep");
     unrelated_command.arg("30").process_group(0);
