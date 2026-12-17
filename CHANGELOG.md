@@ -5,6 +5,11 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.15.0 — 2026-12-17
+
+Upgrade the client and the host broker together. The 0.15 client requires a broker from
+the 0.15 release line.
+
 - Add `--destination-file NAME=PATH` to `agc overflow-ssh`: an SSH overflow pool can mount a
   file kept on the destination, such as a result-cache key, read-only into each job's
   container and name it through an environment variable. The file never passes through the
