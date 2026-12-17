@@ -223,8 +223,9 @@ Put **all executor options before the destination**. Add repeated `--ssh-option`
 entries for options such as `Port=2222` or `IdentitiesOnly=yes`. `--remote-runtime podman`
 selects remote Podman; `--runtime podman` selects local Podman. Add `--env CHECK_MODE`
 to forward that variable from the submitting environment; the container does not
-otherwise inherit it, and
-[no credential file reaches it](#credentials-and-a-shared-result-cache).
+otherwise inherit it. Add `--destination-file NAME=PATH` to mount a file kept on the
+destination, such as a key, into each job; see
+[Credentials and a shared result cache](#credentials-and-a-shared-result-cache).
 `privileged: true` enables privileged execution and implies
 `userns`; review the [shared capability guidance](overflow.md#3-choose-capabilities-and-defaults)
 before changing it. Prefer the pool flag over an executor-only `--privileged` flag,
@@ -347,14 +348,16 @@ An SSH job holds no credentials of the submitting machine or of a cloud project:
 - `--env NAME` forwards a variable's value and nothing else. A variable that names a
   file, such as `GOOGLE_APPLICATION_CREDENTIALS`, would carry only a path on the
   submitting machine.
-- The executor mounts no files or directories into the container. The job sees the
-  toolchain image and the repository's source.
+- The executor mounts nothing from the submitting machine into the container. The job
+  sees the toolchain image, the repository's source, and any file the pool's operator
+  mounts from the destination with `--destination-file`, described below.
 - A workstation's [result-cache key](coordinator.md#gcp-result-cache) is given only to
   jobs admitted on that workstation. It never reaches a placed job's executor.
 
 A repository whose cache tool reads a [shared result cache](overflow_gcp.md#gcp-result-cache)
-therefore finds no identity in an SSH job, even when `--env` forwards the cache's URL.
-The tool cannot read or add entries, so the job computes every result again; make sure
+therefore finds no identity in an SSH job unless the pool mounts one, even when `--env`
+forwards the cache's URL. Without an identity the
+tool cannot read or add entries, so the job computes every result again; make sure
 the tool treats a missing identity as a cache miss rather than a failure.
 
 Access to the cache's bucket is an operator's grant, independent of AGCoord. The
@@ -367,10 +370,43 @@ account kept on the destination stays valid until you revoke it with
 `gcloud iam service-accounts keys delete`, and anyone who controls the destination's
 build user or its container daemon can read it.
 
-The grant alone does not connect a job to the cache: the executor has no option that
-delivers a key file into the job's container.
-[Issue #534](https://github.com/xu-hao/agcoord/issues/534) tracks that mount. Until it
-exists, SSH jobs run without the shared cache.
+The grant alone does not connect a job to the cache; the job also needs the key. Keep the
+key on the destination and name it in the pool's `executor`, before the destination:
+
+```json
+"executor": [
+  "agc", "overflow-ssh",
+  "--destination-file", "GOOGLE_APPLICATION_CREDENTIALS=/home/builder/agcoord-keys/cache-key.json",
+  "builder@build-host"
+]
+```
+
+Every job placed on the pool then has the file mounted read-only at
+`/run/agcoord/files/GOOGLE_APPLICATION_CREDENTIALS`, and that variable holds the mounted
+path. `NAME=PATH` takes any environment variable name and any absolute path on the
+destination, and the option can be repeated for several files. A name can be given once
+and cannot also be passed with `--env`. The file never passes through the submitting
+machine, and the executor never reads it.
+
+The mount keeps the file's owner and mode, so the user the toolchain image runs as must
+be able to read it. One layout that works with any image user is a file of mode `0644`
+inside a directory of mode `0700` owned by the build user:
+
+```bash
+install -d -m 0700 ~/agcoord-keys
+install -m 0644 cache-key.json ~/agcoord-keys/cache-key.json
+```
+
+The directory keeps other accounts on the destination away from the file, while the
+container, which is given the file alone, can read it as any user. Every job placed on
+the pool can read a mounted file, so mount only what every repository using the pool may
+hold.
+
+Before it builds anything, the executor checks over SSH that each path is a regular file
+the build user can read. If one is not, the job's log says
+`destination file NAME is not a readable regular file on the destination: PATH`, nothing
+runs, and the job is requeued; repeated on every placement, this marks the pool
+unavailable until the file is restored and the pool is reset.
 
 ## Step 5: Smoke-test placement and cleanup
 
@@ -485,7 +521,9 @@ The check needs `bwrap` in the toolchain image; substitute the sandbox tool your
 | Preparation times out on the first large image | The log's last line is `sending toolchain image …`. [Send the image ahead of the job](#send-the-toolchain-image-ahead-of-the-first-job), so that later jobs find it on the destination. Increase `max_start_wait` through a configuration update only if preparation legitimately needs longer with the image already there. `max_runtime` is a separate running-command limit. |
 | Preparation stalls or jobs are requeued at some hours only | The destination suspended, changed address, or dropped off a wireless link. Follow [Keep the destination reachable](#keep-the-destination-reachable), then `agc pool reset ssh-build` if the pool was marked unavailable. |
 | `bwrap: setting up uid map: Permission denied` in a job on a privileged pool | The destination restricts unprivileged user namespaces for the image's non-root user. Follow [User namespaces on an Ubuntu destination](#user-namespaces-on-an-ubuntu-destination) and repeat the [privileged check](#verify-user-namespaces-on-a-privileged-pool). Do not turn the host-wide sysctl off. |
-| A cache tool finds no credentials, or every result is recomputed, only in SSH jobs | An SSH job receives no key or credential file. See [Credentials and a shared result cache](#credentials-and-a-shared-result-cache). |
+| A cache tool finds no credentials, or every result is recomputed, only in SSH jobs | An SSH job receives no key or credential file unless the pool mounts one with `--destination-file`. See [Credentials and a shared result cache](#credentials-and-a-shared-result-cache). |
+| The log says `destination file NAME is not a readable regular file on the destination: PATH` | The pool names a file with `--destination-file` that is missing, is not a regular file, or cannot be read by the build user. Nothing ran and the job is requeued. Restore the file or its mode on the destination, or correct the path through a configuration update, then run `agc pool reset ssh-build` if the pool was marked unavailable. |
+| A job fails reading a mounted file with a permission error | The pre-start check reads as the build user, but the job reads as the image's user. Give the file a mode that user can read, such as `0644` inside a `0700` directory. |
 | The pool update ends with `The new broker did not publish the pool within 60 seconds` | The configuration is replaced and the drain resumed, but no broker serves the spool with that pool yet. Read the error printed after that line, `systemctl --user status agcoord-broker.service`, and `broker.log` in the spool before deciding to [restore](native_host.md#updating-configuration-and-overflow-pools-on-a-live-host). |
 
 See [troubleshooting](troubleshooting.md) for general refusals and

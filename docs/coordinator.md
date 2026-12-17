@@ -986,6 +986,20 @@ destination's (default `docker`), `--privileged` passes `--privileged` to the re
 for a `"privileged": true` pool), and `--env NAME` passes one environment variable into the
 container; by default the container receives none of the submitter's environment.
 
+`--destination-file NAME=PATH` (repeatable) mounts a file kept on the destination into the
+job's container. `PATH` is an absolute path on the destination and `NAME` an environment
+variable name. The container run gains
+`--mount=type=bind,source=PATH,target=/run/agcoord/files/NAME,readonly` and
+`--env=NAME=/run/agcoord/files/NAME`, with Docker and Podman alike, so the job finds the file
+through `NAME`. The file never passes through the submitting machine and the executor never
+reads it. The executor refuses, before contacting the destination, a `NAME` that is not an
+environment variable name, is given twice, or is also passed with `--env`, and a `PATH` that
+is not absolute or contains a comma. Before it builds anything, it checks over SSH that each
+`PATH` is a readable regular file; if one is not, it names `NAME` and `PATH`, never the
+contents, and exits 123. The mount keeps the file's owner and mode, so the image's user must be
+able to read it; [the SSH guide](overflow_ssh.md#credentials-and-a-shared-result-cache) gives a
+layout.
+
 For each job the executor sends the toolchain image over SSH unless the destination already
 holds it, streams the source and builds the job's image there as `agcoord-run:RUN_ID-TOKEN`,
 and runs the command in a container named `agcoord-RUN_ID-TOKEN` with the limits above, where
@@ -993,8 +1007,8 @@ and runs the command in a container named `agcoord-RUN_ID-TOKEN` with the limits
 the container after the pool's `max_runtime`, so a lost connection or broker cannot leave it
 running. When the job ends or is stopped, the container and the job's image are removed; the
 toolchain image stays on both machines as a cache. The executor exits with the command's
-status, 123 when SSH or image preparation failed or was stopped before the remote container
-started, or 125 when the connection was lost after the container started or a static claim was
+status, 123 when SSH, a destination file check, or image preparation failed or was stopped
+before the remote container started, or 125 when the connection was lost after the container started or a static claim was
 refused.
 
 #### GCP project for overflow executors
