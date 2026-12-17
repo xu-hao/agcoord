@@ -153,7 +153,7 @@ and what to do next, and notes for sandboxed shells. This repository's own
 
 ## Run work
 
-<img src="https://raw.githubusercontent.com/xu-hao/agcoord/main/docs/assets/agcoord-tui.svg" alt="agc tui showing two repositories: a landing in its gating phase, a running check, two queued jobs, recent history, the selected row's detail, and the machine's capacity footer" width="820">
+<img src="https://raw.githubusercontent.com/xu-hao/agcoord/main/docs/assets/agcoord-tui.svg" alt="agc tui showing two repositories: a landing in its gating phase, two running checks (one on an overflow pool), two queued jobs, recent history, the selected row's detail, and the machine's capacity footer" width="820">
 
 ```bash
 agc run  --label "unit tests"   --resource cpu=2 -- python -m pytest -q   # an ordinary check

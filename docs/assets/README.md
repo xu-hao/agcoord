@@ -28,30 +28,50 @@ Any later replacement must retain its editable source or generation record,
 license/provenance, and accessible description here rather than silently overwriting the
 published identity.
 
-## Terminal UI screenshot
+## Terminal UI screenshots
 
-[`agcoord-tui.svg`](agcoord-tui.svg) is the screenshot of `agc tui` that the root README shows.
-It is an SVG that Textual exported from the real application, so the text is selectable and it
-renders at any size; it shows a 100 × 24 terminal with two repositories, a landing in its
-gating phase, a running check, two queued jobs, recent history, the detail pane for the selected
-row, and the capacity footer. Keep the canonical path stable so the README URL does not change.
+[`agcoord-tui.svg`](agcoord-tui.svg) is the jobs view of `agc tui`, which the root README and the
+Terminal UI section of the [coordinator guide](../coordinator.md#terminal-ui) show, and
+[`agcoord-tui-utilization.svg`](agcoord-tui-utilization.svg) is its utilization view (`u`), which
+the [utilization view](../coordinator.md#utilization-view) section shows. Each is an SVG that
+Textual exported from the real application, so the text is selectable and it renders at any
+size. Keep the canonical paths stable so the README URL does not change.
+
+[`tui-snapshot.json`](tui-snapshot.json) is the kept generating snapshot: a synthetic,
+credential-free answer in the broker's snapshot shape with neutral repository, agent, label, and
+branch names and fixed timestamps. Regenerate both images from the current `agc tui` with one
+command, from a checkout with the package installed:
+
+```bash
+python docs/assets/export_tui_screenshots.py
+```
+
+[`export_tui_screenshots.py`](export_tui_screenshots.py) starts the application against that
+snapshot (no broker, credentials, or network), drives it through Textual's test pilot, and
+overwrites the two SVGs next to it; `--output-dir` writes them elsewhere and `--snapshot` reads
+another snapshot. Rerun it whenever the layout of either view changes, update the record below,
+and edit the snapshot rather than the SVG to change their content. Rerunning on the same
+Textual release writes identical files.
 
 ### Generation record
 
-- Date: 2026-11-13
+- Date: 2026-12-17
 - Tool: Textual 8.2.8, `App.save_screenshot` inside `App.run_test(size=(100, 24))`, driving
-  `agcoord.tui.build_app` from AGCoord 0.8 (`issue-301-tui-overflow-pool`) with a fixed in-memory
-  snapshot in the durable row shape (no broker, credentials, or network); one `down` key press
-  selects the second row
+  `agcoord.tui.build_app` from AGCoord 0.14 with `tui-snapshot.json` served by an in-memory
+  client; the jobs image presses `down` once to select the second row, and the utilization
+  image then presses `u`
+- Command: `python docs/assets/export_tui_screenshots.py`
 - Content: repositories `github.com/acme/api` and `github.com/acme/web`; agents `claude-a`,
   `claude-c`, and `codex-b`; rows `land-8c1f2a9d4e07` (gating, `local`), `check-5d2e77b1c3a9`
-  (running, `local`), `full-0a3b6c9d2e5f` and `check-e4f5a6b7c8d9` (queued, `—`), and four
-  terminal rows including `check-7f4c90a1b2e3` (`gcp-batch` overflow) and a `stale-main` handback;
-  local capacities `jobs=4`, `cpu=8`, `memory=24 GiB`, `tmpfs=8 GiB` plus configured overflow pool
-  `gcp-batch` (`jobs=4`, `cpu=32`, `120` CPU-hours/day budget at `$0.04`/CPU-hour)
-- SHA-256: `d727613da9a91b018c47d13bb44fc2796161ea52ff4440236047e785f3cb9bea`
-- Regenerate by re-exporting from the current `agc tui` with the same snapshot whenever the
-  table layout changes, and update this record
+  (running, `local`), `check-3c9e8d7f6a51` (running, `gcp-batch`), `full-0a3b6c9d2e5f` and
+  `check-e4f5a6b7c8d9` (queued, `—`), and four terminal rows including `check-7f4c90a1b2e3`
+  (`gcp-batch` overflow) and a `stale-main` handback; local capacities `jobs=4`, `cpu=8`,
+  `memory=24 GiB`, `tmpfs=8 GiB` plus configured overflow pool `gcp-batch` (`jobs=4`, `cpu=32`,
+  `120` CPU-hours/day budget at `$0.04`/CPU-hour, `41.5` used and `10.0` reserved); the snapshot
+  was captured at `2026-09-05T09:41:12Z`
+- SHA-256 of `agcoord-tui.svg`: `2cf96c44bfce6ef6a8fde33f2be3a6f10c88aaff2874fd89be5798a0e8d883a9`
+- SHA-256 of `agcoord-tui-utilization.svg`:
+  `e6dd083d8099f6336c5337f6b87a8dc3d6b0b0a91d622634c214b93d36efa60a`
 
 Any later replacement must retain its editable source or generation record,
 license/provenance, and accessible description here rather than silently overwriting the
