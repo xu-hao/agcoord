@@ -31,12 +31,13 @@ documentation. Register new canonical documents in
 [the changelog](changelog.md). Tests must own and stop every broker, worker,
 repository, and temporary state they start.
 
-A job a test starts holds its claim until the test releases it or the test process exits,
-never until a timer of its own runs out: on a slow enough host such a timer ends the job at a
-moment the test did not choose. A test releases each job it starts, or has its broker end
-it, before it stops that broker; a job that a failed assertion leaves behind ends with the test
-process. Every wait for an event, such as a broker's exit after a stop, is bounded by a hang
-guard that fails the test instead of waiting forever.
+In the native scheduler tests (`native/agcoord-broker/tests/scheduler.rs`), a job a test
+starts holds its claim until the test releases it or the test process exits, never until a
+timer of its own runs out: on a slow enough host such a timer ends the job at a moment the
+test did not choose. Each such test releases the jobs it starts, or has its broker end them,
+before it stops that broker; a job that a failed assertion leaves behind ends with the test
+process. The test's waits for a broker to exit, including every `serve` it runs to the end,
+stop at a hang guard that fails the test instead of waiting forever.
 
 ### Keep tests away from a live coordinator
 
