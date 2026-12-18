@@ -447,8 +447,15 @@ docker rmi 127.0.0.1:PORT/agcoord-transfer:image
 
 The destination's own runtime asks for the image's layer list and fetches only the layers it
 does not already hold, which is how every pull from a registry works. The destination installs
-and runs nothing for it, and its Docker or Podman treats a loopback registry as one it may reach
-without TLS (the executor passes `--tls-verify=false` to Podman). On a slow link this means:
+and runs nothing for it. The registry speaks HTTPS with a self-signed certificate the executor
+makes for that one transfer, because Docker's containerd image store (the default on new
+Docker Engine installations) speaks only HTTPS to a loopback registry, while its classic image
+store and Podman accept either. Every supported runtime treats a loopback registry as
+insecure and skips verifying the certificate (the executor passes `--tls-verify=false` to
+Podman), and the connection never leaves the SSH tunnel, so nothing needs to be trusted or
+configured on the destination: no `insecure-registries` entry and no `daemon.json` change.
+The machine that runs the executor needs the `openssl` tool to make the certificate; without
+it the placement ends as not started with a message that says so. On a slow link this means:
 
 - **A changed toolchain costs its changed layers.** A lock bump or one added tool re-sends the
   layers from the first changed one on, not the whole image, because the layers below it are
@@ -590,6 +597,7 @@ The check needs `bwrap` in the toolchain image; substitute the sandbox tool your
 | Pool is marked unavailable | Fix the underlying failure, then run `agc pool reset ssh-build` to clear its pre-start circuit breaker. The default is three consecutive pre-start failures; automatic recovery admits a probe after the default 300-second cooldown. A job interrupted after exhausting its own pre-start retries needs a fresh submission. |
 | Preparation times out on the first large image | The log's last line is `sending toolchain image …` or `sent layer …`. [Send the image ahead of the job](#send-the-toolchain-image-ahead-of-the-first-job), so that later jobs find it on the destination; after that only the layers a toolchain change adds are sent. Increase `max_start_wait` through a configuration update only if preparation legitimately needs longer with the image already there. `max_runtime` is a separate running-command limit. |
 | The log says `the overflow destination refused the SSH remote port forward` | The destination's SSH server does not grant the build user a remote forward. Nothing ran and the job is requeued. [Allow remote port forwarding](#allow-remote-port-forwarding), then run `agc pool reset ssh-build` if the pool was marked unavailable. |
+| The log says `cannot send toolchain image …: the \`\`openssl\`\` tool is needed` | The machine that runs the executor cannot make the one-transfer certificate the registry serves with. Install `openssl` there. Nothing ran and the job is requeued. |
 | The log says `cannot send toolchain image … after 3 attempts: …` | The destination's pull failed three times; the text after the colon is its last error. A rootless Docker daemon that cannot reach the destination's loopback address, a full disk on the destination, or a link that keeps dropping show up here. Repair that, then run `agc pool reset ssh-build`; a retried job fetches only the layers the destination still lacks. |
 | The log says `waiting for another job to finish sending toolchain image …` for a long time | Another placement on this machine is sending the same image to the same destination; this one sends nothing. See [how the toolchain reaches the destination](#how-the-toolchain-reaches-the-destination) for the time it can take on your link. |
 | Preparation stalls or jobs are requeued at some hours only | The destination suspended, changed address, or dropped off a wireless link. Follow [Keep the destination reachable](#keep-the-destination-reachable), then `agc pool reset ssh-build` if the pool was marked unavailable. |

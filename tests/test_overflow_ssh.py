@@ -61,7 +61,7 @@ FAKE_DOCKER = """\
 # Fake container tool.  Locally it saves an image whose layers a test chose; on the
 # destination, which this tool also plays, it keeps a layer store and pulls an image from the
 # registry the forward leads to, fetching only the layers it lacks.
-import hashlib, io, json, os, sys, tarfile, time, urllib.request
+import hashlib, io, json, os, ssl, sys, tarfile, time, urllib.error, urllib.request
 from pathlib import Path
 
 state = Path(os.environ["FAKE_STATE"])
@@ -115,8 +115,26 @@ def save(output, image):
             archive.addfile(member, io.BytesIO(data))
 
 
+# A loopback registry is insecure to every runtime: its certificate is not verified.
+UNVERIFIED = ssl.create_default_context()
+UNVERIFIED.check_hostname = False
+UNVERIFIED.verify_mode = ssl.CERT_NONE
+
+
 def fetch(url):
-    with urllib.request.urlopen(url) as response:
+    # Docker's containerd image store speaks only HTTPS to a loopback registry and says so when
+    # the registry answers plain HTTP; its classic image store then falls back to plain HTTP.
+    try:
+        with urllib.request.urlopen("https://" + url, context=UNVERIFIED) as response:
+            return response.read()
+    except (ssl.SSLError, urllib.error.URLError, ConnectionError) as error:
+        if not (state / "classic-store").exists():
+            sys.stderr.write(
+                "Error response from daemon: failed to do request: tls: first record does not "
+                f"look like a TLS handshake ({error})\\n"
+            )
+            raise SystemExit(1)
+    with urllib.request.urlopen("http://" + url) as response:
         return response.read()
 
 
@@ -125,7 +143,7 @@ def pull(source):
     repository, _, tag = rest.rpartition(":")
     forward = os.environ["FAKE_FORWARD"].split(":")
     assert forward[1] == host.rpartition(":")[2], (forward, source)
-    base = f"http://127.0.0.1:{forward[3]}/v2/{repository}/"
+    base = f"127.0.0.1:{forward[3]}/v2/{repository}/"
     (state / "pull-started").touch()
     deadline = time.monotonic() + 20
     while (state / "pull-blocks").exists() and time.monotonic() < deadline:
@@ -986,3 +1004,32 @@ def test_a_transfer_that_keeps_failing_ends_as_a_pre_start_failure_after_its_bou
     assert toolchain in message
     assert f"after {_attempts()} attempts" in message
     assert "pull access denied" in message
+
+
+def test_a_machine_that_cannot_make_the_registry_certificate_ends_as_a_pre_start_failure(
+    destination: Destination, in_process, monkeypatch: pytest.MonkeyPatch
+):
+    executor, _ = in_process
+    toolchain = _set_image(destination, "ab", ["b" * 4000])
+    monkeypatch.setattr("agcoord.overflow_registry.shutil.which", lambda _name: None)
+
+    with pytest.raises(ExecutorError, match="openssl"):
+        executor().ensure_toolchain(toolchain)
+
+    assert not any(call[0] == "pull" for call in destination.calls(remote=True))
+
+
+def test_a_destination_on_the_containerd_image_store_pulls_the_toolchain(
+    destination: Destination, in_process
+):
+    # Its daemon speaks only HTTPS to a loopback registry and never falls back to HTTP
+    # (the fake destination has no `classic-store` marker), which is the default on new Docker
+    # installations.
+    executor, pauses = in_process
+    toolchain = _set_image(destination, "ab", ["b" * 4000, "a" * 3000])
+
+    executor().ensure_toolchain(toolchain)
+
+    assert pauses == []
+    assert [entry["bytes"] for entry in destination.pulled()] == [4000, 3000]
+    assert toolchain in destination.state.joinpath("images.json").read_text()

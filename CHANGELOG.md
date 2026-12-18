@@ -5,6 +5,15 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: the SSH overflow executor's toolchain transfer failed on a destination whose Docker
+  uses the containerd image store (the default on new Docker Engine installations). That
+  store speaks only HTTPS to the loopback registry the executor served, so every placement
+  whose image was missing failed with `tls: first record does not look like a TLS handshake`.
+  The registry now serves HTTPS with a self-signed certificate made for each transfer, which
+  Docker's classic and containerd stores and Podman all accept for a loopback registry without
+  any destination configuration. The machine that runs the executor needs the `openssl` tool.
+  Checked against real Docker daemons on both image stores.
+
 ## 0.16.2 — 2026-12-18
 
 A 0.16.2 client works with a 0.16.0 or 0.16.1 broker, and a 0.16.0 or 0.16.1 client with a
