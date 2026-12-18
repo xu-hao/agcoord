@@ -160,6 +160,11 @@ def _compact_cell(value: object, style: str | None = None) -> Text:
     return Text(str(value), style=style, no_wrap=True, overflow="ellipsis")
 
 
+def _number_cell(value: object, style: str | None = None) -> Text:
+    """Render one amount, or the label over a column of them, against the right edge."""
+    return Text(str(value), style=style, justify="right", no_wrap=True, overflow="ellipsis")
+
+
 def _cell_equal(a: object, b: object) -> bool:
     """Compare table cells by both content and formatting."""
     if isinstance(a, Text) and isinstance(b, Text):
@@ -229,19 +234,34 @@ def _overflow_pools_summary(snapshot: dict) -> str:
     return " · ".join(parts)
 
 
+# The most cells any amount takes. The formatters below never return more, and the number
+# columns are never narrower, so no amount is ever cut.
+_NUMBER_CELLS = 5
+# A number column with room to spare keeps this much clear space beside its widest amount.
+_WIDE_NUMBER_WIDTH = _NUMBER_CELLS + 2
+_WAITING_WIDTH = max(_NUMBER_CELLS, len("WAITING"))
+# Label, width at 80 columns, width it grows to on a wider terminal, and whether it holds
+# amounts, which are right-aligned.
 _UTILIZATION_COLUMNS = (
-    ("RUNTIME", 10),
-    ("STATUS", 13),
-    ("RESOURCE", 8),
-    ("USED", 5),
-    ("CAP", 5),
-    ("%USED", 9),
-    ("FREE", 5),
-    ("WAITING", 7),
+    ("RUNTIME", 10, 16, False),
+    ("STATUS", 13, 25, False),
+    ("RESOURCE", 8, 14, False),
+    ("USED", _NUMBER_CELLS, _WIDE_NUMBER_WIDTH, True),
+    ("CAP", _NUMBER_CELLS, _WIDE_NUMBER_WIDTH, True),
+    ("%USED", 9, 9, False),
+    ("FREE", _NUMBER_CELLS, _WIDE_NUMBER_WIDTH, True),
+    ("WAITING", _WAITING_WIDTH, max(_WAITING_WIDTH, _WIDE_NUMBER_WIDTH), True),
 )
-_WIDE_RUNTIME_WIDTH = 16
-_WIDE_RESOURCE_WIDTH = 14
-_WIDE_STATUS_WIDTH = 25
+_STATUS_COLUMN = 1
+# Spare width goes to whole names first, then spreads the amounts evenly, then to STATUS.
+_UTILIZATION_GROWTH = (
+    (0,),
+    (2,),
+    tuple(
+        index for index, column in enumerate(_UTILIZATION_COLUMNS) if column[3]
+    ),
+    (_STATUS_COLUMN,),
+)
 # Resources counted in bytes when the machine binds no unit to their name.
 _BYTE_RESOURCES = frozenset({"memory", "memory-high", "swap", "tmpfs", "storage"})
 _RUNTIME_STATUS_STYLES = {
@@ -254,19 +274,20 @@ _MAINTENANCE_STYLE = "bold magenta"
 _METER_CELLS = 4
 
 
-def _utilization_widths(viewport_width: int) -> tuple[int, int, int]:
-    """Grow RUNTIME, then RESOURCE, then STATUS to their useful caps above 80 columns."""
+def _utilization_widths(viewport_width: int) -> tuple[int, ...]:
+    """Every column's width: above 80 columns each growth group reaches its cap in turn."""
+    widths = [compact for _label, compact, _wide, _numeric in _UTILIZATION_COLUMNS]
     extra = max(0, viewport_width - _COMPACT_TABLE_WIDTH)
-    runtime_extra = min(extra, _WIDE_RUNTIME_WIDTH - _UTILIZATION_COLUMNS[0][1])
-    extra -= runtime_extra
-    resource_extra = min(extra, _WIDE_RESOURCE_WIDTH - _UTILIZATION_COLUMNS[2][1])
-    extra -= resource_extra
-    status_extra = min(extra, _WIDE_STATUS_WIDTH - _UTILIZATION_COLUMNS[1][1])
-    return (
-        _UTILIZATION_COLUMNS[0][1] + runtime_extra,
-        _UTILIZATION_COLUMNS[2][1] + resource_extra,
-        _UTILIZATION_COLUMNS[1][1] + status_extra,
-    )
+    for group in _UTILIZATION_GROWTH:
+        growing = True
+        while extra and growing:
+            growing = False
+            for index in group:
+                if extra and widths[index] < _UTILIZATION_COLUMNS[index][2]:
+                    widths[index] += 1
+                    extra -= 1
+                    growing = True
+    return tuple(widths)
 
 
 def _number(value: object) -> float | None:
@@ -282,24 +303,42 @@ def _counts_bytes(snapshot: dict, resource: str) -> bool:
     return resource in _BYTE_RESOURCES
 
 
+_BINARY_SCALES = tuple(
+    (2.0 ** (30 + 10 * power), suffix) for power, suffix in enumerate("GTPEZY")
+)
+_DECIMAL_SCALES = ((1.0, ""), (1e3, "k"), (1e6, "M"))
+_THOUSANDS_SCALES = _DECIMAL_SCALES[1:]
+
+
+def _fitted(value: float, scales: tuple[tuple[float, str], ...], decimals: int) -> str:
+    """The first scale, then the most decimals, that show value in _NUMBER_CELLS cells."""
+    for divisor, suffix in scales:
+        for places in range(decimals, -1, -1):
+            text = f"{value / divisor:.{places}f}{suffix}"
+            if len(text) <= _NUMBER_CELLS:
+                return text
+    # Beyond the largest suffix only the magnitude is left: 1e12 rather than a cut number.
+    return f"{value:.0e}".replace("e+", "e").replace("e0", "e")
+
+
 def _units(value: float, *, in_bytes: bool) -> str:
-    """Render a resource amount in at most five cells: GiB for bytes, else a count."""
+    """Render a resource amount: GiB and up for bytes, else a count, shortened from 100k."""
     if in_bytes and value:
-        gibibytes = value / 2**30
-        return f"{gibibytes:.1f}G" if gibibytes < 99.95 else f"{gibibytes:.0f}G"
+        return _fitted(value, _BINARY_SCALES, 1)
     if value < 100_000:
-        return f"{value:g}"
-    if value < 999_500:
-        return f"{value / 1000:.0f}k"
-    return f"{value / 1_000_000:.1f}M"
+        exact = f"{value:g}"
+        if len(exact) <= _NUMBER_CELLS:
+            return exact
+        return _fitted(value, _DECIMAL_SCALES, 1)
+    return _fitted(value, _THOUSANDS_SCALES, 1)
 
 
 def _hours(value: float) -> str:
-    return f"{value:.1f}" if value < 999.95 else f"{value:.0f}"
+    return _fitted(value, _DECIMAL_SCALES, 1)
 
 
 def _money(value: float) -> str:
-    return f"{value:.2f}" if value < 99.995 else f"{value:.0f}"
+    return _fitted(value, _DECIMAL_SCALES, 2)
 
 
 def _percent(used: float, capacity: float) -> float | None:
@@ -473,14 +512,14 @@ def _waiting_cell(runtime: dict, resource: str, *, in_bytes: bool) -> Text:
     waiting = runtime["waiting"]
     units = _number(waiting.get(resource)) if isinstance(waiting, dict) else None
     if units is None:
-        return _compact_cell("—")
-    return _compact_cell(
+        return _number_cell("—")
+    return _number_cell(
         _units(units, in_bytes=in_bytes), style="bold yellow" if units > 0 else "dim"
     )
 
 
 def _utilization_rows(
-    snapshot: dict, *, status_width: int = _UTILIZATION_COLUMNS[1][1]
+    snapshot: dict, *, status_width: int = _UTILIZATION_COLUMNS[_STATUS_COLUMN][1]
 ) -> list[tuple[str, str, tuple[Text, ...]]]:
     """One keyed row per runtime and resource, then a pool's budget rows."""
     now = _moment(snapshot.get("captured_at")) or datetime.now(timezone.utc)
@@ -499,10 +538,10 @@ def _utilization_rows(
                         _compact_cell(name),
                         _status_cell(runtime, status_width),
                         _compact_cell(resource),
-                        _compact_cell(_units(used, in_bytes=in_bytes)),
-                        _compact_cell(_units(capacity, in_bytes=in_bytes)),
+                        _number_cell(_units(used, in_bytes=in_bytes)),
+                        _number_cell(_units(capacity, in_bytes=in_bytes)),
                         _meter(_percent(used, capacity)),
-                        _compact_cell(_units(max(0.0, capacity - used), in_bytes=in_bytes)),
+                        _number_cell(_units(max(0.0, capacity - used), in_bytes=in_bytes)),
                         _waiting_cell(runtime, resource, in_bytes=in_bytes),
                     ),
                 )
@@ -524,7 +563,7 @@ def _utilization_rows(
             if resets_in is not None
             else _compact_cell("")
         )
-        blank = _compact_cell("—")
+        blank = _number_cell("—")
         rows.append(
             (
                 f"{name}/budget:cpu-hours",
@@ -533,10 +572,10 @@ def _utilization_rows(
                     _compact_cell(name),
                     resets,
                     _compact_cell("cpu-h"),
-                    _compact_cell(_hours(used)),
-                    _compact_cell(_hours(limit)),
+                    _number_cell(_hours(used)),
+                    _number_cell(_hours(limit)),
                     _meter(_percent(used, limit)),
-                    _compact_cell(_hours(remaining)),
+                    _number_cell(_hours(remaining)),
                     blank,
                 ),
             )
@@ -551,8 +590,8 @@ def _utilization_rows(
                         _compact_cell(name),
                         _compact_cell(""),
                         _compact_cell("reserved"),
-                        _compact_cell(_hours(reserved)),
-                        _compact_cell(_hours(limit)),
+                        _number_cell(_hours(reserved)),
+                        _number_cell(_hours(limit)),
                         _meter(_percent(reserved, limit)),
                         blank,
                         blank,
@@ -569,10 +608,10 @@ def _utilization_rows(
                         _compact_cell(name),
                         _compact_cell(""),
                         _compact_cell("cost $"),
-                        _compact_cell(_money(used * price)),
-                        _compact_cell(_money(limit * price)),
+                        _number_cell(_money(used * price)),
+                        _number_cell(_money(limit * price)),
                         _meter(_percent(used, limit)),
-                        _compact_cell(_money(remaining * price)),
+                        _number_cell(_money(remaining * price)),
                         blank,
                     ),
                 )
@@ -1192,8 +1231,10 @@ def build_app(
             utilization = self.query_one("#utilization", RunTable)
             utilization.resize_callback = self._render_resized_table
             utilization.cell_padding = 1
-            for label, width in _UTILIZATION_COLUMNS:
-                utilization.add_column(label, width=width)
+            for label, width, _wide, numeric in _UTILIZATION_COLUMNS:
+                utilization.add_column(
+                    _number_cell(label) if numeric else label, width=width
+                )
             self.action_refresh()
 
         def _render_resized_table(self) -> None:
@@ -1321,13 +1362,11 @@ def build_app(
             table = self.query_one("#utilization", DataTable)
             selected = self._cursor_key(table)
             viewport = (table.scroll_x, table.scroll_y)
-            runtime_width, resource_width, status_width = _utilization_widths(
-                table.size.width
-            )
+            widths = _utilization_widths(table.size.width)
+            status_width = widths[_STATUS_COLUMN]
             columns = table.ordered_columns
-            columns[0].width = runtime_width
-            columns[1].width = status_width
-            columns[2].width = resource_width
+            for column, width in zip(columns, widths):
+                column.width = width
             table.virtual_size = table.virtual_size.with_width(
                 sum(column.get_render_width(table) for column in columns)
             )

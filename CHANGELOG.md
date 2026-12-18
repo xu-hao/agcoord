@@ -18,6 +18,15 @@ versioning; dates use ISO 8601.
   size free in its temporary directory while it sends. #574 — SSH overflow resends the whole
   toolchain image per placement, so a slow link trips the pool.
 
+- `agc tui`'s utilization view never cuts a number. `USED`, `CAP`, `FREE`, and `WAITING` are
+  right-aligned, and every amount fits the five cells those columns have at 80 columns: an
+  amount that used to end in an ellipsis now drops decimals or moves to a larger unit
+  (10240 GiB is `10.0T`, a count of 12345.6 is `12346`, 1234567 is `1235k`). A terminal wider
+  than 80 columns widens the number columns, after whole runtime and resource names and
+  before `STATUS`, so at least four blank cells separate neighbouring amounts from 98
+  columns. #573 — Utilization view number columns are too narrow and never grow with the
+  terminal.
+
 ## 0.16.1 — 2026-12-18
 
 A 0.16.1 client works with a 0.16.0 broker and a 0.16.0 client with a 0.16.1 broker. Upgrade

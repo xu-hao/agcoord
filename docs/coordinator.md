@@ -2723,13 +2723,13 @@ snapshot as the jobs view, so both refresh together.
 ![agc tui utilization view: this machine's jobs, cpu, memory, and tmpfs and an overflow pool's jobs, cpu, and daily budget rows, each with used, capacity, a percentage bar, free units, and waiting claims](assets/agcoord-tui-utilization.svg)
 
 ```text
-RUNTIME     STATUS         RESOURCE  USED   CAP    %USED      FREE   WAITING
-local       OK             cpu       7      8      ████  88%  1      6
-local       OK             memory    4.0G   24.0G  █░░░  17%  20.0G  16.0G
-gcp-batch   UNAVAILABLE    cpu       16     32     ██░░  50%  16     4
-gcp-batch   RESETS 3h12m   cpu-h     41.5   120.0  █░░░  35%  78.5   —
-gcp-batch                  reserved  20.0   120.0  █░░░  17%  —      —
-gcp-batch                  cost $    1.66   4.80   █░░░  35%  3.14   —
+RUNTIME     STATUS         RESOURCE   USED    CAP  %USED       FREE  WAITING
+local       OK             cpu           7      8  ████  88%      1        6
+local       OK             memory     4.0G  24.0G  █░░░  17%  20.0G    16.0G
+gcp-batch   UNAVAILABLE    cpu          16     32  ██░░  50%     16        4
+gcp-batch   RESETS 3h12m   cpu-h      41.5  120.0  █░░░  35%   78.5        —
+gcp-batch                  reserved   20.0  120.0  █░░░  17%      —        —
+gcp-batch                  cost $     1.66   4.80  █░░░  35%   3.14        —
 ```
 
 | Column | Meaning |
@@ -2741,9 +2741,22 @@ gcp-batch                  cost $    1.66   4.80   █░░░  35%  3.14   —
 | `%USED` | `USED` as a share of `CAP`, as a four-cell bar and a number: green below 70%, yellow from 70%, red from 90% |
 | `WAITING` | the snapshot's `waiting` claims: units that queued jobs claim and this runtime could hold; `—` when the snapshot does not report them |
 
-Amounts of a resource bound to the `bytes` unit, or named `memory`, `memory-high`, `swap`,
-`tmpfs`, or `storage` when the machine binds no unit to it, are shown in GiB with a `G`
-suffix. Other counts of 100,000 or more are shortened with `k` or `M`.
+Every amount in `USED`, `CAP`, `FREE`, and `WAITING` is right-aligned and takes at most five
+cells, the narrowest those columns ever are, so no amount is cut at any terminal width. An
+amount too long for five cells drops decimals first and then moves to a larger unit:
+
+- Amounts of a resource bound to the `bytes` unit, or named `memory`, `memory-high`, `swap`,
+  `tmpfs`, or `storage` when the machine binds no unit to it, are shown in GiB with a `G`
+  suffix up to `9999G`, then in TiB with a `T` suffix (10240 GiB is `10.0T`), and likewise
+  in `P`, `E`, `Z`, and `Y`.
+- Other counts below 100,000 are shown whole, or rounded when they carry a fraction (12345.6
+  is `12346`). From 100,000 they are shortened with `k` (123456 is `123k`, 1234567 is
+  `1235k`) and from 10,000,000 with `M`.
+- CPU-hours keep one decimal below 1000 and cost keeps two below 100; larger values lose
+  decimals and then take `k` or `M` in the same way.
+- An amount beyond the largest suffix shows only its magnitude, such as `1e12`.
+
+`Enter` shows exact unit counts.
 
 `STATUS` is the first of these that applies:
 
@@ -2781,8 +2794,11 @@ Refresh updates cells in place and keeps the selected row and the scroll positio
 set of rows changes, because the broker restarted with different pools or resources, the
 table is rebuilt around the same selected row. At 80 columns the table fits without
 horizontal scrolling, including beside its vertical scrollbar; a longer runtime or resource
-name ends in an ellipsis, and wider terminals give `RUNTIME`, `RESOURCE`, and then `STATUS`
-more room. The job keys (`l`, `c`, `h`, `k`, `p`, `o`, `a`) act only in the jobs view.
+name ends in an ellipsis, and nothing else is dropped. Wider terminals spend the spare width
+in a fixed order: `RUNTIME` and then `RESOURCE` grow until they show whole names (by 92
+columns), then `USED`, `CAP`, and `FREE` widen together to seven cells so that at least four
+blank cells separate neighbouring amounts (by 98 columns), and only then does `STATUS` grow
+(to its full width by 110 columns). The job keys (`l`, `c`, `h`, `k`, `p`, `o`, `a`) act only in the jobs view.
 
 ## Worker scratch and cleanup
 
