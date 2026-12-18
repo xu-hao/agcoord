@@ -7,10 +7,11 @@ The [installation guide](installation.md) covers the optional enforced host.
 Your local machine runs `agc`, the broker, and a container client. On a managed host
 the executor needs a daemon-backed runtime for the local build. Verify it with the
 [admitted-worker probe](overflow.md#check-the-local-container-runtime). The remote machine
-needs SSH, Docker or Podman, and the standard Linux `timeout` command; it needs no
-AGCoord installation, Git checkout, container registry, or Git/forge credentials.
-The executor builds the toolchain locally and streams it over SSH once per cached
-image. For each attempt it sends source, builds a run image, runs the command, relays
+needs SSH that allows remote port forwarding, Docker or Podman, and the standard Linux
+`timeout` command; it needs no AGCoord installation, Git checkout, container registry, or
+Git/forge credentials. The executor builds the toolchain locally and
+[sends the layers the destination lacks](#how-the-toolchain-reaches-the-destination) over
+SSH. For each attempt it sends source, builds a run image, runs the command, relays
 output, and removes the container and run image. The toolchain stays cached. Both
 machines must be able to run the image's architecture.
 
@@ -71,11 +72,28 @@ at any hour under one name:
   resolves to it. The enrolled host key in step 2 is recorded under the name or address
   in the pool's destination, so a destination that moves fails strict host-key checking
   as well as the connection.
-- **Prefer a wired link.** The executor streams the toolchain image and every job's source
-  over SSH. A destination that drops off during a transfer stalls that job's preparation
-  until the pool's `max_start_wait` ends it, and the job is then requeued. Adding
-  `--ssh-option ServerAliveInterval=15` in step 4 makes `ssh` give up on a silent
-  connection after about 45 seconds instead.
+- **Prefer a wired link.** The executor sends the toolchain image's missing layers and every
+  job's source over SSH. A destination that drops off during a transfer stalls that job's
+  preparation until the pool's `max_start_wait` ends it, and the job is then requeued.
+  Adding `--ssh-option ServerAliveInterval=15` in step 4 makes `ssh` give up on a silent
+  connection after about 45 seconds instead, and the executor then
+  [tries the transfer again](#how-the-toolchain-reaches-the-destination).
+
+### Allow remote port forwarding
+
+The executor sends the toolchain image by letting the destination's container runtime pull
+it through an SSH remote port forward, so the destination's SSH server must grant one to
+the build user. OpenSSH does by default; `AllowTcpForwarding no` (or `local`) in
+`sshd_config`, a `PermitListen` that excludes loopback ports, or a forced command in
+`authorized_keys` that refuses forwarding stops it. The forward listens on a loopback port
+of the destination only, and the runtime must reach the destination's own loopback address.
+That holds for Docker Engine and rootful Podman, and for rootless Podman; a rootless Docker
+daemon in a separate network namespace does not reach it. Before it saves or sends anything,
+the executor opens such a forward once; if it is refused, the job's log says
+`the overflow destination refused the SSH remote port forward that sending the toolchain
+image needs`, nothing runs, and the job is requeued as not started. To check it yourself,
+run `ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -R 127.0.0.1:40000:127.0.0.1:40000
+builder@build-host true` with the options from step 2; it must exit zero.
 
 ### User namespaces on an Ubuntu destination
 
@@ -412,13 +430,59 @@ unavailable until the file is restored and the pool is reset.
 
 ## Step 5: Smoke-test placement and cleanup
 
-### Send the toolchain image ahead of the first job
+### How the toolchain reaches the destination
 
 Before it sends a toolchain image, the executor asks the destination for it with
-`docker image inspect` (or `podman image inspect`) and reuses the image it finds.
-Otherwise the first job that needs the image sends all of it inside that job's
-preparation, which for a multi-gigabyte image on a slow link can take longer than
-`max_start_wait`. Sending it once yourself lets the first job start in seconds.
+`docker image inspect` (or `podman image inspect`) and reuses the image it finds. When the
+destination lacks it, the executor saves the image into a temporary directory on the
+submitting machine (about the image's size; it follows `TMPDIR`), starts a read-only registry
+on a loopback port there, and runs on the destination, through an SSH connection that forwards
+a loopback port of the destination to that registry:
+
+```bash
+docker pull 127.0.0.1:PORT/agcoord-transfer:image
+docker tag 127.0.0.1:PORT/agcoord-transfer:image agcoord-toolchain:TAG
+docker rmi 127.0.0.1:PORT/agcoord-transfer:image
+```
+
+The destination's own runtime asks for the image's layer list and fetches only the layers it
+does not already hold, which is how every pull from a registry works. The destination installs
+and runs nothing for it, and its Docker or Podman treats a loopback registry as one it may reach
+without TLS (the executor passes `--tls-verify=false` to Podman). On a slow link this means:
+
+- **A changed toolchain costs its changed layers.** A lock bump or one added tool re-sends the
+  layers from the first changed one on, not the whole image, because the layers below it are
+  already on the destination. Only the layers the destination lacks are sent, however many
+  images it holds; `agc log` says `toolchain image ... is on the destination: sent N of M
+  layers (B bytes)`.
+- **One placement sends an image at a time.** A placement that needs an image another
+  placement on this machine is already sending to the same destination logs
+  `waiting for another job to finish sending toolchain image ...`, sends nothing, and looks
+  again when that transfer ends; it usually finds the image there. Placements for different
+  images or destinations do not wait for each other. The wait is a lock on this machine
+  that is released if the executor ends or is stopped.
+- **The stream is compressed.** The SSH connection runs with `Compression=yes`, which covers
+  the layers and each job's source; an `--ssh-option Compression=no` in the pool's executor
+  turns it off.
+- **An interrupted transfer is tried again.** If the connection drops or the pull fails, the
+  executor waits 2 seconds and tries the pull again, then 4 seconds, for 3 attempts in all.
+  The destination keeps the layers it finished only where its runtime does (its content
+  store); a retry then fetches the rest. After the third failure the executor exits 123 with
+  `cannot send toolchain image ... to the destination after 3 attempts: ...` and the
+  destination's last error, the pool counts one pre-start failure, and the job is requeued.
+- **The job is not running while this happens.** The broker lists a placed job as
+  `running`, but `agc --json show RUN_ID` has `overflow_stages.running` null until the
+  executor is about to start the container, and the log names what the executor is doing.
+
+The time the transfer takes still counts against the pool's `max_start_wait`. The first
+send of a large image over a slow link can exceed it, so send the first image once yourself.
+
+### Send the toolchain image ahead of the first job
+
+The first job that needs an image the destination has never seen sends all of its layers
+inside that job's preparation, which for a multi-gigabyte image on a slow link can take longer
+than `max_start_wait`. Sending it once yourself lets the first job start in seconds; the
+executor then sends only the layers a later toolchain changes.
 
 For a repository that declares a `dockerfile`, the executor names the image
 `agcoord-toolchain:` followed by the first 24 hexadecimal digits of the built image's
@@ -445,6 +509,10 @@ A repository that declares an `image` uses that reference unchanged: `docker sav
 load it the same way. A job that still has to send the image logs
 `sending toolchain image agcoord-toolchain:TAG`; that line names the image to send
 after the toolchain changes.
+
+A `docker load` of the saved image sends every layer. When an earlier image of the toolchain
+is already on the destination, skip this section and let the first job send only what
+changed.
 
 ### Run a job on the pool
 
@@ -520,7 +588,10 @@ The check needs `bwrap` in the toolchain image; substitute the sandbox tool your
 | Missing repository opt-in | Add the declaration from [repository preparation](overflow.md). Default submissions stay local without it; `--overflow` or an overflow-only runtime selection refuses the missing declaration. |
 | SSH works in a shell but fails in the managed service | Verify the service user, ownership and mode of the private key and known-hosts file, explicit paths, non-interactive runtime access, and current group membership. Do not rely on an interactive SSH agent. |
 | Pool is marked unavailable | Fix the underlying failure, then run `agc pool reset ssh-build` to clear its pre-start circuit breaker. The default is three consecutive pre-start failures; automatic recovery admits a probe after the default 300-second cooldown. A job interrupted after exhausting its own pre-start retries needs a fresh submission. |
-| Preparation times out on the first large image | The log's last line is `sending toolchain image …`. [Send the image ahead of the job](#send-the-toolchain-image-ahead-of-the-first-job), so that later jobs find it on the destination. Increase `max_start_wait` through a configuration update only if preparation legitimately needs longer with the image already there. `max_runtime` is a separate running-command limit. |
+| Preparation times out on the first large image | The log's last line is `sending toolchain image …` or `sent layer …`. [Send the image ahead of the job](#send-the-toolchain-image-ahead-of-the-first-job), so that later jobs find it on the destination; after that only the layers a toolchain change adds are sent. Increase `max_start_wait` through a configuration update only if preparation legitimately needs longer with the image already there. `max_runtime` is a separate running-command limit. |
+| The log says `the overflow destination refused the SSH remote port forward` | The destination's SSH server does not grant the build user a remote forward. Nothing ran and the job is requeued. [Allow remote port forwarding](#allow-remote-port-forwarding), then run `agc pool reset ssh-build` if the pool was marked unavailable. |
+| The log says `cannot send toolchain image … after 3 attempts: …` | The destination's pull failed three times; the text after the colon is its last error. A rootless Docker daemon that cannot reach the destination's loopback address, a full disk on the destination, or a link that keeps dropping show up here. Repair that, then run `agc pool reset ssh-build`; a retried job fetches only the layers the destination still lacks. |
+| The log says `waiting for another job to finish sending toolchain image …` for a long time | Another placement on this machine is sending the same image to the same destination; this one sends nothing. See [how the toolchain reaches the destination](#how-the-toolchain-reaches-the-destination) for the time it can take on your link. |
 | Preparation stalls or jobs are requeued at some hours only | The destination suspended, changed address, or dropped off a wireless link. Follow [Keep the destination reachable](#keep-the-destination-reachable), then `agc pool reset ssh-build` if the pool was marked unavailable. |
 | `bwrap: setting up uid map: Permission denied` in a job on a privileged pool | The destination restricts unprivileged user namespaces for the image's non-root user. Follow [User namespaces on an Ubuntu destination](#user-namespaces-on-an-ubuntu-destination) and repeat the [privileged check](#verify-user-namespaces-on-a-privileged-pool). Do not turn the host-wide sysctl off. |
 | A cache tool finds no credentials, or every result is recomputed, only in SSH jobs | An SSH job receives no key or credential file unless the pool mounts one with `--destination-file`. See [Credentials and a shared result cache](#credentials-and-a-shared-result-cache). |
