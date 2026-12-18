@@ -5,6 +5,19 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- The SSH overflow executor no longer re-sends a whole toolchain image to the destination for
+  every placement. The destination's own Docker or Podman now pulls the image through an SSH
+  remote port forward from a registry the executor serves, so only the layers it lacks cross
+  the link: a lock bump or one added tool costs the changed layers, not about 4 GB. One
+  placement per destination and image sends at a time while the others wait and look again,
+  the connection is compressed, and an interrupted transfer is tried again up to three times
+  before the placement ends as not started. The destination installs nothing new, but its SSH
+  server must grant the build user a remote port forward (OpenSSH's default) and its runtime
+  must reach its own loopback address; the executor checks the forward before it saves
+  anything and names the requirement when it is refused. The executor needs about the image's
+  size free in its temporary directory while it sends. #574 — SSH overflow resends the whole
+  toolchain image per placement, so a slow link trips the pool.
+
 - `agc tui`'s utilization view never cuts a number. `USED`, `CAP`, `FREE`, and `WAITING` are
   right-aligned, and every amount fits the five cells those columns have at 80 columns: an
   amount that used to end in an ellipsis now drops decimals or moves to a larger unit

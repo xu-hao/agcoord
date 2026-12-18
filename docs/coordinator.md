@@ -1012,8 +1012,10 @@ contents, and exits 123. The mount keeps the file's owner and mode, so the image
 able to read it; [the SSH guide](overflow_ssh.md#credentials-and-a-shared-result-cache) gives a
 layout.
 
-For each job the executor sends the toolchain image over SSH unless the destination already
-holds it, streams the source and builds the job's image there as `agcoord-run:RUN_ID-TOKEN`,
+For each job the executor has the destination pull the layers of the toolchain image it lacks
+(through a registry served over an SSH remote port forward; one transfer per destination and
+image at a time, compressed, tried up to three times) unless the destination already holds the
+image, streams the source and builds the job's image there as `agcoord-run:RUN_ID-TOKEN`,
 and runs the command in a container named `agcoord-RUN_ID-TOKEN` with the limits above, where
 `RUN_ID-TOKEN` names this [attempt](#overflow-pools) at the job. The destination itself stops
 the container after the pool's `max_runtime`, so a lost connection or broker cannot leave it

@@ -5,23 +5,35 @@ Configure it as a pool's executor::
     "executor": ["agc", "overflow-ssh", "builder@workstation"]
 
 The broker starts it in the job's checkout as ``agc overflow-ssh DESTINATION -- COMMAND``.
-It sends the repository's toolchain image to the destination once, sends the job's source
-and builds it into a run image there, runs the command in a container limited to the job's
+It sends the repository's toolchain image to the destination, sends the job's source and
+builds it into a run image there, runs the command in a container limited to the job's
 claims, relays the output, and exits with the command's status.  The destination needs
-only an SSH login and Docker or Podman; it never needs forge or registry credentials.
+only an SSH login that allows remote port forwarding, and Docker or Podman; it never needs
+forge or registry credentials.
+
+The toolchain image reaches the destination as a pull by the destination's own container
+runtime from a registry this executor serves through the SSH connection, so only the layers
+the destination lacks cross the link (see :mod:`agcoord.overflow_registry`).
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
+import hashlib
 import os
 from pathlib import Path, PurePosixPath
+import random
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
-from typing import Sequence
+import tempfile
+import time
+from typing import Callable, Iterator, Sequence
 
 from agcoord.overflow_image import (
     ContainerLimits,
@@ -45,6 +57,7 @@ from agcoord.overflow_image import (
     stop_on_signals,
     write_build_context,
 )
+from agcoord.overflow_registry import ImageArchiveError, ToolchainRegistry
 
 
 #: ``ssh`` exits with this status for its own failures rather than the remote command's.
@@ -55,6 +68,19 @@ STOP_GRACE = 10
 #: pause between attempts.
 RUNNING_REPORT_ATTEMPTS = 3
 RUNNING_REPORT_PAUSE_SECONDS = 1.0
+#: How many times one transfer of the toolchain image is tried before the placement ends as
+#: not started, and the pause before the second try (each later pause is one longer).
+TRANSFER_ATTEMPTS = 3
+TRANSFER_RETRY_PAUSE_SECONDS = 2.0
+#: How often a placement that waits for another one's transfer looks again.
+TRANSFER_LOCK_POLL_SECONDS = 1.0
+#: The loopback ports on the destination a transfer's registry may be forwarded to.
+FORWARD_PORTS = range(20000, 60000)
+#: The name and tag under which the destination pulls the image, before it tags it as itself.
+TRANSFER_REPOSITORY = "agcoord-transfer"
+TRANSFER_TAG = "image"
+#: What ``ssh`` reports, in either case, when the destination did not grant a remote forward.
+_FORWARD_REFUSED = "remote port forwarding failed"
 #: The directory in the container where files kept on the destination are mounted.
 DESTINATION_FILES = "/run/agcoord/files"
 _ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -71,17 +97,44 @@ class SshExecutor:
         passed_environment: Sequence[str],
         privileged: bool = False,
         destination_files: Sequence[tuple[str, str]] = (),
+        lock_directory: Path | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        self.ssh = ["ssh", "-o", "BatchMode=yes", *ssh_options, destination]
+        # Everything streamed over the connection (the toolchain's layers, each job's source)
+        # is compressed by ssh itself; an option the operator passes is read first and wins.
+        self.ssh = ["ssh", "-o", "BatchMode=yes", *ssh_options, "-o", "Compression=yes", destination]
+        self.destination = destination
+        self.lock_directory = lock_directory
+        self.sleep = sleep
         self.local_tool = local_tool
         self.remote_tool = remote_tool
         self.passed_environment = list(passed_environment)
         self.privileged = privileged
         self.destination_files = list(destination_files)
 
-    def remote(self, arguments: Sequence[str], **options: object) -> subprocess.Popen[bytes]:
-        """Start one command on the destination."""
-        return subprocess.Popen([*self.ssh, shlex.join(arguments)], **options)
+    def remote(
+        self,
+        arguments: Sequence[str],
+        *,
+        forward: tuple[int, int] | None = None,
+        **options: object,
+    ) -> subprocess.Popen[bytes]:
+        """Start one command on the destination.
+
+        ``forward`` is a pair of ports: the loopback port the destination listens on, and
+        the port on this machine that connections to it reach.  The connection ends if the
+        destination does not grant it.
+        """
+        prefix = self.ssh[:-1]
+        if forward is not None:
+            prefix = [
+                *prefix,
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-R",
+                f"127.0.0.1:{forward[0]}:127.0.0.1:{forward[1]}",
+            ]
+        return subprocess.Popen([*prefix, self.ssh[-1], shlex.join(arguments)], **options)
 
     def remote_status(self, arguments: Sequence[str]) -> int:
         process = self.remote(
@@ -109,27 +162,179 @@ class SshExecutor:
                     f"destination: {path}"
                 )
 
-    def ensure_toolchain(self, toolchain: str) -> None:
-        """Send the toolchain image unless the destination already holds it."""
+    def holds_toolchain(self, toolchain: str) -> bool:
         status = self.remote_status([self.remote_tool, "image", "inspect", toolchain])
-        if status == 0:
-            return
         if status == SSH_FAILED:
             raise ExecutorError("cannot reach the overflow destination over SSH")
-        _say(f"sending toolchain image {toolchain}")
-        save = subprocess.Popen(
-            [self.local_tool, "save", toolchain],
-            stdout=subprocess.PIPE,
+        return status == 0
+
+    def ensure_toolchain(self, toolchain: str) -> None:
+        """Make the destination hold the toolchain image, sending the layers it lacks.
+
+        One placement at a time sends a given image to a given destination: the others wait
+        for it and look again, so a link that is slow for one transfer is not shared by
+        copies of it.
+        """
+        if self.holds_toolchain(toolchain):
+            return
+        with self._one_transfer(toolchain):
+            if self.holds_toolchain(toolchain):
+                return
+            self._send_toolchain(toolchain)
+
+    @contextlib.contextmanager
+    def _one_transfer(self, toolchain: str) -> Iterator[None]:
+        """Hold this machine's lock on sending ``toolchain`` to this destination.
+
+        The lock belongs to the open file, so it is released when this process ends, however
+        it ends.  The wait is made of short sleeps that a stop signal ends at once.
+        """
+        directory = self.lock_directory
+        if directory is None:
+            directory = Path(tempfile.gettempdir()) / f"agcoord-overflow-ssh-{os.getuid()}"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        owned = directory.lstat()
+        if not stat.S_ISDIR(owned.st_mode) or owned.st_uid != os.getuid():
+            raise ExecutorError(f"the transfer lock directory {directory} is not this user's own")
+        key = hashlib.sha256(
+            "\0".join([self.destination, self.remote_tool, toolchain]).encode()
+        ).hexdigest()
+        descriptor = os.open(directory / f"{key}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            announced = False
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if not announced:
+                        _say(
+                            "waiting for another job to finish sending toolchain image "
+                            f"{toolchain}"
+                        )
+                        announced = True
+                    self.sleep(TRANSFER_LOCK_POLL_SECONDS)
+            yield
+        finally:
+            os.close(descriptor)
+
+    def _ssh_attempt(
+        self, arguments: Sequence[str], *, forward: tuple[int, int] | None = None
+    ) -> tuple[int, str]:
+        """Run one command on the destination; return its status and what it wrote to
+        standard error."""
+        process = self.remote(
+            arguments,
+            forward=forward,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
-        load = self.remote(
-            [self.remote_tool, "load"],
-            stdin=save.stdout,
+        try:
+            _, error = process.communicate()
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+        return process.returncode, error.decode(errors="replace").strip()
+
+    def _check_forwarding(self) -> None:
+        """Refuse before anything is saved when the destination will not forward a port."""
+        for _ in range(TRANSFER_ATTEMPTS):
+            port = random.SystemRandom().choice(FORWARD_PORTS)
+            status, error = self._ssh_attempt(["true"], forward=(port, port))
+            if status == 0:
+                return
+            if _FORWARD_REFUSED not in error.lower():
+                if status == SSH_FAILED:
+                    raise ExecutorError("cannot reach the overflow destination over SSH")
+                raise ExecutorError(f"cannot check the overflow destination: {_last_line(error)}")
+        raise ExecutorError(
+            "the overflow destination refused the SSH remote port forward that sending the "
+            "toolchain image needs: its sshd must allow TCP forwarding for this user "
+            "(AllowTcpForwarding yes) and a free loopback port"
+        )
+
+    def _save_toolchain(self, toolchain: str, archive: Path) -> None:
+        process = subprocess.Popen(
+            [self.local_tool, "save", "-o", str(archive), toolchain],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
         )
-        assert save.stdout is not None
-        save.stdout.close()
-        if load.wait() != 0 or save.wait() != 0:
-            raise ExecutorError(f"cannot send toolchain image {toolchain} to the destination")
+        try:
+            status = process.wait()
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+        if status != 0:
+            raise ExecutorError(f"cannot save toolchain image {toolchain} to send it")
+
+    def _send_toolchain(self, toolchain: str) -> None:
+        """Let the destination pull the toolchain from a registry served through SSH.
+
+        The destination's container runtime asks the registry for the image's manifest and
+        fetches only the layers it does not already hold.  A transfer that is interrupted is
+        tried again a bounded number of times; the runtime keeps what it finished, so a retry
+        fetches the rest.  When the bound is spent the placement ends as not started.
+        """
+        _say(f"sending toolchain image {toolchain}: only the layers the destination lacks")
+        self._check_forwarding()
+        with tempfile.TemporaryDirectory(prefix="agcoord-toolchain-") as scratch:
+            archive = Path(scratch) / "image.tar"
+            self._save_toolchain(toolchain, archive)
+            try:
+                registry = ToolchainRegistry(
+                    archive, TRANSFER_REPOSITORY, TRANSFER_TAG, progress=_say
+                )
+            except ImageArchiveError as error:
+                raise ExecutorError(f"cannot send toolchain image {toolchain}: {error}") from error
+            with registry:
+                self._pull_through(toolchain, registry)
+            _say(
+                f"toolchain image {toolchain} is on the destination: sent "
+                f"{registry.layers_sent} of {len(registry.image.layers)} layers "
+                f"({registry.bytes_sent} bytes)"
+            )
+
+    def _pull_through(self, toolchain: str, registry: ToolchainRegistry) -> None:
+        failure = ""
+        for attempt in range(1, TRANSFER_ATTEMPTS + 1):
+            port = random.SystemRandom().choice(FORWARD_PORTS)
+            status, error = self._ssh_attempt(
+                self._pull_command(toolchain, port), forward=(port, registry.port)
+            )
+            if status == 0:
+                return
+            failure = _last_line(error) or f"exit status {status}"
+            _say(f"sending toolchain image {toolchain}: attempt {attempt} failed: {failure}")
+            # A connection that dropped just after the image arrived left nothing to retry.
+            if self.remote_status([self.remote_tool, "image", "inspect", toolchain]) == 0:
+                return
+            if attempt < TRANSFER_ATTEMPTS:
+                self.sleep(TRANSFER_RETRY_PAUSE_SECONDS * attempt)
+        raise ExecutorError(
+            f"cannot send toolchain image {toolchain} to the destination after "
+            f"{TRANSFER_ATTEMPTS} attempts: {failure}"
+        )
+
+    def _pull_command(self, toolchain: str, port: int) -> list[str]:
+        """The command that pulls the image through the forwarded port and names it."""
+        source = f"127.0.0.1:{port}/{TRANSFER_REPOSITORY}:{TRANSFER_TAG}"
+        pull = [self.remote_tool, "pull"]
+        if PurePosixPath(self.remote_tool).name == "podman":
+            # Podman reaches a registry over TLS unless told otherwise; Docker already treats
+            # a loopback registry as one it may reach without.
+            pull.append("--tls-verify=false")
+        pull.append(source)
+        tag = [self.remote_tool, "tag", source, toolchain]
+        remove = [self.remote_tool, "rmi", source]
+        return [
+            "sh",
+            "-c",
+            f"{shlex.join(pull)} && {shlex.join(tag)}; status=$?; "
+            f"{shlex.join(remove)} >/dev/null 2>&1; exit $status",
+        ]
 
     def build_run_image(self, root: Path, toolchain: str, image: str) -> None:
         """Build the job's image on the destination from a streamed build context."""
@@ -215,6 +420,11 @@ class SshExecutor:
         )
         if not detached:
             process.wait()
+
+
+def _last_line(text: str) -> str:
+    lines = text.strip().splitlines()
+    return lines[-1].strip() if lines else ""
 
 
 def _say(message: str) -> None:
@@ -317,6 +527,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             passed_environment=args.env,
             privileged=args.privileged or placed.privileged,
             destination_files=args.destination_file,
+            sleep=stops.sleep,
         )
         # Before anything is built: a pool whose file is missing fails as not started.
         executor.check_destination_files()

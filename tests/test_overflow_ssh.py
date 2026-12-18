@@ -7,6 +7,7 @@ a fake container tool that records every invocation.  The executor itself runs a
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -16,42 +17,165 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
+import threading
 import time
 
 import pytest
 
 import agcoord
+from agcoord.overflow_image import ExecutorError
 
 
 FAKE_SSH = """\
-#!/bin/sh
-# Fake ssh: skip "-o VALUE" options and the destination, then run the remote command line.
-while [ "$1" = -o ]; do shift 2; done
-printf '%s\\n' "$1" >>"$FAKE_STATE/destinations"
-shift
-if [ -e "$FAKE_STATE/ssh-fails" ]; then
-    exit 255
-fi
-FAKE_REMOTE=1 exec sh -c "$1"
+#!@PYTHON@
+# Fake ssh: skip "-o VALUE" options, note a "-R" forward, then run the remote command line
+# in a local shell.  The destination shares this machine, so a forward only records where the
+# destination's loopback port leads.
+import os, sys
+from pathlib import Path
+
+state = Path(os.environ["FAKE_STATE"])
+arguments = sys.argv[1:]
+forward = None
+while arguments and arguments[0] in ("-o", "-R"):
+    if arguments[0] == "-R":
+        forward = arguments[1]
+    arguments = arguments[2:]
+destination, command = arguments[0], arguments[1]
+with open(state / "destinations", "a", encoding="utf-8") as log:
+    log.write(destination + "\\n")
+if (state / "ssh-fails").exists():
+    raise SystemExit(255)
+if forward is not None:
+    if (state / "forward-refused").exists():
+        sys.stderr.write("Warning: remote port forwarding failed for listen port 1\\n")
+        raise SystemExit(255)
+    os.environ["FAKE_FORWARD"] = forward
+os.environ["FAKE_REMOTE"] = "1"
+os.execvp("sh", ["sh", "-c", command])
 """
 
 FAKE_DOCKER = """\
-#!{python}
-import json, os, sys, time
+#!@PYTHON@
+# Fake container tool.  Locally it saves an image whose layers a test chose; on the
+# destination, which this tool also plays, it keeps a layer store and pulls an image from the
+# registry the forward leads to, fetching only the layers it lacks.
+import hashlib, io, json, os, sys, tarfile, time, urllib.request
 from pathlib import Path
 
 state = Path(os.environ["FAKE_STATE"])
 argv = sys.argv[1:]
 remote = os.environ.get("FAKE_REMOTE") == "1"
 with open(state / "docker.log", "a", encoding="utf-8") as log:
-    log.write(json.dumps({{"remote": remote, "argv": argv}}) + "\\n")
-if argv[:2] == ["image", "inspect"]:
-    raise SystemExit(0 if (state / "remote-has-toolchain").exists() else 1)
-if argv[0] == "save":
-    sys.stdout.write("TOOLCHAIN-IMAGE-BYTES")
-elif argv[0] == "load":
-    (state / "loaded").write_bytes(sys.stdin.buffer.read())
-    (state / "remote-has-toolchain").touch()
+    log.write(json.dumps({"remote": remote, "argv": argv}) + "\\n")
+
+
+def load(name, default):
+    path = state / name
+    return json.loads(path.read_text()) if path.exists() else default
+
+
+def store(name, value):
+    temporary = state / (name + ".tmp")
+    temporary.write_text(json.dumps(value))
+    temporary.replace(state / name)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def save(output, image):
+    layers = load("layers.json", {})
+    contents = [text.encode() for text in layers.get(image, layers.get("*", ["layer"]))]
+    legacy = (state / "save-legacy").exists()
+    config = json.dumps(
+        {
+            "architecture": "amd64",
+            "os": "linux",
+            "rootfs": {"type": "layers", "diff_ids": ["sha256:" + digest(c) for c in contents]},
+        }
+    ).encode()
+    entries = {}
+    if legacy:
+        config_name = digest(config) + ".json"
+        layer_names = [digest(c)[:16] + "/layer.tar" for c in contents]
+    else:
+        config_name = "blobs/sha256/" + digest(config)
+        layer_names = ["blobs/sha256/" + digest(c) for c in contents]
+    entries[config_name] = config
+    entries.update(zip(layer_names, contents))
+    manifest = [{"Config": config_name, "RepoTags": [image], "Layers": layer_names}]
+    entries["manifest.json"] = json.dumps(manifest).encode()
+    with tarfile.open(output, "w") as archive:
+        for name, data in entries.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+
+
+def fetch(url):
+    with urllib.request.urlopen(url) as response:
+        return response.read()
+
+
+def pull(source):
+    host, _, rest = source.partition("/")
+    repository, _, tag = rest.rpartition(":")
+    forward = os.environ["FAKE_FORWARD"].split(":")
+    assert forward[1] == host.rpartition(":")[2], (forward, source)
+    base = f"http://127.0.0.1:{forward[3]}/v2/{repository}/"
+    (state / "pull-started").touch()
+    deadline = time.monotonic() + 20
+    while (state / "pull-blocks").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if (state / "pull-refused").exists():
+        sys.stderr.write("Error response from daemon: pull access denied\\n")
+        raise SystemExit(1)
+    failures = int((state / "pull-failures").read_text()) if (state / "pull-failures").exists() else 0
+    if failures:
+        (state / "pull-failures").write_text(str(failures - 1))
+    manifest = json.loads(fetch(base + "manifests/" + tag))
+    present = set(load("remote-layers.json", []))
+    wanted = [manifest["config"]] + manifest["layers"]
+    for descriptor in wanted:
+        if descriptor["digest"] in present:
+            continue
+        data = fetch(base + "blobs/" + descriptor["digest"])
+        if "sha256:" + digest(data) != descriptor["digest"] or len(data) != descriptor["size"]:
+            sys.stderr.write("Error: the registry served a blob that does not match\\n")
+            raise SystemExit(1)
+        present.add(descriptor["digest"])
+        store("remote-layers.json", sorted(present))
+        if descriptor is manifest["config"]:
+            continue
+        with open(state / "pulled.log", "a", encoding="utf-8") as log:
+            log.write(json.dumps({"digest": descriptor["digest"], "bytes": len(data)}) + "\\n")
+        if failures:
+            sys.stderr.write("error pulling image: connection reset by peer\\n")
+            raise SystemExit(1)
+    images = load("images.json", {})
+    images[source] = [layer["digest"] for layer in manifest["layers"]]
+    store("images.json", images)
+
+
+if remote and argv[:2] == ["image", "inspect"]:
+    raise SystemExit(
+        0 if argv[2] in load("images.json", {}) or (state / "remote-has-toolchain").exists() else 1
+    )
+if remote and argv[0] == "pull":
+    pull(argv[-1])
+elif remote and argv[0] == "tag":
+    images = load("images.json", {})
+    images[argv[2]] = images[argv[1]]
+    store("images.json", images)
+elif remote and argv[0] == "rmi" and argv[1] != "-f":
+    images = load("images.json", {})
+    images.pop(argv[1], None)
+    store("images.json", images)
+elif argv[0] == "save":
+    save(argv[2], argv[3])
 elif argv[0] == "build" and argv[-1] == "-":
     (state / "context.tar").write_bytes(sys.stdin.buffer.read())
     deadline = time.monotonic() + 20
@@ -59,7 +183,8 @@ elif argv[0] == "build" and argv[-1] == "-":
         time.sleep(0.02)
     print("sha256:" + "cd" * 32)
 elif argv[0] == "build":
-    print("sha256:" + "ab" * 32)
+    identifier = (state / "build-id").read_text() if (state / "build-id").exists() else "ab" * 32
+    print("sha256:" + identifier)
 elif argv[0] == "run":
     (state / "run-started").touch()
     print("remote output", flush=True)
@@ -88,12 +213,16 @@ class Destination:
         self.state.mkdir()
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
+        # Where the executor keeps its transfer locks and the image it saves, so a test
+        # never shares them with another test or with this machine's own placements.
+        self.scratch = tmp_path / "scratch"
+        self.scratch.mkdir()
         for name, body in (
             ("ssh", FAKE_SSH),
-            ("docker", FAKE_DOCKER.format(python=sys.executable)),
+            ("docker", FAKE_DOCKER),
         ):
             path = self.bin / name
-            path.write_text(body, encoding="utf-8")
+            path.write_text(body.replace("@PYTHON@", sys.executable), encoding="utf-8")
             path.chmod(0o755)
         self.repository = tmp_path / "repository"
         self.repository.mkdir()
@@ -128,6 +257,7 @@ class Destination:
                 ]
             ),
             "FAKE_STATE": str(self.state),
+            "TMPDIR": str(self.scratch),
             "AGCOORD_RUN_ID": RUN_ID,
             "AGCOORD_OVERFLOW_POOL": "workstation",
             "AGCOORD_OVERFLOW_MAX_RUNTIME": "60",
@@ -174,6 +304,16 @@ class Destination:
         records = [json.loads(line) for line in path.read_text().splitlines()]
         return [record["argv"] for record in records if record["remote"] is remote]
 
+    def wait_until(self, condition, what: str) -> None:
+        deadline = time.monotonic() + 15
+        while not condition():
+            assert time.monotonic() < deadline, f"never saw {what}"
+            time.sleep(0.02)
+
+    def pulled(self) -> list[dict]:
+        path = self.state / "pulled.log"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
     def wait_for_call(self, verb: str) -> None:
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -201,8 +341,15 @@ def test_the_command_runs_in_a_container_sized_to_the_claim(destination: Destina
     local = destination.calls(remote=False)
     assert local[0][:2] == ["build", "-q"]
     assert local[0][-1] == str(destination.repository / ".agcoord")
-    assert ["save", toolchain] in local
-    assert destination.state.joinpath("loaded").read_bytes() == b"TOOLCHAIN-IMAGE-BYTES"
+    (save,) = [call for call in local if call[0] == "save"]
+    assert save[:2] == ["save", "-o"] and save[-1] == toolchain
+    # The destination fetches it from a registry this machine serves through the SSH
+    # connection, under a loopback name it drops once the image has its own.
+    remote_calls = destination.calls(remote=True)
+    (pull,) = [call for call in remote_calls if call[0] == "pull"]
+    assert re.fullmatch(r"127\.0\.0\.1:\d+/agcoord-transfer:image", pull[-1])
+    assert ["tag", pull[-1], toolchain] in remote_calls
+    assert ["rmi", pull[-1]] in remote_calls
 
     # The source is one copied layer on that toolchain: the working state without ignored
     # files, so a local secret never reaches the destination.
@@ -252,7 +399,7 @@ def test_a_toolchain_the_destination_already_holds_is_not_sent_again(destination
 
     assert completed.returncode == 0, completed.stderr
     assert not any(call[0] == "save" for call in destination.calls(remote=False))
-    assert not destination.state.joinpath("loaded").exists()
+    assert not any(call[0] == "pull" for call in destination.calls(remote=True))
 
 
 @pytest.mark.parametrize("executable", [True, False, None])
@@ -531,8 +678,16 @@ def test_a_requeued_attempt_never_shares_a_remote_name_with_the_attempt_before_i
         if first.poll() is None:
             first.kill()
         first.communicate()
-    destination.wait_for_call("rmi")
-    first_cleanup = [call for call in destination.calls(remote=True) if call[0] in {"rm", "rmi"}]
+
+    def cleanup() -> list[list[str]]:
+        return [
+            call
+            for call in destination.calls(remote=True)
+            if call[0] in {"rm", "rmi"} and call[1] == "-f"
+        ]
+
+    destination.wait_until(lambda: len(cleanup()) == 2, "the first attempt's cleanup")
+    first_cleanup = cleanup()
 
     second = destination.run("true")
 
@@ -677,3 +832,157 @@ def test_an_invalid_duplicate_or_colliding_destination_file_is_refused(
     assert destination.calls(remote=False) == []
     assert destination.calls(remote=True) == []
     assert not destination.state.joinpath("destinations").exists()
+
+
+def _layer(text: str) -> str:
+    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+
+
+def _set_image(destination: Destination, identifier: str, layers: list[str]) -> str:
+    """Choose the toolchain the next executor builds and the layers it is made of."""
+    destination.state.joinpath("build-id").write_text(identifier * 32)
+    destination.state.joinpath("layers.json").write_text(json.dumps({"*": layers}))
+    return "agcoord-toolchain:" + (identifier * 32)[:24]
+
+
+def test_two_placements_needing_the_same_missing_image_cause_one_transfer(
+    destination: Destination,
+):
+    toolchain = _set_image(destination, "ab", ["b" * 4000, "a" * 3000])
+    destination.state.joinpath("pull-blocks").touch()
+    first = destination.start("true")
+    waiting: list[str] = []
+    second = None
+    readers = []
+    try:
+        destination.wait_until(
+            destination.state.joinpath("pull-started").exists, "the first placement's transfer"
+        )
+        second = destination.start("true")
+
+        def read(stream) -> None:
+            for line in iter(stream.readline, ""):
+                waiting.append(line)
+
+        readers = [threading.Thread(target=read, args=(second.stderr,), daemon=True)]
+        readers[0].start()
+        destination.wait_until(
+            lambda: any("to finish sending toolchain image" in line for line in waiting),
+            "the second placement waiting for the first one's transfer",
+        )
+    finally:
+        destination.state.joinpath("pull-blocks").unlink(missing_ok=True)
+    first_output = first.communicate(timeout=30)
+    assert second is not None
+    assert second.wait(timeout=30) == 0, "".join(waiting)
+    readers[0].join(timeout=10)
+
+    assert first.returncode == 0, first_output[1]
+    # One save, one pull, and each layer fetched once, however many placements needed it.
+    assert [call[0] for call in destination.calls(remote=False) if call[0] == "save"] == ["save"]
+    assert [call for call in destination.calls(remote=True) if call[0] == "pull"] != []
+    assert len([call for call in destination.calls(remote=True) if call[0] == "pull"]) == 1
+    assert [entry["bytes"] for entry in destination.pulled()] == [4000, 3000]
+    # Both placements then ran their command on the destination.
+    assert len([call for call in destination.calls(remote=True) if call[0] == "run"]) == 2
+    assert toolchain in destination.state.joinpath("images.json").read_text()
+
+
+def test_a_toolchain_sharing_layers_with_one_the_destination_holds_sends_only_the_new_one(
+    destination: Destination,
+):
+    base, library, application, bumped = "b" * 60000, "l" * 40000, "a" * 30000, "t" * 20000
+    _set_image(destination, "ab", [base, library, application])
+    first = destination.run("true")
+    assert first.returncode == 0, first.stderr
+    assert [entry["bytes"] for entry in destination.pulled()] == [60000, 40000, 30000]
+    assert "sent 3 of 3 layers" in first.stderr
+
+    # A dependency bump: the same base and library layers under a new top layer.
+    _set_image(destination, "cd", [base, library, bumped])
+    second = destination.run("true")
+
+    assert second.returncode == 0, second.stderr
+    assert destination.pulled()[3:] == [{"digest": _layer(bumped), "bytes": 20000}]
+    assert "sent 1 of 3 layers (20000 bytes)" in second.stderr
+
+
+def test_a_destination_that_refuses_port_forwarding_is_refused_before_the_image_is_saved(
+    destination: Destination,
+):
+    destination.state.joinpath("forward-refused").touch()
+
+    completed = destination.run("true")
+
+    assert completed.returncode == 123
+    assert "AllowTcpForwarding" in completed.stderr
+    assert not any(call[0] == "save" for call in destination.calls(remote=False))
+    assert not any(call[0] in {"build", "run"} for call in destination.calls(remote=True))
+
+
+@pytest.fixture
+def in_process(destination: Destination, monkeypatch: pytest.MonkeyPatch):
+    """Run the executor's own methods against the fake destination, with a clock the test owns."""
+    monkeypatch.setenv("PATH", f"{destination.bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_STATE", str(destination.state))
+    monkeypatch.setattr(tempfile, "tempdir", str(destination.scratch))
+    from agcoord.overflow_ssh import SshExecutor
+
+    pauses: list[float] = []
+
+    def executor() -> SshExecutor:
+        return SshExecutor(
+            destination="builder@workstation",
+            ssh_options=[],
+            local_tool="docker",
+            remote_tool="docker",
+            passed_environment=[],
+            lock_directory=destination.scratch / "locks",
+            sleep=pauses.append,
+        )
+
+    return executor, pauses
+
+
+def _attempts() -> int:
+    from agcoord.overflow_ssh import TRANSFER_ATTEMPTS
+
+    return TRANSFER_ATTEMPTS
+
+
+def test_an_interrupted_transfer_is_retried_and_what_arrived_is_kept(
+    destination: Destination, in_process
+):
+    executor, pauses = in_process
+    toolchain = _set_image(destination, "ab", ["b" * 4000, "l" * 3000, "a" * 2000])
+    # The connection drops once, after the first layer arrived.
+    destination.state.joinpath("pull-failures").write_text("1")
+
+    executor().ensure_toolchain(toolchain)
+
+    pulls = [call for call in destination.calls(remote=True) if call[0] == "pull"]
+    assert len(pulls) == 2
+    assert len(pauses) == 1
+    # The second attempt fetched what the first had not, not the layer it already had.
+    assert [entry["bytes"] for entry in destination.pulled()] == [4000, 3000, 2000]
+    assert toolchain in destination.state.joinpath("images.json").read_text()
+
+
+def test_a_transfer_that_keeps_failing_ends_as_a_pre_start_failure_after_its_bound(
+    destination: Destination, in_process
+):
+    executor, pauses = in_process
+    toolchain = _set_image(destination, "ab", ["b" * 4000])
+    destination.state.joinpath("pull-refused").touch()
+
+    with pytest.raises(ExecutorError) as raised:
+        executor().ensure_toolchain(toolchain)
+
+    pulls = [call for call in destination.calls(remote=True) if call[0] == "pull"]
+    assert len(pulls) == _attempts()
+    assert len(pauses) == _attempts() - 1
+    # The incident line the pool records names the image, the bound and the destination's error.
+    message = str(raised.value)
+    assert toolchain in message
+    assert f"after {_attempts()} attempts" in message
+    assert "pull access denied" in message
