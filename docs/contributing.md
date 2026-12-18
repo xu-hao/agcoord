@@ -93,6 +93,14 @@ agc full --label "standalone full validation"
 submitter's Python environment has installed, nor a broker built from another tree. Do not
 replace it with a command of your own.
 
+The repository also declares its [gate environment](coordinator.md#declared-gate-environment)
+as `HOME` and `PATH`, so a gate sees nothing else from the shell that submitted it. `PATH`
+supplies the interpreter (the gate runs `python`) and the Rust toolchain, and `HOME` locates
+the toolchain's default directories. Put the virtual environment with the test extra, and
+`$HOME/.cargo/bin`, on `PATH` before submitting. If your toolchain lives elsewhere, the gate
+needs `CARGO_HOME` and `RUSTUP_HOME` too, which this repository does not declare. Gates batch only
+when the declared values are equal, so lands submitted with different `PATH`s gate one at a time.
+
 ### What the gate runs and what stays in CI
 
 `agc land` publishes on its own gate's verdict without waiting for CI, so the gate runs every
