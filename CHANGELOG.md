@@ -13,7 +13,6 @@ versioning; dates use ISO 8601.
   Docker's classic and containerd stores and Podman all accept for a loopback registry without
   any destination configuration. The machine that runs the executor needs the `openssl` tool.
   Checked against real Docker daemons on both image stores.
-
 - The `%USED` bar in `agc tui`'s utilization view grows with the terminal. It stays four
   cells long at 80 columns and, once the names, amounts and `STATUS` have their full width
   (110 columns), lengthens to as many as twenty cells (by 126 columns), so each cell stands
