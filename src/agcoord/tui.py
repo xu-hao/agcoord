@@ -240,6 +240,12 @@ _NUMBER_CELLS = 5
 # A number column with room to spare keeps this much clear space beside its widest amount.
 _WIDE_NUMBER_WIDTH = _NUMBER_CELLS + 2
 _WAITING_WIDTH = max(_NUMBER_CELLS, len("WAITING"))
+# %USED holds a bar and, after it, a percentage of this many cells: the bar takes the rest of
+# the column, so its length follows the column's width and the two always fit together.
+_PERCENT_CELLS = len(" 100%")
+# The bar's length at 80 columns and its longest: a longer one would outweigh the table.
+_COMPACT_METER_CELLS = 4
+_WIDE_METER_CELLS = 20
 # Label, width at 80 columns, width it grows to on a wider terminal, and whether it holds
 # amounts, which are right-aligned.
 _UTILIZATION_COLUMNS = (
@@ -248,12 +254,14 @@ _UTILIZATION_COLUMNS = (
     ("RESOURCE", 8, 14, False),
     ("USED", _NUMBER_CELLS, _WIDE_NUMBER_WIDTH, True),
     ("CAP", _NUMBER_CELLS, _WIDE_NUMBER_WIDTH, True),
-    ("%USED", 9, 9, False),
+    ("%USED", _PERCENT_CELLS + _COMPACT_METER_CELLS, _PERCENT_CELLS + _WIDE_METER_CELLS, False),
     ("FREE", _NUMBER_CELLS, _WIDE_NUMBER_WIDTH, True),
     ("WAITING", _WAITING_WIDTH, max(_WAITING_WIDTH, _WIDE_NUMBER_WIDTH), True),
 )
 _STATUS_COLUMN = 1
-# Spare width goes to whole names first, then spreads the amounts evenly, then to STATUS.
+_METER_COLUMN = 5
+# Spare width goes to whole names first, then spreads the amounts evenly, then to STATUS,
+# whose text is otherwise shortened, and last lengthens the bar.
 _UTILIZATION_GROWTH = (
     (0,),
     (2,),
@@ -261,6 +269,7 @@ _UTILIZATION_GROWTH = (
         index for index, column in enumerate(_UTILIZATION_COLUMNS) if column[3]
     ),
     (_STATUS_COLUMN,),
+    (_METER_COLUMN,),
 )
 # Resources counted in bytes when the machine binds no unit to their name.
 _BYTE_RESOURCES = frozenset({"memory", "memory-high", "swap", "tmpfs", "storage"})
@@ -271,7 +280,6 @@ _RUNTIME_STATUS_STYLES = {
     "BACKOFF": "bold yellow",
 }
 _MAINTENANCE_STYLE = "bold magenta"
-_METER_CELLS = 4
 
 
 def _utilization_widths(viewport_width: int) -> tuple[int, ...]:
@@ -345,18 +353,21 @@ def _percent(used: float, capacity: float) -> float | None:
     return 100.0 * used / capacity if capacity > 0 else None
 
 
-def _meter(percent: float | None) -> Text:
-    """A four-cell bar and the percentage, coloured by how full the resource is."""
+def _meter(percent: float | None, width: int) -> Text:
+    """A bar and the percentage that fill width cells, coloured by how full the resource is."""
     if percent is None:
         return _compact_cell("—")
-    filled = max(0, min(_METER_CELLS, round(percent / 100 * _METER_CELLS)))
-    if percent > 0 and filled == 0:
+    number = f"{round(percent):>{_PERCENT_CELLS - 1}d}%"
+    # The percentage is whole first; the bar has the cells it leaves.
+    cells = max(0, width - len(number))
+    filled = max(0, min(cells, round(percent / 100 * cells)))
+    if percent > 0 and filled == 0 and cells:
         filled = 1
     style = "red" if percent >= 90 else ("yellow" if percent >= 70 else "green")
     cell = Text(no_wrap=True, overflow="ellipsis")
     cell.append("█" * filled, style=style)
-    cell.append("░" * (_METER_CELLS - filled), style="dim")
-    cell.append(f"{round(percent):>4d}%", style=f"bold {style}" if percent >= 70 else "")
+    cell.append("░" * (cells - filled), style="dim")
+    cell.append(number, style=f"bold {style}" if percent >= 70 else "")
     return cell
 
 
@@ -519,9 +530,13 @@ def _waiting_cell(runtime: dict, resource: str, *, in_bytes: bool) -> Text:
 
 
 def _utilization_rows(
-    snapshot: dict, *, status_width: int = _UTILIZATION_COLUMNS[_STATUS_COLUMN][1]
+    snapshot: dict, *, widths: tuple[int, ...] | None = None
 ) -> list[tuple[str, str, tuple[Text, ...]]]:
-    """One keyed row per runtime and resource, then a pool's budget rows."""
+    """One keyed row per runtime and resource, then a pool's budget rows, fitted to widths."""
+    if widths is None:
+        widths = _utilization_widths(_COMPACT_TABLE_WIDTH)
+    status_width = widths[_STATUS_COLUMN]
+    meter_width = widths[_METER_COLUMN]
     now = _moment(snapshot.get("captured_at")) or datetime.now(timezone.utc)
     rows: list[tuple[str, str, tuple[Text, ...]]] = []
     for runtime in _runtimes(snapshot):
@@ -540,7 +555,7 @@ def _utilization_rows(
                         _compact_cell(resource),
                         _number_cell(_units(used, in_bytes=in_bytes)),
                         _number_cell(_units(capacity, in_bytes=in_bytes)),
-                        _meter(_percent(used, capacity)),
+                        _meter(_percent(used, capacity), meter_width),
                         _number_cell(_units(max(0.0, capacity - used), in_bytes=in_bytes)),
                         _waiting_cell(runtime, resource, in_bytes=in_bytes),
                     ),
@@ -574,7 +589,7 @@ def _utilization_rows(
                     _compact_cell("cpu-h"),
                     _number_cell(_hours(used)),
                     _number_cell(_hours(limit)),
-                    _meter(_percent(used, limit)),
+                    _meter(_percent(used, limit), meter_width),
                     _number_cell(_hours(remaining)),
                     blank,
                 ),
@@ -592,7 +607,7 @@ def _utilization_rows(
                         _compact_cell("reserved"),
                         _number_cell(_hours(reserved)),
                         _number_cell(_hours(limit)),
-                        _meter(_percent(reserved, limit)),
+                        _meter(_percent(reserved, limit), meter_width),
                         blank,
                         blank,
                     ),
@@ -610,7 +625,7 @@ def _utilization_rows(
                         _compact_cell("cost $"),
                         _number_cell(_money(used * price)),
                         _number_cell(_money(limit * price)),
-                        _meter(_percent(used, limit)),
+                        _meter(_percent(used, limit), meter_width),
                         _number_cell(_money(remaining * price)),
                         blank,
                     ),
@@ -1363,14 +1378,13 @@ def build_app(
             selected = self._cursor_key(table)
             viewport = (table.scroll_x, table.scroll_y)
             widths = _utilization_widths(table.size.width)
-            status_width = widths[_STATUS_COLUMN]
             columns = table.ordered_columns
             for column, width in zip(columns, widths):
                 column.width = width
             table.virtual_size = table.virtual_size.with_width(
                 sum(column.get_render_width(table) for column in columns)
             )
-            rows = _utilization_rows(snapshot, status_width=status_width)
+            rows = _utilization_rows(snapshot, widths=widths)
             desired = [key for key, _runtime, _cells in rows]
             self._utilization_runtimes = {key: runtime for key, runtime, _cells in rows}
             existing = [str(row.key.value) for row in table.ordered_rows]

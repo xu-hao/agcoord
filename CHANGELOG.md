@@ -14,6 +14,13 @@ versioning; dates use ISO 8601.
   any destination configuration. The machine that runs the executor needs the `openssl` tool.
   Checked against real Docker daemons on both image stores.
 
+- The `%USED` bar in `agc tui`'s utilization view grows with the terminal. It stays four
+  cells long at 80 columns and, once the names, amounts and `STATUS` have their full width
+  (110 columns), lengthens to as many as twenty cells (by 126 columns), so each cell stands
+  for 5% of the capacity instead of 25%. The percentage stays whole beside it and no amount
+  is cut at any width. See the
+  [utilization view](docs/coordinator.md#utilization-view).
+
 ## 0.16.2 — 2026-12-18
 
 A 0.16.2 client works with a 0.16.0 or 0.16.1 broker, and a 0.16.0 or 0.16.1 client with a
