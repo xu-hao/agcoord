@@ -276,18 +276,22 @@ impl Drop for RunningBroker {
     }
 }
 
-/// Waits until `condition` holds; only a hang ends the wait without it.
+/// Waits until `condition` holds; only a hang ends the wait without it. The hang guard's
+/// panic names the line that waited, so a wait that never finishes says which one it was.
+#[track_caller]
 fn wait_for(mut condition: impl FnMut() -> bool) {
+    let caller = std::panic::Location::caller();
     let deadline = Instant::now() + HANG_GUARD;
     while !condition() {
         assert!(
             Instant::now() < deadline,
-            "condition was not satisfied within {HANG_GUARD:?}"
+            "the condition waited for at {caller} was not satisfied within {HANG_GUARD:?}"
         );
         thread::sleep(Duration::from_millis(20));
     }
 }
 
+#[track_caller]
 fn wait_for_nonempty_file(path: &Path) -> Vec<u8> {
     let mut contents = None;
     wait_for(|| match fs::read(path) {
@@ -687,6 +691,7 @@ fn update_land_head(state_dir: &Path, run_id: &str, row: &Value, new_head: &str)
 
 /// Waits until the run reports `expected`. A run that ends in another status never changes
 /// again, so that fails at once, with the row and the run's log, which say why it ended.
+#[track_caller]
 fn wait_status(state_dir: &Path, run_id: &str, expected: &str) -> Value {
     let deadline = Instant::now() + HANG_GUARD;
     loop {
@@ -8596,6 +8601,7 @@ fn probe_stderr(report: &Path) -> String {
     fs::read_to_string(report.with_extension("txt.err")).unwrap_or_default()
 }
 
+#[track_caller]
 fn wait_terminal(state: &Path, run_id: &str) {
     wait_for(|| {
         snapshot(state).is_some_and(|value| {
@@ -9214,6 +9220,7 @@ fn follower_log(state: &Path, run_id: &str) -> String {
 
 /// Wait until a broker started with `--stop-after` has stopped itself at its stop point while
 /// `reached` holds, so a stop the test already continued is never mistaken for the next one.
+#[track_caller]
 fn wait_until_stopped(broker: &RunningBroker, mut reached: impl FnMut() -> bool) {
     wait_for(|| process_state(u64::from(broker.pid())).as_deref() == Some("T") && reached());
 }
@@ -13627,9 +13634,19 @@ fn land_batch_selects_compatible_candidates_and_manages_claims() {
             .success()
     );
     fs::write(&worker_release, b"").unwrap();
-    wait_status(&state, "land-1", "cancelled");
-    assert!(status(&state, "land-1")["batch_slice"].is_null());
-    wait_for(|| status(&state, "land-4")["status"] == "queued");
+    let cancelled = wait_status(&state, "land-1", "cancelled");
+    assert!(cancelled["batch_slice"].is_null());
+    // The leader's cancellation requeues land-4 in the same commit, and the broker may admit
+    // and finish land-4 before the next status poll, so its transient 'queued' status is not
+    // a state every schedule shows. The leader's batch records the requeue durably.
+    let land_4 = cancelled["batch"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|member| member["run_id"] == "land-4")
+        .cloned()
+        .unwrap();
+    assert_eq!(land_4["status"], "requeued");
     wait_status(&state, "land-3", "passed");
     wait_status(&state, "land-4", "passed");
     // No follower's submitted environment outlives its membership.

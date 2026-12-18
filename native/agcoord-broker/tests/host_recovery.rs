@@ -345,12 +345,15 @@ fn process_identity(pid: u32) -> Option<(String, String)> {
     Some((fields.first()?.to_string(), fields.get(19)?.to_string()))
 }
 
+/// Waits until `condition` holds; the timeout's panic names the line that waited.
+#[track_caller]
 fn wait_for(mut condition: impl FnMut() -> bool) {
+    let caller = std::panic::Location::caller();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !condition() {
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for test state"
+            "timed out waiting for the test state waited for at {caller}"
         );
         thread::sleep(Duration::from_millis(20));
     }
