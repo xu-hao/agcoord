@@ -1920,6 +1920,179 @@ async def test_utilization_rows_show_unavailable_pool_exhausted_budget_and_queue
         assert "tmpfs_inodes" in table.render_line(table.header_height + 3).text
 
 
+def _large_utilization_snapshot() -> dict[str, object]:
+    """Amounts at and beyond every magnitude the number columns abbreviate."""
+    snapshot = _utilization_snapshot()
+    gib = 2**30
+    snapshot["capacities"] = {
+        "jobs": 200000,
+        "cpu": 99999,
+        "memory": 20480 * gib,
+        "storage": 1056 * gib,
+    }
+    snapshot["allocations"] = {
+        "jobs": 123456,
+        "cpu": 12345.6,
+        "memory": 10240 * gib,
+        "storage": 1023.5 * gib,
+    }
+    snapshot["waiting"] = {
+        "jobs": 100000,
+        "cpu": 1234567,
+        "memory": 10000 * gib,
+        "storage": 0,
+    }
+    pool = snapshot["overflow_pools"][0]
+    pool["capacities"] = {"jobs": 4, "cpu": 32}
+    pool["budget"] = {
+        "cpu_hours_per_day": 123456.5,
+        "used_cpu_hours": 1000.0,
+        "remaining_cpu_hours": 122456.5,
+        "reserved_cpu_hours": 99999.9,
+        "rollover_utc": "00:00",
+    }
+    pool["cpu_hour_price"] = 2.5
+    snapshot["overflow_pools"] = [pool]
+    return snapshot
+
+
+# USED, CAP, FREE, WAITING as shown for each row of _large_utilization_snapshot().
+_LARGE_UTILIZATION_NUMBERS = [
+    ["123k", "200k", "76544", "100k"],
+    ["12346", "99999", "87653", "1235k"],
+    ["10.0T", "20.0T", "10.0T", "9.8T"],
+    ["1024G", "1056G", "32.5G", "0"],
+    ["1", "4", "3", "1"],
+    ["16", "32", "16", "4"],
+    ["1000", "123k", "122k", "—"],
+    ["100k", "123k", "—", "—"],
+    ["2500", "309k", "306k", "—"],
+]
+
+
+def _words(line: str) -> list[tuple[str, int, int]]:
+    return [(match.group(), match.start(), match.end()) for match in re.finditer(r"\S+", line)]
+
+
+def _number_columns(table: DataTable, row: int) -> list[tuple[str, int, int, int]]:
+    """Each number of a rendered row with its start, its end, and its header's end."""
+    header = _words(table.render_line(0).text)
+    assert [word for word, _start, _end in header[-5:]] == [
+        "USED", "CAP", "%USED", "FREE", "WAITING",
+    ]
+    words = _words(table.render_line(table.header_height + row).text)
+    # A row ends: USED, CAP, the bar, its percentage, FREE, WAITING.
+    return [
+        (*words[cell], header[label][2])
+        for cell, label in ((-6, -5), (-5, -4), (-2, -2), (-1, -1))
+    ]
+
+
+def _assert_numbers_whole_right_aligned_and_separated(
+    table: DataTable, expected: list[list[str]], *, gutter: int
+) -> None:
+    assert table.row_count == len(expected)
+    for row, numbers in enumerate(expected):
+        line = table.render_line(table.header_height + row).text
+        shown = _number_columns(table, row)
+        assert [text for text, _start, _end, _edge in shown] == numbers, line
+        for index, (text, start, end, edge) in enumerate(shown):
+            assert end == edge, (text, line)
+            assert line[start - gutter : start] == " " * gutter, (text, line)
+            if index < 3:
+                assert line[end : end + 2] == "  ", (text, line)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("width", "gutter"), [(80, 2), (120, 4)])
+async def test_utilization_shows_large_numbers_whole_right_aligned_and_apart(width, gutter):
+    app = build_app(lambda: FakeClient(_large_utilization_snapshot()), refresh_interval=60)
+
+    async with app.run_test(size=(width, 24)) as pilot:
+        await _settled(pilot)
+        await pilot.press("u")
+        await _settled(pilot)
+        table = _utilization(app)
+        assert table.max_scroll_x == 0
+        assert not table.show_horizontal_scrollbar
+        _assert_numbers_whole_right_aligned_and_separated(
+            table, _LARGE_UTILIZATION_NUMBERS, gutter=gutter
+        )
+
+
+@pytest.mark.asyncio
+async def test_utilization_never_cuts_an_amount_of_any_magnitude():
+    snapshot = _utilization_snapshot()
+    snapshot["overflow_pools"] = []
+    amounts = [
+        mantissa * 10**exponent
+        for exponent in range(-2, 31, 2)
+        for mantissa in (1, 9.9995, 12345.678)
+    ]
+    snapshot["resource_bindings"] = {
+        f"bytes{index}": {"unit": "bytes"} for index in range(len(amounts))
+    }
+    snapshot["capacities"] = {
+        f"{kind}{index}": amount * 3
+        for index, amount in enumerate(amounts)
+        for kind in ("count", "bytes")
+    }
+    snapshot["allocations"] = {
+        f"{kind}{index}": amount
+        for index, amount in enumerate(amounts)
+        for kind in ("count", "bytes")
+    }
+    snapshot["waiting"] = dict(snapshot["allocations"])
+    app = build_app(lambda: FakeClient(snapshot), refresh_interval=60)
+
+    async with app.run_test(size=(80, 2 * len(amounts) + 12)) as pilot:
+        await _settled(pilot)
+        await pilot.press("u")
+        await _settled(pilot)
+        table = _utilization(app)
+        assert table.max_scroll_x == 0
+        assert table.row_count == 2 * len(amounts)
+        for row in range(table.row_count):
+            line = table.render_line(table.header_height + row).text
+            for text, start, end, edge in _number_columns(table, row):
+                assert "…" not in text and re.search(r"\d", text), line
+                assert end == edge and line[start - 2 : start] == "  ", (text, line)
+
+
+@pytest.mark.asyncio
+async def test_utilization_number_columns_widen_before_status_does():
+    app = build_app(lambda: FakeClient(_large_utilization_snapshot()), refresh_interval=60)
+
+    def header(table: DataTable) -> dict[str, tuple[int, int]]:
+        return {word: (start, end) for word, start, end in _words(table.render_line(0).text)}
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settled(pilot)
+        await pilot.press("u")
+        await _settled(pilot)
+        table = _utilization(app)
+        compact = header(table)
+        compact_status = compact["RESOURCE"][0] - compact["STATUS"][0]
+        compact_number = compact["CAP"][1] - compact["USED"][1]
+
+        # Spare width first shows whole names, then spreads the numbers; STATUS waits.
+        await pilot.resize_terminal(98, 24)
+        await _settled(pilot)
+        middle = header(table)
+        assert table.max_scroll_x == 0
+        assert "gcp-batch" in table.render_line(table.header_height + 4).text
+        assert middle["CAP"][1] - middle["USED"][1] == compact_number + 2
+        assert middle["WAITING"][1] - middle["FREE"][1] >= compact_number + 2
+        assert middle["RESOURCE"][0] - middle["STATUS"][0] == compact_status
+
+        await pilot.resize_terminal(120, 24)
+        await _settled(pilot)
+        wide = header(table)
+        assert table.max_scroll_x == 0
+        assert wide["CAP"][1] - wide["USED"][1] == compact_number + 2
+        assert wide["RESOURCE"][0] - wide["STATUS"][0] > compact_status
+
+
 @pytest.mark.asyncio
 async def test_utilization_refresh_keeps_selection_viewport_and_open_runtime_detail():
     snapshot = _utilization_snapshot()
