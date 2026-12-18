@@ -4824,6 +4824,87 @@ fn replacement_recovers_a_dead_worker_after_the_cgroup_root_is_recreated() {
 }
 
 #[test]
+fn restart_abandons_the_owner_record_of_a_recreated_cgroup_root_with_no_recorded_worker() {
+    let temporary = TestDirectory::new("cgroup-clean-recreated-root");
+    let state = temporary.path().join("state");
+    let root = temporary.path().join("delegated");
+    let old_root = temporary.path().join("old-delegated");
+    let checkout = temporary.path().join("checkout");
+    let first_marker = temporary.path().join("first-ran");
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let _release = ReleaseFiles(vec![release.clone()]);
+    let fresh_marker = temporary.path().join("fresh-ran");
+    for path in [&state, &root, &checkout] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&json!({
+            "bindings": {
+                "cgroup_slot": {"backend":"cgroup-v2", "kind":"generic", "mode":"required", "unit":"admission-unit"}
+            },
+            "cgroup_root": root,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let root_argument = root.to_str().unwrap();
+    let mut first_broker = RunningBroker::start_with_options(
+        &state,
+        &[("jobs", 1), ("cgroup_slot", 1)],
+        &["--cgroup-fixture", root_argument],
+    );
+    let first = Submission {
+        run_id: "cgroup-clean-recreated-first",
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: blocking_command(&entered, &release, Some(&first_marker)),
+        gate_run_id: None,
+    };
+    assert!(
+        submit_with_resources(&state, &first, &[("cgroup_slot", 1)])
+            .status
+            .success()
+    );
+    wait_for(|| entered.exists());
+    let owner_record = state.join("cgroup-v2").join("owner.json");
+    let stale_record = fs::read(&owner_record).unwrap();
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, first.run_id, "passed");
+    assert!(first_broker.terminate().success());
+
+    // A stop that leaves its owner record behind has no running row, and systemd
+    // recreates the root on start.
+    fs::write(&owner_record, stale_record).unwrap();
+    fs::rename(&root, &old_root).unwrap();
+    fs::create_dir(&root).unwrap();
+
+    let mut replacement = RunningBroker::start_with_options(
+        &state,
+        &[("jobs", 1), ("cgroup_slot", 1)],
+        &["--cgroup-fixture", root_argument],
+    );
+    let fresh = Submission {
+        run_id: "cgroup-clean-recreated-fresh",
+        kind: "check",
+        repository: "repo-b",
+        checkout: &checkout,
+        command: touch_command(&fresh_marker),
+        gate_run_id: None,
+    };
+    assert!(
+        submit_with_resources(&state, &fresh, &[("cgroup_slot", 1)])
+            .status
+            .success()
+    );
+    wait_status(&state, fresh.run_id, "passed");
+    assert!(fresh_marker.exists());
+    assert!(replacement.terminate().success());
+}
+
+#[test]
 fn replacement_refuses_a_recreated_cgroup_root_while_its_worker_is_live() {
     let temporary = TestDirectory::new("cgroup-live-recreated-root");
     let state = temporary.path().join("state");
