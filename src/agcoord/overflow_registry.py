@@ -5,8 +5,14 @@ destination's own container runtime pull it from this registry through an SSH re
 forward.  A pull downloads only the layers the destination does not hold, the way any pull
 from a registry does, so a toolchain that changed in one layer costs that layer, and a layer
 that arrived before a dropped connection is not fetched again.  The destination needs nothing
-installed for it: its runtime already speaks the registry protocol, and treats a loopback
-registry as one it may reach without TLS.
+installed for it: its runtime already speaks the registry protocol.
+
+The registry speaks HTTPS with a certificate made for the one transfer.  Docker's classic
+image store falls back to plain HTTP for a loopback registry, but its containerd image store
+(the default on new installations) speaks only HTTPS to it, and Podman does too unless told
+otherwise.  Every runtime treats a loopback registry as insecure, so it accepts a
+self-signed certificate without verifying it; the connection never leaves the SSH tunnel to
+the destination's loopback address, so the certificate protects nothing and needs no trust.
 
 The registry serves the archive the local tool wrote with ``save``.  It reads the archive's
 ``manifest.json`` and the image's configuration, names each layer by its digest, and sends a
@@ -21,8 +27,12 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shutil
+import ssl
+import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 from typing import Callable
 
@@ -43,6 +53,46 @@ _LINK_DEPTH = 8
 
 class ImageArchiveError(ValueError):
     """The archive the container tool saved is not an image this registry can serve."""
+
+
+class CertificateError(RuntimeError):
+    """The registry's one-transfer certificate could not be made."""
+
+
+def _tls_context() -> ssl.SSLContext:
+    """A server context with a self-signed certificate that exists only for this registry.
+
+    The standard library cannot make certificates, so the ``openssl`` tool does; the key and
+    certificate are read into the context and deleted at once.
+    """
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        raise CertificateError(
+            "the ``openssl`` tool is needed on this machine to make the certificate the "
+            "toolchain registry serves with, and it is not installed"
+        )
+    with tempfile.TemporaryDirectory(prefix="agcoord-registry-") as scratch:
+        key, certificate = Path(scratch) / "key.pem", Path(scratch) / "certificate.pem"
+        made = subprocess.run(
+            [
+                openssl, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-nodes", "-days", "2", "-subj", "/CN=agcoord-transfer",
+                "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+                "-keyout", str(key), "-out", str(certificate),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+        if made.returncode != 0:
+            detail = made.stderr.decode(errors="replace").strip().splitlines()
+            raise CertificateError(
+                "cannot make the certificate the toolchain registry serves with: "
+                f"{detail[-1] if detail else 'openssl failed'}"
+            )
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certificate, key)
+    return context
 
 
 @dataclass(frozen=True)
@@ -201,6 +251,11 @@ class ToolchainRegistry:
             owner = registry
 
         self._server = _Server(("127.0.0.1", 0), Handler)
+        # The handshake happens in the thread that serves a connection, so a client that
+        # stalls in it cannot hold up the others.
+        self._server.socket = _tls_context().wrap_socket(
+            self._server.socket, server_side=True, do_handshake_on_connect=False
+        )
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -240,7 +295,7 @@ class _Server(ThreadingHTTPServer):
     def handle_error(self, request: object, client_address: object) -> None:
         # A puller that drops its connection, as one does when a layer it already holds makes
         # it stop reading, is not an error of this registry.
-        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError, ssl.SSLError)):
             return
         super().handle_error(request, client_address)  # type: ignore[arg-type]
 

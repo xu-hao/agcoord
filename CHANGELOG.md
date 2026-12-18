@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: the SSH overflow executor's toolchain transfer failed on a destination whose Docker
+  uses the containerd image store (the default on new Docker Engine installations). That
+  store speaks only HTTPS to the loopback registry the executor served, so every placement
+  whose image was missing failed with `tls: first record does not look like a TLS handshake`.
+  The registry now serves HTTPS with a self-signed certificate made for each transfer, which
+  Docker's classic and containerd stores and Podman all accept for a loopback registry without
+  any destination configuration. The machine that runs the executor needs the `openssl` tool.
+  Checked against real Docker daemons on both image stores.
 - The `%USED` bar in `agc tui`'s utilization view grows with the terminal. It stays four
   cells long at 80 columns and, once the names, amounts and `STATUS` have their full width
   (110 columns), lengthens to as many as twenty cells (by 126 columns), so each cell stands

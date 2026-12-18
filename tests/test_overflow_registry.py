@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import gzip
+import http.client
 import hashlib
 import io
 import json
 from pathlib import Path
+import ssl
 import tarfile
 import urllib.error
 import urllib.request
@@ -14,6 +16,12 @@ import urllib.request
 import pytest
 
 from agcoord.overflow_registry import ImageArchiveError, ToolchainRegistry
+
+
+#: A runtime reaching a loopback registry does not verify its certificate.
+UNVERIFIED = ssl.create_default_context()
+UNVERIFIED.check_hostname = False
+UNVERIFIED.verify_mode = ssl.CERT_NONE
 
 
 def _digest(data: bytes) -> str:
@@ -46,8 +54,8 @@ def _archive(path: Path, layers: list[bytes], *, legacy: bool = False, gzipped: 
 
 
 def _get(registry: ToolchainRegistry, path: str, **headers: str):
-    request = urllib.request.Request(f"http://127.0.0.1:{registry.port}{path}", headers=headers)
-    return urllib.request.urlopen(request)
+    request = urllib.request.Request(f"https://127.0.0.1:{registry.port}{path}", headers=headers)
+    return urllib.request.urlopen(request, context=UNVERIFIED)
 
 
 LAYERS = [b"base" * 5000, b"library" * 3000, b"application" * 1000]
@@ -127,3 +135,14 @@ def test_an_archive_that_is_not_one_saved_image_is_refused(tmp_path: Path):
 
     with pytest.raises(ImageArchiveError):
         ToolchainRegistry(tmp_path / "image.tar", "transfer", "image")
+
+
+def test_the_registry_speaks_https_only(tmp_path: Path):
+    # Docker's containerd image store never falls back to plain HTTP for a loopback registry.
+    _archive(tmp_path / "image.tar", LAYERS)
+
+    with ToolchainRegistry(tmp_path / "image.tar", "transfer", "image") as registry:
+        with pytest.raises((urllib.error.URLError, http.client.HTTPException, ConnectionError)):
+            urllib.request.urlopen(f"http://127.0.0.1:{registry.port}/v2/", timeout=5)
+        with _get(registry, "/v2/") as response:
+            assert response.status == 200

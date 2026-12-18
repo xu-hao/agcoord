@@ -57,7 +57,7 @@ from agcoord.overflow_image import (
     stop_on_signals,
     write_build_context,
 )
-from agcoord.overflow_registry import ImageArchiveError, ToolchainRegistry
+from agcoord.overflow_registry import CertificateError, ImageArchiveError, ToolchainRegistry
 
 
 #: ``ssh`` exits with this status for its own failures rather than the remote command's.
@@ -287,7 +287,7 @@ class SshExecutor:
                 registry = ToolchainRegistry(
                     archive, TRANSFER_REPOSITORY, TRANSFER_TAG, progress=_say
                 )
-            except ImageArchiveError as error:
+            except (CertificateError, ImageArchiveError) as error:
                 raise ExecutorError(f"cannot send toolchain image {toolchain}: {error}") from error
             with registry:
                 self._pull_through(toolchain, registry)
@@ -323,8 +323,9 @@ class SshExecutor:
         source = f"127.0.0.1:{port}/{TRANSFER_REPOSITORY}:{TRANSFER_TAG}"
         pull = [self.remote_tool, "pull"]
         if PurePosixPath(self.remote_tool).name == "podman":
-            # Podman reaches a registry over TLS unless told otherwise; Docker already treats
-            # a loopback registry as one it may reach without.
+            # The registry's certificate is self-signed.  Docker already treats a loopback
+            # registry as insecure, whichever image store it uses, and skips the verification;
+            # Podman must be told to.
             pull.append("--tls-verify=false")
         pull.append(source)
         tag = [self.remote_tool, "tag", source, toolchain]
