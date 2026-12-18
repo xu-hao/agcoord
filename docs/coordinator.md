@@ -2738,7 +2738,7 @@ gcp-batch                  cost $     1.66   4.80  █░░░  35%   3.14     
 | `STATUS` | the runtime's state (below); on a budget row, `RESETS` and the time left until the pool's `rollover_utc` |
 | `RESOURCE` | a configured capacity, or one of the budget rows `cpu-h`, `reserved`, and `cost $` |
 | `USED`, `CAP`, `FREE` | units running jobs hold, the configured capacity, and the difference |
-| `%USED` | `USED` as a share of `CAP`, as a four-cell bar and a number: green below 70%, yellow from 70%, red from 90% |
+| `%USED` | `USED` as a share of `CAP`, as a bar and a number: green below 70%, yellow from 70%, red from 90%. The bar fills the column beside the number: four cells at 80 columns, up to twenty on a wide terminal |
 | `WAITING` | the snapshot's `waiting` claims: units that queued jobs claim and this runtime could hold; `—` when the snapshot does not report them |
 
 Every amount in `USED`, `CAP`, `FREE`, and `WAITING` is right-aligned and takes at most five
@@ -2797,8 +2797,11 @@ horizontal scrolling, including beside its vertical scrollbar; a longer runtime 
 name ends in an ellipsis, and nothing else is dropped. Wider terminals spend the spare width
 in a fixed order: `RUNTIME` and then `RESOURCE` grow until they show whole names (by 92
 columns), then `USED`, `CAP`, and `FREE` widen together to seven cells so that at least four
-blank cells separate neighbouring amounts (by 98 columns), and only then does `STATUS` grow
-(to its full width by 110 columns). The job keys (`l`, `c`, `h`, `k`, `p`, `o`, `a`) act only in the jobs view.
+blank cells separate neighbouring amounts (by 98 columns), then `STATUS` grows (to its
+full width by 110 columns), and last the `%USED` bar lengthens from four cells to twenty (by
+126 columns; fourteen at 120), so each cell stands for 5% instead of 25%. The bar is always
+as long as its column allows beside the whole percentage, and a resize redraws it at once.
+A bar shows at least one filled cell for any use above zero. The job keys (`l`, `c`, `h`, `k`, `p`, `o`, `a`) act only in the jobs view.
 
 ## Worker scratch and cleanup
 
