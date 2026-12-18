@@ -55,9 +55,9 @@ Textual release writes identical files.
 
 ### Generation record
 
-- Date: 2026-12-17
+- Date: 2026-12-18
 - Tool: Textual 8.2.8, `App.save_screenshot` inside `App.run_test(size=(100, 24))`, driving
-  `agcoord.tui.build_app` from AGCoord 0.14 with `tui-snapshot.json` served by an in-memory
+  `agcoord.tui.build_app` from AGCoord 0.16 with `tui-snapshot.json` served by an in-memory
   client; the jobs image presses `down` once to select the second row, and the utilization
   image then presses `u`
 - Command: `python docs/assets/export_tui_screenshots.py`
@@ -71,7 +71,7 @@ Textual release writes identical files.
   was captured at `2026-09-05T09:41:12Z`
 - SHA-256 of `agcoord-tui.svg`: `2cf96c44bfce6ef6a8fde33f2be3a6f10c88aaff2874fd89be5798a0e8d883a9`
 - SHA-256 of `agcoord-tui-utilization.svg`:
-  `e6dd083d8099f6336c5337f6b87a8dc3d6b0b0a91d622634c214b93d36efa60a`
+  `0beb933d025b66349a4de4c29b6a94d55570e155948e0874af43e69a1a10b4f9`
 
 Any later replacement must retain its editable source or generation record,
 license/provenance, and accessible description here rather than silently overwriting the
