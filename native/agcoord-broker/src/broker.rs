@@ -431,6 +431,17 @@ impl Broker {
                     }
                 }
             }
+            // Every row that names this root has been checked above, so a root that the
+            // owner record no longer matches has no live recorded worker, including when no
+            // row carries a cgroup record (a clean stop and start recreates the root).
+            if !abandon_reused_root {
+                abandon_reused_root = backend.owner_root_reused().map_err(|error| {
+                    AppError::new(
+                        "broker-row-invalid",
+                        format!("cannot read the cgroup owner record: {}", error.code),
+                    )
+                })?;
+            }
             if abandon_reused_root {
                 backend.abandon_reused_root().map_err(|error| {
                     AppError::new(

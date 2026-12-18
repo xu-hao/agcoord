@@ -2729,6 +2729,20 @@ impl CgroupBackend {
         Ok(())
     }
 
+    /// Whether the owner record names a delegated root that is no longer the live one.
+    /// Any other record state (absent, owner-reused, invalid) is not a recreated root and
+    /// keeps refusing where it is used.
+    pub fn owner_root_reused(&self) -> CgroupResult<bool> {
+        let record = self.owner_record_path();
+        if !record.exists() {
+            return Ok(false);
+        }
+        match self.validate_owner_record(&self.read_json(&record)?) {
+            Err(error) if error.code == "root-reused" => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
     /// Forget only this broker's private recovery metadata after systemd recreated the
     /// delegated root. The caller has already proved that every worker recorded against
     /// the old root is gone, so no process or cgroup in the new root may be touched.

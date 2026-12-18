@@ -81,7 +81,9 @@ report a result, `interrupted` is the only safe terminal classification.
 If systemd recreated the broker service's delegated cgroup root after every recorded worker
 using the old root disappeared, the replacement abandons only its private recovery metadata
 for that old root, records the dead rows `interrupted`, and prepares later work under the new
-root. It never removes or signals anything in the new root. A matching live worker, or any
+root. The decision comes from the owner record, not from the rows: a clean stop and start
+leaves no running row, yet the recorded root is still gone, and with no recorded worker the
+proof holds trivially. It never removes or signals anything in the new root. A matching live worker, or any
 other identity mismatch, still refuses recovery rather than treating a reused path as owned.
 
 ## Durable maintenance drain
