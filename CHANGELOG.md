@@ -5,6 +5,20 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.16.2 — 2026-12-18
+
+A 0.16.2 client works with a 0.16.0 or 0.16.1 broker, and a 0.16.0 or 0.16.1 client with a
+0.16.2 broker. Both fixes below are in the client; the broker changes only its version.
+
+Upgrade notes for SSH overflow pools:
+
+- The destination's SSH server must allow TCP forwarding for the build user. OpenSSH does by
+  default; `AllowTcpForwarding no` (or `local`), or an `authorized_keys` option that refuses
+  forwarding, now stops every placement that has to send a toolchain image. See
+  [Allow remote port forwarding](docs/overflow_ssh.md#allow-remote-port-forwarding).
+- The submitting host needs free temporary space of about the toolchain image's size while it
+  sends one; the executor follows `TMPDIR`.
+
 - The SSH overflow executor no longer re-sends a whole toolchain image to the destination for
   every placement. The destination's own Docker or Podman now pulls the image through an SSH
   remote port forward from a registry the executor serves, so only the layers it lacks cross

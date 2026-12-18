@@ -193,8 +193,11 @@ def test_selection_admits_this_release_line_and_refuses_the_previous_one(tmp_pat
     # major.minor, whatever that is: a release that moves the version moves the line with it.
     # Every patch level of the line is admitted, older and newer than the client's own, so a
     # patch release's client and broker each work with the other's previous patch.
-    major, minor = (int(part) for part in __version__.split(".")[:2])
-    for version in (__version__, f"{major}.{minor}.0", f"{major}.{minor}.99"):
+    # That holds for each released patch below the client's own, not only the first.
+    major, minor, patch = (int(part) for part in __version__.split("."))
+    released = [f"{major}.{minor}.{older}" for older in range(patch + 1)]
+    assert __version__ in released
+    for version in (*released, f"{major}.{minor}.{patch + 1}", f"{major}.{minor}.99"):
         current = _identity_executable(tmp_path / f"current-{version}", version=version)
         selected = NativeBrokerCommand.select(
             NativeBrokerConfig(path=str(current), allow_development=True)
