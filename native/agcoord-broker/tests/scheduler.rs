@@ -13634,9 +13634,19 @@ fn land_batch_selects_compatible_candidates_and_manages_claims() {
             .success()
     );
     fs::write(&worker_release, b"").unwrap();
-    wait_status(&state, "land-1", "cancelled");
-    assert!(status(&state, "land-1")["batch_slice"].is_null());
-    wait_for(|| status(&state, "land-4")["status"] == "queued");
+    let cancelled = wait_status(&state, "land-1", "cancelled");
+    assert!(cancelled["batch_slice"].is_null());
+    // The leader's cancellation requeues land-4 in the same commit, and the broker may admit
+    // and finish land-4 before the next status poll, so its transient 'queued' status is not
+    // a state every schedule shows. The leader's batch records the requeue durably.
+    let land_4 = cancelled["batch"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|member| member["run_id"] == "land-4")
+        .cloned()
+        .unwrap();
+    assert_eq!(land_4["status"], "requeued");
     wait_status(&state, "land-3", "passed");
     wait_status(&state, "land-4", "passed");
     // No follower's submitted environment outlives its membership.
