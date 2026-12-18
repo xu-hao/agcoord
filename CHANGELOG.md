@@ -5,6 +5,11 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.16.1 — 2026-12-18
+
+A 0.16.1 client works with a 0.16.0 broker and a 0.16.0 client with a 0.16.1 broker. Upgrade
+the host broker to get the fix below.
+
 - A broker started after a clean stop of a managed host no longer fails every cgroup-enforced
   run with `root-reused`. When systemd recreates the delegated cgroup root and no recorded
   worker is alive, startup now abandons the stale owner record even if no running row exposes
