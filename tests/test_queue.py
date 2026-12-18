@@ -3046,11 +3046,18 @@ def _idle_native_spool(state_dir: Path, *, database_timeout: float) -> Path:
 
     Only a broker creates a spool this release owns, so the fixture starts and stops one
     instead of hand-writing metadata that a client is no longer allowed to interpret.
+
+    That broker runs under the default busy bound, because the fixture's own snapshot polls
+    open the spool while the broker is still creating it. `database_timeout` is written once
+    the broker has stopped, so it bounds only the calls the test makes afterwards.
     """
-    write_broker_config(state_dir, database_timeout=database_timeout)
     running = RunningCoordinator(state_dir, capacities={"jobs": 1})
     running.start()
     running.stop()
+    path = config_path(state_dir)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["database_timeout"] = database_timeout
+    path.write_text(json.dumps(document), encoding="utf-8")
     return running.paths.database
 
 
