@@ -5,6 +5,11 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.16.0 — 2026-12-18
+
+Upgrade the client and the host broker together. The 0.16 client requires a broker from
+the 0.16 release line.
+
 - This repository's own gate now runs every CI check that a source change can break and an
   ordinary host can run, cheapest first: `cargo fmt --all --check`, `cargo clippy` with
   warnings denied, the conformance manifest's coverage check, the Python suite, and the native
