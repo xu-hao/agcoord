@@ -2004,7 +2004,7 @@ def _assert_numbers_whole_right_aligned_and_separated(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("width", "gutter"), [(80, 2), (120, 4)])
+@pytest.mark.parametrize(("width", "gutter"), [(80, 2), (120, 4), (200, 4)])
 async def test_utilization_shows_large_numbers_whole_right_aligned_and_apart(width, gutter):
     app = build_app(lambda: FakeClient(_large_utilization_snapshot()), refresh_interval=60)
 
@@ -2018,6 +2018,71 @@ async def test_utilization_shows_large_numbers_whole_right_aligned_and_apart(wid
         _assert_numbers_whole_right_aligned_and_separated(
             table, _LARGE_UTILIZATION_NUMBERS, gutter=gutter
         )
+
+
+# The share of its capacity each row of _utilization_snapshot uses, as a percentage, and the
+# cells of a 4-, 14- and 20-cell bar that share fills.
+_UTILIZATION_METERS = [
+    # percent, filled of 4, of 14, of 20
+    (25, 1, 4, 5),  # local jobs 1/4
+    (88, 4, 12, 18),  # local cpu 7/8
+    (17, 1, 2, 3),  # local memory 4/24
+    (0, 0, 0, 0),  # local tmpfs_inodes
+    (25, 1, 4, 5),  # gcp-batch jobs 1/4
+    (50, 2, 7, 10),  # gcp-batch cpu 16/32
+    (35, 1, 5, 7),  # gcp-batch cpu-h 41.5/120
+    (17, 1, 2, 3),  # gcp-batch reserved 20/120
+    (35, 1, 5, 7),  # gcp-batch cost
+    (0, 0, 0, 0),  # lan-box jobs
+    (0, 0, 0, 0),  # lan-box cpu
+    (99, 4, 14, 20),  # lan-box cpu-h 9.9/10
+    (0, 0, 0, 0),  # lan-box reserved
+]
+_METER_CELLS_AT = {80: 4, 120: 14, 200: 20}
+
+
+def _assert_meters(table: DataTable, width: int) -> None:
+    cells = _METER_CELLS_AT[width]
+    column = {4: 1, 14: 2, 20: 3}[cells]
+    assert table.max_scroll_x == 0
+    assert not table.show_horizontal_scrollbar
+    assert table.row_count == len(_UTILIZATION_METERS)
+    for row, meter in enumerate(_UTILIZATION_METERS):
+        percent, filled = meter[0], meter[column]
+        line = table.render_line(table.header_height + row).text
+        bars = re.findall(r"[█░]+", line)
+        assert bars == ["█" * filled + "░" * (cells - filled)], (width, line)
+        # The percentage is whole, directly after the bar, and nothing in the row is cut.
+        assert re.search(rf"[█░] *(?<!\d){percent}% ", line), (width, line)
+        # A row ends: USED, CAP, the bar, its percentage, FREE, WAITING.
+        assert "…" not in "".join(line.split()[-6:]), (width, line)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [80, 120, 200])
+async def test_utilization_bar_grows_with_the_terminal_and_fills_to_its_percentage(width):
+    app = build_app(lambda: FakeClient(_utilization_snapshot()), refresh_interval=60)
+
+    async with app.run_test(size=(width, 24)) as pilot:
+        await _settled(pilot)
+        await pilot.press("u")
+        await _settled(pilot)
+        _assert_meters(_utilization(app), width)
+
+
+@pytest.mark.asyncio
+async def test_utilization_bar_is_redrawn_at_its_new_length_when_the_terminal_is_resized():
+    app = build_app(lambda: FakeClient(_utilization_snapshot()), refresh_interval=60)
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settled(pilot)
+        await pilot.press("u")
+        await _settled(pilot)
+        table = _utilization(app)
+        for width in (80, 200, 120, 80):
+            await pilot.resize_terminal(width, 24)
+            await _settled(pilot)
+            _assert_meters(table, width)
 
 
 @pytest.mark.asyncio
