@@ -5,6 +5,21 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.17.0 — 2026-12-19
+
+0.17 is a new client and broker release line. A 0.17 client refuses a 0.16 broker, and a 0.16
+client refuses a 0.17 broker, so upgrade the client and the host broker together, back to back,
+to 0.17.0.
+
+Upgrade notes:
+
+- The first start of a 0.17 broker records, once and before it serves, where each existing row
+  may run. Rows that a 0.16 broker already started report the runtime they ran on.
+- The machine that runs the SSH overflow executor needs the `openssl` tool. The executor uses it
+  to make the self-signed certificate its loopback registry serves for each toolchain transfer;
+  without it, a placement whose image is missing ends as not started with a message that says so.
+  See [How the toolchain reaches the destination](docs/overflow_ssh.md#how-the-toolchain-reaches-the-destination).
+
 - Added: every job shows where it may run. `agc tui` (the persistent selection detail and the
   `Enter` modal) and `agc show` print a line such as
   `May run on: local, ssh-builder, gcp-batch · needs: userns`; a job that allowed overflow and
@@ -39,7 +54,7 @@ versioning; dates use ISO 8601.
   pools. The pool's breaker counts the failure as before, exclusions survive a broker restart,
   and `agc pool reset <pool>` lifts them. `agc pool reset` no longer fails with a database
   error on a pool that has recorded pre-start failures but is neither unavailable nor backing
-  off. 0.16.0, 0.16.1 and 0.16.2 clients show the new reason like any other. See
+  off. See
   [overflow pools](docs/coordinator.md#overflow-pools). #584 — A row that fails before start on
   one pool keeps returning to it and ends interrupted instead of running elsewhere.
 - Fixed: the opt-in check against real Docker daemons
