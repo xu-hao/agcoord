@@ -91,6 +91,7 @@ def _row(
         "resource_receipt": selected_receipt,
         "blocked_by": [],
         "pool": pool,
+        "overflow_stages": None,
         "gate_run_id": gate_run_id,
         "publication": publication,
         "batch": None,
@@ -388,6 +389,232 @@ async def test_a_preempted_check_is_visible_in_public_views(tmp_path: Path, surf
         for release in releases.values():
             release.touch()
         running.stop()
+
+
+def _overflow_checkout(checkout: Path) -> None:
+    """A committed checkout that has opted in to overflow."""
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    (checkout / ".agcoord").mkdir()
+    (checkout / ".agcoord" / "overflow.json").write_text(
+        json.dumps({"image": "example-toolchain:1"}), encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(checkout), "add", "."], check=True)
+    subprocess.run(
+        [
+            "git", "-C", str(checkout), "-c", "user.name=AGCoord test",
+            "-c", "user.email=agcoord@example.invalid", "commit", "-q", "-m", "initial",
+        ],
+        check=True,
+    )
+
+
+def _agc(state: Path, *arguments: str) -> str:
+    result = subprocess.run(
+        [sys.executable, "-m", "agcoord", *arguments, "--state-dir", str(state)],
+        capture_output=True, text=True, env=caller_environment(), check=True,
+    )
+    return result.stdout
+
+
+def _listed_line(listing: str, run_id: str) -> str:
+    lines = [line for line in listing.splitlines() if run_id in line]
+    assert len(lines) == 1, listing
+    return lines[0]
+
+
+async def _tui_state_and_detail(client, run_id: str) -> tuple[str, str]:
+    app = build_app(lambda: client, refresh_interval=60)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settled(pilot)
+        state = str(_table(app).get_row(run_id)[0])
+        detail = _widget_text(app.query_one("#gate-detail", Static))
+        return state, detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported", [None, "image-pushed"])
+@pytest.mark.parametrize("surface", ["list", "show", "tui"])
+async def test_a_placed_job_is_preparing_until_its_executor_reports_running(
+    tmp_path: Path, surface: str, reported: str | None,
+):
+    checkout = tmp_path / "checkout"
+    _overflow_checkout(checkout)
+    entered = tmp_path / "entered"
+    go_running = tmp_path / "go-running"
+    reported_running = tmp_path / "reported-running"
+    finish = tmp_path / "finish"
+    # An executor that reports how far it has come, as the built-in executors do, and holds
+    # the job at each point until the test has looked at it.
+    executor = tmp_path / "staging-executor"
+    executor.write_text(
+        f"""#!{sys.executable}
+import os, sys, time
+from agcoord.overflow_image import report_stage
+
+def say(message):
+    print(message, file=sys.stderr, flush=True)
+
+def hold(path):
+    while not os.path.exists(path):
+        time.sleep(0.01)
+
+stage, entered, go_running, reported_running, finish = sys.argv[1:6]
+if stage:
+    report_stage(stage, say)
+open(entered, "w", encoding="utf-8").close()
+hold(go_running)
+report_stage("running", say)
+open(reported_running, "w", encoding="utf-8").close()
+hold(finish)
+command = sys.argv[sys.argv.index("--") + 1:]
+os.execvp(command[0], command)
+""",
+        encoding="utf-8",
+    )
+    executor.chmod(0o755)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    (state / "config.json").write_text(
+        json.dumps({
+            "overflow_pools": [{
+                "name": "elsewhere",
+                "capacities": {"jobs": 1, "cpu": 4},
+                "executor": [
+                    str(executor), reported or "", str(entered), str(go_running),
+                    str(reported_running), str(finish),
+                ],
+                "max_runtime": 600,
+            }]
+        }),
+        encoding="utf-8",
+    )
+    running = RunningCoordinator(state, capacities={"jobs": 2, "cpu": 1})
+    client = running.start()
+    try:
+        run_id = client.submit(
+            [sys.executable, "-c", "pass"],
+            checkout=str(checkout),
+            label="placed",
+            resources={"cpu": 2},
+            overflow=True,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
+        wait_for(entered.exists, "the placed executor never started")
+        stage = reported or "placed"
+
+        def rendered() -> str:
+            if surface == "list":
+                return _listed_line(_agc(state, "list"), run_id)
+            if surface == "show":
+                return next(
+                    line for line in _agc(state, "show", run_id).splitlines()
+                    if line.startswith("Status: ")
+                )
+            return ""
+
+        if surface == "tui":
+            cell, detail = await _tui_state_and_detail(client, run_id)
+            assert cell == "preparing"
+            assert f"stage: {stage}" in detail
+        elif surface == "list":
+            line = rendered()
+            assert line.startswith(f"preparing ({stage}) "), line
+        else:
+            assert rendered() == f"Status: preparing ({stage})"
+
+        # The list snapshot carries the same stage times `agc --json show` reports.
+        listed = json.loads(_agc(state, "--json", "list"))
+        row = next(row for row in listed["active"] if row["run_id"] == run_id)
+        shown = json.loads(_agc(state, "--json", "show", run_id))
+        assert row["status"] == shown["status"] == "running"
+        assert row["pool"] == "elsewhere"
+        assert row["overflow_stages"] == shown["overflow_stages"]
+        assert row["overflow_stages"]["running"] is None
+        assert (row["overflow_stages"]["image_pushed"] is None) == (reported is None)
+
+        go_running.touch()
+        wait_for(reported_running.exists, "the executor never reported running")
+        wait_for(
+            lambda: client.status(run_id)["overflow_stages"]["running"] is not None,
+            "the broker never recorded running",
+        )
+        if surface == "tui":
+            cell, detail = await _tui_state_and_detail(client, run_id)
+            assert cell == "running"
+            assert "stage:" not in detail
+        elif surface == "list":
+            line = rendered()
+            assert line.split()[0] == "running", line
+        else:
+            assert rendered() == "Status: running"
+        finish.touch()
+        wait_for(lambda: client.status(run_id)["status"] == "passed", "the job never passed")
+    finally:
+        for release in (go_running, finish):
+            release.touch()
+        running.stop()
+
+
+def _stages(**observed: str) -> dict[str, object]:
+    stages: dict[str, object] = {
+        "placed": "2026-08-30T12:00:05Z",
+        "image_pushed": None,
+        "submitted": None,
+        "scheduled": None,
+        "running": None,
+        "finished": None,
+    }
+    stages.update(observed)
+    return stages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stages", "state", "stage"),
+    [
+        # A job that never used a pool.
+        (None, "running", None),
+        (_stages(), "preparing", "placed"),
+        (
+            _stages(
+                image_pushed="2026-08-30T12:00:06Z",
+                submitted="2026-08-30T12:00:07Z",
+                scheduled="2026-08-30T12:00:08Z",
+            ),
+            "preparing",
+            "scheduled",
+        ),
+        # A lost image-pushed report does not hide a later stage.
+        (_stages(submitted="2026-08-30T12:00:07Z"), "preparing", "submitted"),
+        (_stages(running="2026-08-30T12:00:09Z"), "running", None),
+    ],
+)
+async def test_the_list_and_terminal_ui_show_the_stage_a_placed_job_has_reached(
+    stages, state: str, stage: str | None,
+):
+    from agcoord import cli
+
+    snapshot = _snapshot()
+    placed = _row("check-active", 1, "running", pool=None if stages is None else "gcp-batch")
+    placed["overflow_stages"] = stages
+    snapshot["active"] = [placed]
+    listed = cli._table([placed]).splitlines()[2]
+    shown = cli._format_run_show(placed).splitlines()[1]
+    expected = f"{state} ({stage})" if stage else state
+    assert listed.startswith(f"{expected} "), listed
+    assert shown == f"Status: {expected}"
+    app = build_app(lambda: FakeClient(snapshot), refresh_interval=60)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settled(pilot)
+        table = _table(app)
+        assert str(table.get_row("check-active")[0]) == state
+        assert table.max_scroll_x == 0
+        detail = _widget_text(app.query_one("#gate-detail", Static))
+        assert (f"stage: {stage}" in detail) if stage else ("stage:" not in detail)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert f"Status: {expected}" in _screen_text(app)
 
 
 @pytest.mark.asyncio

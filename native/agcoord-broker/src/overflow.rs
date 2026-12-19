@@ -2275,7 +2275,8 @@ pub fn record_stage(
 }
 
 /// The stage times of a run's current or latest placement, or null when it was never
-/// placed.  `finished` is the run's own end; a stage no one observed is null.
+/// placed.  `finished` is the run's own end; a stage no one observed is null.  Status and
+/// every list snapshot row report this same value.
 pub fn stages_of(connection: &Connection, run: &RunRecord) -> Result<Value> {
     if !schema_present(connection)? {
         return Ok(Value::Null);

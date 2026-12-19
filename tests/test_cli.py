@@ -99,6 +99,7 @@ def _row(
             "events": [],
         },
         "blocked_by": [],
+        "overflow_stages": None,
         "gate_run_id": gate_run_id,
         "publication": publication,
         "batch": None,

@@ -11878,6 +11878,18 @@ fn a_slow_start_keeps_the_whole_runtime_counted_from_the_running_report() {
     wait_for(|| line_count(&attempts) == 1);
     let placed = status(&state, "check-long");
     assert_eq!(placed["overflow_stages"]["running"], Value::Null);
+    // The list snapshot carries the same stage times, so a list can tell a job still being
+    // prepared from one whose command is running.
+    let listed_stages = |state: &Path| {
+        snapshot(state).unwrap()["active"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["run_id"] == "check-long")
+            .unwrap()["overflow_stages"]
+            .clone()
+    };
+    assert_eq!(listed_stages(&state), placed["overflow_stages"]);
 
     // The machine took fifty minutes to start the command.
     set_overflow_clock(&state, 3000);
@@ -11906,6 +11918,7 @@ fn a_slow_start_keeps_the_whole_runtime_counted_from_the_running_report() {
     assert_eq!(running["cancel_requested"], false);
     let stages = &running["overflow_stages"];
     assert_eq!(stages["running"], report["at"]);
+    assert_eq!(&listed_stages(&state), stages);
     assert!(stages["placed"].as_str().unwrap() < stages["running"].as_str().unwrap());
     for unobserved in ["image_pushed", "submitted", "scheduled", "finished"] {
         assert_eq!(stages[unobserved], Value::Null, "{unobserved}");
