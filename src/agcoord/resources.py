@@ -639,6 +639,19 @@ def validate_backend_state(value: object) -> dict[str, dict[str, object]]:
     return dict(sorted(selected.items()))
 
 
+def placement_summary(row: Mapping[str, object]) -> str:
+    """Say where a durable row may run, from the fields the broker resolved at submission."""
+    allowed = row["allowed_runtimes"]
+    required = row["required_capabilities"]
+    if allowed is None:
+        where = "any runtime that fits"
+    elif allowed == ["local"]:
+        where = "local only"
+    else:
+        where = ", ".join(allowed)
+    return f"{where} · needs: {', '.join(required)}" if required else where
+
+
 def resource_enforcement_summary(receipt: Mapping[str, object]) -> str:
     """Return one stable operator label derived from a strict durable receipt."""
     events = receipt.get("events", [])

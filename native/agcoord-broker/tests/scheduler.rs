@@ -25,6 +25,14 @@ const HANG_GUARD: Duration = Duration::from_secs(120);
 const QUEUE_LOCK_ATTEMPT: Duration = Duration::from_millis(100);
 /// How long a preempted check may outlive its stop before the preemption is abandoned.
 const STOP_BOUND: Duration = Duration::from_secs(5);
+/// How many seconds short of an overflow bound a test sets the overflow clock to show that the
+/// bound has not been reached yet. That clock is real time plus the offset the test writes, so
+/// the real time that passes between the event the bound counts from and the broker's pass
+/// that checks it comes off this margin. A margin of a second fails on a saturated host; one
+/// hang guard does not: only a host that takes as long as a hang between those steps can
+/// spend it, so how fast the host runs decides how long the test takes, never whether it
+/// passes. The other side of a bound is exact: a clock past it is never undone by real time.
+const CLOCK_MARGIN: i64 = HANG_GUARD.as_secs() as i64;
 
 struct TestDirectory(PathBuf);
 
@@ -101,7 +109,7 @@ impl RunningBroker {
                 let stderr = child_stderr(&mut child);
                 panic!("native broker exited early with {status}: {stderr}");
             }
-            if snapshot(state_dir).is_some_and(|value| value["broker_pid"] == json!(child.id())) {
+            if serves(state_dir, child.id()) {
                 break;
             }
             if Instant::now() >= deadline {
@@ -235,12 +243,82 @@ fn start_crashing_broker_with_capacities(
             let stderr = child_stderr(&mut child);
             panic!("crash broker exited early with {status}: {stderr}");
         }
-        if snapshot(state_dir).is_some_and(|value| value["broker_pid"] == json!(child.id())) {
+        if serves(state_dir, child.id()) {
             return child;
         }
         assert!(Instant::now() < deadline, "crash broker did not start");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Whether the broker `pid` has started on `state_dir` and published itself in its snapshot.
+///
+/// The snapshot is read only once the broker's socket accepts a connection. The broker binds
+/// that socket after it has created, migrated and opened its spool, so no read of the spool
+/// here can overlap that startup. Reading a spool its broker is still creating would: under a
+/// short `database_timeout`, a read the host deschedules for longer than that bound refuses
+/// the broker's startup with `broker-database-busy`.
+fn serves(state_dir: &Path, pid: u32) -> bool {
+    connect_broker_socket(state_dir).is_ok()
+        && snapshot(state_dir).is_some_and(|value| value["broker_pid"] == json!(pid))
+}
+
+/// A connection to the socket of the broker serving `state_dir`. A path too long for
+/// `sockaddr_un` is reached through a descriptor of the state directory. The socket of a
+/// broker that has exited refuses the connection, and before a broker binds there is none.
+fn connect_broker_socket(state_dir: &Path) -> std::io::Result<OwnedFd> {
+    let sock_path = state_dir.join("broker.sock");
+    let c_path = std::ffi::CString::new(sock_path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: socket receives constant arguments and returns a new descriptor or -1.
+    let raw_fd =
+        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is a new descriptor that nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: sockaddr_un is plain data, valid when zeroed.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let mut _dir_fd = None;
+    let connect_c_path = if c_path.as_bytes_with_nul().len() <= addr.sun_path.len() {
+        c_path
+    } else {
+        let dir_c = std::ffi::CString::new(state_dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: open receives a NUL-terminated path and returns a new descriptor or -1.
+        let raw_dir = unsafe {
+            libc::open(
+                dir_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if raw_dir < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw_dir` is a new descriptor that nothing else owns.
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
+        let proc_path = format!("/proc/self/fd/{}/broker.sock", dir_fd.as_raw_fd());
+        _dir_fd = Some(dir_fd);
+        std::ffi::CString::new(proc_path).unwrap()
+    };
+    let path_bytes = connect_c_path.as_bytes_with_nul();
+    assert!(path_bytes.len() <= addr.sun_path.len());
+    for (slot, byte) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+        *slot = *byte as libc::c_char;
+    }
+    let addr_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: `addr` is an initialized sockaddr_un of `addr_len` bytes for a live socket.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fd)
 }
 
 fn child_stderr(child: &mut Child) -> String {
@@ -418,27 +496,6 @@ fn output_within_hang_guard(command: &mut Command) -> Output {
     }
 }
 
-fn run_after_transient_database_busy(arguments: &[&str]) -> (Output, usize) {
-    let deadline = Instant::now() + HANG_GUARD;
-    let mut database_busy_refusals = 0;
-    loop {
-        let result = run(arguments);
-        let database_busy = serde_json::from_slice::<Value>(&result.stderr)
-            .ok()
-            .is_some_and(|error| error["code"] == "broker-database-busy");
-        if !database_busy {
-            return (result, database_busy_refusals);
-        }
-        database_busy_refusals += 1;
-        assert!(
-            Instant::now() < deadline,
-            "database remained busy while checking dead land worker identity: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
 fn json_output(arguments: &[&str]) -> Value {
     let result = run(arguments);
     assert!(
@@ -516,6 +573,25 @@ fn process_state(pid: u64) -> Option<String> {
         .split_whitespace()
         .next()
         .map(ToOwned::to_owned)
+}
+
+/// Waits until every process that opened the FIFO `reader` reads from for writing has closed
+/// it, discarding what they wrote.
+#[track_caller]
+fn wait_for_writers_to_close(reader: &mut File) {
+    // SAFETY: fcntl reads and then sets the status flags of a descriptor `reader` owns.
+    let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: as above.
+    let set = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+    let mut buffer = [0_u8; 4096];
+    wait_for(|| match reader.read(&mut buffer) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(error) => panic!("reading the FIFO failed: {error}"),
+    });
 }
 
 /// User plus system CPU seconds a live process has consumed so far.
@@ -1762,6 +1838,20 @@ fn scheduling_ticks_and_status_polls_do_not_pay_for_terminal_history() {
             params![HISTORY],
         )
         .unwrap();
+    // Each copied row carries the template's record of where it may run, as a submission's does.
+    writer
+        .execute(
+            "WITH RECURSIVE copy(number) AS (
+                 SELECT 1 UNION ALL SELECT number + 1 FROM copy WHERE number < ?1
+             )
+             INSERT INTO run_placement_scopes
+                 (run_id, allowed_runtimes_json, required_capabilities_json)
+             SELECT 'history-' || number, allowed_runtimes_json, required_capabilities_json
+             FROM run_placement_scopes, copy
+             WHERE run_id = 'history-template'",
+            params![HISTORY],
+        )
+        .unwrap();
     writer.execute_batch("COMMIT").unwrap();
     drop(writer);
 
@@ -2074,6 +2164,20 @@ fn snapshots_and_log_reads_do_not_pay_for_terminal_history() {
             params![HISTORY],
         )
         .unwrap();
+    // Each copied row carries the template's record of where it may run, as a submission's does.
+    writer
+        .execute(
+            "WITH RECURSIVE copy(number) AS (
+                 SELECT 1 UNION ALL SELECT number + 1 FROM copy WHERE number < ?1
+             )
+             INSERT INTO run_placement_scopes
+                 (run_id, allowed_runtimes_json, required_capabilities_json)
+             SELECT 'history-' || number, allowed_runtimes_json, required_capabilities_json
+             FROM run_placement_scopes, copy
+             WHERE run_id = 'history-template'",
+            params![HISTORY],
+        )
+        .unwrap();
     writer.execute_batch("COMMIT").unwrap();
     drop(writer);
 
@@ -2144,9 +2248,7 @@ fn a_busy_protocol_read_is_refused_as_retryable_contention() {
     let temporary = TestDirectory::new("busy-protocol-read");
     let state = temporary.path().join("state");
     fs::create_dir(&state).unwrap();
-    // The bootstrap broker runs under the default busy bound, because the test's own snapshot
-    // polls open the spool while the broker is still creating it. Only the read below, which
-    // the test expects to be refused, gets the short bound.
+    // Only the read below, which the test expects to be refused, gets the short bound.
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
     assert!(broker.terminate().success());
     fs::write(state.join("config.json"), r#"{"database_timeout":0.05}"#).unwrap();
@@ -2874,12 +2976,27 @@ fn exhausted_identity_commit_contention_aborts_worker_and_allows_idle_exit() {
     let temporary = TestDirectory::new("identity-contention-exhausted");
     let state = temporary.path().join("state");
     let checkout = temporary.path().join("checkout");
-    fs::create_dir(&state).unwrap();
-    fs::write(state.join("config.json"), r#"{"database_timeout":0.05}"#).unwrap();
     fs::create_dir(&checkout).unwrap();
     let marker = temporary.path().join("worker-must-not-run");
-    let mut broker =
-        RunningBroker::start_with_options(&state, &[("jobs", 1)], &["--idle-timeout", "0.4"]);
+    let holder_entered = temporary.path().join("holder-entered");
+    let holder_release = temporary.path().join("holder-release");
+    // The broker under test exits once idle for 0.4 seconds, so it must have the row from its
+    // first pass: a submission after it starts would have to arrive within that time. A first
+    // broker therefore takes the submission while a held check fills its one slot, and stops
+    // without admitting it.
+    let mut first = RunningBroker::start(&state, &[("jobs", 1)]);
+    submit_ok(
+        &state,
+        &Submission {
+            run_id: "identity-holder",
+            kind: "check",
+            repository: "repo-b",
+            checkout: &checkout,
+            command: blocking_command(&holder_entered, &holder_release, None),
+            gate_run_id: None,
+        },
+    );
+    wait_for(|| holder_entered.exists());
     let fifo = state.join("logs/identity-exhausted.log");
     assert!(
         Command::new("/usr/bin/mkfifo")
@@ -2899,16 +3016,28 @@ fn exhausted_identity_commit_contention_aborts_worker_and_allows_idle_exit() {
             gate_run_id: None,
         },
     );
+    first.signal_terminate();
+    fs::write(&holder_release, "release").unwrap();
+    assert!(first.wait().success());
+    assert_eq!(status(&state, "identity-exhausted")["status"], "queued");
+    fs::write(state.join("config.json"), r#"{"database_timeout":0.05}"#).unwrap();
+    let mut broker =
+        RunningBroker::start_with_options(&state, &[("jobs", 1)], &["--idle-timeout", "0.4"]);
     wait_for(|| {
         let row = status(&state, "identity-exhausted");
         row["status"] == "running" && row["worker_pid"].is_null()
     });
 
     let locker = lock_queue_writes(&state);
-    let _fifo_reader = OpenOptions::new().read(true).open(&fifo).unwrap();
-    // Hold the write lock beyond the identity-commit retry bound so the broker must abort
-    // the unrecorded worker instead of spinning indefinitely.
-    thread::sleep(Duration::from_millis(2200));
+    // Opening the log meets the broker's own opening of it, which it does just before it
+    // starts the worker with the log as its output.
+    let mut log = OpenOptions::new().read(true).open(&fifo).unwrap();
+    // Hold the write lock until the broker has spent its identity-commit retries and ended
+    // the worker it started, so it must abort the unrecorded worker instead of spinning
+    // indefinitely. The log ends once neither the broker nor that worker holds it. The
+    // retries are bounded by the broker's own clock, so the test waits for their end rather
+    // than for a time that a descheduled broker could outlast.
+    wait_for_writers_to_close(&mut log);
     assert!(
         !marker.exists(),
         "worker ran while identity commit was blocked"
@@ -4665,6 +4794,315 @@ while PYTHON_TEST_ALIVE:
     assert!(broker.terminate().success());
 }
 
+/// Makes a directory the fixture reads as a cgroup a job created beneath its leaf: the membership
+/// and event files every cgroup has, with no process in it.
+fn fixture_child_cgroup(path: &Path) {
+    fs::create_dir(path).unwrap();
+    fs::write(path.join(".agcoord-members.json"), "{}").unwrap();
+    fs::write(path.join("cgroup.procs"), "").unwrap();
+    fs::write(path.join("cgroup.events"), "populated 0\n").unwrap();
+}
+
+/// Starts a fixture broker with one cpu-bound leaf per run. A test that needs retries sets a
+/// short wait for the first one, so it never waits for the production schedule.
+fn start_fixture_cleanup_broker(
+    state: &Path,
+    root: &Path,
+    retry_base: Option<&str>,
+) -> RunningBroker {
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&json!({
+            "bindings": {
+                "cpu": {"backend": "cgroup-v2", "kind": "cpu", "mode": "required", "unit": "logical-cpu"}
+            },
+            "cgroup_root": root,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let root_argument = root.to_str().unwrap();
+    let mut options = vec!["--cgroup-fixture", root_argument];
+    if let Some(base) = retry_base {
+        options.extend(["--cgroup-cleanup-retry-base", base]);
+    }
+    RunningBroker::start_with_options(state, &[("jobs", 1), ("cpu", 2)], &options)
+}
+
+/// Whether the broker still keeps a run manifest in its state directory.
+fn cgroup_manifest_exists(state: &Path) -> bool {
+    fs::read_dir(state.join("cgroup-v2")).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("run-"))
+    })
+}
+
+/// The status and code of each cleanup event in a run's resource receipt.
+fn cleanup_events(status: &Value) -> Vec<(String, String)> {
+    status["resource_receipt"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["stage"] == "cleanup")
+        .map(|event| {
+            (
+                event["status"].as_str().unwrap().to_owned(),
+                event["code"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Appends what the broker has written to its stderr so far, without waiting for more.
+fn drain_stderr(child: &mut Child, into: &mut String) {
+    let Some(pipe) = child.stderr.as_mut() else {
+        return;
+    };
+    // SAFETY: fcntl receives the live descriptor of the pipe that `child` owns; the flags it
+    // reads are restored before returning, so the pipe blocks again for a later read.
+    let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
+    unsafe {
+        libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+    let mut buffer = [0; 8192];
+    while let Ok(count @ 1..) = pipe.read(&mut buffer) {
+        into.push_str(&String::from_utf8_lossy(&buffer[..count]));
+    }
+    unsafe {
+        libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags);
+    }
+}
+
+#[test]
+fn cgroup_fixture_cleanup_removes_a_child_cgroup_the_job_created() {
+    let temporary = TestDirectory::new("cgroup-child-cleanup");
+    let state = temporary.path().join("state");
+    let root = temporary.path().join("delegated");
+    let checkout = temporary.path().join("checkout");
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    let mut broker = start_fixture_cleanup_broker(&state, &root, None);
+    let submission = Submission {
+        run_id: "cgroup-child-cleanup",
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: blocking_command(&entered, &release, None),
+        gate_run_id: None,
+    };
+    assert!(
+        submit_with_resources(&state, &submission, &[("cpu", 2)])
+            .status
+            .success()
+    );
+    wait_for(|| entered.exists());
+    // The job creates a cgroup beneath its leaf, then exits.
+    fixture_child_cgroup(&only_cgroup_leaf(&root).join("job-child"));
+    fs::write(&release, "release").unwrap();
+    let passed = wait_status(&state, submission.run_id, "passed");
+    assert_eq!(
+        cleanup_events(&passed),
+        [("recorded".to_owned(), "cleaned".to_owned())]
+    );
+    assert!(fs::read_dir(&root).unwrap().next().is_none());
+    assert!(!cgroup_manifest_exists(&state));
+    assert!(!state.join("cgroup-v2").join("owner.json").exists());
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn cgroup_fixture_cleanup_retries_a_populated_descendant_until_it_empties() {
+    let temporary = TestDirectory::new("cgroup-cleanup-retry");
+    let state = temporary.path().join("state");
+    let root = temporary.path().join("delegated");
+    let checkout = temporary.path().join("checkout");
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    let mut broker = start_fixture_cleanup_broker(&state, &root, Some("0.2"));
+    let submission = Submission {
+        run_id: "cgroup-cleanup-retry",
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: blocking_command(&entered, &release, None),
+        gate_run_id: None,
+    };
+    assert!(
+        submit_with_resources(&state, &submission, &[("cpu", 2)])
+            .status
+            .success()
+    );
+    wait_for(|| entered.exists());
+    let leaf = only_cgroup_leaf(&root);
+    // A populated child cgroup, which the broker must neither remove nor signal, while held.
+    let held = leaf.join("job-child");
+    fixture_child_cgroup(&held);
+    fs::write(held.join(FIXTURE_HELD), "").unwrap();
+    fs::write(&release, "release").unwrap();
+    let passed = wait_status(&state, submission.run_id, "passed");
+    assert_eq!(
+        cleanup_events(&passed),
+        [("failed".to_owned(), "leaf-populated".to_owned())]
+    );
+    assert!(leaf.is_dir());
+    assert!(cgroup_manifest_exists(&state));
+    // Once the child empties, a retry removes it, the leaf, and the manifest, which releases
+    // the owner record.
+    fs::remove_file(held.join(FIXTURE_HELD)).unwrap();
+    wait_for(|| fs::read_dir(&root).unwrap().next().is_none());
+    assert!(!cgroup_manifest_exists(&state));
+    assert!(!state.join("cgroup-v2").join("owner.json").exists());
+    let (status, stderr) = broker.terminate_with_stderr();
+    assert!(status.success());
+    assert!(
+        stderr.contains("AGCoord: cgroup cleanup of run cgroup-cleanup-retry succeeded"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("AGCoord: incident"), "{stderr}");
+}
+
+#[test]
+fn cgroup_fixture_cleanup_reports_one_incident_and_a_restart_retries_it() {
+    let temporary = TestDirectory::new("cgroup-cleanup-incident");
+    let state = temporary.path().join("state");
+    let root = temporary.path().join("delegated");
+    let checkout = temporary.path().join("checkout");
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    let mut broker = start_fixture_cleanup_broker(&state, &root, Some("0.05"));
+    let submission = Submission {
+        run_id: "cgroup-cleanup-incident",
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: blocking_command(&entered, &release, None),
+        gate_run_id: None,
+    };
+    assert!(
+        submit_with_resources(&state, &submission, &[("cpu", 2)])
+            .status
+            .success()
+    );
+    wait_for(|| entered.exists());
+    let leaf = only_cgroup_leaf(&root);
+    let held = leaf.join("job-child");
+    fixture_child_cgroup(&held);
+    fs::write(held.join(FIXTURE_HELD), "").unwrap();
+    fs::write(&release, "release").unwrap();
+    let passed = wait_status(&state, submission.run_id, "passed");
+    assert_eq!(
+        cleanup_events(&passed),
+        [("failed".to_owned(), "leaf-populated".to_owned())]
+    );
+    // The retries run on the broker's tick until the sixth failed attempt: one incident.
+    let mut stderr = String::new();
+    wait_for(|| {
+        drain_stderr(broker.child.as_mut().unwrap(), &mut stderr);
+        stderr.contains("AGCoord: incident: cgroup cleanup of run cgroup-cleanup-incident")
+    });
+    // The broker has stopped retrying, so freeing the child does not let it remove the leaf.
+    fs::remove_file(held.join(FIXTURE_HELD)).unwrap();
+    thread::sleep(Duration::from_millis(500));
+    assert!(leaf.is_dir());
+    assert!(cgroup_manifest_exists(&state));
+    let (status, rest) = broker.terminate_with_stderr();
+    stderr.push_str(&rest);
+    assert!(status.success());
+    assert_eq!(
+        stderr
+            .matches("AGCoord: incident: cgroup cleanup of run cgroup-cleanup-incident")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains(leaf.to_str().unwrap()), "{stderr}");
+    // A restart begins a new bounded series, and its first attempt removes the leftovers.
+    let mut broker = start_fixture_cleanup_broker(&state, &root, Some("0.05"));
+    wait_for(|| fs::read_dir(&root).unwrap().next().is_none());
+    assert!(!cgroup_manifest_exists(&state));
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn cgroup_fixture_leftover_manifest_refuses_startup_without_a_backend_until_restored() {
+    let temporary = TestDirectory::new("cgroup-cleanup-no-backend");
+    let state = temporary.path().join("state");
+    let root = temporary.path().join("delegated");
+    let checkout = temporary.path().join("checkout");
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    let mut broker = start_fixture_cleanup_broker(&state, &root, None);
+    let submission = Submission {
+        run_id: "cgroup-cleanup-no-backend",
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: blocking_command(&entered, &release, None),
+        gate_run_id: None,
+    };
+    assert!(
+        submit_with_resources(&state, &submission, &[("cpu", 2)])
+            .status
+            .success()
+    );
+    wait_for(|| entered.exists());
+    let held = only_cgroup_leaf(&root).join("job-child");
+    fixture_child_cgroup(&held);
+    fs::write(held.join(FIXTURE_HELD), "").unwrap();
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, submission.run_id, "passed");
+    // The broker stops with the cleanup still failed, so the manifest is the only record of the leaf.
+    assert!(broker.terminate().success());
+    assert!(cgroup_manifest_exists(&state));
+
+    // Without a cgroup-v2 binding no broker can retry that cleanup, so startup refuses.
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&json!({"bindings": {}})).unwrap(),
+    )
+    .unwrap();
+    let refused = run(&[
+        "serve",
+        "--state-dir",
+        state_argument(&state),
+        "--capacity",
+        "jobs=1",
+        "--idle-timeout",
+        "0.05",
+    ]);
+    assert!(!refused.status.success());
+    let refusal: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(refusal["code"], "broker-row-invalid");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("stored cgroup cleanup state has no configured native backend")
+    );
+    assert!(cgroup_manifest_exists(&state));
+    assert!(held.is_dir());
+
+    // Restoring the binding and freeing the child lets the startup retry remove the leftovers.
+    fs::remove_file(held.join(FIXTURE_HELD)).unwrap();
+    let mut broker = start_fixture_cleanup_broker(&state, &root, None);
+    wait_for(|| fs::read_dir(&root).unwrap().next().is_none());
+    assert!(!cgroup_manifest_exists(&state));
+    assert!(broker.terminate().success());
+}
+
 #[test]
 fn replacement_recovers_a_live_cgroup_worker_and_cleans_its_durable_leaf() {
     let temporary = TestDirectory::new("cgroup-crash-recovery");
@@ -5130,6 +5568,72 @@ fn replacement_refuses_a_cgroup_handle_that_no_longer_matches_its_manifest() {
     assert!(!marker.exists());
     assert!(fs::read_dir(&root).unwrap().next().is_none());
     assert!(replacement.terminate().success());
+}
+
+#[test]
+fn real_cgroup_cleanup_removes_a_child_cgroup_the_job_created() {
+    let Some(root) = real_cgroup_root() else {
+        return;
+    };
+    let temporary = TestDirectory::new("real-cgroup-child-cleanup");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&json!({
+            "bindings": {
+                "cgroup_slot": {"backend":"cgroup-v2", "kind":"generic", "mode":"required", "unit":"admission-unit"}
+            },
+            "cgroup_root": root,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1), ("cgroup_slot", 1)]);
+    assert_eq!(
+        snapshot(&state).unwrap()["resource_capabilities"]["cgroup-v2"]["available"],
+        true
+    );
+    // The job creates a cgroup beneath its own leaf, then exits.
+    let script = r#"
+import os
+from pathlib import Path
+
+for line in Path('/proc/self/mountinfo').read_text(encoding='ascii').splitlines():
+    left, separator, right = line.partition(' - ')
+    if separator and right.split()[0] == 'cgroup2':
+        os.mkdir(Path(left.split()[4]) / 'job-child')
+        break
+else:
+    raise AssertionError('isolated worker has no cgroup2 mount')
+"#;
+    let submission = Submission {
+        run_id: "real-cgroup-child-cleanup",
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: vec![
+            "/usr/bin/python3".to_owned(),
+            "-c".to_owned(),
+            script.to_owned(),
+        ],
+        gate_run_id: None,
+    };
+    assert!(
+        submit_with_resources(&state, &submission, &[("cgroup_slot", 1)])
+            .status
+            .success()
+    );
+    let passed = wait_status(&state, submission.run_id, "passed");
+    assert_eq!(
+        cleanup_events(&passed),
+        [("recorded".to_owned(), "cleaned".to_owned())]
+    );
+    assert_no_cgroup_owner(&root);
+    assert!(!cgroup_manifest_exists(&state));
+    assert!(broker.terminate().success());
 }
 
 #[test]
@@ -8163,14 +8667,8 @@ fn a_dead_land_worker_identity_cannot_advance_publication() {
             .success()
     );
     wait_for(|| process_state(worker_pid).is_none_or(|state| state == "Z"));
-    let locker = lock_queue_writes(&state);
-    let unlocker = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(500));
-        locker.execute_batch("ROLLBACK").unwrap();
-    });
-
     let worker_pid = worker_pid.to_string();
-    let (refused, database_busy_refusals) = run_after_transient_database_busy(&[
+    let phase = [
         "phase",
         "--state-dir",
         state_argument(&state),
@@ -8186,12 +8684,19 @@ fn a_dead_land_worker_identity_cannot_advance_publication() {
         row["head_sha"].as_str().unwrap(),
         "--phase",
         "gating",
-    ]);
-    unlocker.join().unwrap();
-    assert!(
-        database_busy_refusals > 0,
-        "the dead-worker phase probe did not exercise transient database contention"
+    ];
+    // The probe meets transient database contention: the lock is held until the probe has
+    // been refused for it, however long the host takes to start the probe.
+    let locker = lock_queue_writes(&state);
+    let contended = run(&phase);
+    locker.execute_batch("ROLLBACK").unwrap();
+    drop(locker);
+    assert!(!contended.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&contended.stderr).unwrap()["code"],
+        "broker-database-busy"
     );
+    let refused = run(&phase);
     assert!(!refused.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
@@ -8588,9 +9093,7 @@ fn migration_requires_a_complete_wal_checkpoint_before_backup() {
     let temporary = TestDirectory::new("migration-checkpoint");
     let state = temporary.path().join("state");
     fs::create_dir(&state).unwrap();
-    // The bootstrap broker runs under the default busy bound, because the test's own snapshot
-    // polls open the spool while the broker is still creating it. Only the migration below,
-    // which the test expects to be refused, gets the short bound.
+    // Only the migration below, which the test expects to be refused, gets the short bound.
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
     assert!(broker.terminate().success());
     fs::write(state.join("config.json"), r#"{"database_timeout":0.05}"#).unwrap();
@@ -9090,12 +9593,28 @@ fn write_overflow_executor(directory: &Path) -> PathBuf {
 }
 
 fn write_overflow_config(state: &Path, pool: Value) {
+    write_overflow_pools(state, vec![pool]);
+}
+
+fn write_overflow_pools(state: &Path, pools: Vec<Value>) {
     fs::create_dir_all(state).unwrap();
     fs::write(
         state.join("config.json"),
-        serde_json::to_vec(&json!({"overflow_pools": [pool]})).unwrap(),
+        serde_json::to_vec(&json!({"overflow_pools": pools})).unwrap(),
     )
     .unwrap();
+}
+
+/// Four copies of `pool` named `<name>-1` to `<name>-4`.  A pre-start failure excludes a
+/// run from its pool, so only a run with more pools than pre-start returns can use them all.
+fn four_pools(name: &str, pool: Value) -> Vec<Value> {
+    (1..=4)
+        .map(|index| {
+            let mut copy = pool.clone();
+            copy["name"] = json!(format!("{name}-{index}"));
+            copy
+        })
+        .collect()
 }
 
 fn submit_overflow_ok(state: &Path, submission: &Submission<'_>, resources: &[(&str, u64)]) {
@@ -10727,10 +11246,12 @@ fn a_victim_whose_leaf_is_not_reclaimed_ends_interrupted_with_its_receipt() {
         &[("cpu", 2), ("cgroup_slot", 1)],
     );
     wait_for(|| attempts_started(&path("victim-starts")) == 1);
-    // The victim's leaf gains a child group, so once the attempt is stopped the leaf is
-    // still populated and cannot be removed.
+    // The victim's leaf gains a child group that still holds a process, so once the attempt is
+    // stopped the leaf is still populated and cannot be removed.
     let leaf = only_cgroup_leaf(&root);
-    fs::create_dir(leaf.join("nested")).unwrap();
+    let nested = leaf.join("nested");
+    fixture_child_cgroup(&nested);
+    fs::write(nested.join(FIXTURE_HELD), "").unwrap();
 
     // The starving check preempts the victim.  Its processes are gone, but what the
     // attempt held is not reclaimed, so it is not run again: it ends interrupted, and its
@@ -11862,6 +12383,18 @@ fn a_slow_start_keeps_the_whole_runtime_counted_from_the_running_report() {
     wait_for(|| line_count(&attempts) == 1);
     let placed = status(&state, "check-long");
     assert_eq!(placed["overflow_stages"]["running"], Value::Null);
+    // The list snapshot carries the same stage times, so a list can tell a job still being
+    // prepared from one whose command is running.
+    let listed_stages = |state: &Path| {
+        snapshot(state).unwrap()["active"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["run_id"] == "check-long")
+            .unwrap()["overflow_stages"]
+            .clone()
+    };
+    assert_eq!(listed_stages(&state), placed["overflow_stages"]);
 
     // The machine took fifty minutes to start the command.
     set_overflow_clock(&state, 3000);
@@ -11871,25 +12404,37 @@ fn a_slow_start_keeps_the_whole_runtime_counted_from_the_running_report() {
         serde_json::from_slice(&fs::read(temporary.path().join("report.json")).unwrap()).unwrap();
     assert_eq!(report["stage"], "running");
 
-    // Reaching running lowered the reservation from the start wait and runtime to the 3000
-    // seconds it took plus the runtime.
+    // Reaching running lowered the reservation from the start wait and runtime to the time it
+    // took, counted in whole seconds rounded up, plus the runtime. That time is the 3000
+    // seconds the clock moved plus however long the host took between the two reports, so
+    // it is read from the recorded stage times rather than assumed.
+    let stages = status(&state, "check-long")["overflow_stages"].clone();
+    let started_after = seconds_between(
+        stages["placed"].as_str().unwrap(),
+        stages["running"].as_str().unwrap(),
+    );
+    assert!(started_after >= 3000.0, "{started_after}");
     let used = snapshot(&state).unwrap()["overflow_pools"][0]["budget"]["used_cpu_hours"]
         .as_f64()
         .unwrap()
         * 3600.0;
+    // The bounds allow for the reservation's conversion to CPU-hours and back.
     assert!(
-        (2.0 * (3000.0 + 1.0 + 3600.0)..=2.0 * (3002.0 + 3600.0)).contains(&used),
-        "{used}"
+        (2.0 * (started_after + 3600.0) - 0.01..=2.0 * (started_after + 1.0 + 3600.0) + 0.01)
+            .contains(&used),
+        "{used} CPU-seconds for a command started {started_after} seconds after placement"
     );
+    assert!(used < 2.0 * (7200.0 + 3600.0), "{used}");
 
-    // An hour after placement, the command has run for less than the pool's runtime.
-    set_overflow_clock(&state, 3000 + 3599);
+    // An hour and more after placement, the command has run for less than the pool's runtime.
+    set_overflow_clock(&state, 3000 + 3600 - CLOCK_MARGIN);
     complete_a_broker_pass(&state, &checkout, "runtime");
     let running = status(&state, "check-long");
     assert_eq!(running["status"], "running");
     assert_eq!(running["cancel_requested"], false);
     let stages = &running["overflow_stages"];
     assert_eq!(stages["running"], report["at"]);
+    assert_eq!(&listed_stages(&state), stages);
     assert!(stages["placed"].as_str().unwrap() < stages["running"].as_str().unwrap());
     for unobserved in ["image_pushed", "submitted", "scheduled", "finished"] {
         assert_eq!(stages[unobserved], Value::Null, "{unobserved}");
@@ -11918,16 +12463,18 @@ fn a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_
     let never = temporary.path().join("never");
     let attempts = temporary.path().join("attempts");
     let executor = write_reporting_executor(temporary.path(), &never, &attempts);
-    write_overflow_config(
+    write_overflow_pools(
         &state,
-        json!({
-            "name": "slow",
-            "capacities": {"jobs": 1, "cpu": 2},
-            "executor": [executor.to_str().unwrap()],
-            "max_start_wait": 600,
-            "max_runtime": 3600,
-            "failure_threshold": 10,
-        }),
+        four_pools(
+            "slow",
+            json!({
+                "capacities": {"jobs": 1, "cpu": 2},
+                "executor": [executor.to_str().unwrap()],
+                "max_start_wait": 600,
+                "max_runtime": 3600,
+                "failure_threshold": 10,
+            }),
+        ),
     );
     set_overflow_clock(&state, 0);
     let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
@@ -11948,8 +12495,8 @@ fn a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_
     let mut offset = 0;
     for attempt in 1..=4 {
         wait_for(|| line_count(&attempts) == attempt);
-        // Just short of the start wait, the placement holds.
-        set_overflow_clock(&state, offset + 599);
+        // Short of the start wait, the placement holds.
+        set_overflow_clock(&state, offset + 600 - CLOCK_MARGIN);
         complete_a_broker_pass(&state, &checkout, &format!("start-wait-{attempt}"));
         assert_eq!(status(&state, "check-unstarted")["status"], "running");
         assert_eq!(line_count(&attempts), attempt);
@@ -11970,12 +12517,17 @@ fn a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_
         log.contains("did not start check-unstarted after 3 requeues"),
         "{log}"
     );
-    // Failing before the provider accepted the job counts toward the pool's threshold and
-    // backs nothing off.
-    let pool = &snapshot(&state).unwrap()["overflow_pools"][0];
-    assert_eq!(pool["consecutive_prestart_failures"], 4, "{pool}");
-    assert_eq!(pool["capacity_backoff"], Value::Null, "{pool}");
-    assert_eq!(pool["consecutive_start_wait_timeouts"], 0, "{pool}");
+    // Failing before the provider accepted the job counts toward each pool's threshold,
+    // excludes the run from that pool so each attempt used the next one, and backs nothing
+    // off.
+    for pool in snapshot(&state).unwrap()["overflow_pools"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(pool["consecutive_prestart_failures"], 1, "{pool}");
+        assert_eq!(pool["capacity_backoff"], Value::Null, "{pool}");
+        assert_eq!(pool["consecutive_start_wait_timeouts"], 0, "{pool}");
+    }
     assert!(broker.terminate().success());
 }
 
@@ -12086,7 +12638,7 @@ fn a_start_wait_timeout_after_submission_backs_the_pool_off_without_charging_any
         assert_eq!(backoff_state["reason"], "overflow-start-wait-exceeded");
         assert!(backoff_state["until"].is_string(), "{record}");
         // During the backoff the pool takes no new job.
-        set_overflow_clock(&state, offset + backoff - 2);
+        set_overflow_clock(&state, offset + backoff - CLOCK_MARGIN);
         complete_a_broker_pass(&state, &checkout, &format!("backoff-{timeout}"));
         assert_eq!(status(&state, "check-waiting")["status"], "queued");
         assert_eq!(line_count(&attempts), timeout);
@@ -12443,15 +12995,17 @@ fn a_follower_that_sees_a_run_requeued_or_ended_finds_the_coordinator_line_in_it
     )
     .unwrap();
     fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
-    write_overflow_config(
+    write_overflow_pools(
         &state,
-        json!({
-            "name": "never",
-            "capacities": {"jobs": 1, "cpu": 2},
-            "executor": [executor.to_str().unwrap()],
-            "max_runtime": 60,
-            "failure_threshold": 10,
-        }),
+        four_pools(
+            "never",
+            json!({
+                "capacities": {"jobs": 1, "cpu": 2},
+                "executor": [executor.to_str().unwrap()],
+                "max_runtime": 60,
+                "failure_threshold": 10,
+            }),
+        ),
     );
     // The broker stops itself right after each commit that returns the run to the queue or
     // ends it, which is when a follower can first see that row.
@@ -12481,8 +13035,8 @@ fn a_follower_that_sees_a_run_requeued_or_ended_finds_the_coordinator_line_in_it
         let log = follower_log(&state, "check-unstarted");
         assert!(
             log.ends_with(&format!(
-                "executor could not start\nAGCoord: overflow pool never did not start \
-                 check-unstarted; requeued at its original position (return {returns}/3)\n"
+                "executor could not start\nAGCoord: overflow pool never-{returns} did not \
+                 start check-unstarted; requeued at its original position (return {returns}/3)\n"
             )),
             "{log}"
         );
@@ -12495,8 +13049,8 @@ fn a_follower_that_sees_a_run_requeued_or_ended_finds_the_coordinator_line_in_it
     assert_eq!(ended["status"], "interrupted");
     assert_eq!(ended["failure_reason"], "overflow-not-started");
     let log = follower_log(&state, "check-unstarted");
-    let closing = "AGCoord: overflow pool never did not start check-unstarted after 3 requeues; \
-                   ending interrupted (overflow-not-started)\n";
+    let closing = "AGCoord: overflow pool never-4 did not start check-unstarted after 3 \
+                   requeues; ending interrupted (overflow-not-started)\n";
     assert!(log.ends_with(closing), "{log}");
     assert_eq!(ended["log_bytes"], log.len());
     signal_process(broker.pid(), "-CONT");
@@ -12544,7 +13098,7 @@ fn an_executor_stopped_at_the_start_wait_without_confirming_ends_without_a_verdi
     wait_for(|| entered.exists());
     // Without max_start_wait, the start wait is the 900-second start allowance, shorter
     // than this pool's runtime, counted from placement.
-    set_overflow_clock(&state, 899);
+    set_overflow_clock(&state, 900 - CLOCK_MARGIN);
     complete_a_broker_pass(&state, &checkout, "silent");
     assert_eq!(status(&state, "check-silent")["status"], "running");
     set_overflow_clock(&state, 900);
@@ -12927,6 +13481,7 @@ fn an_unstarted_overflow_executor_requeues_preserving_order_and_trips_the_pool()
                 "executor": [broken.to_str().unwrap()],
                 "max_runtime": 60,
                 "probe_after": 3600,
+                "failure_threshold": 2,
             },
             {
                 "name": "backup",
@@ -12968,8 +13523,9 @@ fn an_unstarted_overflow_executor_requeues_preserving_order_and_trips_the_pool()
     );
     wait_for(|| backup_entered.exists());
 
-    // Submit check-earlier then check-later. check-earlier hits 3 consecutive pre-start
-    // failures on broken, trips broken to unavailable, and stays ahead of check-later.
+    // Submit check-earlier then check-later. Each fails before start on broken once, which
+    // excludes it from broken; the two consecutive failures trip broken to unavailable, and
+    // check-earlier stays ahead of check-later.
     for (run_id, repo) in [("check-earlier", "repo-a"), ("check-later", "repo-b")] {
         submit_overflow_ok(
             &state,
@@ -15170,6 +15726,230 @@ fn unified_runtimes_filter_capabilities_and_propagate_privileged_placement() {
 }
 
 #[test]
+fn every_row_reports_the_runtimes_it_may_use_and_the_capabilities_it_requires() {
+    let temporary = TestDirectory::new("allowed-runtimes");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    let executor = temporary.path().join("executor");
+    fs::write(
+        &executor,
+        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    let pool = |name: &str| {
+        json!({
+            "name": name,
+            "capacities": {"jobs": 2, "cpu": 4},
+            "executor": [executor.to_str().unwrap()],
+            "wait_threshold": 1,
+            "max_runtime": 60,
+        })
+    };
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&json!({
+            "capabilities": ["kvm"],
+            "overflow_pools": [pool("zeta"), pool("alpha")],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut broker = RunningBroker::start(&state, &[("jobs", 2), ("cpu", 2)]);
+
+    // (run, placement environment, allowed_runtimes, required_capabilities)
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], Value, Value);
+    let cases: [Case<'_>; 6] = [
+        (
+            "check-unrestricted",
+            &[("_AGCOORD_OVERFLOW", "1")],
+            Value::Null,
+            json!([]),
+        ),
+        ("check-no-overflow", &[], json!(["local"]), json!([])),
+        (
+            "check-selected",
+            &[
+                ("_AGCOORD_OVERFLOW", "1"),
+                ("_AGCOORD_RUNTIMES", r#"["zeta","local","alpha"]"#),
+            ],
+            json!(["local", "alpha", "zeta"]),
+            json!([]),
+        ),
+        (
+            "check-pool-only",
+            &[
+                ("_AGCOORD_OVERFLOW", "1"),
+                ("_AGCOORD_RUNTIMES", r#"["zeta"]"#),
+            ],
+            json!(["zeta"]),
+            json!([]),
+        ),
+        (
+            "check-capability",
+            &[
+                ("_AGCOORD_OVERFLOW", "1"),
+                ("_AGCOORD_CAPABILITIES", r#"["kvm"]"#),
+            ],
+            Value::Null,
+            json!(["kvm"]),
+        ),
+        (
+            "check-local-capability",
+            &[("_AGCOORD_CAPABILITIES", r#"["kvm"]"#)],
+            json!(["local"]),
+            json!(["kvm"]),
+        ),
+    ];
+    for (run_id, environment, allowed, required) in &cases {
+        let submission = Submission {
+            run_id,
+            kind: "check",
+            repository: run_id,
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        };
+        assert_submitted(
+            &submission,
+            submit_in_worktree(&state, &submission, &[("cpu", 1)], environment, None),
+        );
+        let accepted = status(&state, run_id);
+        assert_eq!(accepted["allowed_runtimes"], *allowed, "{run_id} accepted");
+        assert_eq!(accepted["required_capabilities"], *required, "{run_id}");
+        let finished = wait_status(&state, run_id, "passed");
+        assert_eq!(finished["allowed_runtimes"], *allowed, "{run_id} finished");
+        assert_eq!(finished["required_capabilities"], *required, "{run_id}");
+    }
+    let listed = snapshot(&state).unwrap();
+    for (run_id, _environment, allowed, required) in &cases {
+        let row = listed["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["run_id"] == *run_id)
+            .unwrap();
+        assert_eq!(row["allowed_runtimes"], *allowed, "{run_id} listed");
+        assert_eq!(row["required_capabilities"], *required, "{run_id} listed");
+    }
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn an_owner_records_where_rows_an_earlier_broker_accepted_may_run() {
+    let temporary = TestDirectory::new("allowed-runtimes-upgrade");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    let executor = temporary.path().join("executor");
+    fs::write(
+        &executor,
+        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&json!({
+            "capabilities": ["kvm"],
+            "overflow_pools": [{
+                "name": "zeta",
+                "capacities": {"jobs": 2, "cpu": 4},
+                "executor": [executor.to_str().unwrap()],
+                "wait_threshold": 1,
+                "max_runtime": 60,
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1), ("cpu", 2)]);
+    let submit_row = |run_id: &str, command: &[&str], environment: &[(&str, &str)]| {
+        let submission = Submission {
+            run_id,
+            kind: "check",
+            repository: run_id,
+            checkout: &checkout,
+            command: command.iter().map(|part| (*part).to_owned()).collect(),
+            gate_run_id: None,
+        };
+        assert_submitted(
+            &submission,
+            submit_in_worktree(&state, &submission, &[("cpu", 1)], environment, None),
+        );
+    };
+    submit_row(
+        "check-ran-on-pool",
+        &["/bin/true"],
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_RUNTIMES", r#"["zeta"]"#),
+        ],
+    );
+    assert_eq!(
+        wait_status(&state, "check-ran-on-pool", "passed")["pool"],
+        "zeta"
+    );
+    submit_row(
+        "check-ran-here",
+        &["/bin/true"],
+        &[("_AGCOORD_OVERFLOW", "1")],
+    );
+    assert_eq!(
+        wait_status(&state, "check-ran-here", "passed")["pool"],
+        Value::Null
+    );
+    let release = temporary.path().join("release");
+    let hold = format!(
+        "while [ -d '{}' ] && [ ! -e '{}' ]; do sleep 0.05; done",
+        temporary.path().display(),
+        release.display()
+    );
+    submit_row("check-holder", &["/bin/sh", "-c", &hold], &[]);
+    wait_status(&state, "check-holder", "running");
+    submit_row(
+        "check-waiting",
+        &["/bin/true"],
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_RUNTIMES", r#"["local"]"#),
+            ("_AGCOORD_CAPABILITIES", r#"["kvm"]"#),
+        ],
+    );
+    assert_eq!(status(&state, "check-waiting")["status"], "queued");
+    broker.kill();
+
+    // The spool as a broker that predates the record left it.
+    Connection::open(state.join("queue.sqlite3"))
+        .unwrap()
+        .execute("DELETE FROM run_placement_scopes", [])
+        .unwrap();
+
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1), ("cpu", 2)]);
+    // A row that had started kept no environment: it reports the runtime it ran on.
+    let on_pool = status(&state, "check-ran-on-pool");
+    assert_eq!(on_pool["allowed_runtimes"], json!(["zeta"]));
+    assert_eq!(on_pool["required_capabilities"], json!([]));
+    let here = status(&state, "check-ran-here");
+    assert_eq!(here["allowed_runtimes"], json!(["local"]));
+    assert_eq!(here["required_capabilities"], json!([]));
+    // A queued row still held its submission, which resolves as it would have then, and
+    // keeps that answer once it has run.
+    let queued = status(&state, "check-waiting");
+    assert_eq!(queued["allowed_runtimes"], json!(["local"]));
+    assert_eq!(queued["required_capabilities"], json!(["kvm"]));
+    fs::write(&release, "").unwrap();
+    let waiting = wait_status(&state, "check-waiting", "passed");
+    assert_eq!(waiting["allowed_runtimes"], json!(["local"]));
+    assert_eq!(waiting["required_capabilities"], json!(["kvm"]));
+    assert!(snapshot(&state).is_some());
+    assert!(broker.terminate().success());
+}
+
+#[test]
 fn local_userns_probe_availability_controls_local_userns_admission() {
     let temporary = TestDirectory::new("local-userns-probe");
     let state = temporary.path().join("state");
@@ -15798,46 +16578,8 @@ fn land_batch_retains_history_across_bisect_follower_views_and_requeue() {
 }
 
 fn socket_rpc_call(state_dir: &Path, request: &Value) -> Value {
-    let sock_path = state_dir.join("broker.sock");
-    let raw_bytes = sock_path.as_os_str().as_bytes();
-    let c_path = std::ffi::CString::new(raw_bytes).unwrap();
-    let raw_fd =
-        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
-    assert!(raw_fd >= 0);
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    let mut _dir_fd = None;
-    let connect_c_path = if c_path.as_bytes_with_nul().len() <= addr.sun_path.len() {
-        c_path
-    } else {
-        let dir_c = std::ffi::CString::new(state_dir.as_os_str().as_bytes()).unwrap();
-        let raw_dir = unsafe {
-            libc::open(
-                dir_c.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        assert!(raw_dir >= 0);
-        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
-        let proc_path = format!("/proc/self/fd/{}/broker.sock", dir_fd.as_raw_fd());
-        _dir_fd = Some(dir_fd);
-        std::ffi::CString::new(proc_path).unwrap()
-    };
-    let path_bytes = connect_c_path.as_bytes_with_nul();
-    assert!(path_bytes.len() <= addr.sun_path.len());
-    for (slot, byte) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
-        *slot = *byte as libc::c_char;
-    }
-    let addr_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            (&raw const addr).cast::<libc::sockaddr>(),
-            addr_len,
-        )
-    };
-    assert_eq!(rc, 0, "connect failed: {}", std::io::Error::last_os_error());
+    let fd =
+        connect_broker_socket(state_dir).unwrap_or_else(|error| panic!("connect failed: {error}"));
 
     let body = serde_json::to_vec(request).unwrap();
     let mut framed = Vec::with_capacity(4 + body.len());

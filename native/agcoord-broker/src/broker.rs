@@ -61,6 +61,8 @@ pub struct ServeOptions {
     /// A cgroup directory whose processes the wait counts instead of the broker's own
     /// (tests only).
     pub cleanup_cgroup: Option<PathBuf>,
+    /// The wait before a failed cgroup cleanup's first retry (tests only).
+    pub cgroup_cleanup_retry_base: Option<Duration>,
 }
 
 pub struct Broker {
@@ -336,7 +338,8 @@ impl Broker {
                         "broker-config-invalid",
                         format!("cannot initialize cgroup-v2 backend: {}", error.code),
                     )
-                })?,
+                })?
+                .with_cleanup_retry_base(options.cgroup_cleanup_retry_base),
             )
         } else {
             None
@@ -388,6 +391,21 @@ impl Broker {
             return Err(AppError::new(
                 "broker-row-invalid",
                 "stored cgroup recovery state has no configured native backend",
+            ));
+        }
+        if cgroup_backend.is_none()
+            && cgroup::CgroupBackend::has_leftover_manifests(&options.state_dir).map_err(
+                |error| {
+                    AppError::new(
+                        "broker-row-invalid",
+                        format!("cannot read the cgroup cleanup records: {}", error.code),
+                    )
+                },
+            )?
+        {
+            return Err(AppError::new(
+                "broker-row-invalid",
+                "stored cgroup cleanup state has no configured native backend",
             ));
         }
         if project_quota_backend.is_none()
@@ -452,6 +470,22 @@ impl Broker {
                         ),
                     )
                 })?;
+            }
+            let live_runs: BTreeSet<String> = runs
+                .iter()
+                .filter(|run| matches!(run.status.as_str(), "queued" | "running"))
+                .map(|run| run.run_id.clone())
+                .collect();
+            for notice in backend
+                .recover_leftover_cleanups(&live_runs, Instant::now())
+                .map_err(|error| {
+                    AppError::new(
+                        "broker-row-invalid",
+                        format!("cannot read the cgroup cleanup records: {}", error.code),
+                    )
+                })?
+            {
+                eprintln!("{notice}");
             }
         }
         if let Some(backend) = &project_quota_backend {
@@ -634,6 +668,7 @@ impl Broker {
                 return self.graceful_shutdown();
             }
             self.socket.serve_pending(&self.paths.state_dir, 64);
+            self.retry_cgroup_cleanups();
             match self.pump_once() {
                 Ok(()) => {}
                 Err(error) if error.code == "broker-database-busy" => {
@@ -1027,6 +1062,8 @@ impl Broker {
             return Ok(None);
         }
         let clock = overflow::clock(connection, &self.paths.state_dir)?;
+        let exclusions = overflow::exclusions(connection)?;
+        let none_excluded = BTreeSet::new();
         for run in &state.queued {
             let blockers = local_blockers(
                 run,
@@ -1042,6 +1079,7 @@ impl Broker {
                 continue;
             };
             let waited = overflow::waited(connection, &run.created_at)?;
+            let excluded = exclusions.get(&run.run_id).unwrap_or(&none_excluded);
             for pool in &self.overflow_pools {
                 let (offer, retry_in) = overflow::pool_offer_wait(
                     connection,
@@ -1049,6 +1087,7 @@ impl Broker {
                     &run.resources,
                     allowed_runtimes.as_ref(),
                     &required_capabilities,
+                    excluded,
                     waited,
                     &state.active,
                     &state.placed,
@@ -1469,6 +1508,7 @@ impl Broker {
                 connection,
                 &current,
                 &self.overflow_pools,
+                &self.local_runtime,
                 &self.paths.logs,
                 &overflow::clock(connection, &self.paths.state_dir)?,
             )?
@@ -1533,16 +1573,27 @@ impl Broker {
                     self.stop_at("finish-commit");
                     return Ok(());
                 }
-                overflow::UnstartedOutcome::Exhausted { pool, returns } => {
-                    self.log_finish(
-                        &run.run_id,
-                        &[format!(
+                ended @ (overflow::UnstartedOutcome::Exhausted { .. }
+                | overflow::UnstartedOutcome::NoRuntimeLeft { .. }) => {
+                    let line = match ended {
+                        overflow::UnstartedOutcome::NoRuntimeLeft { pool, excluded } => format!(
+                            "AGCoord: overflow pool {pool} did not start {}; no runtime left \
+                             for it: it is excluded from overflow pools {} after failing \
+                             there before start, and this machine may not or cannot hold \
+                             it; ending interrupted ({})",
+                            run.run_id,
+                            excluded.join(", "),
+                            overflow::EXECUTOR_NOT_STARTED,
+                        ),
+                        overflow::UnstartedOutcome::Exhausted { pool, returns } => format!(
                             "AGCoord: overflow pool {pool} did not start {} after {returns} \
                              requeues; ending interrupted ({})",
                             run.run_id,
                             overflow::EXECUTOR_NOT_STARTED,
-                        )],
-                    );
+                        ),
+                        _ => unreachable!(),
+                    };
+                    self.log_finish(&run.run_id, &[line]);
                     connection
                         .execute(
                             "UPDATE runs SET status = 'interrupted', phase = 'complete',
@@ -3496,6 +3547,16 @@ impl Broker {
             self.observe(&connection, run)?;
         }
         has_running_work_to_stop(&connection)
+    }
+
+    /// Retries the cgroup cleanups that are due, and writes the diagnostic line of each that
+    /// succeeded or gave up.
+    fn retry_cgroup_cleanups(&mut self) {
+        if let Some(backend) = self.cgroup_backend.as_mut() {
+            for notice in backend.retry_cleanups(Instant::now()) {
+                eprintln!("{notice}");
+            }
+        }
     }
 
     fn retry_batch_logs(&mut self, connection: &mut Connection) -> Result<()> {

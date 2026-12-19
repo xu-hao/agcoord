@@ -290,7 +290,14 @@ raise SystemExit(subprocess.call(argv))
                         "wait_threshold": 0,
                         "max_runtime": 60,
                         "failure_threshold": 3,
-                    }
+                    },
+                    {
+                        "name": "spare",
+                        "capacities": {"jobs": 1, "cpu": 4},
+                        "executor": [str(_passthrough(tmp_path / "spare-executor"))],
+                        "wait_threshold": 0,
+                        "max_runtime": 60,
+                    },
                 ]
             }
         ),
@@ -300,7 +307,10 @@ raise SystemExit(subprocess.call(argv))
     running = RunningCoordinator(state_dir, capacities={"jobs": 1, "cpu": 1})
     client = running.start()
     try:
-        for idx in (1, 2):
+        # A row that fails on flaky is excluded from it and runs on spare; a row that starts
+        # on flaky resets its count, so two failures, a start, and two more never trip it.
+        expected = ["spare", "spare", "flaky", "spare", "spare", "flaky"]
+        for idx, expected_pool in enumerate(expected, start=1):
             run_id = client.submit(
                 [sys.executable, "-c", "pass"],
                 checkout=str(checkout),
@@ -317,9 +327,10 @@ raise SystemExit(subprocess.call(argv))
                 f"{run_id} never finished",
             )
             assert row["status"] == "passed", row
-            assert row["pool"] == "flaky"
+            assert row["pool"] == expected_pool, row
 
         pool = client.snapshot()["overflow_pools"][0]
+        assert pool["consecutive_prestart_failures"] == 0
         assert pool["available"] is True
         assert pool["unavailable_since"] is None
         assert pool["last_error"] is None
@@ -345,15 +356,18 @@ exit 123
     (state_dir / "config.json").write_text(
         json.dumps(
             {
+                # Each failure excludes the row from that pool, so only a row with more
+                # pools than returns can reach the bound on returns.
                 "overflow_pools": [
                     {
-                        "name": "only-pool",
+                        "name": f"pool-{index}",
                         "capacities": {"jobs": 1, "cpu": 4},
                         "executor": [str(always_unstarted)],
                         "wait_threshold": 0,
                         "max_runtime": 60,
                         "failure_threshold": 10,
                     }
+                    for index in range(1, 6)
                 ]
             }
         ),
@@ -383,8 +397,11 @@ exit 123
         assert row["status"] == "interrupted"
         assert row["exit_status"] == 125
         assert row["failure_reason"] == "overflow-not-started"
-        # Default bound of 3 returns allows 4 total placement attempts before ending interrupted.
+        # Default bound of 3 returns allows 4 total placement attempts before ending
+        # interrupted, one on each of four pools; the fifth pool is never tried.
         assert len(attempts_log.read_text(encoding="utf-8").splitlines()) == 4
+        log_text = (state_dir / "logs" / f"{run_id}.log").read_text(encoding="utf-8")
+        assert "after 3 requeues" in log_text, log_text
     finally:
         running.stop()
 
@@ -609,17 +626,19 @@ raise SystemExit(subprocess.call(argv))
     running = RunningCoordinator(state_dir, capacities={"jobs": 1, "cpu": 1})
     client = running.start()
     try:
-        # Trip the pool using a job with cpu=2 (cannot run locally). It fails 3 times,
-        # gets returned 3 times, and trips the pool to unavailable.
-        first_id = client.submit(
-            [sys.executable, "-c", "pass"],
-            checkout=str(checkout),
-            label="probe candidate 1",
-            resources={"cpu": 2},
-            overflow=True,
-            caller_pid=os.getpid(),
-            environment=caller_environment(),
-        )
+        # Trip the pool with three jobs of cpu=2 (none can run locally). Each fails once,
+        # which excludes it from the only pool it could use, so each ends interrupted, and
+        # the three failures in a row trip the pool to unavailable.
+        for index in range(1, 4):
+            client.submit(
+                [sys.executable, "-c", "pass"],
+                checkout=str(checkout),
+                label=f"probe candidate {index}",
+                resources={"cpu": 2},
+                overflow=True,
+                caller_pid=os.getpid(),
+                environment=caller_environment(),
+            )
         wait_for(
             lambda: client.snapshot()["overflow_pools"][0]["available"] is False,
             "pool never tripped to unavailable",
@@ -628,9 +647,7 @@ raise SystemExit(subprocess.call(argv))
         assert pool_t1["last_error"] == "initial auth failure"
         first_since = pool_t1["unavailable_since"]
 
-        # Submit two fresh jobs so multiple eligible jobs are waiting when cooldown expires;
-        # cancel first_id (which already used its 3 returns) so we isolate multi-job probing.
-        client.cancel(first_id)
+        # Submit two fresh jobs so multiple eligible jobs are waiting when cooldown expires.
         probe_events.write_text("", encoding="utf-8")
         mode_file.write_text(
             json.dumps({"mode": "fail", "error": "still broken during probe", "delay": 0.35}),
@@ -680,6 +697,10 @@ raise SystemExit(subprocess.call(argv))
             json.dumps({"mode": "run", "error": "", "delay": 0.0}),
             encoding="utf-8",
         )
+        # The failed probe excluded its job from the pool, its only runtime, so that job
+        # ended interrupted; the other became the next probe and restored the pool.
+        probed_id = records[0]["run_id"]
+        assert probed_id in {job_a, job_b}
         for jid in (job_a, job_b):
             row = wait_for(
                 lambda r=jid: (
@@ -688,8 +709,12 @@ raise SystemExit(subprocess.call(argv))
                 f"{jid} never finished after probe recovery",
                 timeout=10.0,
             )
-            assert row["status"] == "passed"
-            assert row["pool"] == "probed"
+            if jid == probed_id:
+                assert row["status"] == "interrupted", row
+                assert row["failure_reason"] == "overflow-not-started"
+            else:
+                assert row["status"] == "passed", row
+                assert row["pool"] == "probed"
 
         pool_restored = client.snapshot()["overflow_pools"][0]
         assert pool_restored["available"] is True
@@ -705,15 +730,16 @@ raise SystemExit(subprocess.call(argv))
             json.dumps({"mode": "fail", "error": "manual outage", "delay": 0.0}),
             encoding="utf-8",
         )
-        trip_id = client.submit(
-            [sys.executable, "-c", "pass"],
-            checkout=str(checkout),
-            label="trip again",
-            resources={"cpu": 2},
-            overflow=True,
-            caller_pid=os.getpid(),
-            environment=caller_environment(),
-        )
+        for index in range(1, 4):
+            client.submit(
+                [sys.executable, "-c", "pass"],
+                checkout=str(checkout),
+                label=f"trip again {index}",
+                resources={"cpu": 2},
+                overflow=True,
+                caller_pid=os.getpid(),
+                environment=caller_environment(),
+            )
         wait_for(
             lambda: client.snapshot()["overflow_pools"][0]["available"] is False,
             "pool did not trip a second time",
@@ -726,6 +752,15 @@ raise SystemExit(subprocess.call(argv))
         assert reset_json.returncode == 0, reset_json.stderr
         receipt = json.loads(reset_json.stdout)
         assert receipt == {"pool": "probed", "available": True, "reset": True}
+        trip_id = client.submit(
+            [sys.executable, "-c", "pass"],
+            checkout=str(checkout),
+            label="after the reset",
+            resources={"cpu": 2},
+            overflow=True,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
         row = wait_for(
             lambda: (
                 s
@@ -902,7 +937,16 @@ exec "$@"
                         "max_runtime": 3600,
                         "failure_threshold": 1,
                         "probe_after": 3600,
-                    }
+                    },
+                    {
+                        # Keeps the job that fails on busy queued: it is excluded from busy
+                        # but may still wait for this pool.
+                        "name": "spare",
+                        "capacities": {"jobs": 1, "cpu": 4},
+                        "executor": [str(executor)],
+                        "wait_threshold": 3600,
+                        "max_runtime": 3600,
+                    },
                 ]
             }
         ),
@@ -960,6 +1004,10 @@ exec "$@"
             lambda: client.status(holder)["status"] == "passed",
             "the holder never finished",
         )
+        # The holder started there, which closed the breaker again; the job that opened it
+        # is excluded from the pool, so a fresh job opens it once more, now with the pool
+        # idle.
+        third = submit([sys.executable, "-c", "pass"], "opens the breaker again")
         # With the pool idle, the cooldown is all that keeps the probe back.
         idle = wait_for(
             lambda: (
@@ -977,9 +1025,262 @@ exec "$@"
 
         cooldown = instant(idle["probe_at"]) - instant(idle["unavailable_since"])
         assert abs(cooldown.total_seconds() - 3600) < 1, idle
-        assert client.status(second)["status"] == "queued"
-        client.cancel(second)
+        for waiting_id in (second, third):
+            row = client.status(waiting_id)
+            assert row["status"] == "queued", row
+            assert "excluded-pool:busy" in row["blocked_by"], row
+            client.cancel(waiting_id)
     finally:
         release.touch()
         running.stop()
 
+
+
+def _passthrough_unless_marked(path: Path, attempts_log: Path) -> Path:
+    """An executor that fails before start (123) for a command naming MISSING-IMAGE.
+
+    It records the run ID of every placement it receives and runs any other command."""
+    return _write_script(
+        path,
+        f"""#!{sys.executable}
+import os, subprocess, sys
+with open({str(attempts_log)!r}, "a", encoding="utf-8") as handle:
+    handle.write(os.environ["AGCOORD_RUN_ID"] + "\\n")
+argv = sys.argv[1:]
+argv = argv[argv.index("--") + 1:]
+if any("MISSING-IMAGE" in item for item in argv):
+    sys.stderr.write("cannot send toolchain image to the destination\\n")
+    raise SystemExit(123)
+raise SystemExit(subprocess.call(argv))
+""",
+    )
+
+
+def _passthrough(path: Path) -> Path:
+    return _write_script(
+        path,
+        """#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift
+    break
+  fi
+  shift
+done
+exec "$@"
+""",
+    )
+
+
+def _pools_config(state_dir: Path, pools: list[dict]) -> None:
+    state_dir.mkdir(parents=True, mode=0o700)
+    (state_dir / "config.json").write_text(
+        json.dumps({"overflow_pools": pools}), encoding="utf-8"
+    )
+
+
+def _terminal(client, run_id: str) -> dict:
+    return wait_for(
+        lambda: (
+            s
+            if (s := client.status(run_id))["status"] in {"passed", "failed", "interrupted"}
+            else None
+        ),
+        f"{run_id} never finished",
+    )
+
+
+def _marked_command() -> list[str]:
+    return [sys.executable, "-c", "pass", "MISSING-IMAGE"]
+
+
+def test_a_row_that_fails_before_start_on_a_pool_runs_on_the_next_allowed_pool(
+    tmp_path: Path,
+):
+    """#584's worked example: the failure belongs to the row, so the pool's breaker never
+    trips, and the row must not keep returning to the pool until its returns run out."""
+    checkout = _make_git_checkout(tmp_path)
+    picky_log = tmp_path / "picky.log"
+    picky = _passthrough_unless_marked(tmp_path / "picky-executor", picky_log)
+    other = _passthrough(tmp_path / "other-executor")
+    state_dir = tmp_path / "state"
+    _pools_config(
+        state_dir,
+        [
+            {
+                "name": "picky",
+                "capacities": {"jobs": 1, "cpu": 4},
+                "executor": [str(picky)],
+                "wait_threshold": 0,
+                "max_runtime": 60,
+                "failure_threshold": 10,
+            },
+            {
+                "name": "other",
+                "capacities": {"jobs": 1, "cpu": 4},
+                "executor": [str(other)],
+                "wait_threshold": 0,
+                "max_runtime": 60,
+            },
+        ],
+    )
+    running = RunningCoordinator(state_dir, capacities={"jobs": 1, "cpu": 1})
+    client = running.start()
+    try:
+        run_id = client.submit(
+            _marked_command(),
+            checkout=str(checkout),
+            label="needs an image picky lacks",
+            resources={"cpu": 2},
+            overflow=True,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
+        row = _terminal(client, run_id)
+        assert row["status"] == "passed", row
+        assert row["pool"] == "other", row
+        assert picky_log.read_text(encoding="utf-8").splitlines() == [run_id]
+        picky_state = client.snapshot()["overflow_pools"][0]
+        # The breaker counted the failure exactly as before.
+        assert picky_state["consecutive_prestart_failures"] == 1
+        assert picky_state["available"] is True
+    finally:
+        running.stop()
+
+
+def test_a_row_with_no_runtime_left_ends_interrupted_at_once_naming_the_excluded_pools(
+    tmp_path: Path,
+):
+    checkout = _make_git_checkout(tmp_path)
+    picky_log = tmp_path / "picky.log"
+    picky = _passthrough_unless_marked(tmp_path / "picky-executor", picky_log)
+    state_dir = tmp_path / "state"
+    _pools_config(
+        state_dir,
+        [
+            {
+                "name": "picky",
+                "capacities": {"jobs": 1, "cpu": 4},
+                "executor": [str(picky)],
+                "wait_threshold": 0,
+                "max_runtime": 60,
+                "failure_threshold": 10,
+            }
+        ],
+    )
+    # This machine can never hold two CPUs, so picky was the row's only runtime.
+    running = RunningCoordinator(state_dir, capacities={"jobs": 1, "cpu": 1})
+    client = running.start()
+    try:
+        run_id = client.submit(
+            _marked_command(),
+            checkout=str(checkout),
+            label="nowhere left",
+            resources={"cpu": 2},
+            overflow=True,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
+        row = _terminal(client, run_id)
+        assert row["status"] == "interrupted", row
+        assert row["exit_status"] == 125
+        assert row["failure_reason"] == "overflow-not-started"
+        assert picky_log.read_text(encoding="utf-8").splitlines() == [run_id]
+        log_text = (state_dir / "logs" / f"{run_id}.log").read_text(encoding="utf-8")
+        assert "no runtime left" in log_text and "picky" in log_text, log_text
+    finally:
+        running.stop()
+
+
+def test_a_pool_exclusion_is_reported_survives_a_restart_and_is_cleared_by_pool_reset(
+    tmp_path: Path,
+):
+    checkout = _make_git_checkout(tmp_path)
+    picky_log = tmp_path / "picky.log"
+    picky = _passthrough_unless_marked(tmp_path / "picky-executor", picky_log)
+    later = _passthrough(tmp_path / "later-executor")
+    state_dir = tmp_path / "state"
+    _pools_config(
+        state_dir,
+        [
+            {
+                "name": "picky",
+                "capacities": {"jobs": 1, "cpu": 4},
+                "executor": [str(picky)],
+                "wait_threshold": 0,
+                "max_runtime": 60,
+                "failure_threshold": 10,
+            },
+            {
+                # Still allowed, but the row has not waited long enough for it.
+                "name": "later",
+                "capacities": {"jobs": 1, "cpu": 4},
+                "executor": [str(later)],
+                "wait_threshold": 3600,
+                "max_runtime": 60,
+            },
+        ],
+    )
+    running = RunningCoordinator(state_dir, capacities={"jobs": 1, "cpu": 1})
+    client = running.start()
+    run_id = None
+    try:
+        run_id = client.submit(
+            _marked_command(),
+            checkout=str(checkout),
+            label="excluded from picky",
+            resources={"cpu": 2},
+            overflow=True,
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+        )
+        row = wait_for(
+            lambda: (
+                s
+                if (s := client.status(run_id))["status"] == "queued"
+                and "excluded-pool:picky" in s["blocked_by"]
+                else None
+            ),
+            "the row never reported its exclusion from picky",
+        )
+        assert row["pool"] is None
+
+        def reported() -> None:
+            shown = _run_agc(state_dir, "show", run_id, "--json")
+            assert shown.returncode == 0, shown.stderr
+            assert "excluded-pool:picky" in json.loads(shown.stdout)["blocked_by"], shown.stdout
+            listed = json.loads(_run_agc(state_dir, "list", "--json").stdout)
+            row = next(item for item in listed["queued"] if item["run_id"] == run_id)
+            assert "excluded-pool:picky" in row["blocked_by"], row
+            text = _run_agc(state_dir, "show", run_id)
+            assert "excluded-pool:picky" in text.stdout, text.stdout
+            pools = {pool["name"]: pool for pool in client.snapshot()["overflow_pools"]}
+            # The row waits for later, never for picky.
+            assert pools["picky"]["waiting"].get("cpu", 0) == 0, pools["picky"]
+            assert pools["later"]["waiting"].get("cpu") == 2, pools["later"]
+
+        reported()
+        running.stop()
+        running = RunningCoordinator(state_dir, capacities={"jobs": 1, "cpu": 1})
+        client = running.start()
+        time.sleep(0.5)
+        assert client.status(run_id)["status"] == "queued"
+        reported()
+        assert picky_log.read_text(encoding="utf-8").splitlines() == [run_id]
+
+        reset = _run_agc(state_dir, "pool", "reset", "picky")
+        assert reset.returncode == 0, reset.stderr
+        # The reset makes picky eligible again; the row fails there once more and is
+        # excluded again rather than looping.
+        wait_for(
+            lambda: len(picky_log.read_text(encoding="utf-8").splitlines()) == 2,
+            "pool reset did not make picky eligible for the row again",
+        )
+        wait_for(
+            lambda: "excluded-pool:picky" in client.status(run_id)["blocked_by"],
+            "the row was not excluded from picky again",
+        )
+    finally:
+        if run_id is not None:
+            client.cancel(run_id)
+        running.stop()

@@ -39,6 +39,26 @@ before it stops that broker; a job that a failed assertion leaves behind ends wi
 process. The test's waits for a broker to exit, including every `serve` it runs to the end,
 stop at a hang guard that fails the test instead of waiting forever.
 
+A test's outcome must not depend on how much real time passes between two of its steps,
+because a saturated host can stretch any of them:
+
+- Both suites wait for a broker they start to serve only once its socket accepts a
+  connection. The broker binds the socket after it has created and opened its spool, so the
+  wait never reads a spool its broker is still creating. Such a read could refuse the start of
+  a broker given a short `database_timeout`, because the host can stop the read for longer
+  than that bound. The wait ends only at the suite's hang guard (`HANG_GUARD`).
+- The overflow clock that debug brokers read is real time plus the offset a test writes, so
+  it keeps moving after the test sets it. A test that sets it short of a bound, to show the
+  bound is not reached yet, leaves `CLOCK_MARGIN`, one hang guard, between the clock and the
+  bound. A value derived from such times, such as a budget reservation, is checked against
+  the stage times the broker recorded.
+- A test that needs the broker to give up on contention the test causes on purpose, for
+  example by holding the spool's write lock, holds the contention until it sees the broker
+  meet it: a probe refused for it, or the worker the broker gave up on gone. It never holds it
+  for a fixed time measured against a bound the broker counts on its own clock. A test that
+  needs the broker to ride out such contention must end it within that bound, which runs on
+  the broker's monotonic clock and so cannot be held still; it keeps the contention short.
+
 ### Keep tests away from a live coordinator
 
 Every test runs in a home of its own. `tests/conftest.py` points `HOME` and the XDG base
@@ -237,11 +257,18 @@ through `agc run` there. Applying the module, or running a job on real cloud inf
 an operator action or a benchmark, never part of a test suite.
 
 The SSH overflow executor's toolchain transfer has an opt-in check against real Docker daemons,
-one per image store. Start throwaway Docker-in-Docker containers (privileged, on the host
-network with the bridge off, one with `--feature containerd-snapshotter=true` and one with
-`false`), set `AGCOORD_TEST_DOCKER_DAEMONS` to their names, and run
+one per image store. Start throwaway Docker-in-Docker containers, privileged but each in a
+network namespace of its own (`--network none`), one with
+`--feature containerd-snapshotter=true` and one with `false`; set
+`AGCOORD_TEST_DOCKER_DAEMONS` to their names, and run
 `tests/test_overflow_ssh_docker_daemon.py` directly; the exact commands are in that file's
-docstring. The test only adds and removes its own images; remove the containers afterwards.
+docstring. Never give such a daemon the host's network: a Docker daemon manages the bridge and
+firewall of the namespace it runs in, and one started with `--bridge=none` deletes the
+host's own `docker0`. The check refuses a daemon container that shares any namespace with
+the host. The daemon pulls from a registry on its own loopback address through a relay
+container (`python:3.12-slim`) that joins its network namespace for each transfer. The test
+adds and removes its own images and relay containers; remove the daemon containers and their
+volumes afterwards with `docker rm -f -v`.
 
 Use `agc full` from a clean checkout when an exact-head verdict is useful
 independently of publication. It is ordinary lane work, not a barrier or an undeclared

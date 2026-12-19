@@ -340,8 +340,10 @@ temporary-storage, or disk claims. A queued job reports what blocks it in `block
 `repository:*` and `gate-tree:*` for its lane, `runtime:local` or `capability:<name>` for an
 exclusion from this machine, `resource:<name>` for each claimed resource that is short,
 `backoff:<pool>` for each [overflow pool](#overflow-pools) that has room for it but is in
-[capacity backoff](#capacity-backoff), and `budget:<pool>` for each pool whose remaining daily
-budget alone keeps it from being placed there.
+[capacity backoff](#capacity-backoff), `budget:<pool>` for each pool whose remaining daily
+budget alone keeps it from being placed there, and `excluded-pool:<pool>` for each pool its
+runtime selector allows that it may no longer be placed on because a placement there
+[failed before start](#overflow-pools).
 These blockers appear in `agc list --json`, `agc show`, and the TUI's selection and detail
 views.
 
@@ -620,8 +622,8 @@ excluded from `local` by `--runtime` or `--require-capability` report `runtime:l
 takes the earliest queued job that allowed overflow, is blocked only by `resource:*`,
 `preemption:*`, `runtime:local`, and/or `capability:*` reasons, and has been queued for at
 least a matching pool's `wait_threshold`, and places it in the first configured pool that is
-allowed by `--runtime`, holds every required capability, and has room for its complete claim and
-enough budget. Lane and barrier rules are unchanged: a placed job
+allowed by `--runtime`, that the job is not excluded from after a pre-start failure there (below),
+holds every required capability, and has room for its complete claim and enough budget. Lane and barrier rules are unchanged: a placed job
 still counts as active work in its repository and worktree, and a job waiting for a land or for
 its worktree never overflows around it. For an eligible job, a claim larger than this machine's
 capacity or requiring a capability `local` lacks is accepted at submission when one allowed pool
@@ -663,9 +665,19 @@ Executors separate pre-start failures from post-start losses:
   [capacity backoff](#capacity-backoff). Because user code never ran, the broker returns the job
   to `queued` at its original `sequence` (preserving queue position), releases the pool placement
   and budget reservation with zero CPU-seconds charged, and records one pre-start return on the
-  job. Up to `3` pre-start returns per job are allowed; a fourth pre-start failure ends the job
-  `interrupted` with exit status `125` and `failure_reason=overflow-not-started` so no job can
-  loop forever.
+  job. The job is also excluded from that pool: it is never placed there again, because the
+  failure may belong to the job rather than the pool (an image the destination cannot receive,
+  say), while it stays eligible for this machine and every other pool it may use. While
+  queued it reports `excluded-pool:<pool>` in `blocked_by`, and the pool's `waiting` claims
+  leave it out. Exclusions are kept in the spool, so they survive a broker restart, and are
+  forgotten when the job ends. Up to `3` pre-start returns per job are allowed; a fourth
+  pre-start failure ends the job `interrupted` with exit status `125` and
+  `failure_reason=overflow-not-started` so no job can loop forever. A pre-start failure that
+  leaves the job no runtime it may use (`local` is not allowed or can never hold its claim or
+  capabilities, and every allowed pool that could hold it has excluded it) ends it the same way
+  at once, with a log line naming the pools it is excluded from. A start wait that runs out
+  after the provider accepted the job ([capacity backoff](#capacity-backoff)) excludes nothing,
+  and neither does a failure after the job started.
 - **Exit status `125` (`EXIT_NO_VERDICT`):** either a static job-specific refusal (such as a
   required claim the target cannot enforce) or a failure after the remote job may already have
   started (such as a lost connection or preempted machine). The job ends `interrupted` with
@@ -698,7 +710,9 @@ Also, `agc list` prints an
 unavailable pool; and `agc tui` marks unavailable pools in its status bar and in its
 [utilization view](#utilization-view). An unavailable pool
 recovers in two ways: immediately when an operator runs `agc pool reset <pool>`
-(`CoordinatorClient.reset_pool(pool)`, which refuses unknown pool names as `broker-pool-unknown`),
+(`CoordinatorClient.reset_pool(pool)`, which refuses unknown pool names as `broker-pool-unknown`;
+the reset also lifts every job's exclusion from that pool, since an operator resets a pool after
+repairing it, so queued jobs become eligible for it again),
 or automatically after `probe_after` seconds (default `300`), when the broker allows at most one
 eligible job onto the pool as a probe. If that probe starts remotely, the pool returns to
 available and clears `unavailable_since` and `last_error`; if it fails before start again, the
@@ -883,6 +897,26 @@ used a pool has `"overflow_stages": null`. Stage times are kept with the placeme
 record, for three budget days after it settles. Any command that opens the spool, not only a
 serving broker, adds the stage columns to a placements table written before they existed, so
 `agc show` reads such a spool before its broker is restarted.
+
+##### Preparing jobs
+
+A placed job is `running` in its row from its placement, but its command has not started until
+its executor reports `running`: before that the executor is still preparing the destination,
+for example building or moving the job image or waiting for a machine. Every row of a list
+snapshot (`agc list --json`, `agc tui`) carries the same `overflow_stages` object as
+`agc --json show` for that job, `null` for a job that never used a pool, and the readable
+views show a placed job whose `overflow_stages.running` is still `null` as preparing, with the
+furthest stage it has reached: `placed` when the executor has reported nothing, then
+`image-pushed`, `submitted`, or `scheduled`. The row's `status` stays `running`, so
+automation, cancellation, and the bounds read it as before.
+
+| View | Preparing job | Job whose executor reported `running` |
+| --- | --- | --- |
+| `agc list` status column | `preparing (image-pushed)` | `running` |
+| `agc show` status line | `Status: preparing (image-pushed)` | `Status: running` |
+| `agc tui` `STATE` column | `preparing` | `running` |
+| `agc tui` selection detail | `pool: <pool> · stage: image-pushed` | `pool: <pool>` |
+| `agc tui` detail view (`Enter`) | `Status: preparing (image-pushed)` | `Status: running` |
 
 A placement made by a broker before this release has no stage times. After the upgrade its start
 wait counts from its placement, and a `running` report from an upgraded executor starts its
@@ -1659,10 +1693,23 @@ quota or tmpfs contracts when capacity is the requirement. See the kernel's
 for the underlying behavior.
 
 Normal finish and cancellation use `cgroup.kill`, wait for `cgroup.events` to report
-`populated 0`, and remove only the identity recorded for that run. A replacement broker adopts a
-still-live durable handle without creating a second leaf. Missing partial state is cleaned
-idempotently, while a changed device/inode, mismatched token, unrecorded collision, or populated
-stale leaf is refused and never removed as if it were owned.
+`populated 0`, and remove only the identity recorded for that run. Removal takes the leaf's empty
+descendant cgroups first, deepest first, because the kernel refuses to remove a cgroup that still
+has children, so a job that created a child cgroup under its leaf leaves nothing behind. A
+populated cgroup at any depth is refused and never signalled.
+
+A failed removal keeps the run's manifest as the durable record of its leaf, and the owner record
+stays until no manifest remains. The broker retries the removal on each tick, after 1, 2, 4, 8,
+and 16 seconds. The sixth failed attempt writes one `AGCoord: incident: cgroup cleanup of run`
+line to the broker's stderr, naming the run, its leaf, and its manifest, and this broker process
+makes no further attempt for that run. A successful retry removes the manifest, which releases the
+owner record once no manifest remains. A restart retries every manifest that no queued or running
+row owns, starting a new series of attempts. A restart that finds such a manifest with no
+`cgroup-v2` binding configured refuses to start with `broker-row-invalid`.
+
+A replacement broker adopts a still-live durable handle without creating a second leaf. Missing
+partial state is cleaned idempotently, while a changed device/inode, mismatched token, unrecorded
+collision, or populated stale leaf is refused and never removed as if it were owned.
 
 Optional tmpfs and project-quota trees plus block-I/O policies are resource controls rather than
 credential, network, or general security sandboxes.
@@ -1716,8 +1763,9 @@ Each row contains exactly:
 ```text
 run_id · sequence · status · kind · label · agent
 repository_id · repository · worktree_id · checkout · branch · head_sha
-barrier · resources · resource_contract · resource_receipt · blocked_by · pool
-attempts · preempted_by
+barrier · resources · resource_contract · resource_receipt · blocked_by
+allowed_runtimes · required_capabilities · pool
+overflow_stages · attempts · preempted_by
 gate_run_id · publication · failure_reason · phase · gate_exit_status
 caller_pid · command · created_at · started_at · finished_at
 exit_status · worker_pid · cancel_requested · cancellation_reason · log_bytes · position
@@ -1739,10 +1787,28 @@ once, and never exposes a raw controller file or exception. Backend handles and 
 private spool state and never enter the public row;
 `blocked_by` identifies repository predecessors, resource shortages, an in-flight preemption
 (`preemption:<run_id>`), local runtime or capability exclusions (`runtime:local`,
-`capability:<name>`), and overflow pools whose remaining daily budget alone refuses the row
-(`budget:<pool>`) currently preventing admission. `pool` is the
+`capability:<name>`), overflow pools whose remaining daily budget alone refuses the row
+(`budget:<pool>`), and overflow pools the row is excluded from after a pre-start failure there
+(`excluded-pool:<pool>`) currently preventing admission. `allowed_runtimes` and
+`required_capabilities` say where the job may run, as the broker resolved its submission; they
+never change afterwards and every row carries both. `allowed_runtimes` is null for a job that
+allowed overflow and selected no runtime, which may run on any runtime that fits; it is exactly
+`["local"]` for a job that did not allow overflow (`--no-overflow`, or a checkout without the
+overflow opt-in) and for a `merge`; otherwise it is the job's `--runtime` selection, `local`
+first when selected and then the pools by name. `required_capabilities` is the sorted list of
+capabilities the job requires (`--require-capability`), empty when it requires none.
+The broker records both when it accepts the row (a row drops its submitted environment once it
+starts) and reports the record for the rest of the row's life. A broker that starts on a spool
+whose rows an earlier release accepted records them once: a queued row from the submission it
+still holds, and a row that had already started as exactly the runtime it ran on with no
+required capabilities, which is all that remains known about it. They
+describe the submitter's restriction, not what is free now: `blocked_by` still names what keeps
+a queued job waiting, and a pool the job was excluded from after a pre-start failure stays in
+`allowed_runtimes`. `pool` is the
 name of the overflow pool the job was placed in, or null for a job that ran or will run on this
-machine. `attempts` is the number of the row's current or next attempt: `1` until a
+machine. `overflow_stages` holds the stage times of the job's current or latest placement,
+the same object `agc --json show` reports, or null for a job that never used a pool (see
+[preparing jobs](#preparing-jobs)). `attempts` is the number of the row's current or next attempt: `1` until a
 [preemption](#first-fit-admission-and-preemption) requeues the row, and one more after
 each. `preempted_by` is the run ID of the job that most recently preempted the row, including
 one whose stop is still in progress, or null. Repository and
@@ -2491,9 +2557,11 @@ agc log <run-id> [--follow]
 agc cancel [--json] <run-id> [--reason REASON]
 ```
 
-The non-JSON `list` table summarizes each row as `admission-only`, `applied`, `partial`,
-`unapplied`, or `failed`, and `agc show <run-id>` prints a readable summary of one durable row
-(including its `Attempts` and the job that last preempted it, and chronological
+The non-JSON `list` table shows a placed job whose command has not started as
+`preparing (<stage>)` (see [preparing jobs](#preparing-jobs)), summarizes each row's enforcement
+as `admission-only`, `applied`, `partial`, `unapplied`, or `failed`, and `agc show <run-id>` prints a readable summary of one durable row
+(including a `May run on:` line, described under [Terminal UI](#terminal-ui), its `Attempts`
+and the job that last preempted it, and chronological
 `Batch & Bisect History:` when the row participated in a land batch).
 `list --json` and `show --json` (or `agc --json show`) retain the complete binding, capability,
 receipt, and batch fields as JSON so automation can distinguish scheduling, actual application,
@@ -2642,9 +2710,9 @@ shortcut that deletes coordinator state.
 version. It shows active, queued, and recent terminal jobs across repositories; kind, lane/repository identity, pool,
 declared resources, status, phase, label, timing, head, publication, gate exit, and failure details
 remain inspectable without truncating the durable values. Persistent selection detail includes
-the pool, enforcement summary, a preempted job's attempt and preemptor, and compact batch
+the pool, enforcement summary, where the job may run, a preempted job's attempt and preemptor, and compact batch
 position, slice/bisect summary, and leader/follower
-role when batched; the modal detail (`Enter`) includes the pool, attempts, exact resource contract,
+role when batched; the modal detail (`Enter`) includes the pool, where the job may run, attempts, exact resource contract,
 sanitized receipt events, and live-updating chronological **Batch & Bisect History** across active
 and completed batched lands; and the status bar summarizes configured overflow pools' active
 allocations and used/limit daily CPU-hour budgets (with estimated used/limit cost when
@@ -2652,6 +2720,19 @@ allocations and used/limit daily CPU-hour budgets (with estimated used/limit cos
 [utilization view](#utilization-view) and back.
 
 ![agc tui jobs view: a landing in its gating phase, two running checks (one on an overflow pool), two queued jobs, recent history, the selected check's detail, and the capacity footer](assets/agcoord-tui.svg)
+
+Every job says where it may run, from the row's `allowed_runtimes` and
+`required_capabilities` [fields](#durable-job-shape): `may run on:` in the persistent selection
+detail, and `May run on:` in the modal detail and in `agc show`. The value is one of:
+
+| Job | Line |
+| --- | --- |
+| allowed overflow, no `--runtime` | `May run on: any runtime that fits` |
+| `--no-overflow`, or no overflow opt-in | `May run on: local only` |
+| `--runtime local --runtime ssh-builder --runtime gcp-batch` | `May run on: local, ssh-builder, gcp-batch` |
+| any of the above with `--require-capability userns` | the same line ending ` · needs: userns` |
+
+The line states the submitter's restriction only; the jobs table carries no marker for it.
 
 The expected key map is:
 
@@ -2698,7 +2779,9 @@ ellipsis instead of running into the next column or disappearing at a hard edge.
 columns, `POOL` and `BRANCH` consume additional width up to their useful caps before `LABEL`
 expands into the remaining space; all three contract back to compact ellipsis forms when the
 terminal narrows. `POOL` shows the overflow pool name for placed work, `local` once a job has
-started on this machine, and `—` before placement.
+started on this machine, and `—` before placement. `STATE` shows `preparing` for a placed job
+whose executor has not yet reported `running`, and the selection detail adds the stage it has
+reached after its pool, as [preparing jobs](#preparing-jobs) describes.
 `BRANCH` shows the exact captured Git branch rather than relying on the caller-supplied label.
 `REPO`
 shows the compact repository name derived from the credential-free normalized remote

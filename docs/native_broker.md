@@ -323,6 +323,14 @@ owner" is one of the answers a client asks for. The Python client, TUI, and pyte
 retaining their public JSON and environment contracts; migration and rollback are broker-internal
 and are no longer exposed as client commands.
 
+Where a row may run is kept the same way, in the coordinator-private `run_placement_scopes`
+table: the transaction that accepts a row records the runtimes it may use and the capabilities
+it requires, and `snapshot` and `status` report that record as the row's
+[`allowed_runtimes` and `required_capabilities`](coordinator.md#durable-job-shape). A row
+without a record is a damaged spool (`broker-state-invalid`), never an unrestricted row: a
+starting owner records the rows an earlier release accepted before it serves, and clearing
+terminal history removes their records.
+
 [Preemption](coordinator.md#first-fit-admission-and-preemption) keeps its
 state in the coordinator-private `run_preemptions` table, so the `runs` columns keep their
 protocol-5 shape: a row's attempt count and last preemptor, when a requeued row last entered
@@ -425,7 +433,7 @@ leader whose PID, start token, and process group all match. A conflicting live P
 as lost without receiving any signal; a vanished verified leader may leave its original group
 to be drained. For cgroup-backed runs, cancellation instead uses the identity-verified owned leaf
 and `cgroup.kill`, waits for that leaf to become empty, retains its final measurements, and then
-removes only the recorded leaf and owner metadata.
+removes only the recorded leaf, after its empty descendant cgroups, and then the owner metadata once no run manifest remains. A failed removal is retried and reported as described in [the delegated cgroup lifecycle](coordinator.md#delegated-cgroup-v2-lifecycle).
 
 The native `cgroup-v2` backend now implements the delegated-root probe, collision-safe owner and
 run leaves, controller enablement and readback, attachment, namespace rooting, recovery,

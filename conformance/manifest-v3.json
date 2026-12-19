@@ -445,7 +445,11 @@
       "description": "Terminal cleanup is durable, retryable, and reclaims only test-owned trees.",
       "tests": {
         "rust_native": [
-          "scheduler::worker_identity_and_terminal_commit_crashes_recover_durably"
+          "scheduler::worker_identity_and_terminal_commit_crashes_recover_durably",
+          "scheduler::cgroup_fixture_cleanup_removes_a_child_cgroup_the_job_created",
+          "scheduler::cgroup_fixture_cleanup_retries_a_populated_descendant_until_it_empties",
+          "scheduler::cgroup_fixture_cleanup_reports_one_incident_and_a_restart_retries_it",
+          "scheduler::cgroup_fixture_leftover_manifest_refuses_startup_without_a_backend_until_restored"
         ]
       }
     },
@@ -562,7 +566,8 @@
       "tests": {
         "rust_native": [
           "scheduler::typed_cgroup_fixture_applies_controls_before_release_and_cleans_owned_leaf",
-          "scheduler::real_cgroup_cpu_and_pid_limits_cover_the_complete_process_tree"
+          "scheduler::real_cgroup_cpu_and_pid_limits_cover_the_complete_process_tree",
+          "scheduler::real_cgroup_cleanup_removes_a_child_cgroup_the_job_created"
         ]
       }
     }

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,11 @@ STATE_DIRECTORY_GUARD = StateDirectoryGuard(
 sys.addaudithook(STATE_DIRECTORY_GUARD.audit)
 _native_broker_scratch: Path | None = None
 _native_broker: Path | None = None
+#: Longest a test waits for something its own actions make certain to happen, such as a
+#: broker it started beginning to serve. Reaching it means something hung. It is not a speed
+#: requirement: how fast the host runs decides how long a test takes, never whether it
+#: passes, so it is far longer than any such wait takes on a starved host.
+HANG_GUARD = 120.0
 
 
 def wait_for(
@@ -268,9 +274,12 @@ class RunningCoordinator:
                     "the native broker exited with "
                     f"{self.process.returncode} before serving: {self.stderr_text()}"
                 )
-            return client.snapshot()["broker_pid"] == self.process.pid
+            return (
+                _broker_listening(state_dir)
+                and client.snapshot()["broker_pid"] == self.process.pid
+            )
 
-        wait_for(serving, "the native broker never exposed a snapshot")
+        wait_for(serving, "the native broker never exposed a snapshot", timeout=HANG_GUARD)
         return client
 
     def is_running(self) -> bool:
@@ -322,6 +331,29 @@ class RunningCoordinator:
         assert process.returncode == 0, (
             f"the native broker exited with {process.returncode}: {self.stderr_text()}"
         )
+
+
+def _broker_listening(state_dir: Path) -> bool:
+    """Whether a live broker accepts connections on ``state_dir``'s socket.
+
+    A broker binds its socket only after it has created, migrated and opened its spool, so a
+    test that reads the spool after this cannot contend with the broker's startup. Reading a
+    spool its broker is still creating could: a read the host deschedules for longer than the
+    broker's busy bound refuses the broker's start. The socket of a broker that has exited
+    refuses the connection. The state directory's descriptor keeps the socket's path short.
+    """
+    try:
+        directory = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as probe:
+            probe.connect(f"/proc/self/fd/{directory}/broker.sock")
+    except (FileNotFoundError, ConnectionRefusedError):
+        return False
+    finally:
+        os.close(directory)
+    return True
 
 
 @pytest.fixture

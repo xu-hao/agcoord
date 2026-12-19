@@ -5,19 +5,53 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
-## 0.16.3 — 2026-12-19
-
-A 0.16.3 client works with a 0.16.0, 0.16.1 or 0.16.2 broker, and a 0.16.0, 0.16.1 or 0.16.2
-client with a 0.16.3 broker. Both fixes below are in the client; the broker changes only its
-version.
-
-Upgrade notes for SSH overflow pools:
-
-- The machine that runs the SSH overflow executor needs the `openssl` tool. The executor uses it
-  to make the self-signed certificate its loopback registry serves for each toolchain transfer;
-  without it, a placement whose image is missing ends as not started with a message that says so.
-  See [How the toolchain reaches the destination](docs/overflow_ssh.md#how-the-toolchain-reaches-the-destination).
-
+- Added: every job shows where it may run. `agc tui` (the persistent selection detail and the
+  `Enter` modal) and `agc show` print a line such as
+  `May run on: local, ssh-builder, gcp-batch · needs: userns`; a job that allowed overflow and
+  selected no runtime says `any runtime that fits`, and a `--no-overflow` job says `local only`.
+  Each row of `agc --json list` and `agc --json show` carries `allowed_runtimes` (null when
+  unrestricted, otherwise the runtime names) and `required_capabilities`, which the broker
+  resolves at submission, so a `--runtime`, `--no-overflow` or `--require-capability`
+  restriction no longer has to be read out of the spool. Both fields are required in the row.
+  History that a 0.16 broker already started reports the runtime it ran on.
+  See [durable job shape](docs/coordinator.md#durable-job-shape) and
+  [Terminal UI](docs/coordinator.md#terminal-ui). #591 — Show where each job may run: allowed
+  runtimes and required capabilities in the TUI, show and list.
+- Fixed: a job placed on an overflow pool was listed as `running` by `agc list`, `agc show`
+  and `agc tui` from the moment it was placed, while its executor was still preparing the
+  destination (for example moving a toolchain image) and its command had not started. Each
+  row of the broker's list snapshot now carries the same `overflow_stages` object as
+  `agc --json show` (`null` for a job that never used a pool), and until the executor reports
+  `running` the job is shown as preparing with the furthest stage it has reached: `agc list`
+  shows `preparing (image-pushed)` (or `placed`, `submitted`, `scheduled`), `agc show`
+  prints `Status: preparing (image-pushed)`, and `agc tui` shows `preparing` in `STATE`
+  with the stage in the selection detail; its `STATE` column is two cells wider and `REPO`
+  and `RUN` one cell narrower each. The row's `status` stays `running`. See [preparing jobs](docs/coordinator.md#preparing-jobs). #576 — A placed job is listed as
+  running while its executor is still preparing the destination.
+- Fixed: an overflow job whose placement failed before start (executor exit `123`) for a
+  reason of its own, such as a toolchain image the destination cannot receive, kept returning
+  to the same pool until its pre-start returns ran out and then ended `interrupted`, even when
+  this machine or another pool could run it; another job starting on the pool kept resetting
+  its circuit breaker, so the breaker never tripped. Such a failure now excludes the job from
+  that pool: it is never placed there again and runs locally or on its next allowed pool. A
+  queued job reports `excluded-pool:<pool>` in `blocked_by`, and a job left with no runtime it
+  may use ends `interrupted` (`overflow-not-started`) at once, its log naming the excluded
+  pools. The pool's breaker counts the failure as before, exclusions survive a broker restart,
+  and `agc pool reset <pool>` lifts them. `agc pool reset` no longer fails with a database
+  error on a pool that has recorded pre-start failures but is neither unavailable nor backing
+  off. 0.16.0, 0.16.1 and 0.16.2 clients show the new reason like any other. See
+  [overflow pools](docs/coordinator.md#overflow-pools). #584 — A row that fails before start on
+  one pool keeps returning to it and ends interrupted instead of running elsewhere.
+- Fixed: the opt-in check against real Docker daemons
+  (`tests/test_overflow_ssh_docker_daemon.py`) told contributors to start its throwaway
+  Docker-in-Docker daemons on the host's network with `--bridge=none`, and such a daemon
+  deletes the host's own `docker0` bridge, so every later container on the host's default
+  network failed until Docker was restarted. Each daemon now runs in a network namespace of
+  its own (`--network none`); the check still pulls from a registry on the daemon's loopback
+  address, through a relay container that joins that namespace, and refuses a daemon
+  container that shares any namespace with the host. See the
+  [contributor guide](docs/contributing.md). #587 — The opt-in Docker daemon check's
+  documented setup deletes the host's docker0 bridge.
 - Fixed: the SSH overflow executor's toolchain transfer failed on a destination whose Docker
   uses the containerd image store (the default on new Docker Engine installations). That
   store speaks only HTTPS to the loopback registry the executor served, so every placement
@@ -25,15 +59,21 @@ Upgrade notes for SSH overflow pools:
   The registry now serves HTTPS with a self-signed certificate made for each transfer, which
   Docker's classic and containerd stores and Podman all accept for a loopback registry without
   any destination configuration. The machine that runs the executor needs the `openssl` tool.
-  Checked against real Docker daemons on both image stores. #582 — the SSH overflow executor's
-  toolchain transfer works on destinations whose Docker uses the containerd image store.
+  Checked against real Docker daemons on both image stores.
 - The `%USED` bar in `agc tui`'s utilization view grows with the terminal. It stays four
   cells long at 80 columns and, once the names, amounts and `STATUS` have their full width
   (110 columns), lengthens to as many as twenty cells (by 126 columns), so each cell stands
   for 5% of the capacity instead of 25%. The percentage stays whole beside it and no amount
   is cut at any width. See the
-  [utilization view](docs/coordinator.md#utilization-view). #580 — the `%USED` bar in the
-  utilization view grows with the terminal.
+  [utilization view](docs/coordinator.md#utilization-view).
+- Fixed: a cgroup-backed run whose removal failed kept its leaf, its manifest, and the owner
+  record forever, because nothing retried it, and a job that created a child cgroup under its leaf
+  always failed that removal. Terminal cleanup now removes the leaf's empty descendant cgroups
+  deepest first. A failed removal keeps the manifest as the durable record and is retried on the
+  broker's tick and at startup; after six failed attempts the broker reports one
+  `AGCoord: incident:` line naming the run, its leaf, and its manifest. A successful retry
+  releases the manifest and the owner record, and a populated cgroup is never removed or
+  signalled. #570 — A failed cgroup cleanup is never retried, leaking the run manifest and keeping the owner record.
 
 ## 0.16.2 — 2026-12-18
 

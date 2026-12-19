@@ -55,6 +55,8 @@ ROW_KEYS = {
     "resource_contract",
     "resource_receipt",
     "blocked_by",
+    "allowed_runtimes",
+    "required_capabilities",
     "pool",
     "attempts",
     "preempted_by",
@@ -423,7 +425,18 @@ def test_submit_and_snapshot_have_the_strict_generic_schema(coordinator, tmp_pat
     snapshot = client.snapshot()
 
     assert set(row) == ROW_KEYS
+    # The checkout has no overflow opt-in, so the broker resolved the job to this machine.
+    assert row["allowed_runtimes"] == ["local"]
+    assert row["required_capabilities"] == []
+    assert set(snapshot["recent"][0]) == ROW_KEYS - {"batch_slice"}
+    assert snapshot["recent"][0]["allowed_runtimes"] == ["local"]
+    assert snapshot["recent"][0]["required_capabilities"] == []
     assert set(snapshot) == SNAPSHOT_KEYS
+    # A list row is the status row without the active batch slice, and its stage times are
+    # those `agc --json show` reports: null for a job that never used a pool.
+    (listed,) = [entry for entry in snapshot["recent"] if entry["run_id"] == run_id]
+    assert set(listed) == ROW_KEYS - {"batch_slice"}
+    assert listed["overflow_stages"] is None
     assert set(snapshot["available_filters"]) == {"repositories", "agents", "kinds", "pools"}
     assert snapshot["protocol"] == NATIVE_PROTOCOL
     assert snapshot["capacities"] == {"jobs": 2}
@@ -3047,9 +3060,8 @@ def _idle_native_spool(state_dir: Path, *, database_timeout: float) -> Path:
     Only a broker creates a spool this release owns, so the fixture starts and stops one
     instead of hand-writing metadata that a client is no longer allowed to interpret.
 
-    That broker runs under the default busy bound, because the fixture's own snapshot polls
-    open the spool while the broker is still creating it. `database_timeout` is written once
-    the broker has stopped, so it bounds only the calls the test makes afterwards.
+    `database_timeout` is written once the broker has stopped, so it bounds only the calls the
+    test makes afterwards.
     """
     running = RunningCoordinator(state_dir, capacities={"jobs": 1})
     running.start()

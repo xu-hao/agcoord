@@ -35,6 +35,7 @@ from .queue import (
     _report_interruption,
     broker_config,
     cancel_interrupted,
+    display_status,
     follow,
     follow_log,
     format_batch_history,
@@ -44,7 +45,12 @@ from .queue import (
     wait,
 )
 from .repo_config import REFUSED_CODE, RepoConfig, load_repo_config
-from .resources import ResourceContractError, resource_enforcement_summary, validate_resource_bindings
+from .resources import (
+    ResourceContractError,
+    placement_summary,
+    resource_enforcement_summary,
+    validate_resource_bindings,
+)
 
 
 #: Overflow executors: subcommand -> (module with ``main``, help text).  The broker starts
@@ -103,6 +109,7 @@ def _count(value: str | None, option: str) -> int | None:
 _CLI_STATUS_COLORS = {
     "queued": "\033[1;33m",
     "running": "\033[1;36m",
+    "preparing": "\033[36m",
     "passed": "\033[32m",
     "failed": "\033[1;31m",
     "cancelled": "\033[35m",
@@ -116,7 +123,7 @@ def _table(rows: list[dict], *, color: bool = False) -> str:
         return "(nothing)"
     display = [
         {
-            "status": row["status"],
+            "status": display_status(row),
             "kind": row["kind"],
             "run": row["run_id"],
             "repository": row["repository"],
@@ -148,8 +155,9 @@ def _table(rows: list[dict], *, color: bool = False) -> str:
         row_cells = []
         for name, width in zip(columns, widths):
             text = str(row[name]).ljust(width)
-            if color and name == "status" and row["status"] in _CLI_STATUS_COLORS:
-                text = f"{_CLI_STATUS_COLORS[row['status']]}{text}{_RESET}"
+            state = row["status"].split(" ", 1)[0]
+            if color and name == "status" and state in _CLI_STATUS_COLORS:
+                text = f"{_CLI_STATUS_COLORS[state]}{text}{_RESET}"
             row_cells.append(text)
         lines.append("  ".join(row_cells))
     return "\n".join(lines)
@@ -168,7 +176,7 @@ def _format_run_show(row: dict) -> str:
         pool = "local"
     else:
         pool = "—"
-    status_line = str(row["status"])
+    status_line = display_status(row)
     preempted_by = row.get("preempted_by")
     if row.get("cancel_requested"):
         # A running check that a preemption is stopping is requeued, not cancelled.
@@ -206,6 +214,7 @@ def _format_run_show(row: dict) -> str:
         f"Publication: {pub_text}",
         f"Resources: {resources} · Enforcement: {enforcement}",
         f"Blocked by: {blockers}",
+        f"May run on: {placement_summary(row)}",
     ]
     if row.get("position") is not None:
         lines.append(f"Position: {row['position']}")

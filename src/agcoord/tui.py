@@ -16,9 +16,11 @@ from .queue import (
     CoordinatorError,
     CoordinatorClient,
     TERMINAL_STATUSES,
+    display_status,
     format_batch_history,
+    preparation_stage,
 )
-from .resources import resource_enforcement_summary
+from .resources import placement_summary, resource_enforcement_summary
 from . import frame
 
 try:
@@ -147,12 +149,19 @@ def _duration(row: dict, now: datetime | None = None) -> str:
 
 _STATUS_STYLES = {
     "running": "bold cyan",
+    "preparing": "cyan",
     "queued": "bold yellow",
     "passed": "bold green",
     "failed": "bold red",
     "cancelled": "magenta",
     "interrupted": "bold magenta",
 }
+
+
+def _state_cell(row: dict) -> Text:
+    """STATE: the job's status, or ``preparing`` while a placed job's command has not started."""
+    state = "preparing" if preparation_stage(row) is not None else str(row["status"])
+    return _compact_cell(state, style=_STATUS_STYLES.get(state))
 
 
 def _compact_cell(value: object, style: str | None = None) -> Text:
@@ -878,6 +887,8 @@ def _detail(row: dict | None) -> str:
     enforcement = resource_enforcement_summary(row["resource_receipt"])
     blockers = ", ".join(row["blocked_by"]) or "—"
     pool = _pool_label(row)
+    stage = preparation_stage(row)
+    pool += f" · stage: {stage}" if stage is not None else ""
     publication = row["publication"]
     target = (
         f" · publish {publication['adapter']} {publication['request']}"
@@ -892,6 +903,7 @@ def _detail(row: dict | None) -> str:
         f"{batch_phase_suffix}\n"
         f"agent: {row['agent']} · resources: {resources} · enforcement: "
         f"{enforcement} · blocked: {blockers}\n"
+        f"may run on: {placement_summary(row)}\n"
         f"branch: {row['branch']}{batch_branch_suffix}\n"
         f"checkout: {row['checkout']}\n"
         f"{process}{result}{failure}{cancel}{publication_cancel}{preemption} · log {row['log_bytes']} bytes\n"
@@ -906,7 +918,7 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
     reason = row.get("cancellation_reason")
     cancellation = f"Cancellation reason: {reason!r}\n" if reason is not None else ""
     base = (
-        f"Status: {row['status']}\n"
+        f"Status: {display_status(row)}\n"
         f"Kind: {row['kind']}\n"
         f"Phase: {row['phase']}\n"
         f"Pool: {_pool_label(row)}\n"
@@ -919,6 +931,7 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
         f"Resource contract: {json.dumps(row['resource_contract'], sort_keys=True)}\n"
         f"Resource receipt: {json.dumps(row['resource_receipt'], sort_keys=True)}\n"
         f"Blocked by: {', '.join(row['blocked_by']) or '—'}\n"
+        f"May run on: {placement_summary(row)}\n"
         f"Label: {row['label']}\n"
         f"Run: {row['run_id']}\n"
         f"Branch: {row['branch']}\n"
@@ -1147,7 +1160,7 @@ def build_app(
         CSS = frame.CSS + """
         #gates { height: 1fr; }
         #utilization { height: 1fr; display: none; }
-        #gate-detail { height: 9; min-height: 9; max-height: 9; }
+        #gate-detail { height: 10; min-height: 10; max-height: 10; }
         #gate-status { height: auto; max-height: 2; }
         #filter-picker { width: 76%; max-width: 96; height: 80%; max-height: 32;
                          padding: 0 1; background: #ffffff; color: #111111;
@@ -1232,10 +1245,10 @@ def build_app(
             table.cell_padding = 1
             pool_width, branch_width, label_width = _flexible_widths(table.size.width)
             for label, width in (
-                ("STATE", 7),
+                ("STATE", 9),
                 ("KIND", 5),
-                ("REPO", 8),
-                ("RUN", 8),
+                ("REPO", 7),
+                ("RUN", 7),
                 ("POOL", pool_width),
                 ("BRANCH", branch_width),
                 ("LABEL", label_width),
@@ -1527,7 +1540,7 @@ def build_app(
             now = _moment(snapshot["captured_at"]) or datetime.now(timezone.utc)
             rendered = {
                 row["run_id"]: (
-                    _compact_cell(row["status"], style=_STATUS_STYLES.get(row["status"])),
+                    _state_cell(row),
                     _compact_cell(row["kind"]),
                     _compact_cell(_repository_label(row["repository"])),
                     _compact_cell(row["run_id"]),

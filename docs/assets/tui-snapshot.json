@@ -127,7 +127,12 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
+      "overflow_stages": null,
       "gate_run_id": null,
       "publication": {
         "adapter": "github",
@@ -211,7 +216,12 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
+      "overflow_stages": null,
       "gate_run_id": null,
       "publication": null,
       "batch": null,
@@ -276,7 +286,17 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": null,
+      "required_capabilities": [],
       "pool": "gcp-batch",
+      "overflow_stages": {
+        "placed": "2026-09-05T09:39:37+00:00",
+        "image_pushed": "2026-09-05T09:39:37+00:00",
+        "submitted": "2026-09-05T09:39:40+00:00",
+        "scheduled": null,
+        "running": "2026-09-05T09:39:40+00:00",
+        "finished": null
+      },
       "gate_run_id": null,
       "publication": null,
       "batch": null,
@@ -359,7 +379,12 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
+      "overflow_stages": null,
       "gate_run_id": null,
       "publication": null,
       "batch": null,
@@ -440,7 +465,12 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
+      "overflow_stages": null,
       "gate_run_id": null,
       "publication": null,
       "batch": null,
@@ -507,7 +537,12 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
+      "overflow_stages": null,
       "gate_run_id": null,
       "publication": {
         "adapter": "github",
@@ -575,7 +610,12 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
+      "overflow_stages": null,
       "gate_run_id": null,
       "publication": null,
       "batch": null,
@@ -640,7 +680,17 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": null,
+      "required_capabilities": [],
       "pool": "gcp-batch",
+      "overflow_stages": {
+        "placed": "2026-09-05T09:20:07+00:00",
+        "image_pushed": "2026-09-05T09:20:07+00:00",
+        "submitted": "2026-09-05T09:20:10+00:00",
+        "scheduled": null,
+        "running": "2026-09-05T09:20:10+00:00",
+        "finished": "2026-09-05T09:22:40+00:00"
+      },
       "gate_run_id": null,
       "publication": null,
       "batch": null,
@@ -705,7 +755,12 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
+      "overflow_stages": null,
       "gate_run_id": null,
       "publication": {
         "adapter": "github",

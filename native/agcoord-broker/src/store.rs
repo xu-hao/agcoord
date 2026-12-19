@@ -1922,6 +1922,7 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
     crate::overflow::ensure_schema(&connection)?;
     crate::preempt::ensure_schema(&connection)?;
     ensure_land_batch_schema(&connection)?;
+    crate::overflow::record_missing_placement_scopes(&connection)?;
     connection
         .execute_batch(SNAPSHOT_INDEXES_SCHEMA)
         .map_err(map_database_error)?;
@@ -2611,6 +2612,7 @@ pub fn overflow_blockers(
         return Ok(Vec::new());
     };
     let waited = crate::overflow::waited(connection, &run.created_at)?;
+    let excluded = crate::overflow::excluded_pools(connection, &run.run_id)?;
     let mut reasons = Vec::new();
     for pool in pools {
         match crate::overflow::pool_offer(
@@ -2619,11 +2621,15 @@ pub fn overflow_blockers(
             &run.resources,
             allowed_runtimes.as_ref(),
             &required_capabilities,
+            &excluded,
             waited,
             active,
             placed,
             now,
         )? {
+            crate::overflow::PoolOffer::Excluded => {
+                reasons.push(format!("excluded-pool:{}", pool.name))
+            }
             crate::overflow::PoolOffer::BackingOff => {
                 reasons.push(format!("backoff:{}", pool.name))
             }
@@ -2820,6 +2826,7 @@ fn row_blockers(
     reasons
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn public_run(
     paths: &Paths,
     run: &RunRecord,
@@ -2828,6 +2835,7 @@ pub fn public_run(
     placed: &BTreeMap<String, String>,
     batch: Value,
     attempts: Option<&crate::preempt::Attempts>,
+    scope: &crate::overflow::PlacementScope,
 ) -> Value {
     let publication = run.publication_adapter.as_ref().map(|adapter| {
         json!({
@@ -2854,6 +2862,8 @@ pub fn public_run(
         "resource_contract": run.resource_contract,
         "resource_receipt": run.resource_receipt,
         "blocked_by": blockers,
+        "allowed_runtimes": scope.allowed_runtimes,
+        "required_capabilities": scope.required_capabilities,
         "pool": placed.get(&run.run_id),
         "attempts": attempts.map_or(1, |record| record.attempts),
         "preempted_by": attempts.and_then(|record| record.preempted_by.as_deref()),
@@ -3146,11 +3156,19 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             .chain(&queued)
             .chain(recent_runs.iter().copied()),
     )?;
+    let scopes = crate::overflow::placement_scopes(
+        &connection,
+        active
+            .iter()
+            .chain(&queued)
+            .chain(recent_runs.iter().copied())
+            .map(|run| run.run_id.as_str()),
+    )?;
     let mut batch_cache: BTreeMap<i64, (String, Value)> = BTreeMap::new();
     let mut active_public = Vec::with_capacity(active.len());
     for run in &active {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
-        active_public.push(public_run(
+        let mut row = public_run(
             paths,
             run,
             None,
@@ -3158,13 +3176,16 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &placed,
             batch,
             attempts.get(&run.run_id),
-        ));
+            &scopes[&run.run_id],
+        );
+        row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
+        active_public.push(row);
     }
     let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
     let mut queued_public = Vec::with_capacity(queued.len());
     for (index, run) in queued.iter().enumerate() {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
-        queued_public.push(public_run(
+        let mut row = public_run(
             paths,
             run,
             Some(index + 1),
@@ -3183,12 +3204,15 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &placed,
             batch,
             attempts.get(&run.run_id),
-        ));
+            &scopes[&run.run_id],
+        );
+        row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
+        queued_public.push(row);
     }
     let mut recent = Vec::with_capacity(recent_runs.len());
     for run in recent_runs {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
-        recent.push(public_run(
+        let mut row = public_run(
             paths,
             run,
             None,
@@ -3196,7 +3220,10 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &placed,
             batch,
             attempts.get(&run.run_id),
-        ));
+            &scopes[&run.run_id],
+        );
+        row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
+        recent.push(row);
     }
     Ok(json!({
         "protocol": PROTOCOL,
@@ -3317,6 +3344,7 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
         &placed,
         batch,
         Some(&attempts),
+        &crate::overflow::placement_scopes(connection, [run.run_id.as_str()])?[&run.run_id],
     );
     result["batch_slice"] = batch_slice(connection, &run.run_id)?;
     result["overflow_stages"] = crate::overflow::stages_of(connection, &run)?;
@@ -4463,7 +4491,12 @@ fn insert_request(
             ],
         )
         .map_err(map_database_error)?;
-    Ok(())
+    crate::overflow::record_placement_scope(
+        connection,
+        &request.run_id,
+        &request.kind,
+        &request.environment,
+    )
 }
 
 pub(crate) fn insert_check(
