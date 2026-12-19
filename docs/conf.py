@@ -28,7 +28,7 @@ myst_enable_extensions = [
 myst_heading_anchors = 4
 
 templates_path = []
-exclude_patterns = ["_build", "Thumbs.db", ".DS_Store", "requirements.txt"]
+exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 
 html_theme = "furo"
 html_title = "AGCoord"

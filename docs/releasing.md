@@ -146,8 +146,10 @@ version set in step 1; there is no separate setting to move.
    release refusals. Add a dated matching section to [the changelog](changelog.md). Record the
    release's broker digest in `src/agcoord/native_host_pin.json` in that same commit; step 5
    explains where the digest comes from and step 6 refuses a candidate without it.
-2. Land that exact commit through `agc land` with `./scripts/check-conformance`. The checker
-   validates the version-3 manifest and collected native selectors before running both
+2. Land that exact commit through `agc land` with
+   `sh -c './scripts/check-docs && ./scripts/check-conformance'`. The documentation check runs
+   the strict build Read the Docs runs, so a broken link in the new changelog section refuses the
+   land. The conformance checker validates the version-3 manifest and collected native selectors before running both
    complete suites serially at their process boundary. It includes generic scheduling, atomic
    publication, real TUI behavior, resources/receipts, migration/rollback, malformed
    state, contention, cancellation, and crash-recovery safety properties. Missing declared

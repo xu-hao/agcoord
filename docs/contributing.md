@@ -116,7 +116,8 @@ replace it with a command of your own.
 The repository also declares its [gate environment](coordinator.md#declared-gate-environment)
 as `HOME` and `PATH`, so a gate sees nothing else from the shell that submitted it. `PATH`
 supplies the interpreter (the gate runs `python`) and the Rust toolchain, and `HOME` locates
-the toolchain's default directories. Put the virtual environment with the test extra, and
+the toolchain's default directories. Put the virtual environment with the test extra (which
+includes the documentation build's requirements), and
 `$HOME/.cargo/bin`, on `PATH` before submitting. If your toolchain lives elsewhere, the gate
 needs `CARGO_HOME` and `RUSTUP_HOME` too, which this repository does not declare. Gates batch only
 when the declared values are equal, so lands submitted with different `PATH`s gate one at a time.
@@ -128,20 +129,26 @@ CI check that a source change can break and that an ordinary development host ca
 runs them cheapest first and stops at the first failure:
 
 1. `cargo fmt --all --check`.
-2. `cargo clippy --frozen --workspace --all-targets -- -D warnings`.
-3. `scripts/check-conformance --coverage-only`, which validates the
+2. `scripts/check-docs`, the strict documentation build that Read the Docs runs: the same
+   `docs/conf.py`, the same requirements (the package's `docs` extra, which the `test` extra
+   includes), and every Sphinx warning, such as a link to a heading anchor the build does not
+   generate, an error. It builds into a temporary directory and leaves the tree untouched, and
+   needs no network, because the requirements come from the gate's own environment. CI's
+   `docs` job runs the same script.
+3. `cargo clippy --frozen --workspace --all-targets -- -D warnings`.
+4. `scripts/check-conformance --coverage-only`, which validates the
    [conformance manifest](conformance.md) and confirms that every native selector it names is
    collected.
-4. The Python suite, `python -m pytest -q`.
-5. The native suites, `cargo test --frozen --workspace -- --test-threads=1`, with the single
+5. The Python suite, `python -m pytest -q`.
+6. The native suites, `cargo test --frozen --workspace -- --test-threads=1`, with the single
    test thread the conformance contract requires.
 
-Together, steps 3 to 5 are what CI's `scripts/check-conformance` step runs. Every cargo step
+Together, steps 4 to 6 are what CI's `scripts/check-conformance` step runs. Every cargo step
 builds with four jobs, one for each CPU the gate claims, into the gate tree's `target`
 directory, so the Python suite's broker build and the native suites reuse what clippy and the
 coverage check already compiled. A gate tree keeps that directory between gates on the same
-branch; the first gate on a branch starts cold. Steps 1 to 3 add about half a minute to a cold
-gate. The native suites add about eight minutes on four CPUs, over half again the Python
+branch; the first gate on a branch starts cold. Steps 1, 3 and 4 add about half a minute to a
+cold gate, and the documentation build about seven seconds. The native suites add about eight minutes on four CPUs, over half again the Python
 suite's time. They run in the gate anyway: they pass within the gate's existing claims, under
 its enforced four-CPU quota and with a memory peak near 1 GiB of its 8 GiB, and a failure
 only they catch would otherwise reach main.

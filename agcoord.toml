@@ -4,9 +4,10 @@
 
 [gate]
 # The gate runs every CI check that a source change can break and that an ordinary host can
-# run, cheapest first so a format or lint failure refuses the land in seconds: format, lint,
-# the conformance manifest and its native selectors, the Python suite, then the native suites
-# with one test thread as the conformance contract requires. The contributor guide lists which
+# run, cheapest first so a format, docs or lint failure refuses the land in seconds: format, the
+# strict documentation build Read the Docs runs, lint, the conformance manifest and its native
+# selectors, the Python suite, then the native suites with one test thread as the conformance
+# contract requires. The contributor guide lists which
 # CI checks stay CI-only and why. Every cargo step shares the gate tree's target directory and
 # runs one Rust build job per claimed CPU.
 # The gate tests the gate tree only: every step imports Python from this checkout's src, and
@@ -17,6 +18,7 @@ command = [
   "-c",
   '''export PYTHONPATH="$PWD/src" && unset AGCOORD_TEST_NATIVE_BROKER \
 && cargo fmt --all --check \
+&& python scripts/check-docs \
 && cargo clippy --frozen -j 4 --workspace --all-targets -- -D warnings \
 && python scripts/check-conformance --coverage-only \
 && python -m pytest -q \
