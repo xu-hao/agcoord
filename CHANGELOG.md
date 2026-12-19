@@ -5,6 +5,19 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.16.3 — 2026-12-19
+
+A 0.16.3 client works with a 0.16.0, 0.16.1 or 0.16.2 broker, and a 0.16.0, 0.16.1 or 0.16.2
+client with a 0.16.3 broker. Both fixes below are in the client; the broker changes only its
+version.
+
+Upgrade notes for SSH overflow pools:
+
+- The machine that runs the SSH overflow executor needs the `openssl` tool. The executor uses it
+  to make the self-signed certificate its loopback registry serves for each toolchain transfer;
+  without it, a placement whose image is missing ends as not started with a message that says so.
+  See [How the toolchain reaches the destination](docs/overflow_ssh.md#how-the-toolchain-reaches-the-destination).
+
 - Fixed: the SSH overflow executor's toolchain transfer failed on a destination whose Docker
   uses the containerd image store (the default on new Docker Engine installations). That
   store speaks only HTTPS to the loopback registry the executor served, so every placement
@@ -12,13 +25,15 @@ versioning; dates use ISO 8601.
   The registry now serves HTTPS with a self-signed certificate made for each transfer, which
   Docker's classic and containerd stores and Podman all accept for a loopback registry without
   any destination configuration. The machine that runs the executor needs the `openssl` tool.
-  Checked against real Docker daemons on both image stores.
+  Checked against real Docker daemons on both image stores. #582 — the SSH overflow executor's
+  toolchain transfer works on destinations whose Docker uses the containerd image store.
 - The `%USED` bar in `agc tui`'s utilization view grows with the terminal. It stays four
   cells long at 80 columns and, once the names, amounts and `STATUS` have their full width
   (110 columns), lengthens to as many as twenty cells (by 126 columns), so each cell stands
   for 5% of the capacity instead of 25%. The percentage stays whole beside it and no amount
   is cut at any width. See the
-  [utilization view](docs/coordinator.md#utilization-view).
+  [utilization view](docs/coordinator.md#utilization-view). #580 — the `%USED` bar in the
+  utilization view grows with the terminal.
 
 ## 0.16.2 — 2026-12-18
 
