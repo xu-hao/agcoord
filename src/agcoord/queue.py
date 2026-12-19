@@ -381,6 +381,37 @@ def _format_publication_target(publication: object) -> str:
     return f"{adapter} {request}"
 
 
+#: The stages a placed job can reach before its command runs, in the order it reaches them,
+#: each with its key in ``overflow_stages``.
+PREPARATION_STAGES = (
+    ("placed", "placed"),
+    ("image-pushed", "image_pushed"),
+    ("submitted", "submitted"),
+    ("scheduled", "scheduled"),
+)
+
+
+def preparation_stage(row: Mapping[str, Any]) -> str | None:
+    """Name the furthest stage a running placed job has reached before its command runs.
+
+    Returns None for a job whose executor reported ``running``, a job that is not running,
+    and one that never used a pool.  Status and list snapshot rows both carry
+    ``overflow_stages``.
+    """
+    stages = row["overflow_stages"]
+    if row["status"] != "running":
+        return None
+    if stages is None or stages["running"] is not None:
+        return None
+    return [name for name, key in PREPARATION_STAGES if stages[key] is not None][-1]
+
+
+def display_status(row: Mapping[str, Any]) -> str:
+    """The status a person reads: ``preparing (<stage>)`` for a placed job not yet running."""
+    stage = preparation_stage(row)
+    return str(row["status"]) if stage is None else f"preparing ({stage})"
+
+
 def format_batch_history(
     batch: Mapping[str, Any],
     *,

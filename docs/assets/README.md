@@ -70,7 +70,7 @@ Textual release writes identical files.
   `120` CPU-hours/day budget at `$0.04`/CPU-hour, `41.5` used and `10.0` reserved); rows placed
   on `gcp-batch` may run on any runtime that fits and the others are local only; the snapshot
   was captured at `2026-09-05T09:41:12Z`
-- SHA-256 of `agcoord-tui.svg`: `01d9992f5079b1e0523f90b191f8c916e070fc77adaf2a9278c003fd50b6b70e`
+- SHA-256 of `agcoord-tui.svg`: `bbeece90b30b8b95a2f8134f02efc2ee8b6c214612edfc6a742e3154646de9a9`
 - SHA-256 of `agcoord-tui-utilization.svg`:
   `42c4de7d943dc155a7d4c5e7412854f2a9e117bb2a37d3f3bac027f9bab24d88`
 

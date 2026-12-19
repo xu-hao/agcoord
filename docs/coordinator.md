@@ -898,6 +898,26 @@ record, for three budget days after it settles. Any command that opens the spool
 serving broker, adds the stage columns to a placements table written before they existed, so
 `agc show` reads such a spool before its broker is restarted.
 
+##### Preparing jobs
+
+A placed job is `running` in its row from its placement, but its command has not started until
+its executor reports `running`: before that the executor is still preparing the destination,
+for example building or moving the job image or waiting for a machine. Every row of a list
+snapshot (`agc list --json`, `agc tui`) carries the same `overflow_stages` object as
+`agc --json show` for that job, `null` for a job that never used a pool, and the readable
+views show a placed job whose `overflow_stages.running` is still `null` as preparing, with the
+furthest stage it has reached: `placed` when the executor has reported nothing, then
+`image-pushed`, `submitted`, or `scheduled`. The row's `status` stays `running`, so
+automation, cancellation, and the bounds read it as before.
+
+| View | Preparing job | Job whose executor reported `running` |
+| --- | --- | --- |
+| `agc list` status column | `preparing (image-pushed)` | `running` |
+| `agc show` status line | `Status: preparing (image-pushed)` | `Status: running` |
+| `agc tui` `STATE` column | `preparing` | `running` |
+| `agc tui` selection detail | `pool: <pool> · stage: image-pushed` | `pool: <pool>` |
+| `agc tui` detail view (`Enter`) | `Status: preparing (image-pushed)` | `Status: running` |
+
 A placement made by a broker before this release has no stage times. After the upgrade its start
 wait counts from its placement, and a `running` report from an upgraded executor starts its
 runtime as for any other job; one from an executor started before the upgrade never comes, so
@@ -1732,7 +1752,7 @@ run_id · sequence · status · kind · label · agent
 repository_id · repository · worktree_id · checkout · branch · head_sha
 barrier · resources · resource_contract · resource_receipt · blocked_by
 allowed_runtimes · required_capabilities · pool
-attempts · preempted_by
+overflow_stages · attempts · preempted_by
 gate_run_id · publication · failure_reason · phase · gate_exit_status
 caller_pid · command · created_at · started_at · finished_at
 exit_status · worker_pid · cancel_requested · cancellation_reason · log_bytes · position
@@ -1763,7 +1783,7 @@ allowed overflow and selected no runtime, which may run on any runtime that fits
 `["local"]` for a job that did not allow overflow (`--no-overflow`, or a checkout without the
 overflow opt-in) and for a `merge`; otherwise it is the job's `--runtime` selection, `local`
 first when selected and then the pools by name. `required_capabilities` is the sorted list of
-capabilities the job requires (`--require-capability`), empty when it requires none. They
+capabilities the job requires (`--require-capability`), empty when it requires none.
 The broker records both when it accepts the row (a row drops its submitted environment once it
 starts) and reports the record for the rest of the row's life. A broker that starts on a spool
 whose rows an earlier release accepted records them once: a queued row from the submission it
@@ -1773,7 +1793,9 @@ describe the submitter's restriction, not what is free now: `blocked_by` still n
 a queued job waiting, and a pool the job was excluded from after a pre-start failure stays in
 `allowed_runtimes`. `pool` is the
 name of the overflow pool the job was placed in, or null for a job that ran or will run on this
-machine. `attempts` is the number of the row's current or next attempt: `1` until a
+machine. `overflow_stages` holds the stage times of the job's current or latest placement,
+the same object `agc --json show` reports, or null for a job that never used a pool (see
+[preparing jobs](#preparing-jobs)). `attempts` is the number of the row's current or next attempt: `1` until a
 [preemption](#first-fit-admission-and-preemption) requeues the row, and one more after
 each. `preempted_by` is the run ID of the job that most recently preempted the row, including
 one whose stop is still in progress, or null. Repository and
@@ -2522,8 +2544,9 @@ agc log <run-id> [--follow]
 agc cancel [--json] <run-id> [--reason REASON]
 ```
 
-The non-JSON `list` table summarizes each row as `admission-only`, `applied`, `partial`,
-`unapplied`, or `failed`, and `agc show <run-id>` prints a readable summary of one durable row
+The non-JSON `list` table shows a placed job whose command has not started as
+`preparing (<stage>)` (see [preparing jobs](#preparing-jobs)), summarizes each row's enforcement
+as `admission-only`, `applied`, `partial`, `unapplied`, or `failed`, and `agc show <run-id>` prints a readable summary of one durable row
 (including a `May run on:` line, described under [Terminal UI](#terminal-ui), its `Attempts`
 and the job that last preempted it, and chronological
 `Batch & Bisect History:` when the row participated in a land batch).
@@ -2743,7 +2766,9 @@ ellipsis instead of running into the next column or disappearing at a hard edge.
 columns, `POOL` and `BRANCH` consume additional width up to their useful caps before `LABEL`
 expands into the remaining space; all three contract back to compact ellipsis forms when the
 terminal narrows. `POOL` shows the overflow pool name for placed work, `local` once a job has
-started on this machine, and `—` before placement.
+started on this machine, and `—` before placement. `STATE` shows `preparing` for a placed job
+whose executor has not yet reported `running`, and the selection detail adds the stage it has
+reached after its pool, as [preparing jobs](#preparing-jobs) describes.
 `BRANCH` shows the exact captured Git branch rather than relying on the caller-supplied label.
 `REPO`
 shows the compact repository name derived from the credential-free normalized remote

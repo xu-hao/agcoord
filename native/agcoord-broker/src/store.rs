@@ -3168,7 +3168,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
     let mut active_public = Vec::with_capacity(active.len());
     for run in &active {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
-        active_public.push(public_run(
+        let mut row = public_run(
             paths,
             run,
             None,
@@ -3177,13 +3177,15 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             batch,
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
-        ));
+        );
+        row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
+        active_public.push(row);
     }
     let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
     let mut queued_public = Vec::with_capacity(queued.len());
     for (index, run) in queued.iter().enumerate() {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
-        queued_public.push(public_run(
+        let mut row = public_run(
             paths,
             run,
             Some(index + 1),
@@ -3203,12 +3205,14 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             batch,
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
-        ));
+        );
+        row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
+        queued_public.push(row);
     }
     let mut recent = Vec::with_capacity(recent_runs.len());
     for run in recent_runs {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
-        recent.push(public_run(
+        let mut row = public_run(
             paths,
             run,
             None,
@@ -3217,7 +3221,9 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             batch,
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
-        ));
+        );
+        row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
+        recent.push(row);
     }
     Ok(json!({
         "protocol": PROTOCOL,

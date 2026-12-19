@@ -101,6 +101,7 @@ def _row(
         "blocked_by": [],
         "allowed_runtimes": ["local"],
         "required_capabilities": [],
+        "overflow_stages": None,
         "gate_run_id": gate_run_id,
         "publication": publication,
         "batch": None,
