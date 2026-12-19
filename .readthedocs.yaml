@@ -9,8 +9,11 @@ sphinx:
   configuration: docs/conf.py
   fail_on_warning: true
 
+# The docs extra is the one list of documentation requirements; scripts/check-docs runs the same
+# strict build in the land gate and in CI.
 python:
   install:
-    - requirements: docs/requirements.txt
     - method: pip
       path: .
+      extra_requirements:
+        - docs
