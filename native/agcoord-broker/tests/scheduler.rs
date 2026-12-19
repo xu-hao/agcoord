@@ -1762,6 +1762,20 @@ fn scheduling_ticks_and_status_polls_do_not_pay_for_terminal_history() {
             params![HISTORY],
         )
         .unwrap();
+    // Each copied row carries the template's record of where it may run, as a submission's does.
+    writer
+        .execute(
+            "WITH RECURSIVE copy(number) AS (
+                 SELECT 1 UNION ALL SELECT number + 1 FROM copy WHERE number < ?1
+             )
+             INSERT INTO run_placement_scopes
+                 (run_id, allowed_runtimes_json, required_capabilities_json)
+             SELECT 'history-' || number, allowed_runtimes_json, required_capabilities_json
+             FROM run_placement_scopes, copy
+             WHERE run_id = 'history-template'",
+            params![HISTORY],
+        )
+        .unwrap();
     writer.execute_batch("COMMIT").unwrap();
     drop(writer);
 
@@ -2071,6 +2085,20 @@ fn snapshots_and_log_reads_do_not_pay_for_terminal_history() {
                  FROM runs, copy
                  WHERE run_id = 'history-template'"
             ),
+            params![HISTORY],
+        )
+        .unwrap();
+    // Each copied row carries the template's record of where it may run, as a submission's does.
+    writer
+        .execute(
+            "WITH RECURSIVE copy(number) AS (
+                 SELECT 1 UNION ALL SELECT number + 1 FROM copy WHERE number < ?1
+             )
+             INSERT INTO run_placement_scopes
+                 (run_id, allowed_runtimes_json, required_capabilities_json)
+             SELECT 'history-' || number, allowed_runtimes_json, required_capabilities_json
+             FROM run_placement_scopes, copy
+             WHERE run_id = 'history-template'",
             params![HISTORY],
         )
         .unwrap();

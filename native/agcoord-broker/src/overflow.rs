@@ -395,31 +395,43 @@ pub fn record_placement_scope(
     PlacementScope::resolve(kind, environment)?.record(connection, run_id)
 }
 
-/// The recorded scope of one row.  Every row has one: a submission records it, and an owner
-/// records the rows an earlier broker accepted before it serves.
-pub fn placement_scope_of(connection: &Connection, run_id: &str) -> Result<PlacementScope> {
-    let invalid = || {
-        AppError::new(
-            "broker-state-invalid",
-            format!("run {run_id} has no valid placement scope record"),
-        )
-    };
-    let (allowed, required): (Option<String>, String) = connection
-        .query_row(
+/// The recorded scope of each requested row, by run ID, read with one indexed lookup per row.
+/// Every row has one: a submission records it, and a starting owner records the rows an
+/// earlier broker accepted before it serves.
+pub fn placement_scopes<'a>(
+    connection: &Connection,
+    run_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeMap<String, PlacementScope>> {
+    let mut statement = connection
+        .prepare(
             "SELECT allowed_runtimes_json, required_capabilities_json
              FROM run_placement_scopes WHERE run_id = ?1",
-            params![run_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()
-        .map_err(map_database_error)?
-        .ok_or_else(invalid)?;
-    Ok(PlacementScope {
-        allowed_runtimes: allowed
-            .map(|raw| serde_json::from_str(&raw).map_err(|_| invalid()))
-            .transpose()?,
-        required_capabilities: serde_json::from_str(&required).map_err(|_| invalid())?,
-    })
+        .map_err(map_database_error)?;
+    let mut selected = BTreeMap::new();
+    for run_id in run_ids {
+        let invalid = || {
+            AppError::new(
+                "broker-state-invalid",
+                format!("run {run_id} has no valid placement scope record"),
+            )
+        };
+        let (allowed, required): (Option<String>, String) = statement
+            .query_row(params![run_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(map_database_error)?
+            .ok_or_else(invalid)?;
+        selected.insert(
+            run_id.to_owned(),
+            PlacementScope {
+                allowed_runtimes: allowed
+                    .map(|raw| serde_json::from_str(&raw).map_err(|_| invalid()))
+                    .transpose()?,
+                required_capabilities: serde_json::from_str(&required).map_err(|_| invalid())?,
+            },
+        );
+    }
+    Ok(selected)
 }
 
 /// Record a scope for each row an earlier broker accepted without one.  A queued row still

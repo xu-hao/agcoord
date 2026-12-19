@@ -3156,6 +3156,14 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             .chain(&queued)
             .chain(recent_runs.iter().copied()),
     )?;
+    let scopes = crate::overflow::placement_scopes(
+        &connection,
+        active
+            .iter()
+            .chain(&queued)
+            .chain(recent_runs.iter().copied())
+            .map(|run| run.run_id.as_str()),
+    )?;
     let mut batch_cache: BTreeMap<i64, (String, Value)> = BTreeMap::new();
     let mut active_public = Vec::with_capacity(active.len());
     for run in &active {
@@ -3168,7 +3176,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &placed,
             batch,
             attempts.get(&run.run_id),
-            &crate::overflow::placement_scope_of(&connection, &run.run_id)?,
+            &scopes[&run.run_id],
         ));
     }
     let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
@@ -3194,7 +3202,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &placed,
             batch,
             attempts.get(&run.run_id),
-            &crate::overflow::placement_scope_of(&connection, &run.run_id)?,
+            &scopes[&run.run_id],
         ));
     }
     let mut recent = Vec::with_capacity(recent_runs.len());
@@ -3208,7 +3216,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &placed,
             batch,
             attempts.get(&run.run_id),
-            &crate::overflow::placement_scope_of(&connection, &run.run_id)?,
+            &scopes[&run.run_id],
         ));
     }
     Ok(json!({
@@ -3330,7 +3338,7 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
         &placed,
         batch,
         Some(&attempts),
-        &crate::overflow::placement_scope_of(connection, &run.run_id)?,
+        &crate::overflow::placement_scopes(connection, [run.run_id.as_str()])?[&run.run_id],
     );
     result["batch_slice"] = batch_slice(connection, &run.run_id)?;
     result["overflow_stages"] = crate::overflow::stages_of(connection, &run)?;
