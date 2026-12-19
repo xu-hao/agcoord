@@ -5,6 +5,20 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: an overflow job whose placement failed before start (executor exit `123`) for a
+  reason of its own, such as a toolchain image the destination cannot receive, kept returning
+  to the same pool until its pre-start returns ran out and then ended `interrupted`, even when
+  this machine or another pool could run it; another job starting on the pool kept resetting
+  its circuit breaker, so the breaker never tripped. Such a failure now excludes the job from
+  that pool: it is never placed there again and runs locally or on its next allowed pool. A
+  queued job reports `excluded-pool:<pool>` in `blocked_by`, and a job left with no runtime it
+  may use ends `interrupted` (`overflow-not-started`) at once, its log naming the excluded
+  pools. The pool's breaker counts the failure as before, exclusions survive a broker restart,
+  and `agc pool reset <pool>` lifts them. `agc pool reset` no longer fails with a database
+  error on a pool that has recorded pre-start failures but is neither unavailable nor backing
+  off. 0.16.0, 0.16.1 and 0.16.2 clients show the new reason like any other. See
+  [overflow pools](docs/coordinator.md#overflow-pools).
+
 - Fixed: the SSH overflow executor's toolchain transfer failed on a destination whose Docker
   uses the containerd image store (the default on new Docker Engine installations). That
   store speaks only HTTPS to the loopback registry the executor served, so every placement
