@@ -24,6 +24,8 @@ command = [
 && python -m pytest -q \
 && exec cargo test --frozen -j 4 --workspace -- --test-threads=1''',
 ]
+# A change to the documentation alone may land on the documentation build by itself.
+docs_command = ["python", "scripts/check-docs"]
 no_overflow = true
 # A gate receives only these submitter variables: `PATH` supplies the interpreter and the Rust
 # toolchain, and `HOME` locates the toolchain's default directories. Add `CARGO_HOME` and

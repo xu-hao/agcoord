@@ -134,7 +134,8 @@ runs them cheapest first and stops at the first failure:
    includes), and every Sphinx warning, such as a link to a heading anchor the build does not
    generate, an error. It builds into a temporary directory and leaves the tree untouched, and
    needs no network, because the requirements come from the gate's own environment. CI's
-   `docs` job runs the same script.
+   `docs` job runs the same script, and `agcoord.toml` names it as the repository's
+   `docs_command` for a change to the documentation alone.
 3. `cargo clippy --frozen --workspace --all-targets -- -D warnings`.
 4. `scripts/check-conformance --coverage-only`, which validates the
    [conformance manifest](conformance.md) and confirms that every native selector it names is
