@@ -898,7 +898,7 @@ record, for three budget days after it settles. Any command that opens the spool
 serving broker, adds the stage columns to a placements table written before they existed, so
 `agc show` reads such a spool before its broker is restarted.
 
-##### Preparing jobs
+#### Preparing jobs
 
 A placed job is `running` in its row from its placement, but its command has not started until
 its executor reports `running`: before that the executor is still preparing the destination,
