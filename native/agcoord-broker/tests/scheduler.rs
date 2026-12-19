@@ -4693,6 +4693,315 @@ while PYTHON_TEST_ALIVE:
     assert!(broker.terminate().success());
 }
 
+/// Makes a directory the fixture reads as a cgroup a job created beneath its leaf: the membership
+/// and event files every cgroup has, with no process in it.
+fn fixture_child_cgroup(path: &Path) {
+    fs::create_dir(path).unwrap();
+    fs::write(path.join(".agcoord-members.json"), "{}").unwrap();
+    fs::write(path.join("cgroup.procs"), "").unwrap();
+    fs::write(path.join("cgroup.events"), "populated 0\n").unwrap();
+}
+
+/// Starts a fixture broker with one cpu-bound leaf per run. A test that needs retries sets a
+/// short wait for the first one, so it never waits for the production schedule.
+fn start_fixture_cleanup_broker(
+    state: &Path,
+    root: &Path,
+    retry_base: Option<&str>,
+) -> RunningBroker {
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&json!({
+            "bindings": {
+                "cpu": {"backend": "cgroup-v2", "kind": "cpu", "mode": "required", "unit": "logical-cpu"}
+            },
+            "cgroup_root": root,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let root_argument = root.to_str().unwrap();
+    let mut options = vec!["--cgroup-fixture", root_argument];
+    if let Some(base) = retry_base {
+        options.extend(["--cgroup-cleanup-retry-base", base]);
+    }
+    RunningBroker::start_with_options(state, &[("jobs", 1), ("cpu", 2)], &options)
+}
+
+/// Whether the broker still keeps a run manifest in its state directory.
+fn cgroup_manifest_exists(state: &Path) -> bool {
+    fs::read_dir(state.join("cgroup-v2")).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("run-"))
+    })
+}
+
+/// The status and code of each cleanup event in a run's resource receipt.
+fn cleanup_events(status: &Value) -> Vec<(String, String)> {
+    status["resource_receipt"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["stage"] == "cleanup")
+        .map(|event| {
+            (
+                event["status"].as_str().unwrap().to_owned(),
+                event["code"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Appends what the broker has written to its stderr so far, without waiting for more.
+fn drain_stderr(child: &mut Child, into: &mut String) {
+    let Some(pipe) = child.stderr.as_mut() else {
+        return;
+    };
+    // SAFETY: fcntl receives the live descriptor of the pipe that `child` owns; the flags it
+    // reads are restored before returning, so the pipe blocks again for a later read.
+    let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
+    unsafe {
+        libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+    let mut buffer = [0; 8192];
+    while let Ok(count @ 1..) = pipe.read(&mut buffer) {
+        into.push_str(&String::from_utf8_lossy(&buffer[..count]));
+    }
+    unsafe {
+        libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags);
+    }
+}
+
+#[test]
+fn cgroup_fixture_cleanup_removes_a_child_cgroup_the_job_created() {
+    let temporary = TestDirectory::new("cgroup-child-cleanup");
+    let state = temporary.path().join("state");
+    let root = temporary.path().join("delegated");
+    let checkout = temporary.path().join("checkout");
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    let mut broker = start_fixture_cleanup_broker(&state, &root, None);
+    let submission = Submission {
+        run_id: "cgroup-child-cleanup",
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: blocking_command(&entered, &release, None),
+        gate_run_id: None,
+    };
+    assert!(
+        submit_with_resources(&state, &submission, &[("cpu", 2)])
+            .status
+            .success()
+    );
+    wait_for(|| entered.exists());
+    // The job creates a cgroup beneath its leaf, then exits.
+    fixture_child_cgroup(&only_cgroup_leaf(&root).join("job-child"));
+    fs::write(&release, "release").unwrap();
+    let passed = wait_status(&state, submission.run_id, "passed");
+    assert_eq!(
+        cleanup_events(&passed),
+        [("recorded".to_owned(), "cleaned".to_owned())]
+    );
+    assert!(fs::read_dir(&root).unwrap().next().is_none());
+    assert!(!cgroup_manifest_exists(&state));
+    assert!(!state.join("cgroup-v2").join("owner.json").exists());
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn cgroup_fixture_cleanup_retries_a_populated_descendant_until_it_empties() {
+    let temporary = TestDirectory::new("cgroup-cleanup-retry");
+    let state = temporary.path().join("state");
+    let root = temporary.path().join("delegated");
+    let checkout = temporary.path().join("checkout");
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    let mut broker = start_fixture_cleanup_broker(&state, &root, Some("0.2"));
+    let submission = Submission {
+        run_id: "cgroup-cleanup-retry",
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: blocking_command(&entered, &release, None),
+        gate_run_id: None,
+    };
+    assert!(
+        submit_with_resources(&state, &submission, &[("cpu", 2)])
+            .status
+            .success()
+    );
+    wait_for(|| entered.exists());
+    let leaf = only_cgroup_leaf(&root);
+    // A populated child cgroup, which the broker must neither remove nor signal, while held.
+    let held = leaf.join("job-child");
+    fixture_child_cgroup(&held);
+    fs::write(held.join(FIXTURE_HELD), "").unwrap();
+    fs::write(&release, "release").unwrap();
+    let passed = wait_status(&state, submission.run_id, "passed");
+    assert_eq!(
+        cleanup_events(&passed),
+        [("failed".to_owned(), "leaf-populated".to_owned())]
+    );
+    assert!(leaf.is_dir());
+    assert!(cgroup_manifest_exists(&state));
+    // Once the child empties, a retry removes it, the leaf, and the manifest, which releases
+    // the owner record.
+    fs::remove_file(held.join(FIXTURE_HELD)).unwrap();
+    wait_for(|| fs::read_dir(&root).unwrap().next().is_none());
+    assert!(!cgroup_manifest_exists(&state));
+    assert!(!state.join("cgroup-v2").join("owner.json").exists());
+    let (status, stderr) = broker.terminate_with_stderr();
+    assert!(status.success());
+    assert!(
+        stderr.contains("AGCoord: cgroup cleanup of run cgroup-cleanup-retry succeeded"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("AGCoord: incident"), "{stderr}");
+}
+
+#[test]
+fn cgroup_fixture_cleanup_reports_one_incident_and_a_restart_retries_it() {
+    let temporary = TestDirectory::new("cgroup-cleanup-incident");
+    let state = temporary.path().join("state");
+    let root = temporary.path().join("delegated");
+    let checkout = temporary.path().join("checkout");
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    let mut broker = start_fixture_cleanup_broker(&state, &root, Some("0.05"));
+    let submission = Submission {
+        run_id: "cgroup-cleanup-incident",
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: blocking_command(&entered, &release, None),
+        gate_run_id: None,
+    };
+    assert!(
+        submit_with_resources(&state, &submission, &[("cpu", 2)])
+            .status
+            .success()
+    );
+    wait_for(|| entered.exists());
+    let leaf = only_cgroup_leaf(&root);
+    let held = leaf.join("job-child");
+    fixture_child_cgroup(&held);
+    fs::write(held.join(FIXTURE_HELD), "").unwrap();
+    fs::write(&release, "release").unwrap();
+    let passed = wait_status(&state, submission.run_id, "passed");
+    assert_eq!(
+        cleanup_events(&passed),
+        [("failed".to_owned(), "leaf-populated".to_owned())]
+    );
+    // The retries run on the broker's tick until the sixth failed attempt: one incident.
+    let mut stderr = String::new();
+    wait_for(|| {
+        drain_stderr(broker.child.as_mut().unwrap(), &mut stderr);
+        stderr.contains("AGCoord: incident: cgroup cleanup of run cgroup-cleanup-incident")
+    });
+    // The broker has stopped retrying, so freeing the child does not let it remove the leaf.
+    fs::remove_file(held.join(FIXTURE_HELD)).unwrap();
+    thread::sleep(Duration::from_millis(500));
+    assert!(leaf.is_dir());
+    assert!(cgroup_manifest_exists(&state));
+    let (status, rest) = broker.terminate_with_stderr();
+    stderr.push_str(&rest);
+    assert!(status.success());
+    assert_eq!(
+        stderr
+            .matches("AGCoord: incident: cgroup cleanup of run cgroup-cleanup-incident")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains(leaf.to_str().unwrap()), "{stderr}");
+    // A restart begins a new bounded series, and its first attempt removes the leftovers.
+    let mut broker = start_fixture_cleanup_broker(&state, &root, Some("0.05"));
+    wait_for(|| fs::read_dir(&root).unwrap().next().is_none());
+    assert!(!cgroup_manifest_exists(&state));
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn cgroup_fixture_leftover_manifest_refuses_startup_without_a_backend_until_restored() {
+    let temporary = TestDirectory::new("cgroup-cleanup-no-backend");
+    let state = temporary.path().join("state");
+    let root = temporary.path().join("delegated");
+    let checkout = temporary.path().join("checkout");
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    let mut broker = start_fixture_cleanup_broker(&state, &root, None);
+    let submission = Submission {
+        run_id: "cgroup-cleanup-no-backend",
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: blocking_command(&entered, &release, None),
+        gate_run_id: None,
+    };
+    assert!(
+        submit_with_resources(&state, &submission, &[("cpu", 2)])
+            .status
+            .success()
+    );
+    wait_for(|| entered.exists());
+    let held = only_cgroup_leaf(&root).join("job-child");
+    fixture_child_cgroup(&held);
+    fs::write(held.join(FIXTURE_HELD), "").unwrap();
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, submission.run_id, "passed");
+    // The broker stops with the cleanup still failed, so the manifest is the only record of the leaf.
+    assert!(broker.terminate().success());
+    assert!(cgroup_manifest_exists(&state));
+
+    // Without a cgroup-v2 binding no broker can retry that cleanup, so startup refuses.
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&json!({"bindings": {}})).unwrap(),
+    )
+    .unwrap();
+    let refused = run(&[
+        "serve",
+        "--state-dir",
+        state_argument(&state),
+        "--capacity",
+        "jobs=1",
+        "--idle-timeout",
+        "0.05",
+    ]);
+    assert!(!refused.status.success());
+    let refusal: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(refusal["code"], "broker-row-invalid");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("stored cgroup cleanup state has no configured native backend")
+    );
+    assert!(cgroup_manifest_exists(&state));
+    assert!(held.is_dir());
+
+    // Restoring the binding and freeing the child lets the startup retry remove the leftovers.
+    fs::remove_file(held.join(FIXTURE_HELD)).unwrap();
+    let mut broker = start_fixture_cleanup_broker(&state, &root, None);
+    wait_for(|| fs::read_dir(&root).unwrap().next().is_none());
+    assert!(!cgroup_manifest_exists(&state));
+    assert!(broker.terminate().success());
+}
+
 #[test]
 fn replacement_recovers_a_live_cgroup_worker_and_cleans_its_durable_leaf() {
     let temporary = TestDirectory::new("cgroup-crash-recovery");
@@ -5158,6 +5467,72 @@ fn replacement_refuses_a_cgroup_handle_that_no_longer_matches_its_manifest() {
     assert!(!marker.exists());
     assert!(fs::read_dir(&root).unwrap().next().is_none());
     assert!(replacement.terminate().success());
+}
+
+#[test]
+fn real_cgroup_cleanup_removes_a_child_cgroup_the_job_created() {
+    let Some(root) = real_cgroup_root() else {
+        return;
+    };
+    let temporary = TestDirectory::new("real-cgroup-child-cleanup");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&json!({
+            "bindings": {
+                "cgroup_slot": {"backend":"cgroup-v2", "kind":"generic", "mode":"required", "unit":"admission-unit"}
+            },
+            "cgroup_root": root,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1), ("cgroup_slot", 1)]);
+    assert_eq!(
+        snapshot(&state).unwrap()["resource_capabilities"]["cgroup-v2"]["available"],
+        true
+    );
+    // The job creates a cgroup beneath its own leaf, then exits.
+    let script = r#"
+import os
+from pathlib import Path
+
+for line in Path('/proc/self/mountinfo').read_text(encoding='ascii').splitlines():
+    left, separator, right = line.partition(' - ')
+    if separator and right.split()[0] == 'cgroup2':
+        os.mkdir(Path(left.split()[4]) / 'job-child')
+        break
+else:
+    raise AssertionError('isolated worker has no cgroup2 mount')
+"#;
+    let submission = Submission {
+        run_id: "real-cgroup-child-cleanup",
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: vec![
+            "/usr/bin/python3".to_owned(),
+            "-c".to_owned(),
+            script.to_owned(),
+        ],
+        gate_run_id: None,
+    };
+    assert!(
+        submit_with_resources(&state, &submission, &[("cgroup_slot", 1)])
+            .status
+            .success()
+    );
+    let passed = wait_status(&state, submission.run_id, "passed");
+    assert_eq!(
+        cleanup_events(&passed),
+        [("recorded".to_owned(), "cleaned".to_owned())]
+    );
+    assert_no_cgroup_owner(&root);
+    assert!(!cgroup_manifest_exists(&state));
+    assert!(broker.terminate().success());
 }
 
 #[test]
@@ -10771,10 +11146,12 @@ fn a_victim_whose_leaf_is_not_reclaimed_ends_interrupted_with_its_receipt() {
         &[("cpu", 2), ("cgroup_slot", 1)],
     );
     wait_for(|| attempts_started(&path("victim-starts")) == 1);
-    // The victim's leaf gains a child group, so once the attempt is stopped the leaf is
-    // still populated and cannot be removed.
+    // The victim's leaf gains a child group that still holds a process, so once the attempt is
+    // stopped the leaf is still populated and cannot be removed.
     let leaf = only_cgroup_leaf(&root);
-    fs::create_dir(leaf.join("nested")).unwrap();
+    let nested = leaf.join("nested");
+    fixture_child_cgroup(&nested);
+    fs::write(nested.join(FIXTURE_HELD), "").unwrap();
 
     // The starving check preempts the victim.  Its processes are gone, but what the
     // attempt held is not reclaimed, so it is not run again: it ends interrupted, and its
