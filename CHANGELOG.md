@@ -5,6 +5,16 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: the opt-in check against real Docker daemons
+  (`tests/test_overflow_ssh_docker_daemon.py`) told contributors to start its throwaway
+  Docker-in-Docker daemons on the host's network with `--bridge=none`, and such a daemon
+  deletes the host's own `docker0` bridge, so every later container on the host's default
+  network failed until Docker was restarted. Each daemon now runs in a network namespace of
+  its own (`--network none`); the check still pulls from a registry on the daemon's loopback
+  address, through a relay container that joins that namespace, and refuses a daemon
+  container that shares any namespace with the host. See the
+  [contributor guide](docs/contributing.md). #587 — The opt-in Docker daemon check's
+  documented setup deletes the host's docker0 bridge.
 - Fixed: the SSH overflow executor's toolchain transfer failed on a destination whose Docker
   uses the containerd image store (the default on new Docker Engine installations). That
   store speaks only HTTPS to the loopback registry the executor served, so every placement
