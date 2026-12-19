@@ -127,6 +127,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "gate_run_id": null,
       "publication": {
@@ -211,6 +215,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "gate_run_id": null,
       "publication": null,
@@ -276,6 +284,8 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": null,
+      "required_capabilities": [],
       "pool": "gcp-batch",
       "gate_run_id": null,
       "publication": null,
@@ -359,6 +369,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "gate_run_id": null,
       "publication": null,
@@ -440,6 +454,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "gate_run_id": null,
       "publication": null,
@@ -507,6 +525,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "gate_run_id": null,
       "publication": {
@@ -575,6 +597,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "gate_run_id": null,
       "publication": null,
@@ -640,6 +666,8 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": null,
+      "required_capabilities": [],
       "pool": "gcp-batch",
       "gate_run_id": null,
       "publication": null,
@@ -705,6 +733,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "gate_run_id": null,
       "publication": {

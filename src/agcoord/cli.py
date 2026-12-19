@@ -44,7 +44,12 @@ from .queue import (
     wait,
 )
 from .repo_config import REFUSED_CODE, RepoConfig, load_repo_config
-from .resources import ResourceContractError, resource_enforcement_summary, validate_resource_bindings
+from .resources import (
+    ResourceContractError,
+    placement_summary,
+    resource_enforcement_summary,
+    validate_resource_bindings,
+)
 
 
 #: Overflow executors: subcommand -> (module with ``main``, help text).  The broker starts
@@ -206,6 +211,7 @@ def _format_run_show(row: dict) -> str:
         f"Publication: {pub_text}",
         f"Resources: {resources} · Enforcement: {enforcement}",
         f"Blocked by: {blockers}",
+        f"May run on: {placement_summary(row)}",
     ]
     if row.get("position") is not None:
         lines.append(f"Position: {row['position']}")

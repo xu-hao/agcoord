@@ -18,7 +18,7 @@ from .queue import (
     TERMINAL_STATUSES,
     format_batch_history,
 )
-from .resources import resource_enforcement_summary
+from .resources import placement_summary, resource_enforcement_summary
 from . import frame
 
 try:
@@ -892,6 +892,7 @@ def _detail(row: dict | None) -> str:
         f"{batch_phase_suffix}\n"
         f"agent: {row['agent']} · resources: {resources} · enforcement: "
         f"{enforcement} · blocked: {blockers}\n"
+        f"may run on: {placement_summary(row)}\n"
         f"branch: {row['branch']}{batch_branch_suffix}\n"
         f"checkout: {row['checkout']}\n"
         f"{process}{result}{failure}{cancel}{publication_cancel}{preemption} · log {row['log_bytes']} bytes\n"
@@ -919,6 +920,7 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
         f"Resource contract: {json.dumps(row['resource_contract'], sort_keys=True)}\n"
         f"Resource receipt: {json.dumps(row['resource_receipt'], sort_keys=True)}\n"
         f"Blocked by: {', '.join(row['blocked_by']) or '—'}\n"
+        f"May run on: {placement_summary(row)}\n"
         f"Label: {row['label']}\n"
         f"Run: {row['run_id']}\n"
         f"Branch: {row['branch']}\n"
@@ -1147,7 +1149,7 @@ def build_app(
         CSS = frame.CSS + """
         #gates { height: 1fr; }
         #utilization { height: 1fr; display: none; }
-        #gate-detail { height: 9; min-height: 9; max-height: 9; }
+        #gate-detail { height: 10; min-height: 10; max-height: 10; }
         #gate-status { height: auto; max-height: 2; }
         #filter-picker { width: 76%; max-width: 96; height: 80%; max-height: 32;
                          padding: 0 1; background: #ffffff; color: #111111;

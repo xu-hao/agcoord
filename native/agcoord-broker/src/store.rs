@@ -2825,6 +2825,29 @@ fn row_blockers(
     reasons
 }
 
+/// Where a row may run, as its submission resolved it: the runtimes it may use (`None` when
+/// any runtime that fits will do) and the capabilities it requires.  A row that did not allow
+/// overflow, and a `merge`, runs only on this machine.  Selected runtimes list this machine
+/// first and then the pools by name.
+fn placement_scope(run: &RunRecord) -> (Option<Vec<String>>, Vec<String>) {
+    let (selected, required) =
+        crate::overflow::parse_placement_constraints(&run.environment).unwrap_or_default();
+    let local = crate::overflow::LOCAL_RUNTIME;
+    let allowed = if overflow_candidate(&run.kind, &run.environment) {
+        selected.map(|names| {
+            let mut ordered = Vec::with_capacity(names.len());
+            if names.contains(local) {
+                ordered.push(local.to_owned());
+            }
+            ordered.extend(names.into_iter().filter(|name| name != local));
+            ordered
+        })
+    } else {
+        Some(vec![local.to_owned()])
+    };
+    (allowed, required.into_iter().collect())
+}
+
 pub fn public_run(
     paths: &Paths,
     run: &RunRecord,
@@ -2840,6 +2863,7 @@ pub fn public_run(
             "request": run.publication_request.clone().unwrap_or(Value::Null),
         })
     });
+    let (allowed_runtimes, required_capabilities) = placement_scope(run);
     json!({
         "run_id": run.run_id,
         "sequence": run.sequence,
@@ -2859,6 +2883,8 @@ pub fn public_run(
         "resource_contract": run.resource_contract,
         "resource_receipt": run.resource_receipt,
         "blocked_by": blockers,
+        "allowed_runtimes": allowed_runtimes,
+        "required_capabilities": required_capabilities,
         "pool": placed.get(&run.run_id),
         "attempts": attempts.map_or(1, |record| record.attempts),
         "preempted_by": attempts.and_then(|record| record.preempted_by.as_deref()),

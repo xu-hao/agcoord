@@ -1520,8 +1520,8 @@ async def test_tui_renders_compact_batch_detail_and_live_modal_bisect_history():
 
         detail_widget = app.query_one("#gate-detail", Static)
         leader_detail = _widget_text(detail_widget)
-        assert len(leader_detail.splitlines()) == 9
-        assert detail_widget.size.height == 9
+        assert len(leader_detail.splitlines()) == 10
+        assert detail_widget.size.height == 10
         assert "batch 1/2 (1 slice)" in leader_detail
         assert "batch: leader" in leader_detail
         assert "finished:" in leader_detail
@@ -1530,7 +1530,7 @@ async def test_tui_renders_compact_batch_detail_and_live_modal_bisect_history():
         await pilot.pause()
         follower_detail = _widget_text(detail_widget)
         follower_lines = follower_detail.splitlines()
-        assert len(follower_lines) == 9
+        assert len(follower_lines) == 10
         assert len(follower_lines[1]) <= 78, follower_lines[1]
         assert len(follower_lines[3]) <= 78, follower_lines[3]
         assert "batch 2/2 (1 slice)" in follower_detail
@@ -1650,7 +1650,7 @@ async def test_tui_renders_compact_batch_detail_and_live_modal_bisect_history():
         await _settled(pilot)
         compact_after = _widget_text(detail_widget)
         compact_lines = compact_after.splitlines()
-        assert len(compact_lines) == 9
+        assert len(compact_lines) == 10
         assert len(compact_lines[1]) <= 78, compact_lines[1]
         assert len(compact_lines[3]) <= 78, compact_lines[3]
         assert "batch 2/2 (3 slices, bisected)" in compact_after

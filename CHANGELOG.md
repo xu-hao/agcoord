@@ -5,6 +5,17 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Added: every job shows where it may run. `agc tui` (the persistent selection detail and the
+  `Enter` modal) and `agc show` print a line such as
+  `May run on: local, ssh-builder, gcp-batch · needs: userns`; a job that allowed overflow and
+  selected no runtime says `any runtime that fits`, and a `--no-overflow` job says `local only`.
+  Each row of `agc --json list` and `agc --json show` carries `allowed_runtimes` (null when
+  unrestricted, otherwise the runtime names) and `required_capabilities`, which the broker
+  resolves at submission, so a `--runtime`, `--no-overflow` or `--require-capability`
+  restriction no longer has to be read out of the spool. Both fields are required in the row.
+  See [durable job shape](docs/coordinator.md#durable-job-shape) and
+  [Terminal UI](docs/coordinator.md#terminal-ui). #591 — Show where each job may run: allowed
+  runtimes and required capabilities in the TUI, show and list.
 - Fixed: an overflow job whose placement failed before start (executor exit `123`) for a
   reason of its own, such as a toolchain image the destination cannot receive, kept returning
   to the same pool until its pre-start returns ran out and then ended `interrupted`, even when

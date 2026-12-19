@@ -1730,7 +1730,8 @@ Each row contains exactly:
 ```text
 run_id · sequence · status · kind · label · agent
 repository_id · repository · worktree_id · checkout · branch · head_sha
-barrier · resources · resource_contract · resource_receipt · blocked_by · pool
+barrier · resources · resource_contract · resource_receipt · blocked_by
+allowed_runtimes · required_capabilities · pool
 attempts · preempted_by
 gate_run_id · publication · failure_reason · phase · gate_exit_status
 caller_pid · command · created_at · started_at · finished_at
@@ -1755,7 +1756,17 @@ private spool state and never enter the public row;
 (`preemption:<run_id>`), local runtime or capability exclusions (`runtime:local`,
 `capability:<name>`), overflow pools whose remaining daily budget alone refuses the row
 (`budget:<pool>`), and overflow pools the row is excluded from after a pre-start failure there
-(`excluded-pool:<pool>`) currently preventing admission. `pool` is the
+(`excluded-pool:<pool>`) currently preventing admission. `allowed_runtimes` and
+`required_capabilities` say where the job may run, as the broker resolved its submission; they
+never change afterwards and every row carries both. `allowed_runtimes` is null for a job that
+allowed overflow and selected no runtime, which may run on any runtime that fits; it is exactly
+`["local"]` for a job that did not allow overflow (`--no-overflow`, or a checkout without the
+overflow opt-in) and for a `merge`; otherwise it is the job's `--runtime` selection, `local`
+first when selected and then the pools by name. `required_capabilities` is the sorted list of
+capabilities the job requires (`--require-capability`), empty when it requires none. They
+describe the submitter's restriction, not what is free now: `blocked_by` still names what keeps
+a queued job waiting, and a pool the job was excluded from after a pre-start failure stays in
+`allowed_runtimes`. `pool` is the
 name of the overflow pool the job was placed in, or null for a job that ran or will run on this
 machine. `attempts` is the number of the row's current or next attempt: `1` until a
 [preemption](#first-fit-admission-and-preemption) requeues the row, and one more after
@@ -2508,7 +2519,8 @@ agc cancel [--json] <run-id> [--reason REASON]
 
 The non-JSON `list` table summarizes each row as `admission-only`, `applied`, `partial`,
 `unapplied`, or `failed`, and `agc show <run-id>` prints a readable summary of one durable row
-(including its `Attempts` and the job that last preempted it, and chronological
+(including a `May run on:` line, described under [Terminal UI](#terminal-ui), its `Attempts`
+and the job that last preempted it, and chronological
 `Batch & Bisect History:` when the row participated in a land batch).
 `list --json` and `show --json` (or `agc --json show`) retain the complete binding, capability,
 receipt, and batch fields as JSON so automation can distinguish scheduling, actual application,
@@ -2657,9 +2669,9 @@ shortcut that deletes coordinator state.
 version. It shows active, queued, and recent terminal jobs across repositories; kind, lane/repository identity, pool,
 declared resources, status, phase, label, timing, head, publication, gate exit, and failure details
 remain inspectable without truncating the durable values. Persistent selection detail includes
-the pool, enforcement summary, a preempted job's attempt and preemptor, and compact batch
+the pool, enforcement summary, where the job may run, a preempted job's attempt and preemptor, and compact batch
 position, slice/bisect summary, and leader/follower
-role when batched; the modal detail (`Enter`) includes the pool, attempts, exact resource contract,
+role when batched; the modal detail (`Enter`) includes the pool, where the job may run, attempts, exact resource contract,
 sanitized receipt events, and live-updating chronological **Batch & Bisect History** across active
 and completed batched lands; and the status bar summarizes configured overflow pools' active
 allocations and used/limit daily CPU-hour budgets (with estimated used/limit cost when
@@ -2667,6 +2679,19 @@ allocations and used/limit daily CPU-hour budgets (with estimated used/limit cos
 [utilization view](#utilization-view) and back.
 
 ![agc tui jobs view: a landing in its gating phase, two running checks (one on an overflow pool), two queued jobs, recent history, the selected check's detail, and the capacity footer](assets/agcoord-tui.svg)
+
+Every job says where it may run, from the row's `allowed_runtimes` and
+`required_capabilities` [fields](#durable-job-shape): `may run on:` in the persistent selection
+detail, and `May run on:` in the modal detail and in `agc show`. The value is one of:
+
+| Job | Line |
+| --- | --- |
+| allowed overflow, no `--runtime` | `May run on: any runtime that fits` |
+| `--no-overflow`, or no overflow opt-in | `May run on: local only` |
+| `--runtime local --runtime ssh-builder --runtime gcp-batch` | `May run on: local, ssh-builder, gcp-batch` |
+| any of the above with `--require-capability userns` | the same line ending ` · needs: userns` |
+
+The line states the submitter's restriction only; the jobs table carries no marker for it.
 
 The expected key map is:
 

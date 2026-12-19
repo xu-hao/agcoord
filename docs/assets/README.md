@@ -55,7 +55,7 @@ Textual release writes identical files.
 
 ### Generation record
 
-- Date: 2026-12-18
+- Date: 2026-12-19
 - Tool: Textual 8.2.8, `App.save_screenshot` inside `App.run_test(size=(100, 24))`, driving
   `agcoord.tui.build_app` from AGCoord 0.16 with `tui-snapshot.json` served by an in-memory
   client; the jobs image presses `down` once to select the second row, and the utilization
@@ -67,11 +67,12 @@ Textual release writes identical files.
   `check-e4f5a6b7c8d9` (queued, `—`), and four terminal rows including `check-7f4c90a1b2e3`
   (`gcp-batch` overflow) and a `stale-main` handback; local capacities `jobs=4`, `cpu=8`,
   `memory=24 GiB`, `tmpfs=8 GiB` plus configured overflow pool `gcp-batch` (`jobs=4`, `cpu=32`,
-  `120` CPU-hours/day budget at `$0.04`/CPU-hour, `41.5` used and `10.0` reserved); the snapshot
+  `120` CPU-hours/day budget at `$0.04`/CPU-hour, `41.5` used and `10.0` reserved); rows placed
+  on `gcp-batch` may run on any runtime that fits and the others are local only; the snapshot
   was captured at `2026-09-05T09:41:12Z`
-- SHA-256 of `agcoord-tui.svg`: `2cf96c44bfce6ef6a8fde33f2be3a6f10c88aaff2874fd89be5798a0e8d883a9`
+- SHA-256 of `agcoord-tui.svg`: `01d9992f5079b1e0523f90b191f8c916e070fc77adaf2a9278c003fd50b6b70e`
 - SHA-256 of `agcoord-tui-utilization.svg`:
-  `0beb933d025b66349a4de4c29b6a94d55570e155948e0874af43e69a1a10b4f9`
+  `42c4de7d943dc155a7d4c5e7412854f2a9e117bb2a37d3f3bac027f9bab24d88`
 
 Any later replacement must retain its editable source or generation record,
 license/provenance, and accessible description here rather than silently overwriting the
