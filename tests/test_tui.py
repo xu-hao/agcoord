@@ -90,6 +90,8 @@ def _row(
         },
         "resource_receipt": selected_receipt,
         "blocked_by": [],
+        "allowed_runtimes": ["local"],
+        "required_capabilities": [],
         "pool": pool,
         "gate_run_id": gate_run_id,
         "publication": publication,
@@ -1319,6 +1321,67 @@ async def test_overflow_pool_column_detail_and_budget_status_are_visible_across_
         assert table.max_scroll_x == 0
         wide_overflow_line = table.render_line(table.header_height).text
         assert "gcp-batch" in wide_overflow_line
+
+
+PLACEMENT_CASES = [
+    # (submitted with, allowed_runtimes, required_capabilities, rendered value)
+    ("overflow allowed", None, [], "any runtime that fits"),
+    ("--no-overflow", ["local"], [], "local only"),
+    (
+        "--runtime",
+        ["local", "ssh-builder", "gcp-batch"],
+        [],
+        "local, ssh-builder, gcp-batch",
+    ),
+    (
+        "--require-capability",
+        None,
+        ["userns", "kvm"],
+        "any runtime that fits · needs: userns, kvm",
+    ),
+    (
+        "--runtime and --require-capability",
+        ["gcp-batch"],
+        ["userns"],
+        "gcp-batch · needs: userns",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [80, 120])
+async def test_detail_and_modal_report_where_each_job_may_run(width):
+    snapshot = _snapshot()
+    rows = []
+    for index, (_submitted, allowed, required, _rendered) in enumerate(PLACEMENT_CASES):
+        row = _row(f"check-placement-{index}", 20 + index, "queued", position=index + 1)
+        row["allowed_runtimes"] = allowed
+        row["required_capabilities"] = required
+        rows.append(row)
+    snapshot["active"] = []
+    snapshot["queued"] = rows
+    snapshot["recent"] = []
+    client = FakeClient(snapshot)
+    app = build_app(lambda: client, refresh_interval=60)
+
+    async with app.run_test(size=(width, 24)) as pilot:
+        await _settled(pilot)
+        assert _table(app).max_scroll_x == 0
+        for index, (_submitted, _allowed, _required, rendered) in enumerate(PLACEMENT_CASES):
+            if index:
+                await pilot.press("down")
+                await _settled(pilot)
+            detail_pane = _widget_text(app.query_one("#gate-detail", Static))
+            assert f"check-placement-{index}" in detail_pane
+            assert f"may run on: {rendered}\n" in detail_pane
+            # Every line of the detail stays inside the pane.
+            assert len(detail_pane.splitlines()) <= app.query_one("#gate-detail").size.height
+
+            await pilot.press("enter")
+            await pilot.pause()
+            assert f"May run on: {rendered}\n" in _screen_text(app)
+            await pilot.press("escape")
+            await _settled(pilot)
 
 
 @pytest.mark.asyncio

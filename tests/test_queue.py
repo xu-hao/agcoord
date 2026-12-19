@@ -55,6 +55,8 @@ ROW_KEYS = {
     "resource_contract",
     "resource_receipt",
     "blocked_by",
+    "allowed_runtimes",
+    "required_capabilities",
     "pool",
     "attempts",
     "preempted_by",
@@ -423,6 +425,12 @@ def test_submit_and_snapshot_have_the_strict_generic_schema(coordinator, tmp_pat
     snapshot = client.snapshot()
 
     assert set(row) == ROW_KEYS
+    # The checkout has no overflow opt-in, so the broker resolved the job to this machine.
+    assert row["allowed_runtimes"] == ["local"]
+    assert row["required_capabilities"] == []
+    assert set(snapshot["recent"][0]) == ROW_KEYS - {"batch_slice", "overflow_stages"}
+    assert snapshot["recent"][0]["allowed_runtimes"] == ["local"]
+    assert snapshot["recent"][0]["required_capabilities"] == []
     assert set(snapshot) == SNAPSHOT_KEYS
     assert set(snapshot["available_filters"]) == {"repositories", "agents", "kinds", "pools"}
     assert snapshot["protocol"] == NATIVE_PROTOCOL

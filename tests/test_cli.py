@@ -99,6 +99,8 @@ def _row(
             "events": [],
         },
         "blocked_by": [],
+        "allowed_runtimes": ["local"],
+        "required_capabilities": [],
         "gate_run_id": gate_run_id,
         "publication": publication,
         "batch": None,
@@ -832,6 +834,66 @@ def test_no_preempt_is_a_check_option_that_reaches_the_client(fake_client, tmp_p
         with pytest.raises(SystemExit) as refused:
             _args(*command)
         assert refused.value.code == 2
+
+
+PLACEMENT_CASES = [
+    # (submitted with, allowed_runtimes, required_capabilities, rendered value)
+    ("overflow allowed", None, [], "any runtime that fits"),
+    ("--no-overflow", ["local"], [], "local only"),
+    (
+        "--runtime",
+        ["local", "ssh-builder", "gcp-batch"],
+        [],
+        "local, ssh-builder, gcp-batch",
+    ),
+    (
+        "--require-capability",
+        None,
+        ["userns", "kvm"],
+        "any runtime that fits · needs: userns, kvm",
+    ),
+    (
+        "--runtime and --require-capability",
+        ["gcp-batch"],
+        ["userns"],
+        "gcp-batch · needs: userns",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("allowed", "required", "rendered"),
+    [case[1:] for case in PLACEMENT_CASES],
+    ids=[case[0] for case in PLACEMENT_CASES],
+)
+def test_show_and_list_report_where_a_job_may_run(
+    fake_client, monkeypatch, allowed, required, rendered
+):
+    row = {
+        **_row("check-placement", "queued", "check", "placement"),
+        "allowed_runtimes": allowed,
+        "required_capabilities": required,
+    }
+    snapshot = _snapshot()
+    snapshot["queued"] = [row]
+    fake_client["snapshot"][0] = snapshot
+    monkeypatch.setattr(cli.CoordinatorClient, "status", lambda _self, _run_id: row)
+
+    shown = StringIO()
+    assert cli.run(_args("show", "check-placement"), out=shown) == 0
+    assert f"May run on: {rendered}\n" in shown.getvalue()
+
+    shown_json = StringIO()
+    assert cli.run(_args("--json", "show", "check-placement"), out=shown_json) == 0
+    machine = json.loads(shown_json.getvalue())
+    assert machine["allowed_runtimes"] == allowed
+    assert machine["required_capabilities"] == required
+
+    listed_json = StringIO()
+    assert cli.run(_args("--json", "list"), out=listed_json) == 0
+    listed = json.loads(listed_json.getvalue())["queued"][0]
+    assert listed["allowed_runtimes"] == allowed
+    assert listed["required_capabilities"] == required
 
 
 def test_show_reports_attempts_and_the_preempting_run(fake_client, monkeypatch):
