@@ -52,10 +52,12 @@ because a saturated host can stretch any of them:
   bound is not reached yet, leaves `CLOCK_MARGIN`, one hang guard, between the clock and the
   bound. A value derived from such times, such as a budget reservation, is checked against
   the stage times the broker recorded.
-- A test that contends with the broker on purpose, for example by holding the spool's write
-  lock, holds the contention until it sees the broker meet it: a probe refused for it, or the
-  worker the broker gave up on gone. It does not hold it for a fixed time measured against a
-  bound the broker counts on its own clock.
+- A test that needs the broker to give up on contention the test causes on purpose, for
+  example by holding the spool's write lock, holds the contention until it sees the broker
+  meet it: a probe refused for it, or the worker the broker gave up on gone. It never holds it
+  for a fixed time measured against a bound the broker counts on its own clock. A test that
+  needs the broker to ride out such contention must end it within that bound, which runs on
+  the broker's monotonic clock and so cannot be held still; it keeps the contention short.
 
 ### Keep tests away from a live coordinator
 
