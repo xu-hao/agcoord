@@ -5,6 +5,20 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: a job placed on an overflow pool was listed as `running` by `agc list`, `agc show`
+  and `agc tui` from the moment it was placed, while its executor was still preparing the
+  destination (for example moving a toolchain image) and its command had not started. Each
+  row of the broker's list snapshot now carries the same `overflow_stages` object as
+  `agc --json show` (`null` for a job that never used a pool), and until the executor reports
+  `running` the job is shown as preparing with the furthest stage it has reached: `agc list`
+  shows `preparing (image-pushed)` (or `placed`, `submitted`, `scheduled`), `agc show`
+  prints `Status: preparing (image-pushed)`, and `agc tui` shows `preparing` in `STATE`
+  with the stage in the selection detail; its `STATE` column is two cells wider and `REPO`
+  and `RUN` one cell narrower each. The row's `status` stays `running`. Against a 0.16.0,
+  0.16.1 or 0.16.2 broker, `agc list` and `agc tui` show such a job as `running` as before
+  and `agc show` shows it as preparing; 0.16.0, 0.16.1 and 0.16.2 clients ignore the new key.
+  See [preparing jobs](docs/coordinator.md#preparing-jobs). #576 — A placed job is listed as
+  running while its executor is still preparing the destination.
 - Fixed: an overflow job whose placement failed before start (executor exit `123`) for a
   reason of its own, such as a toolchain image the destination cannot receive, kept returning
   to the same pool until its pre-start returns ran out and then ended `interrupted`, even when
