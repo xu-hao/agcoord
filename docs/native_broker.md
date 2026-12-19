@@ -323,6 +323,14 @@ owner" is one of the answers a client asks for. The Python client, TUI, and pyte
 retaining their public JSON and environment contracts; migration and rollback are broker-internal
 and are no longer exposed as client commands.
 
+Where a row may run is kept the same way, in the coordinator-private `run_placement_scopes`
+table: the transaction that accepts a row records the runtimes it may use and the capabilities
+it requires, and `snapshot` and `status` report that record as the row's
+[`allowed_runtimes` and `required_capabilities`](coordinator.md#durable-job-shape). A row
+without a record is a damaged spool (`broker-state-invalid`), never an unrestricted row: a
+starting owner records the rows an earlier release accepted before it serves, and clearing
+terminal history removes their records.
+
 [Preemption](coordinator.md#first-fit-admission-and-preemption) keeps its
 state in the coordinator-private `run_preemptions` table, so the `runs` columns keep their
 protocol-5 shape: a row's attempt count and last preemptor, when a requeued row last entered
