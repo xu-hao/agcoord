@@ -25,6 +25,14 @@ const HANG_GUARD: Duration = Duration::from_secs(120);
 const QUEUE_LOCK_ATTEMPT: Duration = Duration::from_millis(100);
 /// How long a preempted check may outlive its stop before the preemption is abandoned.
 const STOP_BOUND: Duration = Duration::from_secs(5);
+/// How many seconds short of an overflow bound a test sets the overflow clock to show that the
+/// bound has not been reached yet. That clock is real time plus the offset the test writes, so
+/// the real time that passes between the event the bound counts from and the broker's pass
+/// that checks it comes off this margin. A margin of a second fails on a saturated host; one
+/// hang guard does not: only a host that takes as long as a hang between those steps can
+/// spend it, so how fast the host runs decides how long the test takes, never whether it
+/// passes. The other side of a bound is exact: a clock past it is never undone by real time.
+const CLOCK_MARGIN: i64 = HANG_GUARD.as_secs() as i64;
 
 struct TestDirectory(PathBuf);
 
@@ -101,7 +109,7 @@ impl RunningBroker {
                 let stderr = child_stderr(&mut child);
                 panic!("native broker exited early with {status}: {stderr}");
             }
-            if snapshot(state_dir).is_some_and(|value| value["broker_pid"] == json!(child.id())) {
+            if serves(state_dir, child.id()) {
                 break;
             }
             if Instant::now() >= deadline {
@@ -235,12 +243,82 @@ fn start_crashing_broker_with_capacities(
             let stderr = child_stderr(&mut child);
             panic!("crash broker exited early with {status}: {stderr}");
         }
-        if snapshot(state_dir).is_some_and(|value| value["broker_pid"] == json!(child.id())) {
+        if serves(state_dir, child.id()) {
             return child;
         }
         assert!(Instant::now() < deadline, "crash broker did not start");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Whether the broker `pid` has started on `state_dir` and published itself in its snapshot.
+///
+/// The snapshot is read only once the broker's socket accepts a connection. The broker binds
+/// that socket after it has created, migrated and opened its spool, so no read of the spool
+/// here can overlap that startup. Reading a spool its broker is still creating would: under a
+/// short `database_timeout`, a read the host deschedules for longer than that bound refuses
+/// the broker's startup with `broker-database-busy`.
+fn serves(state_dir: &Path, pid: u32) -> bool {
+    connect_broker_socket(state_dir).is_ok()
+        && snapshot(state_dir).is_some_and(|value| value["broker_pid"] == json!(pid))
+}
+
+/// A connection to the socket of the broker serving `state_dir`. A path too long for
+/// `sockaddr_un` is reached through a descriptor of the state directory. The socket of a
+/// broker that has exited refuses the connection, and before a broker binds there is none.
+fn connect_broker_socket(state_dir: &Path) -> std::io::Result<OwnedFd> {
+    let sock_path = state_dir.join("broker.sock");
+    let c_path = std::ffi::CString::new(sock_path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: socket receives constant arguments and returns a new descriptor or -1.
+    let raw_fd =
+        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is a new descriptor that nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: sockaddr_un is plain data, valid when zeroed.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let mut _dir_fd = None;
+    let connect_c_path = if c_path.as_bytes_with_nul().len() <= addr.sun_path.len() {
+        c_path
+    } else {
+        let dir_c = std::ffi::CString::new(state_dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: open receives a NUL-terminated path and returns a new descriptor or -1.
+        let raw_dir = unsafe {
+            libc::open(
+                dir_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if raw_dir < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw_dir` is a new descriptor that nothing else owns.
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
+        let proc_path = format!("/proc/self/fd/{}/broker.sock", dir_fd.as_raw_fd());
+        _dir_fd = Some(dir_fd);
+        std::ffi::CString::new(proc_path).unwrap()
+    };
+    let path_bytes = connect_c_path.as_bytes_with_nul();
+    assert!(path_bytes.len() <= addr.sun_path.len());
+    for (slot, byte) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+        *slot = *byte as libc::c_char;
+    }
+    let addr_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: `addr` is an initialized sockaddr_un of `addr_len` bytes for a live socket.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fd)
 }
 
 fn child_stderr(child: &mut Child) -> String {
@@ -418,27 +496,6 @@ fn output_within_hang_guard(command: &mut Command) -> Output {
     }
 }
 
-fn run_after_transient_database_busy(arguments: &[&str]) -> (Output, usize) {
-    let deadline = Instant::now() + HANG_GUARD;
-    let mut database_busy_refusals = 0;
-    loop {
-        let result = run(arguments);
-        let database_busy = serde_json::from_slice::<Value>(&result.stderr)
-            .ok()
-            .is_some_and(|error| error["code"] == "broker-database-busy");
-        if !database_busy {
-            return (result, database_busy_refusals);
-        }
-        database_busy_refusals += 1;
-        assert!(
-            Instant::now() < deadline,
-            "database remained busy while checking dead land worker identity: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
 fn json_output(arguments: &[&str]) -> Value {
     let result = run(arguments);
     assert!(
@@ -516,6 +573,25 @@ fn process_state(pid: u64) -> Option<String> {
         .split_whitespace()
         .next()
         .map(ToOwned::to_owned)
+}
+
+/// Waits until every process that opened the FIFO `reader` reads from for writing has closed
+/// it, discarding what they wrote.
+#[track_caller]
+fn wait_for_writers_to_close(reader: &mut File) {
+    // SAFETY: fcntl reads and then sets the status flags of a descriptor `reader` owns.
+    let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: as above.
+    let set = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+    let mut buffer = [0_u8; 4096];
+    wait_for(|| match reader.read(&mut buffer) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(error) => panic!("reading the FIFO failed: {error}"),
+    });
 }
 
 /// User plus system CPU seconds a live process has consumed so far.
@@ -2902,12 +2978,27 @@ fn exhausted_identity_commit_contention_aborts_worker_and_allows_idle_exit() {
     let temporary = TestDirectory::new("identity-contention-exhausted");
     let state = temporary.path().join("state");
     let checkout = temporary.path().join("checkout");
-    fs::create_dir(&state).unwrap();
-    fs::write(state.join("config.json"), r#"{"database_timeout":0.05}"#).unwrap();
     fs::create_dir(&checkout).unwrap();
     let marker = temporary.path().join("worker-must-not-run");
-    let mut broker =
-        RunningBroker::start_with_options(&state, &[("jobs", 1)], &["--idle-timeout", "0.4"]);
+    let holder_entered = temporary.path().join("holder-entered");
+    let holder_release = temporary.path().join("holder-release");
+    // The broker under test exits once idle for 0.4 seconds, so it must have the row from its
+    // first pass: a submission after it starts would have to arrive within that time. A first
+    // broker therefore takes the submission while a held check fills its one slot, and stops
+    // without admitting it.
+    let mut first = RunningBroker::start(&state, &[("jobs", 1)]);
+    submit_ok(
+        &state,
+        &Submission {
+            run_id: "identity-holder",
+            kind: "check",
+            repository: "repo-b",
+            checkout: &checkout,
+            command: blocking_command(&holder_entered, &holder_release, None),
+            gate_run_id: None,
+        },
+    );
+    wait_for(|| holder_entered.exists());
     let fifo = state.join("logs/identity-exhausted.log");
     assert!(
         Command::new("/usr/bin/mkfifo")
@@ -2927,16 +3018,28 @@ fn exhausted_identity_commit_contention_aborts_worker_and_allows_idle_exit() {
             gate_run_id: None,
         },
     );
+    first.signal_terminate();
+    fs::write(&holder_release, "release").unwrap();
+    assert!(first.wait().success());
+    assert_eq!(status(&state, "identity-exhausted")["status"], "queued");
+    fs::write(state.join("config.json"), r#"{"database_timeout":0.05}"#).unwrap();
+    let mut broker =
+        RunningBroker::start_with_options(&state, &[("jobs", 1)], &["--idle-timeout", "0.4"]);
     wait_for(|| {
         let row = status(&state, "identity-exhausted");
         row["status"] == "running" && row["worker_pid"].is_null()
     });
 
     let locker = lock_queue_writes(&state);
-    let _fifo_reader = OpenOptions::new().read(true).open(&fifo).unwrap();
-    // Hold the write lock beyond the identity-commit retry bound so the broker must abort
-    // the unrecorded worker instead of spinning indefinitely.
-    thread::sleep(Duration::from_millis(2200));
+    // Opening the log meets the broker's own opening of it, which it does just before it
+    // starts the worker with the log as its output.
+    let mut log = OpenOptions::new().read(true).open(&fifo).unwrap();
+    // Hold the write lock until the broker has spent its identity-commit retries and ended
+    // the worker it started, so it must abort the unrecorded worker instead of spinning
+    // indefinitely. The log ends once neither the broker nor that worker holds it. The
+    // retries are bounded by the broker's own clock, so the test waits for their end rather
+    // than for a time that a descheduled broker could outlast.
+    wait_for_writers_to_close(&mut log);
     assert!(
         !marker.exists(),
         "worker ran while identity commit was blocked"
@@ -8566,14 +8669,8 @@ fn a_dead_land_worker_identity_cannot_advance_publication() {
             .success()
     );
     wait_for(|| process_state(worker_pid).is_none_or(|state| state == "Z"));
-    let locker = lock_queue_writes(&state);
-    let unlocker = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(500));
-        locker.execute_batch("ROLLBACK").unwrap();
-    });
-
     let worker_pid = worker_pid.to_string();
-    let (refused, database_busy_refusals) = run_after_transient_database_busy(&[
+    let phase = [
         "phase",
         "--state-dir",
         state_argument(&state),
@@ -8589,12 +8686,19 @@ fn a_dead_land_worker_identity_cannot_advance_publication() {
         row["head_sha"].as_str().unwrap(),
         "--phase",
         "gating",
-    ]);
-    unlocker.join().unwrap();
-    assert!(
-        database_busy_refusals > 0,
-        "the dead-worker phase probe did not exercise transient database contention"
+    ];
+    // The probe meets transient database contention: the lock is held until the probe has
+    // been refused for it, however long the host takes to start the probe.
+    let locker = lock_queue_writes(&state);
+    let contended = run(&phase);
+    locker.execute_batch("ROLLBACK").unwrap();
+    drop(locker);
+    assert!(!contended.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&contended.stderr).unwrap()["code"],
+        "broker-database-busy"
     );
+    let refused = run(&phase);
     assert!(!refused.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
@@ -12304,19 +12408,29 @@ fn a_slow_start_keeps_the_whole_runtime_counted_from_the_running_report() {
         serde_json::from_slice(&fs::read(temporary.path().join("report.json")).unwrap()).unwrap();
     assert_eq!(report["stage"], "running");
 
-    // Reaching running lowered the reservation from the start wait and runtime to the 3000
-    // seconds it took plus the runtime.
+    // Reaching running lowered the reservation from the start wait and runtime to the time it
+    // took, counted in whole seconds rounded up, plus the runtime. That time is the 3000
+    // seconds the clock moved plus however long the host took between the two reports, so
+    // it is read from the recorded stage times rather than assumed.
+    let started_after = seconds_between(
+        placed["overflow_stages"]["placed"].as_str().unwrap(),
+        report["at"].as_str().unwrap(),
+    );
+    assert!(started_after >= 3000.0, "{started_after}");
     let used = snapshot(&state).unwrap()["overflow_pools"][0]["budget"]["used_cpu_hours"]
         .as_f64()
         .unwrap()
         * 3600.0;
+    // The bounds allow for the reservation's conversion to CPU-hours and back.
     assert!(
-        (2.0 * (3000.0 + 1.0 + 3600.0)..=2.0 * (3002.0 + 3600.0)).contains(&used),
-        "{used}"
+        (2.0 * (started_after + 3600.0) - 0.01..=2.0 * (started_after + 1.0 + 3600.0) + 0.01)
+            .contains(&used),
+        "{used} CPU-seconds for a command started {started_after} seconds after placement"
     );
+    assert!(used < 2.0 * (7200.0 + 3600.0), "{used}");
 
-    // An hour after placement, the command has run for less than the pool's runtime.
-    set_overflow_clock(&state, 3000 + 3599);
+    // An hour and more after placement, the command has run for less than the pool's runtime.
+    set_overflow_clock(&state, 3000 + 3600 - CLOCK_MARGIN);
     complete_a_broker_pass(&state, &checkout, "runtime");
     let running = status(&state, "check-long");
     assert_eq!(running["status"], "running");
@@ -12384,8 +12498,8 @@ fn a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_
     let mut offset = 0;
     for attempt in 1..=4 {
         wait_for(|| line_count(&attempts) == attempt);
-        // Just short of the start wait, the placement holds.
-        set_overflow_clock(&state, offset + 599);
+        // Short of the start wait, the placement holds.
+        set_overflow_clock(&state, offset + 600 - CLOCK_MARGIN);
         complete_a_broker_pass(&state, &checkout, &format!("start-wait-{attempt}"));
         assert_eq!(status(&state, "check-unstarted")["status"], "running");
         assert_eq!(line_count(&attempts), attempt);
@@ -12527,7 +12641,7 @@ fn a_start_wait_timeout_after_submission_backs_the_pool_off_without_charging_any
         assert_eq!(backoff_state["reason"], "overflow-start-wait-exceeded");
         assert!(backoff_state["until"].is_string(), "{record}");
         // During the backoff the pool takes no new job.
-        set_overflow_clock(&state, offset + backoff - 2);
+        set_overflow_clock(&state, offset + backoff - CLOCK_MARGIN);
         complete_a_broker_pass(&state, &checkout, &format!("backoff-{timeout}"));
         assert_eq!(status(&state, "check-waiting")["status"], "queued");
         assert_eq!(line_count(&attempts), timeout);
@@ -12987,7 +13101,7 @@ fn an_executor_stopped_at_the_start_wait_without_confirming_ends_without_a_verdi
     wait_for(|| entered.exists());
     // Without max_start_wait, the start wait is the 900-second start allowance, shorter
     // than this pool's runtime, counted from placement.
-    set_overflow_clock(&state, 899);
+    set_overflow_clock(&state, 900 - CLOCK_MARGIN);
     complete_a_broker_pass(&state, &checkout, "silent");
     assert_eq!(status(&state, "check-silent")["status"], "running");
     set_overflow_clock(&state, 900);
@@ -16467,46 +16581,8 @@ fn land_batch_retains_history_across_bisect_follower_views_and_requeue() {
 }
 
 fn socket_rpc_call(state_dir: &Path, request: &Value) -> Value {
-    let sock_path = state_dir.join("broker.sock");
-    let raw_bytes = sock_path.as_os_str().as_bytes();
-    let c_path = std::ffi::CString::new(raw_bytes).unwrap();
-    let raw_fd =
-        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
-    assert!(raw_fd >= 0);
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    let mut _dir_fd = None;
-    let connect_c_path = if c_path.as_bytes_with_nul().len() <= addr.sun_path.len() {
-        c_path
-    } else {
-        let dir_c = std::ffi::CString::new(state_dir.as_os_str().as_bytes()).unwrap();
-        let raw_dir = unsafe {
-            libc::open(
-                dir_c.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        assert!(raw_dir >= 0);
-        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
-        let proc_path = format!("/proc/self/fd/{}/broker.sock", dir_fd.as_raw_fd());
-        _dir_fd = Some(dir_fd);
-        std::ffi::CString::new(proc_path).unwrap()
-    };
-    let path_bytes = connect_c_path.as_bytes_with_nul();
-    assert!(path_bytes.len() <= addr.sun_path.len());
-    for (slot, byte) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
-        *slot = *byte as libc::c_char;
-    }
-    let addr_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            (&raw const addr).cast::<libc::sockaddr>(),
-            addr_len,
-        )
-    };
-    assert_eq!(rc, 0, "connect failed: {}", std::io::Error::last_os_error());
+    let fd =
+        connect_broker_socket(state_dir).unwrap_or_else(|error| panic!("connect failed: {error}"));
 
     let body = serde_json::to_vec(request).unwrap();
     let mut framed = Vec::with_capacity(4 + body.len());
