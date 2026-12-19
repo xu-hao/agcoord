@@ -80,6 +80,15 @@ def _release_line() -> re.Pattern[str]:
     return re.compile(rf"^{major}\.{minor}\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 
 
+def on_release_line(version: str) -> bool:
+    """Whether a broker of ``version`` is on this client's own release line.
+
+    Every ordinary command, and every report an overflow executor (this client) makes to the
+    broker that started it, needs such a broker; only host maintenance reaches another line.
+    """
+    return _release_line().fullmatch(version) is not None
+
+
 class NativeClientError(RuntimeError):
     """A stable native refusal translated for the Python command line."""
 

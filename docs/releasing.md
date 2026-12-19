@@ -135,7 +135,8 @@ release:
 
 The client admits only a broker of its own release line, the same major and minor version, so a
 new minor or major version is also a new client and broker line. Its changelog entry tells users
-to upgrade the client and the host's broker together, as step 10 does. The line follows the
+to upgrade the client and the host's broker in the release-line order step 10 follows: drain the
+broker with the installed client, then upgrade the client, then the broker. The line follows the
 version set in step 1; there is no separate setting to move.
 
 ## Release checklist
@@ -259,11 +260,15 @@ version set in step 1; there is no separate setting to move.
 9. Immediately create the matching GitHub Release `v<version>` and attach every file from the
    verified `dist/release` bundle. The wheel and sdist must be byte-identical to the exact files
    accepted by production PyPI. Never leave either release channel without the other.
-10. Upgrade or install the host bundle on the supported Ubuntu configuration. Install the matching
-   non-editable `agcoord==<version>` client from production PyPI first, then run
-   `agc host upgrade --download` (or `agc host install --download` on a fresh host; pass the
-   verified local bundle path when the host has no GitHub access) as described in the
-   [native host runbook](native_host.md). For an existing spool with a functioning outgoing owner,
+10. Upgrade or install the host bundle on the supported Ubuntu configuration. Within one release
+   line, install the matching non-editable `agcoord==<version>` client from production PyPI
+   first, then run `agc host upgrade --download` (or `agc host install --download` on a fresh
+   host; pass the verified local bundle path when the host has no GitHub access) as described in
+   the [native host runbook](native_host.md). For a new release line, first run `agc drain` (or
+   `agc drain --cancel-queued`) with the client installed now until it reports `drained`, then
+   install the new client, then run `agc host upgrade --download`, which continues from that
+   drain; see [Upgrading across release lines](native_host.md#upgrading-across-release-lines).
+   For an existing spool with a functioning outgoing owner,
    retain the exact durable drain receipt, require activation to match its ID, and resume only
    after owner-locked maintenance completes. If the outgoing owner is dead or cannot start, use
    `agc host recover --download` (the

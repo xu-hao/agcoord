@@ -6,7 +6,7 @@
 | `agc drain --cancel-queued [--reason REASON]` | Cancel the queued rows in the guard transaction and let running jobs finish. The default cancellation reason is `maintenance drain`. |
 | `agc resume DRAIN_ID` | Reopen submissions using the exact drain ID. |
 | `agc cancel RUN_ID [--reason REASON]` | Cancel a queued or cancellable running job. Supply a reason to record it in the run and its log. |
-| `agc host upgrade --download [--cancel-queued]` | Stage and activate the managed broker. The optional queue cancellation requires support in the outgoing broker. |
+| `agc host upgrade --download [--cancel-queued]` | Stage and activate the managed broker. Within a release line it drains the outgoing broker itself, and the optional queue cancellation requires support in that broker. Across release lines it continues from a drain completed before the client changed and refuses `--cancel-queued`; cancel queued work with `agc drain --cancel-queued` instead. |
 
 Use `agc drain --cancel-queued --json` to read `cancelled_queued_ids` and
 `cancelled_queued_count`, and `agc show --json RUN_ID` to read an individual run's

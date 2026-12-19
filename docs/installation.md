@@ -117,10 +117,12 @@ agc host install /path/to/agcoord-native-host-x86_64-unknown-linux-musl-0.7.5.ta
 
 ## 3. Upgrading AGCoord
 
-A client commands only a broker from its own exact release line. When upgrading the Python client,
-always upgrade with the **same installer** you used originally and then upgrade the broker to
-match. Never run `pip install -U agcoord` on a machine where `agc` was installed with `pipx` or
-`uv tool`.
+A client commands only a broker from its own exact release line, the same major and minor
+version. When upgrading the Python client, always upgrade with the **same installer** you used
+originally and upgrade the broker to match. Never run `pip install -U agcoord` on a machine where
+`agc` was installed with `pipx` or `uv tool`. On a managed host, an upgrade to a new release line
+drains the broker before the client changes; see
+[Upgrading Managed host mode](#upgrading-managed-host-mode).
 
 ### Upgrading the Python client
 
@@ -157,7 +159,8 @@ agc resume DRAIN_ID
 
 ### Upgrading Managed host mode
 
-By default, managed host upgrades wait for all accepted work to finish:
+Within one release line, such as a patch release, upgrade the client first and then run one
+command, which by default waits for all accepted work to finish:
 
 ```bash
 agc host upgrade --download
@@ -166,6 +169,24 @@ agc host upgrade --download
 Pass `--cancel-queued` to cancel jobs that are still queued when the drain starts and let
 running jobs finish. This requires support in the outgoing broker. If it rejects the flag,
 rerun the upgrade without it to wait for all accepted work.
+
+Across release lines, such as a new minor version, drain before the client changes, because the
+overflow executors the outgoing broker starts run the installed client:
+
+```bash
+# 1. With the client installed now, until the drain reports "drained"
+#    (add --cancel-queued to cancel queued work and let only running work finish):
+agc drain --reason "moving to the next release line"
+# 2. Upgrade the client with the installer it came from, then check it:
+pipx upgrade agcoord
+agc --version && command -v agc
+# 3. Switch the broker; this continues from the completed drain under its drain ID:
+agc host upgrade --download
+```
+
+Across release lines `agc host upgrade` refuses before changing anything until the outgoing
+broker's drain is complete, and refuses `--cancel-queued`; the refusal names these three steps.
+See [Upgrading across release lines](native_host.md#upgrading-across-release-lines).
 
 `agc host upgrade` (and `agc host install`) prints the running client's version and resolved path
 on its first output line, then compares the client's release against the active broker before
@@ -178,7 +199,8 @@ staging or draining:
   is explicitly passed.
 - **Newer release**: prints `upgrading <active> -> <client>` and proceeds:
   1. Stages the verified package via `sudo`.
-  2. Drains incoming submissions while allowing in-flight work to complete.
+  2. Drains incoming submissions while allowing in-flight work to complete; across release
+     lines, continues the drain that is already complete instead.
   3. Stops `agcoord-broker.service` and activates the staged root-owned binaries, AppArmor profile,
      and systemd unit against the exact drain ID via `sudo`.
   4. Reloads the systemd user daemon, resumes the queue with the retained drain ID, and restarts

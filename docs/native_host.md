@@ -551,9 +551,18 @@ verification/phase/result reporting; it does not turn `agc` into a nested submis
 
 ## Upgrade, recovery, and rollback
 
-For a protocol-5 upgrade, upgrade the Python client with the **same installer** you used to
-install it (`pipx upgrade agcoord`, `uv tool upgrade agcoord`, or
-`python -m pip install --upgrade agcoord` inside the same virtual environment — never run
+How a managed host upgrades depends on whether it crosses a release line. A client accepts only
+a broker of its own release line, the same major and minor version, and the overflow executors a
+broker starts run the installed client. A broker accepts executors of its own line, so within one
+line the single `agc host upgrade` command drains and switches the broker after the client
+changed. Across release lines the outgoing broker must drain before the client changes; see
+[Upgrading across release lines](#upgrading-across-release-lines).
+
+### Upgrading within a release line
+
+For an upgrade within one release line, such as a patch release, upgrade the Python client with
+the **same installer** you used to install it (`pipx upgrade agcoord`, `uv tool upgrade agcoord`,
+or `python -m pip install --upgrade agcoord` inside the same virtual environment — never run
 `pip install -U agcoord` after installing with `pipx` or `uv tool`, which leaves a second copy
 of `agc` on `PATH`). Check `agc --version` and `command -v agc` before running the host upgrade:
 
@@ -585,6 +594,9 @@ running client's release:
 - **Newer release**: prints `AGCoord: upgrading <active> -> <client>` and proceeds with staging,
   draining, and activation.
 
+When the two versions are on different release lines, it first requires the outgoing broker's
+completed drain, as [Upgrading across release lines](#upgrading-across-release-lines) describes.
+
 When the client is newer (or `--allow-downgrade` is explicitly passed for an older release), the
 command verifies and stages the package while the current service remains available, drains
 accepted work to zero through the installed outgoing broker's own identity, retains the exact ID,
@@ -598,18 +610,65 @@ for day-2 configuration edits. A failure before activation leaves the live
 host unchanged; a failure after stop reports the exact drain ID and leaves the service stopped
 and coordinator drained unless the resume step had already succeeded.
 
-`agc host upgrade --cancel-queued` asks the outgoing broker to cancel queued rows atomically
-with closing submissions. Running rows, including authoritative publication, finish normally.
-The cancellation reason records the active and target versions, and the JSON result's `drain`
-receipt reports the cancelled IDs and count. If the outgoing broker predates this option,
-the upgrade refuses before service stop or activation. Rerun without `--cancel-queued` to
-let accepted work finish under the normal drain.
+Within a release line, `agc host upgrade --cancel-queued` asks the outgoing broker to cancel
+queued rows atomically with closing submissions. Running rows, including authoritative
+publication, finish normally. The cancellation reason records the active and target versions,
+and the JSON result's `drain` receipt reports the cancelled IDs and count. If the outgoing broker
+predates this option, the upgrade refuses before service stop or activation. Rerun without
+`--cancel-queued` to let accepted work finish under the normal drain.
+
+### Upgrading across release lines
+
+A new minor version (or a new major version) is a new release line. When the active broker and
+the new client are on different lines, upgrade in this order:
+
+1. With the client that is installed now, drain the broker and wait until the drain reports
+   `drained`:
+
+   ```bash
+   agc drain --reason "moving to the next release line"
+   # Or cancel the queued rows and let only running work finish:
+   agc drain --cancel-queued --reason "moving to the next release line"
+   ```
+
+   Without `--cancel-queued`, accepted work finishes first. With it, queued rows end
+   `cancelled` and only running work finishes.
+2. Upgrade the client with the installer it came from, and check it:
+
+   ```bash
+   pipx upgrade agcoord                     # or: uv tool upgrade agcoord
+                                            # or in the same virtualenv: python -m pip install --upgrade agcoord
+   agc --version && command -v agc
+   ```
+3. Switch the broker with `agc host upgrade --download` (or a bundle path). It continues from
+   the completed drain under the same drain ID: it stages the package, waits for the drained
+   broker to exit if it has not yet, then stops the service, activates against that drain,
+   resumes it, restarts, and proves the host as within a line.
+
+After a completed drain nothing runs or starts, so no overflow executor of the new client meets
+the outgoing broker, and the broker then moves to the client's line. Upgrading the client first
+instead breaks the work the outgoing broker still has: each placed job's executor runs the new
+client, whose reports a broker of the other line does not accept, so the job fails on every
+pool it is placed on.
+
+Across release lines `agc host upgrade` refuses before staging, draining, or changing anything
+unless the outgoing broker's drain is complete (`native-host-upgrade-drain-required`), and the
+refusal names the three steps and what it found: an open broker, or one still draining with
+queued or running jobs. `agc host upgrade --cancel-queued` is refused across release lines
+(`native-host-upgrade-cancel-queued-release-line`): by the third step nothing is queued, so
+cancel queued work with `agc drain --cancel-queued` in the first. If the client has already
+changed, install the outgoing line's client again with the same installer (for example
+`pipx install --force agcoord==<active version>`) to run the first step. A rollback across
+release lines with `--allow-downgrade` follows the same three steps.
+
+### Manual upgrade
 
 For manual upgrade or recovery where the outgoing broker can drain, run `stage` while the
 current service remains available. Inspect the staged package digest, run `agc drain`, retain
 its exact ID, and stop the user service after the receipt says `drained`. Run
 `activate --drain-id ID`, `daemon-reload`, any required `migrate`,
-exact-ID `resume`, and `start` in that order. An explicitly chosen cancellation policy may shorten
+exact-ID `resume`, and `start` in that order. Across release lines, change the client only after
+the drain reports `drained`. An explicitly chosen cancellation policy may shorten
 the drain, but cancellation never replaces its durable submission guard. Never replace the live
 binary and ask systemd to restart while work remains. After start, inspect `systemctl --user
 status agcoord-broker.service`, `agc list`, and rerun the enforced-host proof.
@@ -737,7 +796,9 @@ stopped and repeat activation for the same selected package, which revalidates e
 file before start. Never delete or replace the state directory as host-package recovery.
 
 To roll back between protocol-compatible native packages, either install the matching older client
-and run `agc host upgrade --allow-downgrade` (with `--download` or the retained bundle path), or
+and run `agc host upgrade --allow-downgrade` (with `--download` or the retained bundle path;
+across release lines, drain first, as
+[Upgrading across release lines](#upgrading-across-release-lines) orders it), or
 stage the previously retained bundle and use the identical drain, stop, activate, reload, resume,
 and start sequence. Host activation
 never rewrites the spool. To roll a spool back to its retained protocol-4 baseline, first drain
