@@ -91,6 +91,7 @@ def _row(
         "resource_receipt": selected_receipt,
         "blocked_by": [],
         "pool": pool,
+        "overflow_stages": None,
         "gate_run_id": gate_run_id,
         "publication": publication,
         "batch": None,
@@ -572,7 +573,7 @@ def _stages(**observed: str) -> dict[str, object]:
 @pytest.mark.parametrize(
     ("stages", "state", "stage"),
     [
-        # A broker before 0.16.3 sends no stage times in a list snapshot row.
+        # A job that never used a pool.
         (None, "running", None),
         (_stages(), "preparing", "placed"),
         (
@@ -595,16 +596,14 @@ async def test_the_list_and_terminal_ui_show_the_stage_a_placed_job_has_reached(
     from agcoord import cli
 
     snapshot = _snapshot()
-    placed = _row("check-active", 1, "running", pool="gcp-batch")
-    if stages is not None:
-        placed["overflow_stages"] = stages
+    placed = _row("check-active", 1, "running", pool=None if stages is None else "gcp-batch")
+    placed["overflow_stages"] = stages
     snapshot["active"] = [placed]
     listed = cli._table([placed]).splitlines()[2]
-    shown = cli._format_run_show({**placed, "overflow_stages": stages}).splitlines()[1]
+    shown = cli._format_run_show(placed).splitlines()[1]
     expected = f"{state} ({stage})" if stage else state
     assert listed.startswith(f"{expected} "), listed
-    if stages is not None:
-        assert shown == f"Status: {expected}"
+    assert shown == f"Status: {expected}"
     app = build_app(lambda: FakeClient(snapshot), refresh_interval=60)
     async with app.run_test(size=(80, 24)) as pilot:
         await _settled(pilot)

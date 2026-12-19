@@ -14,10 +14,7 @@ versioning; dates use ISO 8601.
   shows `preparing (image-pushed)` (or `placed`, `submitted`, `scheduled`), `agc show`
   prints `Status: preparing (image-pushed)`, and `agc tui` shows `preparing` in `STATE`
   with the stage in the selection detail; its `STATE` column is two cells wider and `REPO`
-  and `RUN` one cell narrower each. The row's `status` stays `running`. Against a 0.16.0,
-  0.16.1 or 0.16.2 broker, `agc list` and `agc tui` show such a job as `running` as before
-  and `agc show` shows it as preparing; 0.16.0, 0.16.1 and 0.16.2 clients ignore the new key.
-  See [preparing jobs](docs/coordinator.md#preparing-jobs). #576 — A placed job is listed as
+  and `RUN` one cell narrower each. The row's `status` stays `running`. See [preparing jobs](docs/coordinator.md#preparing-jobs). #576 — A placed job is listed as
   running while its executor is still preparing the destination.
 - Fixed: an overflow job whose placement failed before start (executor exit `123`) for a
   reason of its own, such as a toolchain image the destination cannot receive, kept returning

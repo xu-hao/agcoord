@@ -395,13 +395,12 @@ def preparation_stage(row: Mapping[str, Any]) -> str | None:
     """Name the furthest stage a running placed job has reached before its command runs.
 
     Returns None for a job whose executor reported ``running``, a job that is not running,
-    and one that never used a pool.  A list row from a broker older than 0.16.3 carries no
-    ``overflow_stages`` key, so it also gives None and the row is shown by its status alone,
-    as those brokers' clients show it.
+    and one that never used a pool.  Status and list snapshot rows both carry
+    ``overflow_stages``.
     """
-    if row["status"] != "running" or "overflow_stages" not in row:
-        return None
     stages = row["overflow_stages"]
+    if row["status"] != "running":
+        return None
     if stages is None or stages["running"] is not None:
         return None
     return [name for name, key in PREPARATION_STAGES if stages[key] is not None][-1]

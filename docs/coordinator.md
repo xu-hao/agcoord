@@ -918,12 +918,6 @@ automation, cancellation, and the bounds read it as before.
 | `agc tui` selection detail | `pool: <pool> · stage: image-pushed` | `pool: <pool>` |
 | `agc tui` detail view (`Enter`) | `Status: preparing (image-pushed)` | `Status: running` |
 
-Brokers before 0.16.3 send no `overflow_stages` in list snapshot rows. Against such a broker,
-`agc list` and `agc tui` show a placed job as `running` from its placement, as their own
-clients do, while `agc show` still shows it as preparing, because those brokers report
-`overflow_stages` for one job. Clients before 0.16.3 ignore the new key and show a placed job
-as `running`.
-
 A placement made by a broker before this release has no stage times. After the upgrade its start
 wait counts from its placement, and a `running` report from an upgraded executor starts its
 runtime as for any other job; one from an executor started before the upgrade never comes, so
