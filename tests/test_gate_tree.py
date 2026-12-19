@@ -32,7 +32,7 @@ def test_record_what_the_gate_tests():
     assert os.environ["FAILING_STEP"] != "pytest"
 """ % NATIVE_BROKER_ENV
 
-# Stand-ins for cargo and the conformance checker. Each records its step and arguments in
+# Stand-ins for cargo, the documentation check and the conformance checker. Each records its step and arguments in
 # `GATE_STEPS` and fails when `FAILING_STEP` names it, so the gate's order and its refusal on a
 # failed step are observable without a Rust workspace.
 CARGO_STUB = """\
@@ -49,6 +49,14 @@ import sys
 with open(os.environ["GATE_STEPS"], "a") as steps:
     steps.write(" ".join(["check-conformance", *sys.argv[1:]]) + "\\n")
 sys.exit(1 if os.environ["FAILING_STEP"] == "check-conformance" else 0)
+"""
+DOCS_STUB = """\
+import os
+import sys
+
+with open(os.environ["GATE_STEPS"], "a") as steps:
+    steps.write(" ".join(["check-docs", *sys.argv[1:]]) + "\\n")
+sys.exit(1 if os.environ["FAILING_STEP"] == "check-docs" else 0)
 """
 
 
@@ -69,8 +77,8 @@ def _package(source: Path) -> Path:
 def _gate_tree(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
     """A gate tree with a probe test, beside another checkout and a submitter's prebuilt broker.
 
-    `cargo` on the gate's PATH and the tree's conformance checker are stand-ins that record
-    each step in `steps`, as the probe test does.
+    `cargo` on the gate's PATH and the tree's documentation and conformance checkers are
+    stand-ins that record each step in `steps`, as the probe test does.
     """
     gate_tree = tmp_path / "gate-tree"
     gate_package = _package(gate_tree / "src")
@@ -78,6 +86,7 @@ def _gate_tree(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
     (gate_tree / "tests" / "test_probe.py").write_text(PROBE)
     (gate_tree / "scripts").mkdir()
     (gate_tree / "scripts" / "check-conformance").write_text(CONFORMANCE_STUB)
+    (gate_tree / "scripts" / "check-docs").write_text(DOCS_STUB)
     _package(tmp_path / "other-checkout" / "src")
     prebuilt = tmp_path / "other-checkout" / "agcoord-broker"
     prebuilt.write_text("")
@@ -146,19 +155,29 @@ def test_the_configured_gate_runs_cheap_checks_before_the_suites(tmp_path: Path)
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
     steps = _steps(tmp_path)
-    assert [step[0] for step in steps] == ["fmt", "clippy", "check-conformance", "pytest", "test"]
-    fmt, clippy, conformance, _, native = steps
+    assert [step[0] for step in steps] == [
+        "fmt",
+        "check-docs",
+        "clippy",
+        "check-conformance",
+        "pytest",
+        "test",
+    ]
+    fmt, docs, clippy, conformance, _, native = steps
+    assert docs[1:] == []
     assert fmt[2:] == ["--all", "--check"]
     assert "--all-targets" in clippy and clippy[-3:] == ["--", "-D", "warnings"]
     assert conformance[1:] == ["--coverage-only"]
     assert "--workspace" in native and native[-1] == "--test-threads=1"
 
 
-@pytest.mark.parametrize("failing", ["fmt", "clippy", "check-conformance", "pytest"])
+@pytest.mark.parametrize(
+    "failing", ["fmt", "check-docs", "clippy", "check-conformance", "pytest"]
+)
 def test_a_failing_step_refuses_the_gate_without_running_later_steps(
     tmp_path: Path, failing: str
 ) -> None:
-    order = ["fmt", "clippy", "check-conformance", "pytest", "test"]
+    order = ["fmt", "check-docs", "clippy", "check-conformance", "pytest", "test"]
     gate_tree, _, environment = _gate_tree(tmp_path)
     environment["FAILING_STEP"] = failing
 
