@@ -5,6 +5,22 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.17.1 — 2026-12-19
+
+0.17.1 is a patch release on the 0.17 line. A 0.17.1 client works with a 0.17.0 broker, and a
+0.17.0 client with a 0.17.1 broker; a 0.17 client still refuses a 0.16 broker. The change below
+is in the client; the broker changes only its version.
+
+Upgrade notes:
+
+- A host on 0.17.0 stays on its release line: upgrade the client, then run the single
+  `agc host upgrade --download` command (or pass a bundle path). See
+  [Upgrading within a release line](docs/native_host.md#upgrading-within-a-release-line).
+- A host on 0.16 crosses a release line and upgrades in three steps: `agc drain` (or
+  `agc drain --cancel-queued`) with the 0.16 client installed now until it reports `drained`,
+  then the client upgrade, then `agc host upgrade --download`. See
+  [Upgrading across release lines](docs/native_host.md#upgrading-across-release-lines).
+
 - Changed: a managed host upgrade that crosses a release line (a new minor or major version, or
   a downgrade with `--allow-downgrade`) now runs in three steps: `agc drain` (or
   `agc drain --cancel-queued`) with the client installed now until it reports `drained`, then
