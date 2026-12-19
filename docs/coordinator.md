@@ -340,8 +340,10 @@ temporary-storage, or disk claims. A queued job reports what blocks it in `block
 `repository:*` and `gate-tree:*` for its lane, `runtime:local` or `capability:<name>` for an
 exclusion from this machine, `resource:<name>` for each claimed resource that is short,
 `backoff:<pool>` for each [overflow pool](#overflow-pools) that has room for it but is in
-[capacity backoff](#capacity-backoff), and `budget:<pool>` for each pool whose remaining daily
-budget alone keeps it from being placed there.
+[capacity backoff](#capacity-backoff), `budget:<pool>` for each pool whose remaining daily
+budget alone keeps it from being placed there, and `excluded-pool:<pool>` for each pool its
+runtime selector allows that it may no longer be placed on because a placement there
+[failed before start](#overflow-pools).
 These blockers appear in `agc list --json`, `agc show`, and the TUI's selection and detail
 views.
 
@@ -620,8 +622,8 @@ excluded from `local` by `--runtime` or `--require-capability` report `runtime:l
 takes the earliest queued job that allowed overflow, is blocked only by `resource:*`,
 `preemption:*`, `runtime:local`, and/or `capability:*` reasons, and has been queued for at
 least a matching pool's `wait_threshold`, and places it in the first configured pool that is
-allowed by `--runtime`, holds every required capability, and has room for its complete claim and
-enough budget. Lane and barrier rules are unchanged: a placed job
+allowed by `--runtime`, that the job is not excluded from after a pre-start failure there (below),
+holds every required capability, and has room for its complete claim and enough budget. Lane and barrier rules are unchanged: a placed job
 still counts as active work in its repository and worktree, and a job waiting for a land or for
 its worktree never overflows around it. For an eligible job, a claim larger than this machine's
 capacity or requiring a capability `local` lacks is accepted at submission when one allowed pool
@@ -663,9 +665,19 @@ Executors separate pre-start failures from post-start losses:
   [capacity backoff](#capacity-backoff). Because user code never ran, the broker returns the job
   to `queued` at its original `sequence` (preserving queue position), releases the pool placement
   and budget reservation with zero CPU-seconds charged, and records one pre-start return on the
-  job. Up to `3` pre-start returns per job are allowed; a fourth pre-start failure ends the job
-  `interrupted` with exit status `125` and `failure_reason=overflow-not-started` so no job can
-  loop forever.
+  job. The job is also excluded from that pool: it is never placed there again, because the
+  failure may belong to the job rather than the pool (an image the destination cannot receive,
+  say), while it stays eligible for this machine and every other pool it may use. While
+  queued it reports `excluded-pool:<pool>` in `blocked_by`, and the pool's `waiting` claims
+  leave it out. Exclusions are kept in the spool, so they survive a broker restart, and are
+  forgotten when the job ends. Up to `3` pre-start returns per job are allowed; a fourth
+  pre-start failure ends the job `interrupted` with exit status `125` and
+  `failure_reason=overflow-not-started` so no job can loop forever. A pre-start failure that
+  leaves the job no runtime it may use (`local` is not allowed or can never hold its claim or
+  capabilities, and every allowed pool that could hold it has excluded it) ends it the same way
+  at once, with a log line naming the pools it is excluded from. A start wait that runs out
+  after the provider accepted the job ([capacity backoff](#capacity-backoff)) excludes nothing,
+  and neither does a failure after the job started.
 - **Exit status `125` (`EXIT_NO_VERDICT`):** either a static job-specific refusal (such as a
   required claim the target cannot enforce) or a failure after the remote job may already have
   started (such as a lost connection or preempted machine). The job ends `interrupted` with
@@ -698,7 +710,9 @@ Also, `agc list` prints an
 unavailable pool; and `agc tui` marks unavailable pools in its status bar and in its
 [utilization view](#utilization-view). An unavailable pool
 recovers in two ways: immediately when an operator runs `agc pool reset <pool>`
-(`CoordinatorClient.reset_pool(pool)`, which refuses unknown pool names as `broker-pool-unknown`),
+(`CoordinatorClient.reset_pool(pool)`, which refuses unknown pool names as `broker-pool-unknown`;
+the reset also lifts every job's exclusion from that pool, since an operator resets a pool after
+repairing it, so queued jobs become eligible for it again),
 or automatically after `probe_after` seconds (default `300`), when the broker allows at most one
 eligible job onto the pool as a probe. If that probe starts remotely, the pool returns to
 available and clears `unavailable_since` and `last_error`; if it fails before start again, the
@@ -1739,8 +1753,9 @@ once, and never exposes a raw controller file or exception. Backend handles and 
 private spool state and never enter the public row;
 `blocked_by` identifies repository predecessors, resource shortages, an in-flight preemption
 (`preemption:<run_id>`), local runtime or capability exclusions (`runtime:local`,
-`capability:<name>`), and overflow pools whose remaining daily budget alone refuses the row
-(`budget:<pool>`) currently preventing admission. `pool` is the
+`capability:<name>`), overflow pools whose remaining daily budget alone refuses the row
+(`budget:<pool>`), and overflow pools the row is excluded from after a pre-start failure there
+(`excluded-pool:<pool>`) currently preventing admission. `pool` is the
 name of the overflow pool the job was placed in, or null for a job that ran or will run on this
 machine. `attempts` is the number of the row's current or next attempt: `1` until a
 [preemption](#first-fit-admission-and-preemption) requeues the row, and one more after

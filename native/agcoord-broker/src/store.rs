@@ -2611,6 +2611,7 @@ pub fn overflow_blockers(
         return Ok(Vec::new());
     };
     let waited = crate::overflow::waited(connection, &run.created_at)?;
+    let excluded = crate::overflow::excluded_pools(connection, &run.run_id)?;
     let mut reasons = Vec::new();
     for pool in pools {
         match crate::overflow::pool_offer(
@@ -2619,11 +2620,15 @@ pub fn overflow_blockers(
             &run.resources,
             allowed_runtimes.as_ref(),
             &required_capabilities,
+            &excluded,
             waited,
             active,
             placed,
             now,
         )? {
+            crate::overflow::PoolOffer::Excluded => {
+                reasons.push(format!("excluded-pool:{}", pool.name))
+            }
             crate::overflow::PoolOffer::BackingOff => {
                 reasons.push(format!("backoff:{}", pool.name))
             }

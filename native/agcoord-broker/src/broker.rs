@@ -1027,6 +1027,8 @@ impl Broker {
             return Ok(None);
         }
         let clock = overflow::clock(connection, &self.paths.state_dir)?;
+        let exclusions = overflow::exclusions(connection)?;
+        let none_excluded = BTreeSet::new();
         for run in &state.queued {
             let blockers = local_blockers(
                 run,
@@ -1042,6 +1044,7 @@ impl Broker {
                 continue;
             };
             let waited = overflow::waited(connection, &run.created_at)?;
+            let excluded = exclusions.get(&run.run_id).unwrap_or(&none_excluded);
             for pool in &self.overflow_pools {
                 let (offer, retry_in) = overflow::pool_offer_wait(
                     connection,
@@ -1049,6 +1052,7 @@ impl Broker {
                     &run.resources,
                     allowed_runtimes.as_ref(),
                     &required_capabilities,
+                    excluded,
                     waited,
                     &state.active,
                     &state.placed,
@@ -1469,6 +1473,7 @@ impl Broker {
                 connection,
                 &current,
                 &self.overflow_pools,
+                &self.local_runtime,
                 &self.paths.logs,
                 &overflow::clock(connection, &self.paths.state_dir)?,
             )?
@@ -1533,16 +1538,27 @@ impl Broker {
                     self.stop_at("finish-commit");
                     return Ok(());
                 }
-                overflow::UnstartedOutcome::Exhausted { pool, returns } => {
-                    self.log_finish(
-                        &run.run_id,
-                        &[format!(
+                ended @ (overflow::UnstartedOutcome::Exhausted { .. }
+                | overflow::UnstartedOutcome::NoRuntimeLeft { .. }) => {
+                    let line = match ended {
+                        overflow::UnstartedOutcome::NoRuntimeLeft { pool, excluded } => format!(
+                            "AGCoord: overflow pool {pool} did not start {}; no runtime left \
+                             for it: it is excluded from overflow pools {} after failing \
+                             there before start, and this machine may not or cannot hold \
+                             it; ending interrupted ({})",
+                            run.run_id,
+                            excluded.join(", "),
+                            overflow::EXECUTOR_NOT_STARTED,
+                        ),
+                        overflow::UnstartedOutcome::Exhausted { pool, returns } => format!(
                             "AGCoord: overflow pool {pool} did not start {} after {returns} \
                              requeues; ending interrupted ({})",
                             run.run_id,
                             overflow::EXECUTOR_NOT_STARTED,
-                        )],
-                    );
+                        ),
+                        _ => unreachable!(),
+                    };
+                    self.log_finish(&run.run_id, &[line]);
                     connection
                         .execute(
                             "UPDATE runs SET status = 'interrupted', phase = 'complete',
