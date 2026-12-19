@@ -12408,9 +12408,10 @@ fn a_slow_start_keeps_the_whole_runtime_counted_from_the_running_report() {
     // took, counted in whole seconds rounded up, plus the runtime. That time is the 3000
     // seconds the clock moved plus however long the host took between the two reports, so
     // it is read from the recorded stage times rather than assumed.
+    let stages = status(&state, "check-long")["overflow_stages"].clone();
     let started_after = seconds_between(
-        placed["overflow_stages"]["placed"].as_str().unwrap(),
-        report["at"].as_str().unwrap(),
+        stages["placed"].as_str().unwrap(),
+        stages["running"].as_str().unwrap(),
     );
     assert!(started_after >= 3000.0, "{started_after}");
     let used = snapshot(&state).unwrap()["overflow_pools"][0]["budget"]["used_cpu_hours"]
