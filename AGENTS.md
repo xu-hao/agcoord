@@ -34,6 +34,7 @@ procedures listed in [docs/index.md](docs/index.md).
 - Never put private project names, machine-local paths, or other repositories' issue links in
   tracked files, commits, or pull requests.
 - PyPI uploads and live host or production changes need explicit owner approval per operation.
+- Start a release only when every open issue except the release's own carries the `later` label.
 <!-- gardenia:end -->
 
 <!-- agrein:begin -->
@@ -41,12 +42,12 @@ Default top-level implementation intake, first and later requests, to
 workstream-coordinator; honor explicit workflows. Use ticket-delivery before
 changes, epic-queue within epics, bug-investigation for defects, owner-escalation
 for rulings/live approvals, and handoff to wrap up. Delegate non-trivial
-implementation, bug-fix, and independent-review tickets where subagents exist;
-keep read-only questions, ticket upkeep, owner escalations, and explicit
-single-session/no-subagent fallback inline. Briefs name role and owning ticket
-or epic: leaf workers execute directly via ticket-delivery without delegation;
-epic/interior coordinators use epic-queue and dispatch the next level, returning
-child briefs to their parent if nested spawning is unavailable.
+implementation, bug-fix, and review tickets where subagents exist; keep read-only
+questions, ticket upkeep, owner escalations, and single-session fallback inline.
+Briefs name role and ticket or epic. A ticket belongs to its tracker assignee:
+don't start one that is someone else's, assign yourself first, and update it on
+handoff or parking. Leaf workers and reviewers do the task themselves (in-process
+helper subagents fine, no CLI agents); epic/interior coordinators dispatch.
 <!-- agrein:end -->
 
 <!-- agroute:begin -->
