@@ -9090,12 +9090,28 @@ fn write_overflow_executor(directory: &Path) -> PathBuf {
 }
 
 fn write_overflow_config(state: &Path, pool: Value) {
+    write_overflow_pools(state, vec![pool]);
+}
+
+fn write_overflow_pools(state: &Path, pools: Vec<Value>) {
     fs::create_dir_all(state).unwrap();
     fs::write(
         state.join("config.json"),
-        serde_json::to_vec(&json!({"overflow_pools": [pool]})).unwrap(),
+        serde_json::to_vec(&json!({"overflow_pools": pools})).unwrap(),
     )
     .unwrap();
+}
+
+/// Four copies of `pool` named `<name>-1` to `<name>-4`.  A pre-start failure excludes a
+/// run from its pool, so only a run with more pools than pre-start returns can use them all.
+fn four_pools(name: &str, pool: Value) -> Vec<Value> {
+    (1..=4)
+        .map(|index| {
+            let mut copy = pool.clone();
+            copy["name"] = json!(format!("{name}-{index}"));
+            copy
+        })
+        .collect()
 }
 
 fn submit_overflow_ok(state: &Path, submission: &Submission<'_>, resources: &[(&str, u64)]) {
@@ -11918,16 +11934,18 @@ fn a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_
     let never = temporary.path().join("never");
     let attempts = temporary.path().join("attempts");
     let executor = write_reporting_executor(temporary.path(), &never, &attempts);
-    write_overflow_config(
+    write_overflow_pools(
         &state,
-        json!({
-            "name": "slow",
-            "capacities": {"jobs": 1, "cpu": 2},
-            "executor": [executor.to_str().unwrap()],
-            "max_start_wait": 600,
-            "max_runtime": 3600,
-            "failure_threshold": 10,
-        }),
+        four_pools(
+            "slow",
+            json!({
+                "capacities": {"jobs": 1, "cpu": 2},
+                "executor": [executor.to_str().unwrap()],
+                "max_start_wait": 600,
+                "max_runtime": 3600,
+                "failure_threshold": 10,
+            }),
+        ),
     );
     set_overflow_clock(&state, 0);
     let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
@@ -11970,12 +11988,17 @@ fn a_run_never_reported_running_is_requeued_at_the_start_wait_and_then_ends_not_
         log.contains("did not start check-unstarted after 3 requeues"),
         "{log}"
     );
-    // Failing before the provider accepted the job counts toward the pool's threshold and
-    // backs nothing off.
-    let pool = &snapshot(&state).unwrap()["overflow_pools"][0];
-    assert_eq!(pool["consecutive_prestart_failures"], 4, "{pool}");
-    assert_eq!(pool["capacity_backoff"], Value::Null, "{pool}");
-    assert_eq!(pool["consecutive_start_wait_timeouts"], 0, "{pool}");
+    // Failing before the provider accepted the job counts toward each pool's threshold,
+    // excludes the run from that pool so each attempt used the next one, and backs nothing
+    // off.
+    for pool in snapshot(&state).unwrap()["overflow_pools"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(pool["consecutive_prestart_failures"], 1, "{pool}");
+        assert_eq!(pool["capacity_backoff"], Value::Null, "{pool}");
+        assert_eq!(pool["consecutive_start_wait_timeouts"], 0, "{pool}");
+    }
     assert!(broker.terminate().success());
 }
 
@@ -12443,15 +12466,17 @@ fn a_follower_that_sees_a_run_requeued_or_ended_finds_the_coordinator_line_in_it
     )
     .unwrap();
     fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
-    write_overflow_config(
+    write_overflow_pools(
         &state,
-        json!({
-            "name": "never",
-            "capacities": {"jobs": 1, "cpu": 2},
-            "executor": [executor.to_str().unwrap()],
-            "max_runtime": 60,
-            "failure_threshold": 10,
-        }),
+        four_pools(
+            "never",
+            json!({
+                "capacities": {"jobs": 1, "cpu": 2},
+                "executor": [executor.to_str().unwrap()],
+                "max_runtime": 60,
+                "failure_threshold": 10,
+            }),
+        ),
     );
     // The broker stops itself right after each commit that returns the run to the queue or
     // ends it, which is when a follower can first see that row.
@@ -12481,8 +12506,8 @@ fn a_follower_that_sees_a_run_requeued_or_ended_finds_the_coordinator_line_in_it
         let log = follower_log(&state, "check-unstarted");
         assert!(
             log.ends_with(&format!(
-                "executor could not start\nAGCoord: overflow pool never did not start \
-                 check-unstarted; requeued at its original position (return {returns}/3)\n"
+                "executor could not start\nAGCoord: overflow pool never-{returns} did not \
+                 start check-unstarted; requeued at its original position (return {returns}/3)\n"
             )),
             "{log}"
         );
@@ -12495,8 +12520,8 @@ fn a_follower_that_sees_a_run_requeued_or_ended_finds_the_coordinator_line_in_it
     assert_eq!(ended["status"], "interrupted");
     assert_eq!(ended["failure_reason"], "overflow-not-started");
     let log = follower_log(&state, "check-unstarted");
-    let closing = "AGCoord: overflow pool never did not start check-unstarted after 3 requeues; \
-                   ending interrupted (overflow-not-started)\n";
+    let closing = "AGCoord: overflow pool never-4 did not start check-unstarted after 3 \
+                   requeues; ending interrupted (overflow-not-started)\n";
     assert!(log.ends_with(closing), "{log}");
     assert_eq!(ended["log_bytes"], log.len());
     signal_process(broker.pid(), "-CONT");
@@ -12927,6 +12952,7 @@ fn an_unstarted_overflow_executor_requeues_preserving_order_and_trips_the_pool()
                 "executor": [broken.to_str().unwrap()],
                 "max_runtime": 60,
                 "probe_after": 3600,
+                "failure_threshold": 2,
             },
             {
                 "name": "backup",
@@ -12968,8 +12994,9 @@ fn an_unstarted_overflow_executor_requeues_preserving_order_and_trips_the_pool()
     );
     wait_for(|| backup_entered.exists());
 
-    // Submit check-earlier then check-later. check-earlier hits 3 consecutive pre-start
-    // failures on broken, trips broken to unavailable, and stays ahead of check-later.
+    // Submit check-earlier then check-later. Each fails before start on broken once, which
+    // excludes it from broken; the two consecutive failures trip broken to unavailable, and
+    // check-earlier stays ahead of check-later.
     for (run_id, repo) in [("check-earlier", "repo-a"), ("check-later", "repo-b")] {
         submit_overflow_ok(
             &state,
