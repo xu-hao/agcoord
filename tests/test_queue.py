@@ -424,6 +424,11 @@ def test_submit_and_snapshot_have_the_strict_generic_schema(coordinator, tmp_pat
 
     assert set(row) == ROW_KEYS
     assert set(snapshot) == SNAPSHOT_KEYS
+    # A list row is the status row without the active batch slice, and its stage times are
+    # those `agc --json show` reports: null for a job that never used a pool.
+    (listed,) = [entry for entry in snapshot["recent"] if entry["run_id"] == run_id]
+    assert set(listed) == ROW_KEYS - {"batch_slice"}
+    assert listed["overflow_stages"] is None
     assert set(snapshot["available_filters"]) == {"repositories", "agents", "kinds", "pools"}
     assert snapshot["protocol"] == NATIVE_PROTOCOL
     assert snapshot["capacities"] == {"jobs": 2}
