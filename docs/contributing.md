@@ -39,6 +39,26 @@ before it stops that broker; a job that a failed assertion leaves behind ends wi
 process. The test's waits for a broker to exit, including every `serve` it runs to the end,
 stop at a hang guard that fails the test instead of waiting forever.
 
+A test's outcome must not depend on how much real time passes between two of its steps,
+because a saturated host can stretch any of them:
+
+- Both suites wait for a broker they start to serve only once its socket accepts a
+  connection. The broker binds the socket after it has created and opened its spool, so the
+  wait never reads a spool its broker is still creating. Such a read could refuse the start of
+  a broker given a short `database_timeout`, because the host can stop the read for longer
+  than that bound. The wait ends only at the suite's hang guard (`HANG_GUARD`).
+- The overflow clock that debug brokers read is real time plus the offset a test writes, so
+  it keeps moving after the test sets it. A test that sets it short of a bound, to show the
+  bound is not reached yet, leaves `CLOCK_MARGIN`, one hang guard, between the clock and the
+  bound. A value derived from such times, such as a budget reservation, is checked against
+  the stage times the broker recorded.
+- A test that needs the broker to give up on contention the test causes on purpose, for
+  example by holding the spool's write lock, holds the contention until it sees the broker
+  meet it: a probe refused for it, or the worker the broker gave up on gone. It never holds it
+  for a fixed time measured against a bound the broker counts on its own clock. A test that
+  needs the broker to ride out such contention must end it within that bound, which runs on
+  the broker's monotonic clock and so cannot be held still; it keeps the contention short.
+
 ### Keep tests away from a live coordinator
 
 Every test runs in a home of its own. `tests/conftest.py` points `HOME` and the XDG base
