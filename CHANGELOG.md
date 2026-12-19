@@ -13,6 +13,7 @@ versioning; dates use ISO 8601.
   unrestricted, otherwise the runtime names) and `required_capabilities`, which the broker
   resolves at submission, so a `--runtime`, `--no-overflow` or `--require-capability`
   restriction no longer has to be read out of the spool. Both fields are required in the row.
+  History that a 0.16 broker already started reports the runtime it ran on.
   See [durable job shape](docs/coordinator.md#durable-job-shape) and
   [Terminal UI](docs/coordinator.md#terminal-ui). #591 — Show where each job may run: allowed
   runtimes and required capabilities in the TUI, show and list.

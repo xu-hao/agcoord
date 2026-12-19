@@ -1764,6 +1764,11 @@ allowed overflow and selected no runtime, which may run on any runtime that fits
 overflow opt-in) and for a `merge`; otherwise it is the job's `--runtime` selection, `local`
 first when selected and then the pools by name. `required_capabilities` is the sorted list of
 capabilities the job requires (`--require-capability`), empty when it requires none. They
+The broker records both when it accepts the row (a row drops its submitted environment once it
+starts) and reports the record for the rest of the row's life. A broker that starts on a spool
+whose rows an earlier release accepted records them once: a queued row from the submission it
+still holds, and a row that had already started as exactly the runtime it ran on with no
+required capabilities, which is all that remains known about it. They
 describe the submitter's restriction, not what is free now: `blocked_by` still names what keeps
 a queued job waiting, and a pool the job was excluded from after a pre-start failure stays in
 `allowed_runtimes`. `pool` is the

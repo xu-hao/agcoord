@@ -15231,7 +15231,8 @@ fn every_row_reports_the_runtimes_it_may_use_and_the_capabilities_it_requires() 
     let mut broker = RunningBroker::start(&state, &[("jobs", 2), ("cpu", 2)]);
 
     // (run, placement environment, allowed_runtimes, required_capabilities)
-    let cases: [(&str, &[(&str, &str)], Value, Value); 6] = [
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], Value, Value);
+    let cases: [Case<'_>; 6] = [
         (
             "check-unrestricted",
             &[("_AGCOORD_OVERFLOW", "1")],
@@ -15304,6 +15305,118 @@ fn every_row_reports_the_runtimes_it_may_use_and_the_capabilities_it_requires() 
         assert_eq!(row["allowed_runtimes"], *allowed, "{run_id} listed");
         assert_eq!(row["required_capabilities"], *required, "{run_id} listed");
     }
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn an_owner_records_where_rows_an_earlier_broker_accepted_may_run() {
+    let temporary = TestDirectory::new("allowed-runtimes-upgrade");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    let executor = temporary.path().join("executor");
+    fs::write(
+        &executor,
+        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&json!({
+            "capabilities": ["kvm"],
+            "overflow_pools": [{
+                "name": "zeta",
+                "capacities": {"jobs": 2, "cpu": 4},
+                "executor": [executor.to_str().unwrap()],
+                "wait_threshold": 1,
+                "max_runtime": 60,
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1), ("cpu", 2)]);
+    let submit_row = |run_id: &str, command: &[&str], environment: &[(&str, &str)]| {
+        let submission = Submission {
+            run_id,
+            kind: "check",
+            repository: run_id,
+            checkout: &checkout,
+            command: command.iter().map(|part| (*part).to_owned()).collect(),
+            gate_run_id: None,
+        };
+        assert_submitted(
+            &submission,
+            submit_in_worktree(&state, &submission, &[("cpu", 1)], environment, None),
+        );
+    };
+    submit_row(
+        "check-ran-on-pool",
+        &["/bin/true"],
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_RUNTIMES", r#"["zeta"]"#),
+        ],
+    );
+    assert_eq!(
+        wait_status(&state, "check-ran-on-pool", "passed")["pool"],
+        "zeta"
+    );
+    submit_row(
+        "check-ran-here",
+        &["/bin/true"],
+        &[("_AGCOORD_OVERFLOW", "1")],
+    );
+    assert_eq!(
+        wait_status(&state, "check-ran-here", "passed")["pool"],
+        Value::Null
+    );
+    let release = temporary.path().join("release");
+    let hold = format!(
+        "while [ -d '{}' ] && [ ! -e '{}' ]; do sleep 0.05; done",
+        temporary.path().display(),
+        release.display()
+    );
+    submit_row("check-holder", &["/bin/sh", "-c", &hold], &[]);
+    wait_status(&state, "check-holder", "running");
+    submit_row(
+        "check-waiting",
+        &["/bin/true"],
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_RUNTIMES", r#"["local"]"#),
+            ("_AGCOORD_CAPABILITIES", r#"["kvm"]"#),
+        ],
+    );
+    assert_eq!(status(&state, "check-waiting")["status"], "queued");
+    broker.kill();
+
+    // The spool as a broker that predates the record left it.
+    Connection::open(state.join("queue.sqlite3"))
+        .unwrap()
+        .execute("DELETE FROM run_placement_scopes", [])
+        .unwrap();
+
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1), ("cpu", 2)]);
+    // A row that had started kept no environment: it reports the runtime it ran on.
+    let on_pool = status(&state, "check-ran-on-pool");
+    assert_eq!(on_pool["allowed_runtimes"], json!(["zeta"]));
+    assert_eq!(on_pool["required_capabilities"], json!([]));
+    let here = status(&state, "check-ran-here");
+    assert_eq!(here["allowed_runtimes"], json!(["local"]));
+    assert_eq!(here["required_capabilities"], json!([]));
+    // A queued row still held its submission, which resolves as it would have then, and
+    // keeps that answer once it has run.
+    let queued = status(&state, "check-waiting");
+    assert_eq!(queued["allowed_runtimes"], json!(["local"]));
+    assert_eq!(queued["required_capabilities"], json!(["kvm"]));
+    fs::write(&release, "").unwrap();
+    let waiting = wait_status(&state, "check-waiting", "passed");
+    assert_eq!(waiting["allowed_runtimes"], json!(["local"]));
+    assert_eq!(waiting["required_capabilities"], json!(["kvm"]));
+    assert!(snapshot(&state).is_some());
     assert!(broker.terminate().success());
 }
 
