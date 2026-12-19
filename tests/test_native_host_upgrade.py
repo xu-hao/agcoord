@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 
@@ -15,7 +16,13 @@ import pytest
 from agcoord import __version__
 from agcoord.config import NativeBrokerConfig
 from agcoord.native_client import NativeBrokerCommand, NativeClientError
-from agcoord.queue import CoordinatorError, RUN_ID_ENV, STATE_DIR_ENV
+from agcoord.queue import (
+    CoordinatorClient as RealCoordinatorClient,
+    CoordinatorError,
+    RUN_ID_ENV,
+    STATE_DIR_ENV,
+)
+from conftest import HANG_GUARD, RunningCoordinator, native_broker_executable, wait_for
 
 
 
@@ -35,6 +42,19 @@ def _unpinned_client(monkeypatch, tmp_path: Path) -> None:
         encoding="utf-8",
     )
     monkeypatch.setattr(native_host, "PIN_PATH", pin)
+
+_MAJOR, _MINOR, _PATCH = (
+    int(part) for part in re.match(r"(\d+)\.(\d+)\.(\d+)", __version__).groups()
+)
+#: An older broker of the client's own release line: an upgrade within one line.
+SAME_LINE = f"{_MAJOR}.{_MINOR}.{_PATCH - 1}" if _PATCH else f"{_MAJOR}.{_MINOR}.0-rc.1"
+#: A broker of the release line before the client's: an upgrade across lines.
+PREVIOUS_LINE = f"{_MAJOR}.{_MINOR - 1}.2" if _MINOR else f"{_MAJOR - 1}.9.2"
+#: A broker of the release line after the client's: a downgrade across lines.
+NEXT_LINE = f"{_MAJOR}.{_MINOR + 1}.0"
+#: The drain an operator completed with the outgoing line's client before changing the client.
+OUTGOING_DRAIN_ID = "drain-feedc0ffee01"
+OUTGOING_PID = 4242
 
 IDENTITY = {
     "name": "agcoord-broker",
@@ -204,6 +224,18 @@ def _outgoing_broker(path: Path, *, version: str) -> Path:
     return path
 
 
+class _SpoolClient(RealCoordinatorClient):
+    """A real client of a test-owned spool that shows each drain status it reads."""
+
+    observe = None
+
+    def drain_status(self):
+        receipt = super().drain_status()
+        if self.observe is not None:
+            self.observe(receipt)
+        return receipt
+
+
 def _install_fakes(
     monkeypatch,
     *,
@@ -214,7 +246,19 @@ def _install_fakes(
     ownership_after: int = 0,
     active_version: str | None = None,
     unsupported_cancel_queued: bool = False,
+    outgoing_drain: str | None = None,
+    spool: Path | None = None,
+    on_drain_wait=None,
 ):
+    """Stand in for the host's privileged commands, its outgoing broker, and the proof.
+
+    ``outgoing_drain`` is the outgoing broker's maintenance before the upgrade starts:
+    ``None`` while it is open, ``"draining"`` while accepted work remains, ``"drained"``
+    once it yielded and exited, and ``"drained-owner-running"`` while it still runs after
+    committing ``drained``. Like the broker, a drain while a marker exists keeps that
+    marker's ID. With ``spool``, drain, status, and resume go to a real broker's spool
+    instead, and ``on_drain_wait`` sees each status the upgrade's drain reads while it waits.
+    """
     from agcoord import native_host
 
     timeline: list[tuple[str, object]] = []
@@ -222,12 +266,35 @@ def _install_fakes(
     real_run = subprocess.run
     probes = {"count": 0}
     state = {"activated": False}
+    maintenance = (
+        None
+        if outgoing_drain is None
+        else {
+            "state": "draining" if outgoing_drain == "draining" else "drained",
+            "drain_id": OUTGOING_DRAIN_ID,
+            "reason": "maintenance",
+            "started_at": "2026-09-02T16:00:00Z",
+            "protocol": 5,
+            "live": 2 if outgoing_drain == "draining" else 0,
+            "broker_pid": None if outgoing_drain == "drained" else OUTGOING_PID,
+        }
+    )
+    # Real executables the doubles leave alone: an outgoing broker's identity, and the
+    # development broker that serves a real spool.
+    real_executables = {
+        str(path)
+        for path in (
+            installed_broker,
+            native_broker_executable() if spool is not None else None,
+        )
+        if path is not None
+    }
     monkeypatch.delenv(RUN_ID_ENV, raising=False)
     monkeypatch.delenv(STATE_DIR_ENV, raising=False)
 
     def fake_run(arguments, **options):
         command = [str(value) for value in arguments]
-        if installed_broker is not None and command[:1] == [str(installed_broker)]:
+        if command[0] in real_executables:
             return real_run(arguments, **options)
         timeline.append(("command", command))
         assert options["check"] is False
@@ -241,7 +308,7 @@ def _install_fakes(
                     )
                 if installed_broker is not None:
                     return real_run([str(installed_broker), *command[1:]], **options)
-                active_identity = {**IDENTITY, "version": "0.1.0"}
+                active_identity = {**IDENTITY, "version": SAME_LINE}
                 return subprocess.CompletedProcess(
                     command, 0, json.dumps(active_identity), ""
                 )
@@ -274,11 +341,38 @@ def _install_fakes(
             self.host_maintenance = host_maintenance
             clients.append(self)
 
+        def _spool(self, *, observe=None) -> RealCoordinatorClient:
+            client = _SpoolClient(
+                state_dir=spool,
+                autostart=False,
+                host_maintenance=self.host_maintenance,
+            )
+            client.observe = observe
+            return client
+
+        def drain_status(self):
+            timeline.append(("drain-status", None))
+            if spool is not None:
+                return self._spool().drain_status()
+            if maintenance is None:
+                raise CoordinatorError(
+                    "coordinator is not draining", code="broker-not-draining"
+                )
+            observed = dict(maintenance)
+            if maintenance["state"] == "drained":
+                # A drained owner exits once it has been seen still running.
+                maintenance["broker_pid"] = None
+            return observed
+
         def drain(self, *, reason, wait, cancel_queued):
             request = {"reason": reason, "wait": wait}
             if cancel_queued:
                 request["cancel_queued"] = True
             timeline.append(("drain", request))
+            if spool is not None:
+                return self._spool(observe=on_drain_wait).drain(
+                    reason=reason, wait=wait, cancel_queued=cancel_queued
+                )
             if cancel_queued and unsupported_cancel_queued:
                 raise CoordinatorError(
                     "rerun without --cancel-queued to let queued work finish",
@@ -300,6 +394,14 @@ def _install_fakes(
                 except NativeClientError as exc:
                     raise CoordinatorError(str(exc)) from exc
                 timeline.append(("drain-selected", command.identity.version))
+            if maintenance is not None:
+                # The broker keeps the existing marker's ID; a wait returns once it is drained
+                # and its owner has exited, when nothing is left queued to cancel.
+                maintenance.update(state="drained", live=0, broker_pid=None)
+                receipt = dict(maintenance)
+                if cancel_queued:
+                    receipt.update(cancelled_queued_ids=[], cancelled_queued_count=0)
+                return receipt
             receipt = {
                 "state": "drained",
                 "drain_id": drain_id,
@@ -315,6 +417,8 @@ def _install_fakes(
 
         def resume(self, drain_id):
             timeline.append(("resume", drain_id))
+            if spool is not None:
+                return self._spool().resume(drain_id)
             return {"state": "open", "drain_id": drain_id, "resumed": True}
 
         def _owned(self) -> bool:
@@ -349,6 +453,7 @@ def test_upgrade_stages_before_drain_and_proves_the_restarted_host(
     monkeypatch,
     tmp_path: Path,
 ):
+    """Within one release line the single command drains, activates, and proves the host."""
     native_host, timeline, clients = _install_fakes(monkeypatch)
     package = _release_bundle(tmp_path)
     state_dir = tmp_path / "state"
@@ -441,7 +546,7 @@ def test_upgrade_stages_before_drain_and_proves_the_restarted_host(
         "state": "complete",
         "operation": "upgrade",
         "version": __version__,
-        "previous_version": "0.1.0",
+        "previous_version": SAME_LINE,
         "package": str(package),
         "drain_id": "drain-0123456789ab",
         "drain": {
@@ -488,7 +593,7 @@ def test_upgrade_passes_cancel_queued_to_the_outgoing_broker(monkeypatch, tmp_pa
         assert not any(kind == "resume" for kind, _ in timeline)
 
     assert [value for kind, value in timeline if kind == "drain"] == [{
-        "reason": f"native host upgrade 0.1.0 -> {__version__}",
+        "reason": f"native host upgrade {SAME_LINE} -> {__version__}",
         "wait": True,
         "cancel_queued": True,
     }]
@@ -499,6 +604,7 @@ def test_upgrade_drains_a_previous_minor_installed_broker(monkeypatch, tmp_path:
     native_host, timeline, clients = _install_fakes(
         monkeypatch,
         installed_broker=outgoing,
+        outgoing_drain="drained",
     )
     package = _release_bundle(tmp_path)
     state_dir = tmp_path / "state"
@@ -518,6 +624,268 @@ def test_upgrade_drains_a_previous_minor_installed_broker(monkeypatch, tmp_path:
     assert ("drain-selected", "0.4.1") in timeline
     assert clients[0].host_maintenance is True
     assert clients[1].host_maintenance is False
+
+def _upgrade_paths(native_host, monkeypatch, tmp_path: Path) -> tuple[Path, Path, Path]:
+    package = _release_bundle(tmp_path)
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=True)
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    return package, state_dir, checkout
+
+
+def _checks(native_host, package: Path) -> list[tuple[str, object]]:
+    """What every upgrade does before it may refuse: validate the bundle, read the broker."""
+    return [
+        ("command", [str(package.parent / "check-native-host-package"), str(package)]),
+        ("command", [str(native_host.INSTALLED_BROKER), "identity", "--json"]),
+    ]
+
+
+def _line(version: str) -> str:
+    return ".".join(version.split(".")[:2])
+
+
+RELEASE_LINE_CHANGES = pytest.mark.parametrize(
+    ("active_version", "options", "verb"),
+    [
+        (PREVIOUS_LINE, {}, "upgrade"),
+        (NEXT_LINE, {"allow_downgrade": True}, "downgrade"),
+    ],
+    ids=["upgrade", "downgrade"],
+)
+
+
+@RELEASE_LINE_CHANGES
+@pytest.mark.parametrize("outgoing_drain", [None, "draining"], ids=["open", "draining"])
+def test_a_release_line_change_refuses_before_staging_until_the_outgoing_drain_is_complete(
+    monkeypatch, tmp_path: Path, active_version, options, verb, outgoing_drain
+):
+    """The client changes only after the outgoing broker drained: nothing of either line runs."""
+    native_host, timeline, clients = _install_fakes(
+        monkeypatch, active_version=active_version, outgoing_drain=outgoing_drain
+    )
+    package, state_dir, checkout = _upgrade_paths(native_host, monkeypatch, tmp_path)
+
+    with pytest.raises(CoordinatorError) as refused:
+        native_host.upgrade_native_host(
+            package, state_dir=state_dir, checkout=checkout, **options
+        )
+
+    assert refused.value.code == "native-host-upgrade-drain-required"
+    message = str(refused.value)
+    observed = (
+        "the outgoing broker is open"
+        if outgoing_drain is None
+        else f"the outgoing broker is still draining as {OUTGOING_DRAIN_ID}"
+    )
+    steps = [
+        observed,
+        "nothing was changed",
+        f"1. run `agc drain` (or `agc drain --cancel-queued`) with an agc {_line(active_version)} client",
+        "until it reports `drained`",
+        f"2. {verb} the client to {__version__} with the installer it came from",
+        "3. run `agc host upgrade` again, which continues from that drain",
+    ]
+    assert all(step in message for step in steps), message
+    assert [message.index(step) for step in steps] == sorted(
+        message.index(step) for step in steps
+    )
+    assert timeline == [*_checks(native_host, package), ("drain-status", None)]
+    assert [client.host_maintenance for client in clients] == [True]
+
+
+@RELEASE_LINE_CHANGES
+@pytest.mark.parametrize("outgoing_drain", [None, "drained"], ids=["open", "drained"])
+def test_a_release_line_change_refuses_cancel_queued_and_points_to_the_drain(
+    monkeypatch, tmp_path: Path, active_version, options, verb, outgoing_drain
+):
+    """Queued work is cancelled by the drain before the client changes; by then none is queued."""
+    native_host, timeline, clients = _install_fakes(
+        monkeypatch, active_version=active_version, outgoing_drain=outgoing_drain
+    )
+    package, state_dir, checkout = _upgrade_paths(native_host, monkeypatch, tmp_path)
+
+    with pytest.raises(CoordinatorError) as refused:
+        native_host.upgrade_native_host(
+            package, state_dir=state_dir, checkout=checkout, cancel_queued=True, **options
+        )
+
+    assert refused.value.code == "native-host-upgrade-cancel-queued-release-line"
+    message = str(refused.value)
+    assert f"from {active_version} to {__version__}" in message
+    assert (
+        f"run `agc drain --cancel-queued` with an agc {_line(active_version)} client" in message
+    ), message
+    assert "without --cancel-queued" in message
+    assert "nothing was changed" in message
+    assert timeline == _checks(native_host, package)
+    assert clients == []
+
+
+@pytest.mark.parametrize("outgoing_drain", ["drained", "drained-owner-running"])
+def test_a_release_line_change_continues_from_the_completed_drain_under_its_id(
+    monkeypatch, tmp_path: Path, outgoing_drain
+):
+    """Step 3 checks the drain first, then stages, activates, and resumes that same drain."""
+    native_host, timeline, clients = _install_fakes(
+        monkeypatch, active_version=PREVIOUS_LINE, outgoing_drain=outgoing_drain
+    )
+    package, state_dir, checkout = _upgrade_paths(native_host, monkeypatch, tmp_path)
+
+    result = native_host.upgrade_native_host(
+        package,
+        state_dir=state_dir,
+        checkout=checkout,
+        progress=lambda line: timeline.append(("progress", line)),
+    )
+
+    installer = package.parent / "install-native-host"
+    assert timeline[:12] == [
+        *_checks(native_host, package),
+        ("drain-status", None),
+        ("progress", f"AGCoord: upgrading {PREVIOUS_LINE} -> {__version__}"),
+        ("command", [str(native_host.SUDO), str(installer), "stage", str(package)]),
+        ("drain", {"reason": f"native host upgrade to {__version__}", "wait": True}),
+        ("command", [str(native_host.SUDO), "-v"]),
+        ("command", [str(native_host.SYSTEMCTL), "--user", "stop", native_host.SERVICE]),
+        (
+            "command",
+            [
+                str(native_host.SUDO),
+                str(installer),
+                "activate",
+                str(state_dir),
+                "--drain-id",
+                OUTGOING_DRAIN_ID,
+            ],
+        ),
+        ("command", [str(native_host.SYSTEMCTL), "--user", "daemon-reload"]),
+        ("resume", OUTGOING_DRAIN_ID),
+        ("command", [str(native_host.SYSTEMCTL), "--user", "start", native_host.SERVICE]),
+    ]
+    assert result["state"] == "complete"
+    assert result["previous_version"] == PREVIOUS_LINE
+    assert result["drain_id"] == OUTGOING_DRAIN_ID
+    assert result["drain"] == {
+        "state": "drained",
+        "drain_id": OUTGOING_DRAIN_ID,
+        "reason": "maintenance",
+        "started_at": "2026-09-02T16:00:00Z",
+        "protocol": 5,
+        "live": 0,
+        "broker_pid": None,
+    }
+    assert [client.host_maintenance for client in clients] == [True, False, False]
+
+
+def test_a_release_line_change_refuses_a_real_open_outgoing_broker_and_leaves_it_open(
+    monkeypatch, tmp_path: Path
+):
+    spool = tmp_path / "spool"
+    outgoing = RunningCoordinator(spool, capacities={"jobs": 1}, idle_timeout=None)
+    try:
+        operator = outgoing.start()
+        native_host, timeline, _clients = _install_fakes(
+            monkeypatch, active_version=PREVIOUS_LINE, spool=spool
+        )
+        package, state_dir, checkout = _upgrade_paths(native_host, monkeypatch, tmp_path)
+
+        with pytest.raises(CoordinatorError) as refused:
+            native_host.upgrade_native_host(package, state_dir=state_dir, checkout=checkout)
+
+        assert refused.value.code == "native-host-upgrade-drain-required"
+        assert "the outgoing broker is open" in str(refused.value)
+        assert timeline == [*_checks(native_host, package), ("drain-status", None)]
+        with pytest.raises(CoordinatorError) as still_open:
+            operator.drain_status()
+        assert still_open.value.code == "broker-not-draining"
+        assert outgoing.is_running()
+    finally:
+        outgoing.stop()
+
+
+@pytest.mark.parametrize("owner", ["still-running", "exited"])
+def test_a_release_line_change_continues_from_a_real_brokers_completed_drain(
+    monkeypatch, tmp_path: Path, owner
+):
+    """The outgoing broker keeps the drain the operator completed, and the upgrade activates
+    and resumes exactly that drain: after the broker exited, or while the broker, having
+    committed ``drained``, still waits for a process left in its cgroup before it exits."""
+    spool = tmp_path / "spool"
+    cgroup = tmp_path / "cgroup"
+    cgroup.mkdir()
+    left = subprocess.Popen(["sleep", "600"], stdin=subprocess.DEVNULL)
+    (cgroup / "cgroup.procs").write_text(f"{left.pid}\n", encoding="utf-8")
+    outgoing = RunningCoordinator(
+        spool,
+        capacities={"jobs": 1},
+        idle_timeout=None,
+        options=["--cleanup-grace", "600", "--cleanup-cgroup", str(cgroup)],
+    )
+
+    def release_left_process() -> None:
+        if left.poll() is None:
+            left.kill()
+        left.wait(timeout=HANG_GUARD)
+
+    waited: list[dict[str, object]] = []
+
+    def on_drain_wait(receipt: dict[str, object]) -> None:
+        waited.append(receipt)
+        release_left_process()
+
+    try:
+        operator = outgoing.start()
+        drain_id = operator.drain(reason="before the client changes", wait=False)["drain_id"]
+        completed = wait_for(
+            lambda: (status := operator.drain_status())["state"] == "drained" and status,
+            "the outgoing broker never committed drained",
+            timeout=HANG_GUARD,
+        )
+        assert completed["drain_id"] == drain_id
+        assert completed["broker_pid"] == outgoing.pid
+        if owner == "exited":
+            release_left_process()
+            assert outgoing.wait(timeout=HANG_GUARD) == 0
+        native_host, timeline, _clients = _install_fakes(
+            monkeypatch,
+            active_version=PREVIOUS_LINE,
+            spool=spool,
+            on_drain_wait=on_drain_wait,
+        )
+        package, state_dir, checkout = _upgrade_paths(native_host, monkeypatch, tmp_path)
+
+        result = native_host.upgrade_native_host(package, state_dir=state_dir, checkout=checkout)
+
+        assert result["state"] == "complete"
+        assert result["drain_id"] == drain_id
+        assert result["drain"]["reason"] == "before the client changes"
+        assert result["drain"]["broker_pid"] is None
+        if owner == "still-running":
+            # The upgrade's drain waited for the drained broker to exit before stopping it.
+            assert waited[0]["broker_pid"] == completed["broker_pid"]
+            assert all(
+                (receipt["state"], receipt["drain_id"]) == ("drained", drain_id)
+                for receipt in waited
+            )
+            assert outgoing.wait(timeout=HANG_GUARD) == 0
+        else:
+            assert waited == []
+        installer = package.parent / "install-native-host"
+        assert (
+            "command",
+            [str(native_host.SUDO), str(installer), "activate", str(state_dir), "--drain-id", drain_id],
+        ) in timeline
+        assert ("resume", drain_id) in timeline
+        with pytest.raises(CoordinatorError) as reopened:
+            operator.drain_status()
+        assert reopened.value.code == "broker-not-draining"
+    finally:
+        release_left_process()
+        outgoing.stop()
+
 
 def test_upgrade_waits_for_spool_ownership_after_starting_the_service(
     monkeypatch,
@@ -1066,6 +1434,7 @@ def test_upgrade_allows_older_client_when_allow_downgrade_is_passed(
     native_host, timeline, _clients = _install_fakes(
         monkeypatch,
         active_version="99.0.0",
+        outgoing_drain="drained",
     )
     package = _release_bundle(tmp_path)
     state_dir = tmp_path / "state"
@@ -1106,6 +1475,7 @@ def test_upgrade_prints_upgrading_transition_before_draining_for_newer_client(
     native_host, timeline, _clients = _install_fakes(
         monkeypatch,
         active_version="0.1.0",
+        outgoing_drain="drained",
     )
     package = _release_bundle(tmp_path)
     state_dir = tmp_path / "state"

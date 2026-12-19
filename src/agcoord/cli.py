@@ -382,7 +382,8 @@ def build_parser() -> argparse.ArgumentParser:
     host_upgrade.add_argument(
         "--cancel-queued",
         action="store_true",
-        help="cancel queued runs during the upgrade drain",
+        help="cancel queued runs during the upgrade drain, within one release line; across "
+        "lines, cancel them with agc drain --cancel-queued before changing the client",
     )
     host_recover = state(host_commands.add_parser("recover", help="recover a dead managed owner while preserving queued work behind verification"))
     _bundle_source(host_recover)

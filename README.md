@@ -106,10 +106,14 @@ of `agc` on `PATH`. Before any host upgrade, check `agc --version` and `command 
 |---|---|---|
 | **Install client** *(pick one)* | `pipx install agcoord` / `uv tool install agcoord` / `python -m pip install agcoord` *(in one venv)* | `pipx install agcoord` / `uv tool install agcoord` / `python -m pip install agcoord` *(in one venv)* |
 | **Install broker** | `agc host install --user` | `agc host install --download` *(requires sudo)* |
-| **Upgrade** *(same installer)* | `pipx upgrade agcoord` *(or `uv tool upgrade agcoord` / venv `python -m pip install -U agcoord`)*<br>`agc --version && command -v agc`<br>`agc host install --user` | `pipx upgrade agcoord` *(or `uv tool upgrade agcoord` / venv `python -m pip install -U agcoord`)*<br>`agc --version && command -v agc`<br>`agc host upgrade --download` |
+| **Upgrade** *(same installer)* | `pipx upgrade agcoord` *(or `uv tool upgrade agcoord` / venv `python -m pip install -U agcoord`)*<br>`agc --version && command -v agc`<br>`agc host install --user` | *Within a release line:* `pipx upgrade agcoord` *(or `uv tool upgrade agcoord` / venv `python -m pip install -U agcoord`)*<br>`agc --version && command -v agc`<br>`agc host upgrade --download`<br>*To a new release line:* `agc drain` until `drained`, then the client upgrade, then `agc host upgrade --download` |
 | **Uninstall** *(same installer)* | `agc drain --reason "uninstalling"`<br>`rm -rf ~/.local/state/agcoord ~/.local/libexec/agcoord`<br>`pipx uninstall agcoord` *(or `uv tool uninstall agcoord` / venv `python -m pip uninstall agcoord`)* | `agc drain --reason "uninstalling"`<br>`systemctl --user disable --now agcoord-broker`<br>`sudo rm -rf /etc/apparmor.d/usr.libexec.agcoord.agcoord-broker /usr/lib/systemd/user/agcoord-broker.service /usr/libexec/agcoord /var/lib/agcoord`<br>`rm -rf ~/.local/state/agcoord`<br>`pipx uninstall agcoord` *(or `uv tool uninstall agcoord` / venv `python -m pip uninstall agcoord`)* |
 
-The [installation and upgrade guide](docs/installation.md) covers preflight requirements,
+A new minor version is a new release line. On a managed host, drain the broker with the client
+installed now before upgrading the client, because the jobs the outgoing broker still runs on
+overflow pools report through the installed client; `agc host upgrade` refuses a release-line
+change until that drain is complete and then continues from it. The
+[installation and upgrade guide](docs/installation.md) covers preflight requirements,
 air-gapped bundle deployments, the `agcoord[xdist]` extra, and complete cleanup.
 
 ## Tell your agents

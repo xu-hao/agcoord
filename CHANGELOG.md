@@ -5,6 +5,23 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Changed: a managed host upgrade that crosses a release line (a new minor or major version, or
+  a downgrade with `--allow-downgrade`) now runs in three steps: `agc drain` (or
+  `agc drain --cancel-queued`) with the client installed now until it reports `drained`, then
+  the client upgrade with the installer it came from, then `agc host upgrade --download` (or a
+  bundle path), which continues from that drain under its drain ID, also when the drained broker
+  has already exited. Upgrading the client first broke the work the outgoing broker still had:
+  every overflow executor it started ran the new client, whose reports that broker did not
+  accept, so placed jobs failed on every pool. Across release lines `agc host upgrade` now
+  refuses before staging, draining, or changing anything until the outgoing broker's drain is
+  complete (`native-host-upgrade-drain-required`), naming the three steps, and refuses
+  `--cancel-queued` (`native-host-upgrade-cancel-queued-release-line`), since by then nothing
+  is queued. An upgrade within one release line keeps the single
+  `agc host upgrade [--cancel-queued]` command. See
+  [Upgrading across release lines](docs/native_host.md#upgrading-across-release-lines). #601 — A
+  host upgrade across release lines must drain before the client changes: drain, then client,
+  then broker.
+
 ## 0.17.0 — 2026-12-19
 
 0.17 is a new client and broker release line. A 0.17 client refuses a 0.16 broker, and a 0.16

@@ -282,7 +282,10 @@ release line until activation replaces it, so that selection admits any stable v
 same durable protocol. Every other selection boundary is unchanged: the file must still be a
 non-symlink, non-group-writable, correctly owned regular executable reporting the exact
 protocol, implementation, and supported target. Ordinary client commands keep the strict
-release-line policy.
+release-line policy. Across release lines that drain is complete before the upgrade starts,
+because it ran with the outgoing line's client before the client changed; the upgrade reads it
+and continues from it under the same drain ID
+([Upgrading across release lines](native_host.md#upgrading-across-release-lines)).
 
 Managed admitted workers retain a deliberately narrow callback surface for their own run:
 admission verification, land phase/result reporting, own-run status, authenticated child

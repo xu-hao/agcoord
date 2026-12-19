@@ -33,6 +33,7 @@ from .native_client import (
     NATIVE_PROTOCOL,
     NativeBrokerCommand,
     NativeClientError,
+    on_release_line,
 )
 from .queue import (
     RUN_ID_ENV,
@@ -62,6 +63,7 @@ OWNERSHIP_POLL_INTERVAL = 0.1
 PACKAGE_NAME = "agcoord-native-host-x86_64-linux.tar.gz"
 PROOF_REPOSITORY = "agcoord-native-host-proof"
 PROOF_BRANCH = "main"
+RELEASE_LINE_UPGRADE_DOCS = "docs/native_host.md#upgrading-across-release-lines"
 
 
 @contextmanager
@@ -1330,6 +1332,74 @@ def _active_broker_version() -> str:
     return version
 
 
+def _line_label(version: str) -> str:
+    """Name the major.minor release line of one version for an operator's message."""
+    matched = re.match(r"[vV]?(?:\d+!)?(\d+)\.(\d+)", version)
+    return f"{matched[1]}.{matched[2]}" if matched else version
+
+
+def _outgoing_drain(client: CoordinatorClient) -> dict[str, Any] | None:
+    """Return the outgoing broker's maintenance receipt, or ``None`` while it is open."""
+    try:
+        return client.drain_status()
+    except CoordinatorError as exc:
+        if exc.code == "broker-not-draining":
+            return None
+        raise
+
+
+def _refuse_release_line_cancel_queued(
+    *, active_version: str, target_version: str, direction: str
+) -> CoordinatorError:
+    return CoordinatorError(
+        f"refusing --cancel-queued for a release-line {direction} from {active_version} to "
+        f"{target_version}: queued work is cancelled by the drain that comes before the client "
+        "changes, so this step has nothing queued to cancel; nothing was changed. Instead, run "
+        f"`agc drain --cancel-queued` with an agc {_line_label(active_version)} client until it "
+        f"reports `drained`, {direction} the client to {target_version} with the installer it "
+        "came from, then run `agc host upgrade` without --cancel-queued. See "
+        f"{RELEASE_LINE_UPGRADE_DOCS}",
+        code="native-host-upgrade-cancel-queued-release-line",
+    )
+
+
+def _require_completed_drain(
+    client: CoordinatorClient,
+    *,
+    active_version: str,
+    target_version: str,
+    direction: str,
+) -> None:
+    """Refuse a release-line change unless the outgoing broker's drain is complete.
+
+    The overflow executors a broker starts run the installed client, which accepts only a
+    broker of its own release line. Once the drain is complete nothing runs or starts, so the
+    client can change line before the broker does, and the upgrade continues from that drain.
+    """
+    maintenance = _outgoing_drain(client)
+    if maintenance is not None and maintenance["state"] == "drained":
+        return
+    if maintenance is None:
+        observed = "the outgoing broker is open"
+    elif maintenance["state"] == "draining":
+        observed = (
+            f"the outgoing broker is still draining as {maintenance['drain_id']} with "
+            f"{maintenance['live']} queued or running jobs"
+        )
+    else:
+        observed = f"the outgoing broker is {maintenance['state']} as {maintenance['drain_id']}"
+    raise CoordinatorError(
+        f"refusing to {direction} the active broker {active_version} to {target_version} across "
+        f"release lines before its drain is complete: {observed}; nothing was changed. A "
+        "release-line change runs in three steps: 1. run `agc drain` (or "
+        f"`agc drain --cancel-queued`) with an agc {_line_label(active_version)} client, until it "
+        f"reports `drained`; 2. {direction} the client to {target_version} with the installer it "
+        "came from; 3. run `agc host upgrade` again, which continues from that drain. See "
+        f"{RELEASE_LINE_UPGRADE_DOCS}",
+        code="native-host-upgrade-drain-required",
+    )
+
+
 def upgrade_native_host(
     package: str | os.PathLike[str],
     *,
@@ -1341,7 +1411,12 @@ def upgrade_native_host(
     cancel_queued: bool = False,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Upgrade one managed native host without reopening an unverified activation."""
+    """Upgrade one managed native host without reopening an unverified activation.
+
+    Within one release line the upgrade drains the outgoing broker itself. Across release
+    lines the outgoing broker's drain must already be complete, because the client changed
+    after it; the upgrade then continues from that drain.
+    """
     _operator_context()
     selected, installer, probe, expected_identity = _release_inputs(
         package,
@@ -1376,6 +1451,27 @@ def upgrade_native_host(
             "rollback section in docs/native_host.md#normal-restart-and-rollback",
             code="native-host-upgrade-downgrade-refused",
         )
+    drain_noun = "downgrade" if relation < 0 else "upgrade"
+    crosses_line = not on_release_line(active_version)
+    if crosses_line and cancel_queued:
+        raise _refuse_release_line_cancel_queued(
+            active_version=active_version,
+            target_version=target_version,
+            direction=drain_noun,
+        )
+    drain_client = CoordinatorClient(
+        state_dir=paths.state_dir,
+        checkout=checkout_path,
+        autostart=False,
+        host_maintenance=True,
+    )
+    if crosses_line:
+        _require_completed_drain(
+            drain_client,
+            active_version=active_version,
+            target_version=target_version,
+            direction=drain_noun,
+        )
     verb = "downgrading" if relation < 0 else "upgrading"
     if progress is not None:
         progress(f"AGCoord: {verb} {active_version} -> {target_version}")
@@ -1384,13 +1480,6 @@ def upgrade_native_host(
         phase="package staging",
         code="native-host-upgrade-stage-failed",
     )
-    drain_client = CoordinatorClient(
-        state_dir=paths.state_dir,
-        checkout=checkout_path,
-        autostart=False,
-        host_maintenance=True,
-    )
-    drain_noun = "downgrade" if relation < 0 else "upgrade"
     transition = (
         f"{active_version} -> {target_version}" if cancel_queued else f"to {target_version}"
     )
