@@ -443,6 +443,7 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
     let mut local_userns = None;
     let mut cleanup_grace = None;
     let mut cleanup_cgroup = None;
+    let mut cgroup_cleanup_retry_base = None;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -573,6 +574,22 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
                     "--cleanup-cgroup",
                 )?));
             }
+            "--cgroup-cleanup-retry-base" => {
+                if !cfg!(debug_assertions) {
+                    return Err(AppError::usage(
+                        "unknown option: --cgroup-cleanup-retry-base",
+                    ));
+                }
+                let value = option_value(arguments, &mut index, "--cgroup-cleanup-retry-base")?;
+                let seconds = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                    .ok_or_else(|| {
+                        AppError::usage("--cgroup-cleanup-retry-base must be a positive number")
+                    })?;
+                cgroup_cleanup_retry_base = Some(Duration::from_secs_f64(seconds));
+            }
             "--local-userns" => {
                 if !cfg!(debug_assertions) {
                     return Err(AppError::usage("unknown option: --local-userns"));
@@ -632,6 +649,7 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
         local_userns,
         cleanup_grace,
         cleanup_cgroup,
+        cgroup_cleanup_retry_base,
     })
 }
 

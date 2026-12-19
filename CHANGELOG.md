@@ -43,6 +43,14 @@ versioning; dates use ISO 8601.
   for 5% of the capacity instead of 25%. The percentage stays whole beside it and no amount
   is cut at any width. See the
   [utilization view](docs/coordinator.md#utilization-view).
+- Fixed: a cgroup-backed run whose removal failed kept its leaf, its manifest, and the owner
+  record forever, because nothing retried it, and a job that created a child cgroup under its leaf
+  always failed that removal. Terminal cleanup now removes the leaf's empty descendant cgroups
+  deepest first. A failed removal keeps the manifest as the durable record and is retried on the
+  broker's tick and at startup; after six failed attempts the broker reports one
+  `AGCoord: incident:` line naming the run, its leaf, and its manifest. A successful retry
+  releases the manifest and the owner record, and a populated cgroup is never removed or
+  signalled. #570 — A failed cgroup cleanup is never retried, leaking the run manifest and keeping the owner record.
 
 ## 0.16.2 — 2026-12-18
 

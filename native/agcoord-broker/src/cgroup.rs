@@ -15,6 +15,11 @@ const CPU_PERIOD_USEC: u64 = 100_000;
 const EMPTY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DIRECT_TMPDIR_BYTES: usize = 48;
 const SCRATCH_ALIAS_ATTEMPTS: usize = 16;
+/// Failed attempts a run's terminal cleanup gets in one broker process, the first included,
+/// before the broker reports an incident and stops retrying that run.
+const CLEANUP_ATTEMPTS: u32 = 6;
+/// The wait before a failed cleanup's first retry; each later retry waits twice as long.
+const CLEANUP_RETRY_BASE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub struct CgroupError {
@@ -756,6 +761,33 @@ impl CgroupSystem {
         } else {
             fs::remove_dir(path).map_err(|_| CgroupError::new("cleanup-failed"))
         }
+    }
+
+    /// Removes a leaf after every empty cgroup beneath it, deepest first. A populated cgroup at
+    /// any depth stops the walk with an error: it is refused, never signalled.
+    fn remove_tree(&self, path: &Path) -> CgroupResult<()> {
+        if self.populated(path)? {
+            return Err(CgroupError::new("leaf-populated"));
+        }
+        for child in self.child_groups(path)? {
+            self.remove_tree(&child)?;
+        }
+        self.remove_group(path)
+    }
+
+    fn child_groups(&self, path: &Path) -> CgroupResult<Vec<PathBuf>> {
+        let mut children = Vec::new();
+        for entry in fs::read_dir(path).map_err(|_| CgroupError::new("cleanup-failed"))? {
+            let entry = entry.map_err(|_| CgroupError::new("cleanup-failed"))?;
+            if entry
+                .file_type()
+                .map_err(|_| CgroupError::new("cleanup-failed"))?
+                .is_dir()
+            {
+                children.push(entry.path());
+            }
+        }
+        Ok(children)
     }
 
     fn swap_total_bytes(&self) -> CgroupResult<u64> {
@@ -1552,6 +1584,22 @@ fn capability_for_probe(result: Probe) -> Capability {
     }
 }
 
+/// A run whose terminal cleanup failed, or that a restart found with a manifest no live run owns.
+/// The manifest stays the durable record of its leaf; this only schedules the next attempt.
+#[derive(Debug)]
+struct PendingCleanup {
+    /// The handle the manifest records, which each attempt checks against the leaf.
+    handle: Value,
+    /// Failed attempts so far, the terminal cleanup's own included.
+    attempts: u32,
+    /// The code of the last failed attempt.
+    code: String,
+    /// When the next attempt is due.
+    next_attempt: Instant,
+    /// Set once the incident was reported; this process makes no further attempt for the run.
+    given_up: bool,
+}
+
 pub struct CgroupBackend {
     root: Option<PathBuf>,
     metadata_dir: PathBuf,
@@ -1564,6 +1612,10 @@ pub struct CgroupBackend {
     memory_peaks: BTreeMap<String, u64>,
     swap_peaks: BTreeMap<String, u64>,
     io_samples: BTreeMap<String, IoSample>,
+    /// Runs whose cleanup is retried by this process, keyed by run.
+    pending_cleanups: BTreeMap<String, PendingCleanup>,
+    /// The wait before a failed cleanup's first retry.
+    cleanup_retry_base: Duration,
 }
 
 impl CgroupBackend {
@@ -1598,6 +1650,8 @@ impl CgroupBackend {
             memory_peaks: BTreeMap::new(),
             swap_peaks: BTreeMap::new(),
             io_samples: BTreeMap::new(),
+            pending_cleanups: BTreeMap::new(),
+            cleanup_retry_base: CLEANUP_RETRY_BASE,
         })
     }
 
@@ -2526,8 +2580,12 @@ impl CgroupBackend {
     }
 
     fn read_manifest(&self, request: &CgroupRequest) -> CgroupResult<Value> {
+        self.read_manifest_for(&request.run_id)
+    }
+
+    fn read_manifest_for(&self, run_id: &str) -> CgroupResult<Value> {
         let value = self
-            .read_json(&self.manifest_path(&request.run_id))
+            .read_json(&self.manifest_path(run_id))
             .map_err(|error| {
                 if error.code == "metadata-missing" {
                     CgroupError::new("manifest-missing")
@@ -2544,7 +2602,7 @@ impl CgroupBackend {
         {
             return Err(CgroupError::new("manifest-invalid"));
         }
-        if value.get("run_id").and_then(Value::as_str) != Some(&request.run_id) {
+        if value.get("run_id").and_then(Value::as_str) != Some(run_id) {
             return Err(CgroupError::new("manifest-collision"));
         }
         let handle = value
@@ -2561,8 +2619,17 @@ impl CgroupBackend {
         handle: &Value,
         allow_missing: bool,
     ) -> CgroupResult<Option<PathBuf>> {
+        self.resolve_run(&request.run_id, handle, allow_missing)
+    }
+
+    fn resolve_run(
+        &self,
+        run_id: &str,
+        handle: &Value,
+        allow_missing: bool,
+    ) -> CgroupResult<Option<PathBuf>> {
         self.validate_handle(handle)?;
-        if self.read_manifest(request)? != *handle {
+        if self.read_manifest_for(run_id)? != *handle {
             return Err(CgroupError::new("handle-mismatch"));
         }
         let (owner, owner_identity) =
@@ -2597,6 +2664,8 @@ impl CgroupBackend {
     }
 
     pub fn prepare(&mut self, request: &CgroupRequest) -> CgroupResult<Value> {
+        // A run that is prepared again is live: its manifest is reused or replaced, never retried.
+        self.pending_cleanups.remove(&request.run_id);
         if request.resources.is_empty() || request.resources.len() != request.bindings.len() {
             return Err(CgroupError::new("request-invalid"));
         }
@@ -3501,41 +3570,217 @@ impl CgroupBackend {
         if self.read_manifest(request)? != *handle {
             return Err(CgroupError::new("handle-mismatch"));
         }
-        if let Some(leaf) = self.resolve(request, handle, true)? {
-            if self.system.populated(&leaf)? {
-                return Err(CgroupError::new("leaf-populated"));
-            }
-            self.system.remove_group(&leaf)?;
+        let result = self.cleanup_run(&request.run_id, handle);
+        if let Err(error) = &result {
+            self.defer_cleanup(&request.run_id, handle, &error.code);
         }
-        self.clear_samples(&request.run_id);
-        let report = self.tmpfs_report_path(&request.run_id);
+        result
+    }
+
+    /// Sets the wait before a failed cleanup's first retry; `None` keeps the default.
+    pub fn with_cleanup_retry_base(mut self, base: Option<Duration>) -> Self {
+        if let Some(base) = base {
+            self.cleanup_retry_base = base;
+        }
+        self
+    }
+
+    /// Removes what a finished run left: its leaf after every empty cgroup beneath it, its
+    /// scratch, and last its manifest, the durable record that names the leaf. Only the identity
+    /// that manifest records is touched.
+    fn cleanup_run(&mut self, run_id: &str, handle: &Value) -> CgroupResult<()> {
+        if let Some(leaf) = self.resolve_run(run_id, handle, true)? {
+            self.system.remove_tree(&leaf)?;
+        }
+        self.clear_samples(run_id);
+        let report = self.tmpfs_report_path(run_id);
         if report.exists() {
             fs::remove_file(report).map_err(|_| CgroupError::new("metadata-invalid"))?;
         }
-        let resources = Self::controller_resources(request)?;
-        if Self::tmpfs_policy(request, &resources)?.is_some() {
-            let target = self.tmpfs_target_path(&request.run_id, handle)?;
-            let alias_record = self.tmpfs_alias_path(&request.run_id);
-            if alias_record.exists() {
-                Self::remove_alias_record(&alias_record, Some(&target))?;
-            }
-            if target.exists() {
-                let details = fs::symlink_metadata(&target)
-                    .map_err(|_| CgroupError::new("tmpfs-target-invalid"))?;
-                if details.file_type().is_symlink()
-                    || !details.file_type().is_dir()
-                    || details.uid() != unsafe { libc::geteuid() }
-                    || target.canonicalize().ok().as_deref() != Some(&target)
-                {
-                    return Err(CgroupError::new("tmpfs-target-invalid"));
-                }
-                fs::remove_dir_all(&target)
-                    .map_err(|_| CgroupError::new("tmpfs-cleanup-failed"))?;
-            }
+        let target = self.tmpfs_target_path(run_id, handle)?;
+        let alias_record = self.tmpfs_alias_path(run_id);
+        if alias_record.exists() {
+            Self::remove_alias_record(&alias_record, Some(&target))?;
         }
-        fs::remove_file(self.manifest_path(&request.run_id))
+        if target.exists() {
+            let details = fs::symlink_metadata(&target)
+                .map_err(|_| CgroupError::new("tmpfs-target-invalid"))?;
+            if details.file_type().is_symlink()
+                || !details.file_type().is_dir()
+                || details.uid() != unsafe { libc::geteuid() }
+                || target.canonicalize().ok().as_deref() != Some(&target)
+            {
+                return Err(CgroupError::new("tmpfs-target-invalid"));
+            }
+            fs::remove_dir_all(&target).map_err(|_| CgroupError::new("tmpfs-cleanup-failed"))?;
+        }
+        fs::remove_file(self.manifest_path(run_id))
             .map_err(|_| CgroupError::new("metadata-invalid"))?;
         self.cleanup_owner()
+    }
+
+    /// Keeps a failed cleanup for retry while its manifest still names the leaf. The first retry
+    /// waits one base interval.
+    fn defer_cleanup(&mut self, run_id: &str, handle: &Value, code: &str) {
+        if !self.manifest_path(run_id).exists() {
+            return;
+        }
+        self.pending_cleanups.insert(
+            run_id.to_owned(),
+            PendingCleanup {
+                handle: handle.clone(),
+                attempts: 1,
+                code: code.to_owned(),
+                next_attempt: Instant::now() + self.cleanup_retry_base,
+                given_up: false,
+            },
+        );
+    }
+
+    /// Whether a state directory holds a run manifest. Only a configured cgroup-v2 backend can
+    /// retire its leaf, so the broker refuses to start without one.
+    pub fn has_leftover_manifests(state_dir: &Path) -> CgroupResult<bool> {
+        let metadata_dir = state_dir.join("cgroup-v2");
+        if !metadata_dir.exists() {
+            return Ok(false);
+        }
+        for entry in
+            fs::read_dir(&metadata_dir).map_err(|_| CgroupError::new("metadata-invalid"))?
+        {
+            let entry = entry.map_err(|_| CgroupError::new("metadata-invalid"))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("run-") && name.ends_with(".json") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Registers each leftover manifest that no live run owns, so the next retry, which starts
+    /// with the broker, can remove its leaf. A queued or running run's manifest belongs to that
+    /// run's own recovery and is left alone. A manifest that cannot be read names no leaf, so it
+    /// is reported and left in place rather than retried.
+    pub fn recover_leftover_cleanups(
+        &mut self,
+        live_runs: &BTreeSet<String>,
+        now: Instant,
+    ) -> CgroupResult<Vec<String>> {
+        let mut notices = Vec::new();
+        if !self.metadata_dir.exists() {
+            return Ok(notices);
+        }
+        for entry in
+            fs::read_dir(&self.metadata_dir).map_err(|_| CgroupError::new("metadata-invalid"))?
+        {
+            let entry = entry.map_err(|_| CgroupError::new("metadata-invalid"))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("run-") && name.ends_with(".json")) {
+                continue;
+            }
+            let path = entry.path();
+            let run_id = self.read_json(&path).ok().and_then(|value| {
+                value
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+            let Some(run_id) = run_id.filter(|run_id| self.manifest_path(run_id) == path) else {
+                notices.push(format!(
+                    "AGCoord: incident: cannot read the leftover cgroup manifest {} at startup; it is left in place",
+                    path.display()
+                ));
+                continue;
+            };
+            if live_runs.contains(&run_id) {
+                continue;
+            }
+            match self.read_manifest_for(&run_id) {
+                Ok(handle) => {
+                    self.pending_cleanups.insert(
+                        run_id,
+                        PendingCleanup {
+                            handle,
+                            attempts: 0,
+                            code: "leftover".to_owned(),
+                            next_attempt: now,
+                            given_up: false,
+                        },
+                    );
+                }
+                Err(error) => notices.push(format!(
+                    "AGCoord: incident: cannot read the leftover cgroup manifest {} at startup ({}); it is left in place",
+                    path.display(),
+                    error.code
+                )),
+            }
+        }
+        Ok(notices)
+    }
+
+    /// Retries each failed cleanup whose wait has passed, and returns the diagnostic lines the
+    /// broker writes for those that succeeded or gave up. A retry that succeeds removes the
+    /// manifest, which releases the owner record once no manifest remains. A retry that fails
+    /// waits twice as long as the one before it. The `CLEANUP_ATTEMPTS`th failure reports one
+    /// incident naming the run and its paths, and this process never retries that run again.
+    pub fn retry_cleanups(&mut self, now: Instant) -> Vec<String> {
+        let due: Vec<String> = self
+            .pending_cleanups
+            .iter()
+            .filter(|(_, pending)| !pending.given_up && pending.next_attempt <= now)
+            .map(|(run_id, _)| run_id.clone())
+            .collect();
+        let mut notices = Vec::new();
+        for run_id in due {
+            let handle = self.pending_cleanups[&run_id].handle.clone();
+            match self.cleanup_run(&run_id, &handle) {
+                Ok(()) => {
+                    let attempts = self
+                        .pending_cleanups
+                        .remove(&run_id)
+                        .map_or(0, |pending| pending.attempts)
+                        + 1;
+                    notices.push(format!(
+                        "AGCoord: cgroup cleanup of run {run_id} succeeded on attempt {attempts} and released its manifest"
+                    ));
+                }
+                Err(error) => {
+                    if !self.manifest_path(&run_id).exists() {
+                        // The manifest that named the leaf is gone, so nothing is left to retry.
+                        self.pending_cleanups.remove(&run_id);
+                        continue;
+                    }
+                    let base = self.cleanup_retry_base;
+                    let leaf = self
+                        .leaf_path(&handle)
+                        .map_or_else(|| "unknown".to_owned(), |path| path.display().to_string());
+                    let manifest = self.manifest_path(&run_id);
+                    let Some(pending) = self.pending_cleanups.get_mut(&run_id) else {
+                        continue;
+                    };
+                    pending.attempts += 1;
+                    pending.code = error.code.clone();
+                    if pending.attempts >= CLEANUP_ATTEMPTS {
+                        pending.given_up = true;
+                        notices.push(format!(
+                            "AGCoord: incident: cgroup cleanup of run {run_id} failed {} times ({}); its leaf {leaf} and manifest {} remain, and this broker stops retrying until it restarts; once what keeps the leaf is gone, restart the broker to retry it",
+                            pending.attempts,
+                            pending.code,
+                            manifest.display()
+                        ));
+                    } else {
+                        pending.next_attempt = now + base * 2u32.pow(pending.attempts - 1);
+                    }
+                }
+            }
+        }
+        notices
+    }
+
+    /// The leaf a handle names beneath the configured root, for diagnostics.
+    fn leaf_path(&self, handle: &Value) -> Option<PathBuf> {
+        let root = self.root.as_ref()?;
+        let leaf = handle.get("leaf")?.as_str()?;
+        Some(root.join(&self.owner_name).join(leaf))
     }
 
     pub fn usage(&mut self, request: &CgroupRequest, handle: &Value) -> CgroupResult<Measurement> {

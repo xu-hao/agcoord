@@ -61,6 +61,8 @@ pub struct ServeOptions {
     /// A cgroup directory whose processes the wait counts instead of the broker's own
     /// (tests only).
     pub cleanup_cgroup: Option<PathBuf>,
+    /// The wait before a failed cgroup cleanup's first retry (tests only).
+    pub cgroup_cleanup_retry_base: Option<Duration>,
 }
 
 pub struct Broker {
@@ -336,7 +338,8 @@ impl Broker {
                         "broker-config-invalid",
                         format!("cannot initialize cgroup-v2 backend: {}", error.code),
                     )
-                })?,
+                })?
+                .with_cleanup_retry_base(options.cgroup_cleanup_retry_base),
             )
         } else {
             None
@@ -388,6 +391,21 @@ impl Broker {
             return Err(AppError::new(
                 "broker-row-invalid",
                 "stored cgroup recovery state has no configured native backend",
+            ));
+        }
+        if cgroup_backend.is_none()
+            && cgroup::CgroupBackend::has_leftover_manifests(&options.state_dir).map_err(
+                |error| {
+                    AppError::new(
+                        "broker-row-invalid",
+                        format!("cannot read the cgroup cleanup records: {}", error.code),
+                    )
+                },
+            )?
+        {
+            return Err(AppError::new(
+                "broker-row-invalid",
+                "stored cgroup cleanup state has no configured native backend",
             ));
         }
         if project_quota_backend.is_none()
@@ -452,6 +470,22 @@ impl Broker {
                         ),
                     )
                 })?;
+            }
+            let live_runs: BTreeSet<String> = runs
+                .iter()
+                .filter(|run| matches!(run.status.as_str(), "queued" | "running"))
+                .map(|run| run.run_id.clone())
+                .collect();
+            for notice in backend
+                .recover_leftover_cleanups(&live_runs, Instant::now())
+                .map_err(|error| {
+                    AppError::new(
+                        "broker-row-invalid",
+                        format!("cannot read the cgroup cleanup records: {}", error.code),
+                    )
+                })?
+            {
+                eprintln!("{notice}");
             }
         }
         if let Some(backend) = &project_quota_backend {
@@ -634,6 +668,7 @@ impl Broker {
                 return self.graceful_shutdown();
             }
             self.socket.serve_pending(&self.paths.state_dir, 64);
+            self.retry_cgroup_cleanups();
             match self.pump_once() {
                 Ok(()) => {}
                 Err(error) if error.code == "broker-database-busy" => {
@@ -3512,6 +3547,16 @@ impl Broker {
             self.observe(&connection, run)?;
         }
         has_running_work_to_stop(&connection)
+    }
+
+    /// Retries the cgroup cleanups that are due, and writes the diagnostic line of each that
+    /// succeeded or gave up.
+    fn retry_cgroup_cleanups(&mut self) {
+        if let Some(backend) = self.cgroup_backend.as_mut() {
+            for notice in backend.retry_cleanups(Instant::now()) {
+                eprintln!("{notice}");
+            }
+        }
     }
 
     fn retry_batch_logs(&mut self, connection: &mut Connection) -> Result<()> {
