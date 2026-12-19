@@ -425,7 +425,7 @@ leader whose PID, start token, and process group all match. A conflicting live P
 as lost without receiving any signal; a vanished verified leader may leave its original group
 to be drained. For cgroup-backed runs, cancellation instead uses the identity-verified owned leaf
 and `cgroup.kill`, waits for that leaf to become empty, retains its final measurements, and then
-removes only the recorded leaf and owner metadata.
+removes only the recorded leaf, after its empty descendant cgroups, and then the owner metadata once no run manifest remains. A failed removal is retried and reported as described in [the delegated cgroup lifecycle](coordinator.md#delegated-cgroup-v2-lifecycle).
 
 The native `cgroup-v2` backend now implements the delegated-root probe, collision-safe owner and
 run leaves, controller enablement and readback, attachment, namespace rooting, recovery,

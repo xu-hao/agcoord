@@ -1693,10 +1693,23 @@ quota or tmpfs contracts when capacity is the requirement. See the kernel's
 for the underlying behavior.
 
 Normal finish and cancellation use `cgroup.kill`, wait for `cgroup.events` to report
-`populated 0`, and remove only the identity recorded for that run. A replacement broker adopts a
-still-live durable handle without creating a second leaf. Missing partial state is cleaned
-idempotently, while a changed device/inode, mismatched token, unrecorded collision, or populated
-stale leaf is refused and never removed as if it were owned.
+`populated 0`, and remove only the identity recorded for that run. Removal takes the leaf's empty
+descendant cgroups first, deepest first, because the kernel refuses to remove a cgroup that still
+has children, so a job that created a child cgroup under its leaf leaves nothing behind. A
+populated cgroup at any depth is refused and never signalled.
+
+A failed removal keeps the run's manifest as the durable record of its leaf, and the owner record
+stays until no manifest remains. The broker retries the removal on each tick, after 1, 2, 4, 8,
+and 16 seconds. The sixth failed attempt writes one `AGCoord: incident: cgroup cleanup of run`
+line to the broker's stderr, naming the run, its leaf, and its manifest, and this broker process
+makes no further attempt for that run. A successful retry removes the manifest, which releases the
+owner record once no manifest remains. A restart retries every manifest that no queued or running
+row owns, starting a new series of attempts. A restart that finds such a manifest with no
+`cgroup-v2` binding configured refuses to start with `broker-row-invalid`.
+
+A replacement broker adopts a still-live durable handle without creating a second leaf. Missing
+partial state is cleaned idempotently, while a changed device/inode, mismatched token, unrecorded
+collision, or populated stale leaf is refused and never removed as if it were owned.
 
 Optional tmpfs and project-quota trees plus block-I/O policies are resource controls rather than
 credential, network, or general security sandboxes.
