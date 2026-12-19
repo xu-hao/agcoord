@@ -127,6 +127,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "overflow_stages": null,
       "gate_run_id": null,
@@ -212,6 +216,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "overflow_stages": null,
       "gate_run_id": null,
@@ -278,6 +286,8 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": null,
+      "required_capabilities": [],
       "pool": "gcp-batch",
       "overflow_stages": {
         "placed": "2026-09-05T09:39:37+00:00",
@@ -369,6 +379,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "overflow_stages": null,
       "gate_run_id": null,
@@ -451,6 +465,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "overflow_stages": null,
       "gate_run_id": null,
@@ -519,6 +537,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "overflow_stages": null,
       "gate_run_id": null,
@@ -588,6 +610,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "overflow_stages": null,
       "gate_run_id": null,
@@ -654,6 +680,8 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": null,
+      "required_capabilities": [],
       "pool": "gcp-batch",
       "overflow_stages": {
         "placed": "2026-09-05T09:20:07+00:00",
@@ -727,6 +755,10 @@
         "events": []
       },
       "blocked_by": [],
+      "allowed_runtimes": [
+        "local"
+      ],
+      "required_capabilities": [],
       "pool": null,
       "overflow_stages": null,
       "gate_run_id": null,

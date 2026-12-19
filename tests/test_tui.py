@@ -90,6 +90,8 @@ def _row(
         },
         "resource_receipt": selected_receipt,
         "blocked_by": [],
+        "allowed_runtimes": ["local"],
+        "required_capabilities": [],
         "pool": pool,
         "overflow_stages": None,
         "gate_run_id": gate_run_id,
@@ -1548,6 +1550,67 @@ async def test_overflow_pool_column_detail_and_budget_status_are_visible_across_
         assert "gcp-batch" in wide_overflow_line
 
 
+PLACEMENT_CASES = [
+    # (submitted with, allowed_runtimes, required_capabilities, rendered value)
+    ("overflow allowed", None, [], "any runtime that fits"),
+    ("--no-overflow", ["local"], [], "local only"),
+    (
+        "--runtime",
+        ["local", "ssh-builder", "gcp-batch"],
+        [],
+        "local, ssh-builder, gcp-batch",
+    ),
+    (
+        "--require-capability",
+        None,
+        ["userns", "kvm"],
+        "any runtime that fits · needs: userns, kvm",
+    ),
+    (
+        "--runtime and --require-capability",
+        ["gcp-batch"],
+        ["userns"],
+        "gcp-batch · needs: userns",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [80, 120])
+async def test_detail_and_modal_report_where_each_job_may_run(width):
+    snapshot = _snapshot()
+    rows = []
+    for index, (_submitted, allowed, required, _rendered) in enumerate(PLACEMENT_CASES):
+        row = _row(f"check-placement-{index}", 20 + index, "queued", position=index + 1)
+        row["allowed_runtimes"] = allowed
+        row["required_capabilities"] = required
+        rows.append(row)
+    snapshot["active"] = []
+    snapshot["queued"] = rows
+    snapshot["recent"] = []
+    client = FakeClient(snapshot)
+    app = build_app(lambda: client, refresh_interval=60)
+
+    async with app.run_test(size=(width, 24)) as pilot:
+        await _settled(pilot)
+        assert _table(app).max_scroll_x == 0
+        for index, (_submitted, _allowed, _required, rendered) in enumerate(PLACEMENT_CASES):
+            if index:
+                await pilot.press("down")
+                await _settled(pilot)
+            detail_pane = _widget_text(app.query_one("#gate-detail", Static))
+            assert f"check-placement-{index}" in detail_pane
+            assert f"may run on: {rendered}\n" in detail_pane
+            # Every line of the detail stays inside the pane.
+            assert len(detail_pane.splitlines()) <= app.query_one("#gate-detail").size.height
+
+            await pilot.press("enter")
+            await pilot.pause()
+            assert f"May run on: {rendered}\n" in _screen_text(app)
+            await pilot.press("escape")
+            await _settled(pilot)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_choices", [True, False])
 async def test_pool_picker_filters_rows_and_refreshes_server(with_choices):
@@ -1684,8 +1747,8 @@ async def test_tui_renders_compact_batch_detail_and_live_modal_bisect_history():
 
         detail_widget = app.query_one("#gate-detail", Static)
         leader_detail = _widget_text(detail_widget)
-        assert len(leader_detail.splitlines()) == 9
-        assert detail_widget.size.height == 9
+        assert len(leader_detail.splitlines()) == 10
+        assert detail_widget.size.height == 10
         assert "batch 1/2 (1 slice)" in leader_detail
         assert "batch: leader" in leader_detail
         assert "finished:" in leader_detail
@@ -1694,7 +1757,7 @@ async def test_tui_renders_compact_batch_detail_and_live_modal_bisect_history():
         await pilot.pause()
         follower_detail = _widget_text(detail_widget)
         follower_lines = follower_detail.splitlines()
-        assert len(follower_lines) == 9
+        assert len(follower_lines) == 10
         assert len(follower_lines[1]) <= 78, follower_lines[1]
         assert len(follower_lines[3]) <= 78, follower_lines[3]
         assert "batch 2/2 (1 slice)" in follower_detail
@@ -1814,7 +1877,7 @@ async def test_tui_renders_compact_batch_detail_and_live_modal_bisect_history():
         await _settled(pilot)
         compact_after = _widget_text(detail_widget)
         compact_lines = compact_after.splitlines()
-        assert len(compact_lines) == 9
+        assert len(compact_lines) == 10
         assert len(compact_lines[1]) <= 78, compact_lines[1]
         assert len(compact_lines[3]) <= 78, compact_lines[3]
         assert "batch 2/2 (3 slices, bisected)" in compact_after

@@ -121,6 +121,11 @@ CREATE TABLE IF NOT EXISTS overflow_exclusions (
     excluded_at TEXT NOT NULL,
     PRIMARY KEY (run_id, pool)
 );
+CREATE TABLE IF NOT EXISTS run_placement_scopes (
+    run_id TEXT PRIMARY KEY,
+    allowed_runtimes_json TEXT,
+    required_capabilities_json TEXT NOT NULL
+);
 ";
 
 /// Columns added after their table was first released, with their definitions, so that a
@@ -325,6 +330,170 @@ pub fn parse_placement_constraints(
         .transpose()?
         .unwrap_or_default();
     Ok((allowed_runtimes, required_capabilities))
+}
+
+/// Where a row may run, as its submission resolved it.  A row's environment is dropped once
+/// it starts, so the scope is recorded when the row is accepted and read from that record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlacementScope {
+    /// The runtimes the row may use, this machine first and then the pools by name; `None`
+    /// when any runtime that fits will do.
+    pub allowed_runtimes: Option<Vec<String>>,
+    /// The capabilities the row requires, sorted.
+    pub required_capabilities: Vec<String>,
+}
+
+impl PlacementScope {
+    /// Resolve a submission: a row that did not allow overflow, and a `merge`, runs only on
+    /// this machine; otherwise the runtime selector, if any, bounds it.
+    pub fn resolve(kind: &str, environment: &BTreeMap<String, String>) -> Result<Self> {
+        let (selected, required) = parse_placement_constraints(environment)?;
+        let allowed_runtimes = if crate::store::overflow_candidate(kind, environment) {
+            selected.map(|names| {
+                let mut ordered = Vec::with_capacity(names.len());
+                if names.contains(LOCAL_RUNTIME) {
+                    ordered.push(LOCAL_RUNTIME.to_owned());
+                }
+                ordered.extend(names.into_iter().filter(|name| name != LOCAL_RUNTIME));
+                ordered
+            })
+        } else {
+            Some(vec![LOCAL_RUNTIME.to_owned()])
+        };
+        Ok(Self {
+            allowed_runtimes,
+            required_capabilities: required.into_iter().collect(),
+        })
+    }
+
+    fn record(&self, connection: &Connection, run_id: &str) -> Result<()> {
+        connection
+            .execute(
+                "INSERT INTO run_placement_scopes
+                     (run_id, allowed_runtimes_json, required_capabilities_json)
+                 VALUES (?1, ?2, ?3)",
+                params![
+                    run_id,
+                    self.allowed_runtimes
+                        .as_ref()
+                        .map(|names| serde_json::to_string(names).unwrap()),
+                    serde_json::to_string(&self.required_capabilities).unwrap(),
+                ],
+            )
+            .map(|_| ())
+            .map_err(map_database_error)
+    }
+}
+
+/// Record where an accepted row may run, in the transaction that inserts the row.
+pub fn record_placement_scope(
+    connection: &Connection,
+    run_id: &str,
+    kind: &str,
+    environment: &BTreeMap<String, String>,
+) -> Result<()> {
+    PlacementScope::resolve(kind, environment)?.record(connection, run_id)
+}
+
+/// The recorded scope of each requested row, by run ID, read with one indexed lookup per row.
+/// Every row has one: a submission records it, and a starting owner records the rows an
+/// earlier broker accepted before it serves.
+pub fn placement_scopes<'a>(
+    connection: &Connection,
+    run_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeMap<String, PlacementScope>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT allowed_runtimes_json, required_capabilities_json
+             FROM run_placement_scopes WHERE run_id = ?1",
+        )
+        .map_err(map_database_error)?;
+    let mut selected = BTreeMap::new();
+    for run_id in run_ids {
+        let invalid = || {
+            AppError::new(
+                "broker-state-invalid",
+                format!("run {run_id} has no valid placement scope record"),
+            )
+        };
+        let (allowed, required): (Option<String>, String) = statement
+            .query_row(params![run_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(map_database_error)?
+            .ok_or_else(invalid)?;
+        selected.insert(
+            run_id.to_owned(),
+            PlacementScope {
+                allowed_runtimes: allowed
+                    .map(|raw| serde_json::from_str(&raw).map_err(|_| invalid()))
+                    .transpose()?,
+                required_capabilities: serde_json::from_str(&required).map_err(|_| invalid())?,
+            },
+        );
+    }
+    Ok(selected)
+}
+
+/// Record a scope for each row an earlier broker accepted without one.  A queued row still
+/// holds its submitted environment (a batched land's is kept with its batch membership), so
+/// its scope is resolved as a new submission's would be.  A row that already started has
+/// dropped its environment; what remains known is the runtime it ran on, so that is its scope.
+pub fn record_missing_placement_scopes(connection: &Connection) -> Result<()> {
+    let missing: Vec<(String, String, String, String)> = {
+        let mut statement = connection
+            .prepare(
+                "SELECT run_id, status, kind, environment_json FROM runs
+                 WHERE run_id NOT IN (SELECT run_id FROM run_placement_scopes)
+                 ORDER BY sequence",
+            )
+            .map_err(map_database_error)?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .map_err(map_database_error)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(map_database_error)?
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let batched = table_present(connection, "land_batch_members")?;
+    for (run_id, status, kind, environment_json) in missing {
+        let scope = if status == "queued" {
+            let kept: Option<String> = if batched {
+                connection
+                    .query_row(
+                        "SELECT original_environment_json FROM land_batch_members
+                         WHERE member_run_id = ?1 AND active = 1",
+                        params![run_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(map_database_error)?
+            } else {
+                None
+            };
+            let environment: BTreeMap<String, String> = serde_json::from_str(
+                kept.as_deref().unwrap_or(&environment_json),
+            )
+            .map_err(|_| {
+                AppError::new(
+                    "broker-state-invalid",
+                    format!("run {run_id} has an invalid environment"),
+                )
+            })?;
+            PlacementScope::resolve(&kind, &environment)?
+        } else {
+            let pool = placements_for(connection, [run_id.as_str()])?.remove(&run_id);
+            PlacementScope {
+                allowed_runtimes: Some(vec![pool.unwrap_or_else(|| LOCAL_RUNTIME.to_owned())]),
+                required_capabilities: Vec::new(),
+            }
+        };
+        scope.record(connection, &run_id)?;
+    }
+    Ok(())
 }
 
 /// Read the variables a submission gives only to a run admitted on this machine.
@@ -1517,6 +1686,14 @@ pub fn recover(connection: &Connection) -> Result<()> {
 }
 
 pub fn forget_cleared(connection: &Connection) -> Result<()> {
+    if table_present(connection, "run_placement_scopes")? {
+        connection
+            .execute(
+                "DELETE FROM run_placement_scopes WHERE run_id NOT IN (SELECT run_id FROM runs)",
+                [],
+            )
+            .map_err(map_database_error)?;
+    }
     if !table_present(connection, "overflow_attempts")? {
         return Ok(());
     }
