@@ -320,6 +320,7 @@ fn python_public_commands_keep_the_protocol_five_json_contract() {
     let selected_broker = installed_broker(&temporary);
     initialize_checkout(&checkout);
     write_config(&state, &selected_broker, json!({"jobs": 1}));
+    let _broker = RunningBroker::start(&state, &selected_broker);
 
     let check = python_cli(&[
         "--json".to_owned(),
@@ -417,7 +418,7 @@ fn python_public_commands_keep_the_protocol_five_json_contract() {
     assert_success(&cleared, "native clear");
     assert_eq!(parse_json_output(&cleared), json!({"cleared": 2}));
 
-    let (_guard, owner) = owner_guard(&state).expect("native owner disappeared");
+    let owner = fs::read_to_string(state.join("broker.owner")).expect("native owner disappeared");
     assert!(owner.contains("protocol=5\n"));
 }
 
@@ -1366,6 +1367,7 @@ fn real_textual_refresh_renders_a_protocol_five_snapshot() {
     let selected_broker = installed_broker(&temporary);
     initialize_checkout(&checkout);
     write_config(&state, &selected_broker, json!({"jobs": 1}));
+    let mut broker = RunningBroker::start(&state, &selected_broker);
     let check = python_cli(&[
         "--json".to_owned(),
         "--state-dir".to_owned(),
@@ -1437,7 +1439,10 @@ asyncio.run(inspect())
     assert_eq!(observed["cells"][4], "local");
     assert_eq!(observed["horizontal_scroll"], 0);
     assert!(!observed["status"].as_str().unwrap().contains("unavailable"));
-    let (_guard, _owner) = owner_guard(&state).expect("native owner disappeared");
+    assert!(
+        broker.0.try_wait().unwrap().is_none(),
+        "native owner exited"
+    );
 }
 
 #[test]
