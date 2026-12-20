@@ -105,6 +105,10 @@ trusted for that code. A verified custom runtime may instead advertise explicit
 does not support privileged containers. See the
 [capability contract](coordinator.md#overflow-pools).
 
+Every overflow pool uses submitted memory and tmpfs claims. Local admission and
+enforcement keep learning; pool capabilities do not enable overflow learning.
+See [overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615) for the attestation work.
+
 Review `agc repo-config`. Remove `no_overflow = true` from the applicable table when
 portable jobs should overflow by default, or retain it and pass `--overflow` explicitly
 for selected jobs. `--overflow` requires a valid declaration and overrides that TOML

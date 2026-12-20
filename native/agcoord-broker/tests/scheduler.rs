@@ -1782,6 +1782,7 @@ fn scheduling_ticks_and_status_polls_do_not_pay_for_terminal_history() {
             params![HISTORY],
         )
         .unwrap();
+    copy_claim_decisions(&writer, "history-", HISTORY, "history-template");
     // Each copied row carries the template's record of where it may run, as a submission's does.
     writer
         .execute(
@@ -1822,6 +1823,19 @@ fn scheduling_ticks_and_status_polls_do_not_pay_for_terminal_history() {
     assert!(broker.terminate().success());
 }
 
+// Synthetic current rows carry the same decision as the unchanged template.
+fn copy_claim_decisions(connection: &Connection, prefix: &str, copies: i64, template: &str) {
+    connection
+        .execute(
+            "WITH RECURSIVE copy(number) AS (
+        SELECT 1 UNION ALL SELECT number+1 FROM copy WHERE number<?2)
+        INSERT INTO run_claims(run_id,decision_json)
+        SELECT ?1||number,decision_json FROM run_claims,copy WHERE run_id=?3",
+            params![prefix, copies, template],
+        )
+        .unwrap();
+}
+
 /// Queue `copies` more rows exactly like `template`, behind it, in one external commit.
 fn queue_copies(state: &Path, template: &str, prefix: &str, copies: i64) {
     let writer = lock_queue_writes(state);
@@ -1848,6 +1862,7 @@ fn queue_copies(state: &Path, template: &str, prefix: &str, copies: i64) {
             params![prefix, copies, template],
         )
         .unwrap();
+    copy_claim_decisions(&writer, prefix, copies, template);
     writer.execute_batch("COMMIT").unwrap();
 }
 
@@ -2108,6 +2123,7 @@ fn snapshots_and_log_reads_do_not_pay_for_terminal_history() {
             params![HISTORY],
         )
         .unwrap();
+    copy_claim_decisions(&writer, "history-", HISTORY, "history-template");
     // Each copied row carries the template's record of where it may run, as a submission's does.
     writer
         .execute(
@@ -7250,6 +7266,8 @@ fn migration_refuses_live_and_preserves_terminal_project_quota_identity() {
     );
     let database = state.join("queue.sqlite3");
     let db = Connection::open(&database).unwrap();
+    db.execute_batch("DROP TABLE claim_samples; DROP TABLE run_claims;")
+        .unwrap();
     db.execute("DELETE FROM coordinator_meta WHERE key != 'protocol'", [])
         .unwrap();
     db.execute(
@@ -8665,6 +8683,8 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
     let database = state.join("queue.sqlite3");
     let db = Connection::open(&database).unwrap();
     db.execute_batch("ALTER TABLE runs DROP COLUMN cancellation_reason")
+        .unwrap();
+    db.execute_batch("DROP TABLE claim_samples; DROP TABLE run_claims;")
         .unwrap();
     db.execute("DELETE FROM coordinator_meta WHERE key != 'protocol'", [])
         .unwrap();
@@ -16301,11 +16321,15 @@ fn land_batch_retains_history_across_bisect_follower_views_and_requeue() {
     // Before releasing land-4's subsequent run, swap land-4's command file wait to release_4
     // and queue land-5 so requeued land-4 can lead a brand-new batch without PK collisions!
     let next_cmd = blocking_command(&entered_4, &release_4, None);
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
     db.execute(
         "UPDATE runs SET command_json = ?1 WHERE run_id = 'land-4'",
         rusqlite::params![serde_json::to_string(&next_cmd).unwrap()],
     )
     .unwrap();
+    db.execute("UPDATE run_claims SET decision_json=json_set(decision_json,'$.identity.command',json(?1)) WHERE run_id='land-4'",
+        params![serde_json::to_string(&next_cmd).unwrap()]).unwrap();
+    db.execute_batch("COMMIT").unwrap();
     drop(db);
     submit_custom_land("land-5", &wt5, "feat/five", "205", next_cmd);
 
@@ -17454,4 +17478,1469 @@ fn a_blocking_wait_given_a_log_offset_also_returns_once_the_log_grows_past_it() 
 
     fs::write(&release, "release").unwrap();
     wait_status(&state, "check-printing", "passed");
+}
+
+// Recorded kernel metrics, never real memory pressure, drive claim learning.
+const GIB: u64 = 1024 * MIB;
+
+// Kernel counters change atomically. Give the file-backed fixture the same
+// property, including when the host pauses a writer after opening its file.
+fn write_claim_metric(path: &Path, contents: impl AsRef<[u8]>) {
+    let replacement = path.with_file_name(format!(
+        ".{}.next",
+        path.file_name().unwrap().to_string_lossy()
+    ));
+    fs::write(&replacement, contents).unwrap();
+    fs::rename(replacement, path).unwrap();
+}
+
+struct LearnedClaimsFixture {
+    _directory: TestDirectory,
+    broker: RunningBroker,
+    state: PathBuf,
+    root: PathBuf,
+    checkout: PathBuf,
+    entered: PathBuf,
+    release: PathBuf,
+}
+
+impl LearnedClaimsFixture {
+    fn new() -> Self {
+        let directory = TestDirectory::new("learned-claims");
+        let state = directory.path().join("state");
+        let root = directory.path().join("delegated");
+        let checkout = directory.path().join("checkout");
+        for path in [&state, &root, &checkout] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::write(state.join("config.json"), serde_json::to_vec(&json!({
+            "bindings": {
+                "memory": {"backend":"cgroup-v2", "kind":"memory", "mode":"required", "unit":"bytes"},
+                "tmpfs": {"backend":"cgroup-v2", "kind":"tmpfs", "mode":"required", "unit":"bytes"},
+                "tmpfs_inodes": {"backend":"cgroup-v2", "kind":"inodes", "mode":"required", "unit":"inodes"}
+            }, "cgroup_root":root,
+        })).unwrap()).unwrap();
+        let broker = RunningBroker::start_with_options(
+            &state,
+            &[
+                ("jobs", 1),
+                ("cpu", 2),
+                ("memory", 16 * GIB),
+                ("tmpfs", 8 * GIB),
+                ("tmpfs_inodes", 128),
+            ],
+            &["--cgroup-fixture", root.to_str().unwrap()],
+        );
+        let entered = directory.path().join("entered");
+        let release = directory.path().join("release");
+        Self {
+            _directory: directory,
+            broker,
+            state,
+            root,
+            checkout,
+            entered,
+            release,
+        }
+    }
+
+    fn command(&self) -> Vec<String> {
+        let mut command = blocking_command(&self.entered, &self.release, None);
+        command[2].push_str("; if [ -e \"$3\" ]; then exit 1; fi");
+        command.push(
+            self._directory
+                .path()
+                .join("fail-command")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        command
+    }
+
+    fn submit(&self, id: &str, command: Vec<String>, memory: u64, env: &[(&str, &str)]) -> Value {
+        self.submit_kind(id, "check", command, memory, env)
+    }
+
+    fn submit_kind(
+        &self,
+        id: &str,
+        kind: &str,
+        command: Vec<String>,
+        memory: u64,
+        env: &[(&str, &str)],
+    ) -> Value {
+        let result = submit_with_resources_and_environment(
+            &self.state,
+            &Submission {
+                run_id: id,
+                kind,
+                repository: "repo-a",
+                checkout: &self.checkout,
+                command,
+                gate_run_id: None,
+            },
+            &[
+                ("cpu", 1),
+                ("memory", memory),
+                ("tmpfs", memory / 2),
+                ("tmpfs_inodes", 128),
+            ],
+            env,
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        wait_for(|| {
+            if self.entered.exists() {
+                return true;
+            }
+            let row = status(&self.state, id);
+            assert!(
+                !matches!(
+                    row["status"].as_str(),
+                    Some("failed" | "cancelled" | "interrupted")
+                ),
+                "worker never entered: {row}\n{}",
+                run_log(&self.state, id)
+            );
+            false
+        });
+        wait_status(&self.state, id, "running")
+    }
+
+    fn finish(&self, id: &str, peak: u64) -> Value {
+        wait_for(|| self.entered.exists());
+        let leaf = only_cgroup_leaf(&self.root);
+        write_claim_metric(&leaf.join("memory.peak"), peak.to_string());
+        fs::write(&self.release, "release").unwrap();
+        let expected = if self._directory.path().join("fail-command").exists() {
+            "failed"
+        } else {
+            "passed"
+        };
+        let row = wait_status(&self.state, id, expected);
+        assert!(
+            row["resource_receipt"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|event| event["status"] != "failed"),
+            "fixture measurement failed: {}",
+            row["resource_receipt"]
+        );
+
+        fs::remove_file(&self.release).unwrap();
+        fs::remove_file(&self.entered).unwrap();
+        row
+    }
+
+    fn seed(&self) {
+        for index in 0..3 {
+            let id = format!("sample-{index}");
+            self.submit(&id, self.command(), 8 * GIB, &[]);
+            self.finish(&id, GIB);
+        }
+    }
+}
+
+impl Drop for LearnedClaimsFixture {
+    fn drop(&mut self) {
+        // All workers, even those left by a failed assertion, end before their broker.
+        fs::write(&self.release, "release").unwrap();
+        if self.broker.child.is_some() {
+            assert!(self.broker.terminate().success());
+        }
+    }
+}
+
+#[test]
+fn learned_claims_use_three_enforced_samples_and_preserve_other_resources() {
+    let fixture = LearnedClaimsFixture::new();
+    for index in 0..3 {
+        let id = format!("sample-{index}");
+        let row = fixture.submit(&id, fixture.command(), 8 * GIB, &[]);
+        assert_eq!(row["resources"]["memory"], 8 * GIB);
+        fixture.finish(&id, GIB);
+    }
+    let row = fixture.submit("learned", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(row["resources"]["memory"], 2 * GIB);
+    assert_eq!(row["resources"]["tmpfs"], GIB);
+    assert_eq!(row["resources"]["tmpfs_inodes"], 128);
+    assert_eq!(row["resources"]["cpu"], 1);
+    assert_eq!(row["resources"]["jobs"], 1);
+    assert_eq!(row["submitted_resources"]["memory"], 8 * GIB);
+    assert_eq!(
+        row["claim_basis"]["memory"],
+        json!({"samples":3,"highest_peak":GIB})
+    );
+    fixture.finish("learned", GIB);
+}
+
+#[test]
+fn learned_claims_are_capped_and_opt_out_uses_the_submission_exactly() {
+    let fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let row = fixture.submit("capped", fixture.command(), GIB / 2, &[]);
+    assert_eq!(row["resources"]["memory"], GIB / 2);
+    assert_eq!(row["resources"]["tmpfs"], GIB / 4);
+    fixture.finish("capped", GIB / 4);
+    let row = fixture.submit(
+        "opt-out",
+        fixture.command(),
+        8 * GIB,
+        &[("_AGCOORD_NO_LEARNED_CLAIMS", "1")],
+    );
+    assert_eq!(row["resources"], row["submitted_resources"]);
+    assert_eq!(row["claim_learning"], false);
+    fixture.finish("opt-out", GIB);
+}
+
+#[test]
+fn learned_claims_identity_removes_full_git_ids_but_keeps_commands_distinct() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.submit("initialize-repository", fixture.command(), 8 * GIB, &[]);
+    let initialized = fixture.finish("initialize-repository", GIB);
+    let first_object = initialized["head_sha"].as_str().unwrap();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&fixture.checkout)
+            .args(["commit", "-q", "--allow-empty", "-m", "another commit"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(&fixture.checkout)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    let second_object = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+    for (index, (prefix, suffix)) in [("", ""), ("--commit=", ""), ("--source=/data/", "/input")]
+        .iter()
+        .enumerate()
+    {
+        let mut command = fixture.command();
+        command.push(format!("{prefix}{first_object}{suffix}"));
+        let first_id = format!("first-{index}");
+        let first = fixture.submit(&first_id, command.clone(), 8 * GIB, &[]);
+        fixture.finish(&first_id, GIB);
+        *command.last_mut().unwrap() = format!("{prefix}{second_object}{suffix}");
+        let second_id = format!("second-{index}");
+        let second = fixture.submit(&second_id, command.clone(), 8 * GIB, &[]);
+        assert_eq!(first["claim_identity"], second["claim_identity"]);
+        assert!(first["claim_identity"].is_object());
+        fixture.finish(&second_id, GIB);
+        command.push("different-command".into());
+        let third_id = format!("third-{index}");
+        let third = fixture.submit(&third_id, command, 8 * GIB, &[]);
+        assert_ne!(first["claim_identity"], third["claim_identity"]);
+        fixture.finish(&third_id, GIB);
+    }
+    let identity = status(&fixture.state, "first-0")["claim_identity"].clone();
+    assert!(fixture.broker.terminate().success());
+    fs::rename(
+        fixture.checkout.join(".git"),
+        fixture._directory.path().join("retired-object-store"),
+    )
+    .unwrap();
+    fixture.broker = RunningBroker::start_with_options(
+        &fixture.state,
+        &[
+            ("jobs", 1),
+            ("cpu", 2),
+            ("memory", 16 * GIB),
+            ("tmpfs", 8 * GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &["--cgroup-fixture", fixture.root.to_str().unwrap()],
+    );
+    assert_eq!(
+        status(&fixture.state, "first-0")["claim_identity"],
+        identity
+    );
+}
+
+fn assert_non_object_hex_stays_literal(argument: impl Fn(&str) -> String) {
+    let fixture = LearnedClaimsFixture::new();
+    let mut command = fixture.command();
+    command.push(argument(&"a".repeat(40)));
+    for index in 0..3 {
+        let id = format!("hex-sample-{index}");
+        fixture.submit(&id, command.clone(), 8 * GIB, &[]);
+        fixture.finish(&id, GIB);
+    }
+    let original = status(&fixture.state, "hex-sample-2");
+    *command.last_mut().unwrap() = argument(&"b".repeat(40));
+    let changed = fixture.submit("another-dataset", command, 8 * GIB, &[]);
+    assert_ne!(changed["claim_identity"], original["claim_identity"]);
+    assert_eq!(changed["claim_basis"]["memory"]["samples"], 0);
+    assert_eq!(changed["resources"]["memory"], 8 * GIB);
+    fixture.finish("another-dataset", GIB);
+}
+
+#[test]
+fn learned_claims_keep_standalone_non_object_hex_literal() {
+    assert_non_object_hex_stays_literal(str::to_owned);
+}
+
+#[test]
+fn learned_claims_keep_flag_non_object_hex_literal() {
+    assert_non_object_hex_stays_literal(|id| format!("--dataset={id}"));
+}
+
+#[test]
+fn learned_claims_keep_path_non_object_hex_literal() {
+    assert_non_object_hex_stays_literal(|id| format!("--dataset=/data/{id}/input"));
+}
+
+#[test]
+fn learned_claims_memory_hit_retries_once_at_cap_at_the_original_sequence() {
+    let fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let row = fixture.submit("retry", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(row["resources"]["memory"], 2 * GIB);
+    let leaf = only_cgroup_leaf(&fixture.root);
+    write_claim_metric(
+        &leaf.join("memory.events"),
+        "high 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n",
+    );
+    wait_for(|| {
+        status(&fixture.state, "retry")["resource_receipt"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["code"] == "memory-max-hit")
+    });
+    // Kill the observed first attempt; its receipt supplies the lower bound sample.
+    fs::remove_file(&fixture.entered).unwrap();
+    signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
+    wait_for(|| status(&fixture.state, "retry")["memory_retry"] == true);
+    let retried = wait_status(&fixture.state, "retry", "running");
+    assert_eq!(retried["sequence"], row["sequence"]);
+    assert_eq!(retried["resources"]["memory"], 8 * GIB);
+    assert_ne!(retried["worker_pid"], row["worker_pid"]);
+    fixture.finish("retry", GIB);
+    let next = fixture.submit("after-hit", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(next["resources"]["memory"], 3 * GIB);
+    fixture.finish("after-hit", GIB);
+}
+
+#[test]
+fn learned_claims_count_command_failures_but_exclude_cancelled_attempts_and_old_samples() {
+    let fixture = LearnedClaimsFixture::new();
+    for id in ["passed-one", "passed-two"] {
+        fixture.submit(id, fixture.command(), 8 * GIB, &[]);
+        fixture.finish(id, GIB);
+    }
+    fixture.submit("cancelled", fixture.command(), 8 * GIB, &[]);
+    let result = run(&[
+        "cancel",
+        "--state-dir",
+        state_argument(&fixture.state),
+        "--run-id",
+        "cancelled",
+    ]);
+    assert!(result.status.success());
+    wait_status(&fixture.state, "cancelled", "cancelled");
+    fs::remove_file(&fixture.entered).unwrap();
+    fs::write(fixture._directory.path().join("fail-command"), "fail").unwrap();
+    let row = fixture.submit("command-failed", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(row["resources"]["memory"], 8 * GIB);
+    fixture.finish("command-failed", GIB);
+    fs::remove_file(fixture._directory.path().join("fail-command")).unwrap();
+    let row = fixture.submit("after-failure", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(row["claim_basis"]["memory"]["samples"], 3);
+    assert_eq!(row["resources"]["memory"], 2 * GIB);
+    fixture.finish("after-failure", GIB);
+    let database = Connection::open(fixture.state.join("queue.sqlite3")).unwrap();
+    database
+        .execute(
+            "UPDATE claim_samples SET observed_at='2000-01-01T00:00:00.000Z'",
+            [],
+        )
+        .unwrap();
+    let row = fixture.submit("after-expiration", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(row["resources"]["memory"], 8 * GIB);
+    assert_eq!(row["claim_basis"]["memory"]["samples"], 0);
+    fixture.finish("after-expiration", GIB);
+}
+
+#[test]
+fn learned_claims_a_hit_at_the_submitted_cap_fails_without_a_retry() {
+    let fixture = LearnedClaimsFixture::new();
+    let row = fixture.submit("at-cap", fixture.command(), 8 * GIB, &[]);
+    let leaf = only_cgroup_leaf(&fixture.root);
+    write_claim_metric(
+        &leaf.join("memory.events"),
+        "high 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n",
+    );
+    wait_for(|| {
+        status(&fixture.state, "at-cap")["resource_receipt"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["code"] == "memory-max-hit")
+    });
+    fs::remove_file(&fixture.entered).unwrap();
+    signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
+    let ended = wait_status(&fixture.state, "at-cap", "failed");
+    assert_eq!(ended["failure_reason"], "memory-oom");
+    assert_eq!(ended["memory_retry"], false);
+    assert_eq!(ended["resources"]["memory"], 8 * GIB);
+}
+
+#[test]
+fn learned_claims_seed_the_current_release_receipts_once_and_survive_restart() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    assert!(fixture.broker.terminate().success());
+    let database = Connection::open(fixture.state.join("queue.sqlite3")).unwrap();
+    database
+        .execute_batch(
+            "DROP TABLE claim_samples; DROP TABLE run_claims;
+        DELETE FROM coordinator_meta WHERE key='claim_learning_floor';",
+        )
+        .unwrap();
+    drop(database);
+    for _ in 0..2 {
+        fixture.broker = RunningBroker::start_with_options(
+            &fixture.state,
+            &[
+                ("jobs", 1),
+                ("cpu", 2),
+                ("memory", 16 * GIB),
+                ("tmpfs", 8 * GIB),
+                ("tmpfs_inodes", 128),
+            ],
+            &["--cgroup-fixture", fixture.root.to_str().unwrap()],
+        );
+        let database = Connection::open(fixture.state.join("queue.sqlite3")).unwrap();
+        let count: i64 = database
+            .query_row("SELECT COUNT(*) FROM claim_samples", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 3);
+        assert!(fixture.broker.terminate().success());
+    }
+    fixture.broker = RunningBroker::start_with_options(
+        &fixture.state,
+        &[
+            ("jobs", 1),
+            ("cpu", 2),
+            ("memory", 16 * GIB),
+            ("tmpfs", 8 * GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &["--cgroup-fixture", fixture.root.to_str().unwrap()],
+    );
+    let row = fixture.submit("upgraded", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(row["resources"]["memory"], 2 * GIB);
+    fixture.finish("upgraded", GIB);
+}
+
+#[test]
+fn learned_claims_gate_histories_are_keyed_by_kind_and_gate_command() {
+    let fixture = LearnedClaimsFixture::new();
+    for kind in ["full", "land"] {
+        for index in 0..4 {
+            let id = format!("{kind}-{index}");
+            let row = fixture.submit_kind(&id, kind, fixture.command(), 8 * GIB, &[]);
+            assert_eq!(
+                row["resources"]["memory"],
+                if index < 3 { 8 * GIB } else { 2 * GIB }
+            );
+            assert_eq!(row["claim_identity"]["kind"], kind);
+            fixture.finish(&id, GIB);
+        }
+    }
+}
+
+#[test]
+fn learned_claims_unattested_overflow_uses_the_submitted_envelope() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    assert!(fixture.broker.terminate().success());
+    let executor = write_overflow_executor(fixture._directory.path());
+    let config = fixture.state.join("config.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    document["overflow_pools"] = json!([{
+        "name":"unmeasured", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+        "executor":[executor],"wait_threshold":0,"max_runtime":60
+    }]);
+    fs::write(config, serde_json::to_vec(&document).unwrap()).unwrap();
+    fixture.broker = RunningBroker::start_with_options(
+        &fixture.state,
+        &[
+            ("jobs", 1),
+            ("cpu", 2),
+            ("memory", GIB),
+            ("tmpfs", GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &["--cgroup-fixture", fixture.root.to_str().unwrap()],
+    );
+    let row = fixture.submit(
+        "unattested",
+        fixture.command(),
+        8 * GIB,
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_RUNTIMES", r#"["unmeasured"]"#),
+        ],
+    );
+    assert_eq!(row["pool"], "unmeasured");
+    assert_eq!(row["learned_resources"]["memory"], 2 * GIB);
+    assert_eq!(row["resources"], row["submitted_resources"]);
+    assert_eq!(
+        row["resource_receipt"]["requested"],
+        row["submitted_resources"]
+    );
+    signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
+    let ended = wait_status(&fixture.state, "unattested", "failed");
+    assert_eq!(ended["exit_status"], 137);
+    assert_eq!(ended["memory_retry"], false);
+    assert_eq!(ended["resource_receipt"]["applied"], json!({}));
+    assert_eq!(ended["resource_receipt"]["peak"], json!({}));
+}
+
+#[test]
+fn learned_claims_refuse_deleted_or_extra_current_decision_fields() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.submit("current", fixture.command(), 8 * GIB, &[]);
+    fixture.finish("current", GIB);
+    let database = Connection::open(fixture.state.join("queue.sqlite3")).unwrap();
+    let stored: String = database
+        .query_row(
+            "SELECT decision_json FROM run_claims WHERE run_id='current'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut decision: Value = serde_json::from_str(&stored).unwrap();
+    decision["unexpected"] = json!(true);
+    database
+        .execute(
+            "UPDATE run_claims SET decision_json=?1 WHERE run_id='current'",
+            params![decision.to_string()],
+        )
+        .unwrap();
+    for delete in [false, true] {
+        if delete {
+            database
+                .execute("DELETE FROM run_claims WHERE run_id='current'", [])
+                .unwrap();
+        }
+        let refused = run(&[
+            "status",
+            "--state-dir",
+            state_argument(&fixture.state),
+            "--run-id",
+            "current",
+        ]);
+        assert!(!refused.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
+            "broker-row-invalid"
+        );
+    }
+    assert!(fixture.broker.terminate().success());
+    let refused = output_within_hang_guard(Command::new(BROKER).args([
+        "serve",
+        "--state-dir",
+        state_argument(&fixture.state),
+        "--idle-timeout",
+        "1",
+        "--capacity",
+        "jobs=1",
+        "--capacity",
+        "cpu=2",
+        "--capacity",
+        "memory=17179869184",
+        "--capacity",
+        "tmpfs=8589934592",
+        "--capacity",
+        "tmpfs_inodes=128",
+        "--cgroup-fixture",
+        fixture.root.to_str().unwrap(),
+    ]));
+    assert!(!refused.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
+        "broker-row-invalid"
+    );
+}
+
+#[test]
+fn learned_claims_land_waits_for_a_fresh_measurement_before_publication() {
+    let fixture = LearnedClaimsFixture::new();
+    let gate_environment = [("_AGCOORD_GATE_ENVIRONMENT", "[]")];
+    fixture.submit_kind(
+        "reusable-full",
+        "full",
+        fixture.command(),
+        8 * GIB,
+        &gate_environment,
+    );
+    fixture.finish("reusable-full", GIB);
+    for index in 0..3 {
+        let id = format!("land-sample-{index}");
+        fixture.submit_kind(&id, "land", fixture.command(), 8 * GIB, &gate_environment);
+        fixture.finish(&id, GIB);
+    }
+    let row = fixture.submit_kind(
+        "guarded-land",
+        "land",
+        fixture.command(),
+        8 * GIB,
+        &[
+            ("_AGCOORD_GATE_ENVIRONMENT", "[]"),
+            ("_AGCOORD_LAND_REUSE_FULL", "1"),
+        ],
+    );
+    assert_eq!(row["resources"]["memory"], 2 * GIB);
+    let pid = row["worker_pid"].as_u64().unwrap();
+    let token = process_start_token(pid);
+    let reused = json_output(&[
+        "reuse-gate",
+        "--state-dir",
+        state_argument(&fixture.state),
+        "--run-id",
+        "guarded-land",
+        "--worker-pid",
+        &pid.to_string(),
+        "--worker-start-token",
+        &token,
+        "--checkout",
+        row["checkout"].as_str().unwrap(),
+        "--head",
+        row["head_sha"].as_str().unwrap(),
+    ]);
+    assert_eq!(reused["reused"], true);
+    assert_eq!(reused["run_id"], "reusable-full");
+
+    let phase = |name: &str| {
+        let mut args = vec![
+            "phase",
+            "--state-dir",
+            state_argument(&fixture.state),
+            "--run-id",
+            "guarded-land",
+            "--worker-pid",
+            "",
+            "--worker-start-token",
+            &token,
+            "--checkout",
+            row["checkout"].as_str().unwrap(),
+            "--head",
+            row["head_sha"].as_str().unwrap(),
+            "--phase",
+            name,
+        ];
+        let pid = pid.to_string();
+        args[6] = &pid;
+        if name == "publishing" {
+            args.extend(["--gate-exit-status", "0"]);
+        }
+        run(&args)
+    };
+    assert!(phase("gating").status.success());
+    let leaf = only_cgroup_leaf(&fixture.root);
+    write_claim_metric(
+        &leaf.join("memory.events"),
+        "high 0\nmax 1\noom 0\noom_kill 0\noom_group_kill 0\n",
+    );
+    // The callback waits for a fresh sample inside the broker's subprocess
+    // transport, so released clients never receive the private pending response.
+    let refused = phase("publishing");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
+        "broker-learned-limit-hit"
+    );
+    assert_eq!(status(&fixture.state, "guarded-land")["phase"], "gating");
+    wait_for(|| {
+        let result = phase("publishing");
+        let error: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert!(
+            error["code"] == "broker-claim-sample-pending"
+                || error["code"] == "broker-learned-limit-hit"
+        );
+        error["code"] == "broker-learned-limit-hit"
+    });
+    fs::remove_file(&fixture.entered).unwrap();
+    signal_process(pid as u32, "-KILL");
+    wait_for(|| status(&fixture.state, "guarded-land")["memory_retry"] == true);
+    let retry = wait_status(&fixture.state, "guarded-land", "running");
+    assert_eq!(retry["resources"]["memory"], 8 * GIB);
+    assert!(retry["gate_run_id"].is_null());
+    assert_eq!(retry["sequence"], row["sequence"]);
+    fixture.finish("guarded-land", GIB);
+}
+
+#[test]
+fn learned_claims_tmpfs_limit_retries_once_and_raises_the_next_tmpfs_claim() {
+    let fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let row = fixture.submit("tmpfs-hit", fixture.command(), 8 * GIB, &[]);
+    let scratch = fs::read_dir(fixture.state.join("cgroup-v2"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("scratch-")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(scratch.len(), 1);
+    // The existing fixture counts logical file lengths. A sparse file reaches its
+    // fake limit without allocating or writing a GiB, and the broker owns the receipt.
+    File::create(scratch[0].join("sparse-limit"))
+        .unwrap()
+        .set_len(GIB)
+        .unwrap();
+    wait_for(|| {
+        status(&fixture.state, "tmpfs-hit")["resource_receipt"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["code"] == "tmpfs-byte-limit-hit")
+    });
+    fs::remove_file(&fixture.entered).unwrap();
+    signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
+    wait_for(|| status(&fixture.state, "tmpfs-hit")["memory_retry"] == true);
+    let retry = wait_status(&fixture.state, "tmpfs-hit", "running");
+    assert_eq!(retry["sequence"], row["sequence"]);
+    assert_eq!(retry["resources"]["memory"], 8 * GIB);
+    assert_eq!(retry["resources"]["tmpfs"], 4 * GIB);
+    fixture.finish("tmpfs-hit", GIB);
+    let next = fixture.submit("after-tmpfs-hit", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(next["resources"]["tmpfs"], 2 * GIB);
+    assert!(
+        next["resources"]["tmpfs"].as_u64().unwrap()
+            <= next["resources"]["memory"].as_u64().unwrap()
+    );
+    fixture.finish("after-tmpfs-hit", GIB);
+}
+
+#[test]
+fn learned_claims_history_keeps_only_the_twenty_most_recent_receipts() {
+    let mut fixture = LearnedClaimsFixture::new();
+    for index in 0..22 {
+        let id = format!("bounded-{index}");
+        fixture.submit(&id, fixture.command(), 8 * GIB, &[]);
+        fixture.finish(&id, if index < 2 { 5 * GIB } else { GIB });
+    }
+    let row = fixture.submit("after-window", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(row["resources"]["memory"], 2 * GIB);
+    assert_eq!(row["claim_basis"]["memory"]["samples"], 20);
+    fixture.finish("after-window", GIB);
+    let database = Connection::open(fixture.state.join("queue.sqlite3")).unwrap();
+    let count: i64 = database
+        .query_row("SELECT COUNT(*) FROM claim_samples", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 20);
+    let kept: i64 = database
+        .query_row(
+            "SELECT COUNT(*) FROM run_claims WHERE environment_json IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 0);
+    let mut other = fixture.command();
+    other.push("different-check".to_owned());
+    let row = fixture.submit("other-history", other, 8 * GIB, &[]);
+    assert_eq!(row["resources"]["memory"], 8 * GIB);
+    assert_eq!(row["claim_basis"]["memory"]["samples"], 0);
+    fixture.finish("other-history", GIB);
+
+    assert!(fixture.broker.terminate().success());
+    // A row submitted early can finish most recently. Upgrade seeding must use
+    // completion order, just as live recording does, rather than submission order.
+    database
+        .execute(
+            "UPDATE runs SET finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour')",
+            [],
+        )
+        .unwrap();
+    database.execute("UPDATE runs SET finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE run_id='bounded-0'",[]).unwrap();
+    database
+        .execute_batch(
+            "DROP TABLE claim_samples; DROP TABLE run_claims;
+        DELETE FROM coordinator_meta WHERE key='claim_learning_floor';",
+        )
+        .unwrap();
+    drop(database);
+    fixture.broker = RunningBroker::start_with_options(
+        &fixture.state,
+        &[
+            ("jobs", 1),
+            ("cpu", 2),
+            ("memory", 16 * GIB),
+            ("tmpfs", 8 * GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &["--cgroup-fixture", fixture.root.to_str().unwrap()],
+    );
+    let row = fixture.submit(
+        "after-completion-order-upgrade",
+        fixture.command(),
+        8 * GIB,
+        &[],
+    );
+    assert_eq!(row["claim_basis"]["memory"]["highest_peak"], 5 * GIB);
+    assert_eq!(row["resources"]["memory"], 7 * GIB);
+    fixture.finish("after-completion-order-upgrade", GIB);
+}
+
+#[test]
+fn learned_claims_a_hit_cannot_leave_an_unplaceable_cap_queued_forever() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    assert!(fixture.broker.terminate().success());
+    fixture.broker = RunningBroker::start_with_options(
+        &fixture.state,
+        &[
+            ("jobs", 1),
+            ("cpu", 2),
+            ("memory", 4 * GIB),
+            ("tmpfs", 4 * GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &["--cgroup-fixture", fixture.root.to_str().unwrap()],
+    );
+    let row = fixture.submit("cap-unavailable", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(row["resources"]["memory"], 2 * GIB);
+    let leaf = only_cgroup_leaf(&fixture.root);
+    write_claim_metric(
+        &leaf.join("memory.events"),
+        "high 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n",
+    );
+    wait_for(|| {
+        status(&fixture.state, "cap-unavailable")["resource_receipt"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["code"] == "memory-max-hit")
+    });
+    fs::remove_file(&fixture.entered).unwrap();
+    signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
+    wait_for(|| {
+        let row = status(&fixture.state, "cap-unavailable");
+        row["status"] == "failed" || row["memory_retry"] == true
+    });
+    let ended = status(&fixture.state, "cap-unavailable");
+    assert_eq!(ended["status"], "failed");
+    assert_eq!(ended["failure_reason"], "memory-retry-unavailable");
+    assert_eq!(ended["sequence"], row["sequence"]);
+}
+
+#[test]
+fn learned_claims_never_restart_a_land_after_publication_is_authoritative() {
+    let fixture = LearnedClaimsFixture::new();
+    for index in 0..3 {
+        let id = format!("land-sample-{index}");
+        fixture.submit_kind(&id, "land", fixture.command(), 8 * GIB, &[]);
+        fixture.finish(&id, GIB);
+    }
+    let row = fixture.submit_kind("publishing-land", "land", fixture.command(), 8 * GIB, &[]);
+    let pid = row["worker_pid"].as_u64().unwrap().to_string();
+    let token = process_start_token(row["worker_pid"].as_u64().unwrap());
+    let phase = |name: &str| {
+        let mut command = Command::new(BROKER);
+        command.args([
+            "phase",
+            "--state-dir",
+            state_argument(&fixture.state),
+            "--run-id",
+            "publishing-land",
+            "--worker-pid",
+            &pid,
+            "--worker-start-token",
+            &token,
+            "--checkout",
+            row["checkout"].as_str().unwrap(),
+            "--head",
+            row["head_sha"].as_str().unwrap(),
+            "--phase",
+            name,
+        ]);
+        if name == "publishing" {
+            command.args(["--gate-exit-status", "0"]);
+        }
+        output_within_hang_guard(&mut command)
+    };
+    assert!(phase("gating").status.success());
+    wait_for(|| {
+        let result = phase("publishing");
+        if result.status.success() {
+            return true;
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stderr).unwrap()["code"],
+            "broker-claim-sample-pending"
+        );
+        false
+    });
+    assert_eq!(
+        status(&fixture.state, "publishing-land")["phase"],
+        "publishing"
+    );
+    let leaf = only_cgroup_leaf(&fixture.root);
+    write_claim_metric(
+        &leaf.join("memory.events"),
+        "high 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n",
+    );
+    // A later gate in a batch uses the same worker after earlier publications.
+    // Even its checkpoint's hit marker cannot authorize restarting that worker.
+    wait_for(|| {
+        let result = phase("publishing");
+        assert!(!result.status.success());
+        let code = serde_json::from_slice::<Value>(&result.stderr).unwrap()["code"].clone();
+        assert!(code == "broker-claim-sample-pending" || code == "broker-learned-limit-hit");
+        code == "broker-learned-limit-hit"
+    });
+    signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
+    wait_for(|| {
+        let row = status(&fixture.state, "publishing-land");
+        row["status"] == "failed" || row["memory_retry"] == true
+    });
+    let ended = status(&fixture.state, "publishing-land");
+    assert_eq!(ended["memory_retry"], false);
+    assert_eq!(ended["status"], "failed");
+}
+
+fn assert_batch_publication_prevents_claim_retry(finish_follower: bool, cancel_leader: bool) {
+    let fixture = LearnedClaimsFixture::new();
+    for index in 0..3 {
+        let id = format!("land-sample-{index}");
+        fixture.submit_kind(&id, "land", fixture.command(), 8 * GIB, &[]);
+        fixture.finish(&id, GIB);
+    }
+    let head = status(&fixture.state, "land-sample-2")["head_sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let queue_land = |id: &str, branch: &str, request: &str| {
+        let mut command = Command::new(BROKER);
+        command
+            .args([
+                "submit",
+                "--state-dir",
+                state_argument(&fixture.state),
+                "--run-id",
+                id,
+                "--kind",
+                "land",
+                "--label",
+                "batch publication boundary",
+                "--repository-id",
+                "repo-a",
+                "--repository",
+                "repo-a",
+                "--worktree-id",
+                id,
+                "--checkout",
+                fixture.checkout.to_str().unwrap(),
+                "--branch",
+                branch,
+                "--head",
+                &head,
+                "--resource",
+                "jobs=1",
+                "--resource",
+                "cpu=1",
+                "--resource",
+                &format!("memory={}", 8 * GIB),
+                "--resource",
+                &format!("tmpfs={}", 4 * GIB),
+                "--resource",
+                "tmpfs_inodes=128",
+                "--caller-pid",
+                &std::process::id().to_string(),
+                "--publication-adapter",
+                "github",
+                "--publication-request-json",
+                request,
+                "--env",
+                &format!(
+                    "_AGCOORD_LAND_PYTHON={}",
+                    fixture.checkout.join("agcoord-test-land-python").display()
+                ),
+                "--",
+            ])
+            .args(fixture.command());
+        let result = output_within_hang_guard(&mut command);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    queue_land("batch-leader", "leader", "101");
+    wait_for(|| fixture.entered.exists());
+    let leader = wait_status(&fixture.state, "batch-leader", "running");
+    assert_eq!(leader["resources"]["memory"], 2 * GIB);
+    queue_land("batch-follower", "follower", "102");
+    let pid = leader["worker_pid"].as_u64().unwrap();
+    let token = process_start_token(pid);
+    let callback = |operation: &str, options: &[&str]| {
+        let mut command = Command::new(BROKER);
+        command
+            .args([
+                operation,
+                "--state-dir",
+                state_argument(&fixture.state),
+                "--run-id",
+                "batch-leader",
+                "--worker-pid",
+                &pid.to_string(),
+                "--worker-start-token",
+                &token,
+                "--checkout",
+                leader["checkout"].as_str().unwrap(),
+                "--head",
+                leader["head_sha"].as_str().unwrap(),
+            ])
+            .args(options);
+        output_within_hang_guard(&mut command)
+    };
+    let claimed = callback("claim-batch", &["--members-json", r#"["batch-follower"]"#]);
+    assert!(
+        claimed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&claimed.stderr)
+    );
+    let slice = callback(
+        "set-batch-slice",
+        &[
+            "--slice-head",
+            leader["head_sha"].as_str().unwrap(),
+            "--members-json",
+            r#"["batch-follower"]"#,
+        ],
+    );
+    assert!(
+        slice.status.success(),
+        "{}",
+        String::from_utf8_lossy(&slice.stderr)
+    );
+    assert!(
+        callback(
+            "batch-phase",
+            &["--member-run-id", "batch-follower", "--phase", "gating"]
+        )
+        .status
+        .success()
+    );
+    wait_for(|| {
+        let result = callback(
+            "batch-phase",
+            &[
+                "--member-run-id",
+                "batch-follower",
+                "--phase",
+                "publishing",
+                "--gate-exit-status",
+                "0",
+            ],
+        );
+        if result.status.success() {
+            return true;
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stderr).unwrap()["code"],
+            "broker-claim-sample-pending"
+        );
+        false
+    });
+    assert_eq!(
+        status(&fixture.state, "batch-follower")["phase"],
+        "publishing"
+    );
+    assert_ne!(
+        status(&fixture.state, "batch-leader")["phase"],
+        "publishing"
+    );
+    if cancel_leader {
+        let cancelled = run(&[
+            "cancel",
+            "--state-dir",
+            state_argument(&fixture.state),
+            "--run-id",
+            "batch-leader",
+        ]);
+        assert!(
+            cancelled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cancelled.stderr)
+        );
+        wait_status(&fixture.state, "batch-leader", "cancelled");
+        let follower = status(&fixture.state, "batch-follower");
+        assert_eq!(
+            follower["status"], "failed",
+            "a published batch member restarted after cancellation: {follower}"
+        );
+        assert!(
+            !follower["batch"]["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|member| member["status"] == "requeued")
+        );
+        return;
+    }
+    if finish_follower {
+        let result = callback(
+            "batch-finish",
+            &[
+                "--member-run-id",
+                "batch-follower",
+                "--exit-status",
+                "0",
+                "--gate-exit-status",
+                "0",
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        wait_status(&fixture.state, "batch-follower", "passed");
+    }
+    let leaf = only_cgroup_leaf(&fixture.root);
+    write_claim_metric(
+        &leaf.join("memory.events"),
+        "high 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n",
+    );
+    wait_for(|| {
+        status(&fixture.state, "batch-leader")["resource_receipt"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["code"] == "memory-max-hit")
+    });
+    signal_process(pid as u32, "-KILL");
+    wait_for(|| {
+        let row = status(&fixture.state, "batch-leader");
+        row["memory_retry"] == true || row["status"] == "failed"
+    });
+    let ended = status(&fixture.state, "batch-leader");
+    assert_eq!(ended["memory_retry"], false);
+    assert_eq!(ended["status"], "failed");
+    let follower = wait_status(
+        &fixture.state,
+        "batch-follower",
+        if finish_follower { "passed" } else { "failed" },
+    );
+    assert_eq!(follower["memory_retry"], false);
+    assert!(
+        !follower["batch"]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|member| member["status"] == "requeued")
+    );
+}
+
+#[test]
+fn learned_claims_never_restart_a_batch_after_a_follower_publishes() {
+    assert_batch_publication_prevents_claim_retry(false, false);
+}
+
+#[test]
+fn learned_claims_never_restart_a_batch_after_a_published_follower_finishes() {
+    assert_batch_publication_prevents_claim_retry(true, false);
+}
+
+#[test]
+fn learned_claims_never_requeue_a_publishing_follower_when_its_leader_is_cancelled() {
+    assert_batch_publication_prevents_claim_retry(false, true);
+}
+
+#[test]
+fn learned_claims_released_0171_client_can_publish_after_a_reduced_gate() {
+    let Ok(python) = std::env::var("AGCOORD_TEST_RELEASED_CLIENT_PYTHON") else {
+        eprintln!(
+            "set AGCOORD_TEST_RELEASED_CLIENT_PYTHON to an unmodified PyPI 0.17.1 environment"
+        );
+        return;
+    };
+    let fixture = LearnedClaimsFixture::new();
+    for index in 0..3 {
+        let id = format!("land-sample-{index}");
+        fixture.submit_kind(&id, "land", fixture.command(), 8 * GIB, &[]);
+        fixture.finish(&id, GIB);
+    }
+    let row = fixture.submit_kind("released-land", "land", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(row["resources"]["memory"], 2 * GIB);
+    let config = fixture.state.join("config.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    document["native_broker"] = json!({"path":BROKER,"allow_development":true});
+    fs::write(config, serde_json::to_vec(&document).unwrap()).unwrap();
+    let leaf = only_cgroup_leaf(&fixture.root);
+    write_claim_metric(&leaf.join("memory.peak"), GIB.to_string());
+    let mut callback = Command::new(python);
+    callback.args([
+        "-I", "-c", concat!(
+            "import agcoord,sys; from agcoord.queue import CoordinatorClient; ",
+            "assert agcoord.__version__ == '0.17.1'; ",
+            "c=CoordinatorClient(state_dir=sys.argv[1],autostart=False); ",
+            "c.update_land_phase('released-land',phase='gating',gate_exit_status=None,worker_pid=int(sys.argv[2])); ",
+            "c.update_land_phase('released-land',phase='publishing',gate_exit_status=0,worker_pid=int(sys.argv[2])); ",
+            "assert c.admitted_run_status('released-land')['phase'] == 'publishing'; ",
+            "print('released 0.17.1 publishing callback passed')"
+        ),
+        fixture.state.to_str().unwrap(), &row["worker_pid"].as_u64().unwrap().to_string(),
+    ])
+    .env("AGCOORD_RUN_ID", "released-land")
+    .env("AGCOORD_RUN_KIND", "land")
+    .env("AGCOORD_STATE_DIR", &fixture.state)
+    .env("HOME", fixture._directory.path().join("client-home"));
+    let result = output_within_hang_guard(&mut callback);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stdout)
+            .contains("released 0.17.1 publishing callback passed")
+    );
+    let published = status(&fixture.state, "released-land");
+    assert_eq!(published["phase"], "publishing");
+    assert_eq!(published["memory_retry"], false);
+    fixture.finish("released-land", GIB);
+}
+
+fn restart_learned_overflow(fixture: &mut LearnedClaimsFixture, pools: Value, memory: u64) {
+    assert!(fixture.broker.terminate().success());
+    let config = fixture.state.join("config.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    document["overflow_pools"] = pools;
+    fs::write(config, serde_json::to_vec(&document).unwrap()).unwrap();
+    fixture.broker = RunningBroker::start_with_options(
+        &fixture.state,
+        &[
+            ("jobs", 1),
+            ("cpu", 2),
+            ("memory", memory),
+            ("tmpfs", 4 * GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &["--cgroup-fixture", fixture.root.to_str().unwrap()],
+    );
+}
+
+fn submit_learned_overflow(fixture: &LearnedClaimsFixture, id: &str) {
+    let result = submit_with_resources_and_environment(
+        &fixture.state,
+        &Submission {
+            run_id: id,
+            kind: "check",
+            repository: "repo-a",
+            checkout: &fixture.checkout,
+            command: fixture.command(),
+            gate_run_id: None,
+        },
+        &[
+            ("cpu", 1),
+            ("memory", 8 * GIB),
+            ("tmpfs", 4 * GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &[("_AGCOORD_OVERFLOW", "1")],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn learned_claims_every_overflow_pool_uses_submitted_claims() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = write_overflow_executor(fixture._directory.path());
+    let names = ["ssh", "batch", "cloud-run", "custom"];
+    let pools = names
+        .iter()
+        .map(|name| {
+            json!({"name":name,
+                "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+                "max_claim":{"memory":8*GIB},
+                "capabilities":["memory-receipts-v1","tmpfs-receipts-v1"],
+                "executor":[executor],"wait_threshold":0,"max_runtime":600,
+                "budget":{"cpu_hours_per_day":1,"rollover_utc":"06:00"}
+            })
+        })
+        .collect::<Vec<_>>();
+    restart_learned_overflow(&mut fixture, json!(pools), GIB);
+    for name in names {
+        let allowed = json!([name]).to_string();
+        let row = fixture.submit(
+            name,
+            fixture.command(),
+            8 * GIB,
+            &[("_AGCOORD_OVERFLOW", "1"), ("_AGCOORD_RUNTIMES", &allowed)],
+        );
+        assert_eq!(row["pool"], name);
+        assert_eq!(row["resources"], row["submitted_resources"]);
+        assert_eq!(row["learned_resources"]["memory"], 2 * GIB);
+        let seen = fs::read_to_string(executor.with_extension("seen")).unwrap();
+        assert!(seen.contains("8589934592"), "{seen}");
+        assert_eq!(
+            row["resource_receipt"]["requested"],
+            row["submitted_resources"]
+        );
+        fs::write(&fixture.release, "release").unwrap();
+        let ended = wait_status(&fixture.state, name, "passed");
+        assert_eq!(ended["memory_retry"], false);
+        assert_eq!(ended["resource_receipt"]["peak"], json!({}));
+        fs::remove_file(&fixture.release).unwrap();
+        fs::remove_file(&fixture.entered).unwrap();
+    }
+}
+
+#[test]
+fn learned_claims_pool_waiting_demand_uses_submitted_claims_and_max_claim() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = write_overflow_executor(fixture._directory.path());
+    let pools=[("too-small",4*GIB),("large-enough",16*GIB)].into_iter().map(|(name,max)| json!({
+        "name":name,"capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+        "max_claim":{"memory":max},"executor":[executor],"wait_threshold":3600,"max_runtime":600
+    })).collect::<Vec<_>>();
+    restart_learned_overflow(&mut fixture, json!(pools), 4 * GIB);
+    let entered = fixture._directory.path().join("holder-entered");
+    let release = fixture._directory.path().join("holder-release");
+    let _releases = ReleaseFiles(vec![release.clone()]);
+    submit_ok(
+        &fixture.state,
+        &Submission {
+            run_id: "holder",
+            kind: "check",
+            repository: "other",
+            checkout: &fixture.checkout,
+            command: blocking_command(&entered, &release, None),
+            gate_run_id: None,
+        },
+    );
+    wait_for(|| entered.exists());
+    submit_learned_overflow(&fixture, "waiting");
+    wait_status(&fixture.state, "waiting", "queued");
+    let pools = snapshot(&fixture.state).unwrap()["overflow_pools"].clone();
+    assert_eq!(pools[0]["waiting"]["memory"], 0);
+    assert_eq!(pools[1]["waiting"]["memory"], 8 * GIB);
+    fs::write(&release, "release").unwrap();
+    wait_status(&fixture.state, "holder", "passed");
+    wait_for(|| fixture.entered.exists());
+    fixture.finish("waiting", GIB);
+}
+
+#[test]
+fn learned_claims_prestart_overflow_refusal_restores_local_learned_claim() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = fixture._directory.path().join("refusing-executor");
+    let release_executor = executor.with_extension("release");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&release_executor)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(&executor,"#!/bin/sh\nprintf '%s\\n' \"$AGCOORD_OVERFLOW_RESOURCES\" >\"$0.seen\"\nread -r release <\"$0.release\"\nexit 123\n").unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"refuses","capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor],"wait_threshold":0,"max_runtime":600
+        }]),
+        4 * GIB,
+    );
+    let entered = fixture._directory.path().join("holder-entered");
+    let release = fixture._directory.path().join("holder-release");
+    let _releases = ReleaseFiles(vec![release.clone()]);
+    submit_ok(
+        &fixture.state,
+        &Submission {
+            run_id: "holder",
+            kind: "check",
+            repository: "other",
+            checkout: &fixture.checkout,
+            command: blocking_command(&entered, &release, None),
+            gate_run_id: None,
+        },
+    );
+    wait_for(|| entered.exists());
+    submit_learned_overflow(&fixture, "refused");
+    let placed = wait_status(&fixture.state, "refused", "running");
+    wait_for(|| executor.with_extension("seen").exists());
+    assert_eq!(placed["resources"]["memory"], 8 * GIB);
+    fs::write(&release_executor, "release\n").unwrap();
+    wait_for(|| status(&fixture.state, "refused")["status"] != "running");
+    let queued = status(&fixture.state, "refused");
+    assert_eq!(queued["status"], "queued", "{queued}");
+    assert_eq!(queued["resources"]["memory"], 2 * GIB);
+    assert_eq!(queued["resource_receipt"]["requested"]["memory"], 2 * GIB);
+    assert_eq!(queued["sequence"], placed["sequence"]);
+    fs::write(&release, "release").unwrap();
+    wait_status(&fixture.state, "holder", "passed");
+    wait_for(|| fixture.entered.exists());
+    let local = wait_status(&fixture.state, "refused", "running");
+    assert!(local["pool"].is_null());
+    assert_eq!(local["resources"]["memory"], 2 * GIB);
+    fixture.finish("refused", GIB);
+}
+
+#[test]
+fn learned_claims_pool_max_claim_refuses_the_submitted_ceiling() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = write_overflow_executor(fixture._directory.path());
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"small","capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "max_claim":{"memory":4*GIB},"capabilities":["memory-receipts-v1","tmpfs-receipts-v1"],
+            "executor":[executor],"wait_threshold":0,"max_runtime":600
+        }]),
+        4 * GIB,
+    );
+    let refused = submit_with_resources_and_environment(
+        &fixture.state,
+        &Submission {
+            run_id: "too-large-for-pool",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &fixture.checkout,
+            command: fixture.command(),
+            gate_run_id: None,
+        },
+        &[
+            ("cpu", 1),
+            ("memory", 8 * GIB),
+            ("tmpfs", 4 * GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_RUNTIMES", r#"["small"]"#),
+        ],
+    );
+    assert!(
+        !refused.status.success(),
+        "a pool cannot accept a submitted ceiling above max_claim"
+    );
 }

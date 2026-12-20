@@ -1981,6 +1981,7 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
     transaction.commit().map_err(map_database_error)?;
     crate::overflow::ensure_schema(&connection)?;
     crate::preempt::ensure_schema(&connection)?;
+    crate::claims::ensure_schema(&connection)?;
     ensure_land_batch_schema(&connection)?;
     crate::overflow::record_missing_placement_scopes(&connection)?;
     connection
@@ -2041,6 +2042,7 @@ pub fn open_protocol5(paths: &Paths) -> Result<Connection> {
     }
     ensure_land_batch_schema(&connection)?;
     crate::preempt::ensure_schema(&connection)?;
+    crate::claims::ensure_schema(&connection)?;
     crate::overflow::ensure_stage_columns(&connection)?;
     maintenance_record(&connection)?;
     Ok(connection)
@@ -2465,6 +2467,7 @@ pub fn load_runs(connection: &Connection) -> Result<Vec<RunRecord>> {
     while let Some(row) = rows.next().map_err(map_database_error)? {
         selected.push(run_from_row(row)?);
     }
+    crate::claims::validate_runs(connection, &selected)?;
     Ok(selected)
 }
 
@@ -2530,6 +2533,7 @@ fn load_runs_with_status(connection: &Connection, status: &str) -> Result<Vec<Ru
     while let Some(row) = rows.next().map_err(map_database_error)? {
         selected.push(run_from_row(row)?);
     }
+    crate::claims::validate_runs(connection, &selected)?;
     Ok(selected)
 }
 
@@ -2597,6 +2601,7 @@ pub fn load_live_runs(connection: &Connection) -> Result<Vec<RunRecord>> {
     while let Some(row) = rows.next().map_err(map_database_error)? {
         selected.push(run_from_row(row)?);
     }
+    crate::claims::validate_runs(connection, &selected)?;
     Ok(selected)
 }
 
@@ -2613,7 +2618,9 @@ pub fn load_run(connection: &Connection, run_id: &str) -> Result<RunRecord> {
             format!("unknown coordinator run {run_id}"),
         )
     })?;
-    run_from_row(row)
+    let run = run_from_row(row)?;
+    crate::claims::validate_runs(connection, std::slice::from_ref(&run))?;
+    Ok(run)
 }
 
 pub fn allocations(active: &[RunRecord]) -> BTreeMap<String, u64> {
@@ -2700,10 +2707,11 @@ pub fn overflow_blockers(
     let excluded = crate::overflow::excluded_pools(connection, &run.run_id)?;
     let mut reasons = Vec::new();
     for pool in pools {
+        let resources = crate::claims::submitted_resources(connection, run)?;
         match crate::overflow::pool_offer(
             connection,
             pool,
-            &run.resources,
+            &resources,
             allowed_runtimes.as_ref(),
             &required_capabilities,
             &excluded,
@@ -2921,6 +2929,7 @@ pub fn public_run(
     batch: Value,
     attempts: Option<&crate::preempt::Attempts>,
     scope: &crate::overflow::PlacementScope,
+    claims: Value,
 ) -> Value {
     let publication = run.publication_adapter.as_ref().map(|adapter| {
         json!({
@@ -2928,7 +2937,7 @@ pub fn public_run(
             "request": run.publication_request.clone().unwrap_or(Value::Null),
         })
     });
-    json!({
+    let mut result = json!({
         "run_id": run.run_id,
         "sequence": run.sequence,
         "status": run.status,
@@ -2969,7 +2978,15 @@ pub fn public_run(
         "cancellation_reason": run.cancellation_reason,
         "log_bytes": log_bytes(paths, &run.run_id),
         "position": position,
-    })
+    });
+    result["claim_identity"] = claims["identity"].clone();
+    result["submitted_resources"] = claims["submitted"].clone();
+    result["learned_resources"] = claims["learned"].clone();
+    result["claim_basis"] = claims["basis"].clone();
+    result["claim_learning"] = claims["enabled"].clone();
+    result["memory_retry"] = claims["retried"].clone();
+    result["memory_retry_receipt"] = claims["retry_receipt"].clone();
+    result
 }
 
 fn snapshot_available_filters(connection: &Connection) -> Result<Value> {
@@ -3263,6 +3280,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             batch,
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
+            crate::claims::decision(&connection, run)?,
         );
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
         active_public.push(row);
@@ -3291,6 +3309,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             batch,
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
+            crate::claims::decision(&connection, run)?,
         );
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
         row["not_batched"] = batch_wait::reason(&connection, run)?;
@@ -3308,6 +3327,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             batch,
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
+            crate::claims::decision(&connection, run)?,
         );
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
         recent.push(row);
@@ -3433,6 +3453,7 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
         batch,
         Some(&attempts),
         &crate::overflow::placement_scopes(connection, [run.run_id.as_str()])?[&run.run_id],
+        crate::claims::decision(connection, &run)?,
     );
     result["not_batched"] = batch_wait::reason(connection, &run)?;
     result["batch_slice"] = batch_slice(connection, &run.run_id)?;
@@ -3874,7 +3895,22 @@ pub fn report_overflow_stage(paths: &Paths, request: &OverflowStageRequest) -> R
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(map_database_error)?;
     let run = load_run(&connection, &request.run_id)?;
-    let pool = crate::overflow::live_placements(&connection)?
+    let pool = verified_overflow_executor(&connection, &owner, &run, request)?;
+    let now = crate::overflow::clock(&connection, &paths.state_dir)?;
+    let at = crate::overflow::record_stage(&connection, &run, &pool, &request.stage, &now)?;
+    connection
+        .execute_batch("COMMIT")
+        .map_err(map_database_error)?;
+    Ok(json!({"run_id": run.run_id, "stage": request.stage, "at": at}))
+}
+
+fn verified_overflow_executor(
+    connection: &Connection,
+    owner: &OwnerInfo,
+    run: &RunRecord,
+    request: &OverflowStageRequest,
+) -> Result<Pool> {
+    let pool = crate::overflow::live_placements(connection)?
         .get(&run.run_id)
         .and_then(|name| owner.overflow_pools.iter().find(|pool| pool.name == *name))
         .cloned();
@@ -3900,18 +3936,7 @@ pub fn report_overflow_stage(paths: &Paths, request: &OverflowStageRequest) -> R
             ),
         ));
     }
-    let now = crate::overflow::clock(&connection, &paths.state_dir)?;
-    let at = crate::overflow::record_stage(
-        &connection,
-        &run,
-        pool.as_ref().unwrap(),
-        &request.stage,
-        &now,
-    )?;
-    connection
-        .execute_batch("COMMIT")
-        .map_err(map_database_error)?;
-    Ok(json!({"run_id": run.run_id, "stage": request.stage, "at": at}))
+    Ok(pool.unwrap())
 }
 
 pub fn request_child_cpu_lease(paths: &Paths, request: &ChildLeaseRequest) -> Result<Value> {
@@ -4262,6 +4287,11 @@ pub(crate) fn overflow_candidate(kind: &str, environment: &BTreeMap<String, Stri
 }
 
 pub(crate) fn validate_submit(request: &SubmitRequest, owner: &OwnerInfo) -> Result<()> {
+    validate_submit_shape(request, owner)?;
+    validate_placement(request, owner)
+}
+
+fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<()> {
     validate_identifier(&request.run_id, "run ID")?;
     validate_identifier(&request.repository_id, "repository ID")?;
     validate_identifier(&request.worktree_id, "worktree ID")?;
@@ -4420,8 +4450,7 @@ pub(crate) fn validate_submit(request: &SubmitRequest, owner: &OwnerInfo) -> Res
             "only a full or land gate takes a gate environment",
         ));
     }
-    let (allowed_runtimes, required_capabilities) =
-        crate::overflow::parse_placement_constraints(&request.environment)?;
+    let (allowed_runtimes, _) = crate::overflow::parse_placement_constraints(&request.environment)?;
     if let Some(allowed) = &allowed_runtimes {
         for runtime_name in allowed {
             let known = runtime_name == crate::overflow::LOCAL_RUNTIME
@@ -4459,37 +4488,68 @@ pub(crate) fn validate_submit(request: &SubmitRequest, owner: &OwnerInfo) -> Res
         &request.resources,
         &owner.resource_bindings,
     ))?;
+    Ok(())
+}
+
+fn validate_placement(request: &SubmitRequest, owner: &OwnerInfo) -> Result<()> {
+    validate_claim_placement(
+        &request.resources,
+        &request.kind,
+        &request.environment,
+        owner,
+    )
+}
+
+pub(crate) fn validate_claim_placement(
+    resources: &BTreeMap<String, u64>,
+    kind: &str,
+    environment: &BTreeMap<String, String>,
+    owner: &OwnerInfo,
+) -> Result<()> {
+    validate_placement_claims(resources, resources, kind, environment, owner)
+}
+
+fn validate_placement_claims(
+    resources: &BTreeMap<String, u64>,
+    submitted: &BTreeMap<String, u64>,
+    kind: &str,
+    environment: &BTreeMap<String, String>,
+    owner: &OwnerInfo,
+) -> Result<()> {
+    let (allowed_runtimes, required_capabilities) =
+        crate::overflow::parse_placement_constraints(environment)?;
     let mut permitted_runtimes = Vec::new();
     if allowed_runtimes
         .as_ref()
         .is_none_or(|allowed| allowed.contains(crate::overflow::LOCAL_RUNTIME))
     {
-        permitted_runtimes.push(owner.local_runtime.clone());
+        permitted_runtimes.push((owner.local_runtime.clone(), resources.clone()));
     }
     // A pool whose whole daily budget is smaller than the claim's worst-case reservation
     // can never place it, so it does not count as a runtime that may hold the claim.
     let mut budget_refusals = Vec::new();
-    if overflow_candidate(&request.kind, &request.environment) {
+    if overflow_candidate(kind, environment) {
         for pool in &owner.overflow_pools {
             if allowed_runtimes
                 .as_ref()
                 .is_none_or(|allowed| allowed.contains(&pool.name))
             {
                 let runtime = pool.runtime();
-                match crate::overflow::budget_never_covers(pool, &request.resources) {
+                let pool_resources = submitted.clone();
+                match crate::overflow::budget_never_covers(pool, &pool_resources) {
                     Some(refusal) => {
-                        if runtime.satisfies(&request.resources, &required_capabilities) {
+                        if runtime.satisfies(&pool_resources, &required_capabilities) {
                             budget_refusals.push(refusal);
                         }
                     }
-                    None => permitted_runtimes.push(runtime),
+                    None => permitted_runtimes.push((runtime, pool_resources)),
                 }
             }
         }
     }
     if !permitted_runtimes
         .iter()
-        .any(|runtime| runtime.satisfies(&request.resources, &required_capabilities))
+        .any(|(runtime, claim)| runtime.satisfies(claim, &required_capabilities))
     {
         if !budget_refusals.is_empty() {
             return Err(AppError::new(
@@ -4497,8 +4557,9 @@ pub(crate) fn validate_submit(request: &SubmitRequest, owner: &OwnerInfo) -> Res
                 budget_refusals.join("; "),
             ));
         }
-        for (name, units) in &request.resources {
-            let resource_fits_any = permitted_runtimes.iter().any(|runtime| {
+        for name in resources.keys() {
+            let resource_fits_any = permitted_runtimes.iter().any(|(runtime, claim)| {
+                let units = &claim[name];
                 runtime.capacities.get(name).is_some_and(|cap| units <= cap)
                     && runtime
                         .max_claim
@@ -4515,7 +4576,7 @@ pub(crate) fn validate_submit(request: &SubmitRequest, owner: &OwnerInfo) -> Res
         for capability in &required_capabilities {
             let cap_fits_any = permitted_runtimes
                 .iter()
-                .any(|runtime| runtime.capabilities.contains(capability));
+                .any(|(runtime, _)| runtime.capabilities.contains(capability));
             if !cap_fits_any {
                 return Err(AppError::new(
                     "broker-resource-unavailable",
@@ -4599,12 +4660,15 @@ pub(crate) fn insert_check(
             "recovery proof must be a check",
         ));
     }
-    insert_request(connection, request, owner, None)
+    let (effective, decision) =
+        crate::claims::recommend(connection, request, &owner.resource_bindings)?;
+    insert_request(connection, &effective, owner, None)?;
+    crate::claims::insert(connection, &request.run_id, &decision)
 }
 
 pub fn submit(paths: &Paths, request: &SubmitRequest) -> Result<Value> {
     let owner = owner_info(paths)?;
-    validate_submit(request, &owner)?;
+    validate_submit_shape(request, &owner)?;
     let connection = open_protocol5(paths)?;
     connection
         .execute_batch("BEGIN IMMEDIATE")
@@ -4630,6 +4694,16 @@ pub fn submit(paths: &Paths, request: &SubmitRequest) -> Result<Value> {
             format!("run {} already exists", request.run_id),
         ));
     }
+    let (effective_request, decision) =
+        crate::claims::recommend(&connection, request, &owner.resource_bindings)?;
+    validate_placement_claims(
+        &effective_request.resources,
+        &request.resources,
+        &request.kind,
+        &request.environment,
+        &owner,
+    )?;
+    let request = &effective_request;
     let mut selected_gate_run_id = request.gate_run_id.clone();
     if request.kind == "merge" {
         let floor: i64 = metadata(&connection, "native_gate_floor")?
@@ -4692,6 +4766,7 @@ pub fn submit(paths: &Paths, request: &SubmitRequest) -> Result<Value> {
         }
     }
     insert_request(&connection, request, &owner, selected_gate_run_id)?;
+    crate::claims::insert(&connection, &request.run_id, &decision)?;
     set_metadata(&connection, "last_activity", &now(&connection)?)?;
     connection
         .execute_batch("COMMIT")
@@ -5664,6 +5739,9 @@ pub fn active_batch_owners(connection: &Connection) -> Result<BTreeMap<String, S
 }
 
 pub fn publication_failure_reason(run: &RunRecord, exit_status: i64) -> Option<&'static str> {
+    if run.failure_reason.as_deref() == Some("learned-limit-hit") {
+        return Some("memory-oom");
+    }
     if !matches!(run.kind.as_str(), "merge" | "land") {
         return None;
     }
@@ -6621,6 +6699,17 @@ fn apply_land_phase_update(
             "land phase transition or gate exit status is invalid",
         ));
     }
+    if phase == "publishing" || (phase == "gating" && gate_exit_status.is_some()) {
+        let owners = active_batch_owners(connection)?;
+        let measured = match owners.get(&run.run_id) {
+            Some(id) if id != &run.run_id => load_run(connection, id)?,
+            _ => run.clone(),
+        };
+        crate::claims::gate_checkpoint(connection, &measured)?;
+    }
+    if phase == "publishing" {
+        crate::claims::mark_publication(connection, run)?;
+    }
     connection
         .execute(
             "UPDATE runs SET phase = ?1, gate_exit_status = ?2, head_sha = ?3
@@ -7420,8 +7509,9 @@ pub fn reconcile_batch_on_leader_exit(
             params![leader.run_id],
         )
         .map_err(map_database_error)?;
-    let leader_requeue = leader.cancel_requested
-        || matches!(leader_status, "cancelled" | "interrupted" | "requeued");
+    let leader_requeue = (leader.cancel_requested
+        || matches!(leader_status, "cancelled" | "interrupted" | "requeued"))
+        && !crate::claims::publication_authority(connection, leader)?;
     for (member_id, orig_checkout, orig_env) in entries {
         if member_id == leader.run_id {
             continue;
@@ -8075,6 +8165,8 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
                  SELECT child_cpu_leases.* FROM child_cpu_leases
                  JOIN runs USING (run_id)
                  WHERE runs.status IN ('passed', 'failed', 'cancelled', 'interrupted');
+             DROP TABLE IF EXISTS claim_samples;
+             DROP TABLE IF EXISTS run_claims;
              DELETE FROM child_cpu_leases;
              DELETE FROM runs;
              DELETE FROM coordinator_meta;
@@ -8086,7 +8178,8 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
              INSERT INTO child_cpu_leases
                  SELECT * FROM rollback_backup.child_cpu_leases ORDER BY sequence;
              INSERT OR IGNORE INTO child_cpu_leases
-                 SELECT * FROM native_terminal_leases ORDER BY sequence;",
+                 SELECT * FROM native_terminal_leases ORDER BY sequence;
+             DELETE FROM coordinator_meta WHERE key = 'claim_learning_floor';",
         ))
         .map_err(map_database_error)?;
     connection

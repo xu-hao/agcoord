@@ -646,6 +646,7 @@ impl Broker {
             .execute_batch("COMMIT")
             .map_err(map_database_error)?;
         preempt::recover(&connection)?;
+        crate::claims::recover(&connection)?;
         crate::store::recover_land_batch_environments(&connection)?;
         overflow::recover(&connection)?;
         validate_child_cpu_leases(&connection)?;
@@ -1095,10 +1096,11 @@ impl Broker {
             let waited = overflow::waited(connection, &run.created_at)?;
             let excluded = exclusions.get(&run.run_id).unwrap_or(&none_excluded);
             for pool in &self.overflow_pools {
+                let resources = crate::claims::submitted_resources(connection, run)?;
                 let (offer, retry_in) = overflow::pool_offer_wait(
                     connection,
                     pool,
-                    &run.resources,
+                    &resources,
                     allowed_runtimes.as_ref(),
                     &required_capabilities,
                     excluded,
@@ -1453,9 +1455,9 @@ impl Broker {
         &self,
         connection: &Connection,
         run: &RunRecord,
-        status: &str,
-        exit_status: i64,
-        failure_reason: Option<&str>,
+        mut status: &str,
+        mut exit_status: i64,
+        mut failure_reason: Option<&str>,
     ) -> Result<()> {
         connection
             .execute_batch("BEGIN IMMEDIATE")
@@ -1471,6 +1473,42 @@ impl Broker {
             ));
         }
         let stop = preempt::pending_stop(connection, &current)?;
+        if status == "not-started" && crate::claims::publication_authority(connection, &current)? {
+            // A later batch gate may fail before starting after an earlier member
+            // published. Its ordinary overflow return must not restart that batch.
+            status = "failed";
+            failure_reason = Some(overflow::EXECUTOR_NOT_STARTED);
+        }
+        let retry = if stop.is_none() {
+            crate::claims::retry(connection, &current, status, failure_reason, &self.paths)?
+        } else {
+            crate::claims::Retry::None
+        };
+        if matches!(retry, crate::claims::Retry::Unavailable) {
+            status = "failed";
+            exit_status = 137;
+            failure_reason = Some("memory-retry-unavailable");
+            self.log_finish(&run.run_id,&["AGCoord: learned limit hit; no allowed runtime can hold the submitted claim, so the capped retry is unavailable".to_owned()]);
+        }
+        if matches!(retry, crate::claims::Retry::Queued) {
+            preempt::release(connection, &run.run_id)?;
+            if current.kind == "land" {
+                reconcile_batch_on_leader_exit(
+                    &self.paths,
+                    connection,
+                    &current,
+                    "requeued",
+                    137,
+                    None,
+                )?;
+            }
+            self.log_finish(&run.run_id, &["AGCoord: learned memory or tmpfs limit hit; requeued once at the submitted claim at its original position".to_owned()]);
+            connection
+                .execute_batch("COMMIT")
+                .map_err(map_database_error)?;
+            self.stop_at("finish-commit");
+            return Ok(());
+        }
         // A victim returns to the queue only when the attempt that was stopped left nothing
         // behind.  One whose cgroup or quota could not be reclaimed ends here instead, and
         // keeps the receipt that says so.
@@ -1682,6 +1720,8 @@ impl Broker {
                 ],
             )
             .map_err(map_database_error)?;
+        crate::claims::record(connection, &current, status, failure_reason, false)?;
+        crate::claims::release(connection, &run.run_id)?;
         preempt::release(connection, &run.run_id)?;
         let settled_at = overflow::clock(connection, &self.paths.state_dir)?;
         overflow::settle(connection, &current, started_remotely, &settled_at)?;
@@ -2628,7 +2668,7 @@ impl Broker {
         if changed {
             Self::save_resource_records(connection, run, &receipt, &state)?;
         }
-        Ok(())
+        crate::claims::sampled(connection, &run.run_id)
     }
 
     fn attach_resources(
@@ -2825,12 +2865,26 @@ impl Broker {
         connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(map_database_error)?;
-        let current = load_run(&connection, &queued.run_id)?;
+        let mut current = load_run(&connection, &queued.run_id)?;
         if current.status != "queued" {
             connection
                 .execute_batch("ROLLBACK")
                 .map_err(map_database_error)?;
             return Ok(());
+        }
+        if pool.is_some() {
+            current.resources = crate::claims::submitted_resources(&connection, &current)?;
+            current.resource_receipt = resources::initial_receipt(&current.resources);
+            connection
+                .execute(
+                    "UPDATE runs SET resources_json=?1,resource_receipt_json=?2 WHERE run_id=?3",
+                    params![
+                        serde_json::to_string(&current.resources).unwrap(),
+                        current.resource_receipt.to_string(),
+                        current.run_id
+                    ],
+                )
+                .map_err(map_database_error)?;
         }
         let phase = if current.kind == "land" {
             "preflight"
@@ -2844,6 +2898,7 @@ impl Broker {
                 params![phase, now(&connection)?, current.run_id],
             )
             .map_err(map_database_error)?;
+        crate::claims::retain(&connection, &current)?;
         if let Some(pool) = pool {
             // The placement and its budget reservation commit with the admission.
             let log_offset =

@@ -913,6 +913,20 @@ record, for three budget days after it settles. Any command that opens the spool
 serving broker, adds the stage columns to a placements table written before they existed, so
 `agc show` reads such a spool before its broker is restarted.
 
+#### Overflow claims
+
+Every pool uses all submitted claims. This applies to placement, capacity and
+`max_claim` checks, executor limits, budget reservations, and waiting demand,
+regardless of the pool's capabilities. Local admission and enforcement continue
+to use learned claims. A pre-start overflow refusal restores the local claim
+before considering whether the job has another allowed runtime, preserving its
+row and sequence; a row already retried at the ceiling stays at the ceiling.
+
+Overflow executors report stages, not enforced usage or limit hits. Their
+receipts therefore do not train history or trigger memory retries. Exit 137
+alone never proves a memory hit. Trusted attested overflow learning is deferred
+to [overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
+
 #### Preparing jobs
 
 A placed job is `running` in its row from its placement, but its command has not started until
