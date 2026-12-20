@@ -1641,3 +1641,44 @@ def test_owner_lock_publishes_starting_identity_before_opening_spool(tmp_path):
     assert record["build"] != "old"
     assert record["process_start_token"]
     assert not (state / "queue.sqlite3").exists()
+
+
+@pytest.mark.parametrize("command", ["snapshot", "submit"])
+def test_clients_retry_expected_starting_owner_until_serving(tmp_path, monkeypatch, command):
+    import fcntl
+    from agcoord import queue
+    from conftest import RunningCoordinator
+
+    state = tmp_path / "state"
+    broker = RunningCoordinator(state, idle_timeout=None)
+    try:
+        broker.start()
+    finally:
+        broker.stop()
+    record = dict(line.split("=", 1) for line in (state / "broker.lock").read_text().splitlines())
+    record.update(
+        pid=str(os.getpid()), phase="starting",
+        process_start_token=Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19],
+    )
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    transitions = []
+    with (state / "broker.lock").open("w+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        def publish():
+            lock.seek(0)
+            lock.truncate()
+            lock.write("".join(f"{key}={value}\n" for key, value in record.items()))
+            lock.flush()
+        publish()
+        def serve(_interval):
+            transitions.append("serving")
+            record["phase"] = "serving"
+            publish()
+        monkeypatch.setattr(queue.time, "sleep", serve)
+        client = CoordinatorClient(state_dir=state, autostart=False)
+        if command == "snapshot":
+            assert client.snapshot()["broker_pid"] == os.getpid()
+        else:
+            assert client.submit(["/bin/true"], checkout=str(checkout), label="after startup").startswith("check-")
+        assert transitions == ["serving"]
