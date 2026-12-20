@@ -17508,3 +17508,150 @@ fn a_blocking_wait_given_a_log_offset_also_returns_once_the_log_grows_past_it() 
     fs::write(&release, "release").unwrap();
     wait_status(&state, "check-printing", "passed");
 }
+
+// Recorded kernel metrics, never real memory pressure, drive claim learning.
+const GIB: u64 = 1024 * MIB;
+
+struct LearnedClaimsFixture {
+    directory: TestDirectory,
+    broker: RunningBroker,
+    state: PathBuf,
+    root: PathBuf,
+    checkout: PathBuf,
+    entered: PathBuf,
+    release: PathBuf,
+}
+
+impl LearnedClaimsFixture {
+    fn new() -> Self {
+        let directory = TestDirectory::new("learned-claims");
+        let state = directory.path().join("state");
+        let root = directory.path().join("delegated");
+        let checkout = directory.path().join("checkout");
+        for path in [&state, &root, &checkout] { fs::create_dir(path).unwrap(); }
+        fs::write(state.join("config.json"), serde_json::to_vec(&json!({
+            "bindings": {
+                "memory": {"backend":"cgroup-v2", "kind":"memory", "mode":"required", "unit":"bytes"},
+                "tmpfs": {"backend":"cgroup-v2", "kind":"tmpfs", "mode":"required", "unit":"bytes"},
+                "tmpfs_inodes": {"backend":"cgroup-v2", "kind":"inodes", "mode":"required", "unit":"inodes"}
+            }, "cgroup_root":root,
+        })).unwrap()).unwrap();
+        let broker = RunningBroker::start_with_options(&state,
+            &[("jobs",1),("memory",16*GIB),("tmpfs",8*GIB),("tmpfs_inodes",128)],
+            &["--cgroup-fixture",root.to_str().unwrap()]);
+        let entered = directory.path().join("entered");
+        let release = directory.path().join("release");
+        Self { directory, broker, state, root, checkout, entered, release }
+    }
+
+    fn command(&self) -> Vec<String> { blocking_command(&self.entered, &self.release, None) }
+
+    fn submit(&self, id: &str, command: Vec<String>, memory: u64, env: &[(&str,&str)]) -> Value {
+        let result = submit_with_resources_and_environment(&self.state, &Submission {
+            run_id:id, kind:"check", repository:"repo-a", checkout:&self.checkout,
+            command, gate_run_id:None,
+        }, &[("memory",memory),("tmpfs",memory/2),("tmpfs_inodes",128)], env);
+        assert!(result.status.success(), "{}",String::from_utf8_lossy(&result.stderr));
+        wait_for(|| self.entered.exists());
+        wait_status(&self.state,id,"running")
+    }
+
+    fn finish(&self, id: &str, peak: u64) -> Value {
+        let leaf = only_cgroup_leaf(&self.root);
+        fs::write(leaf.join("memory.peak"),peak.to_string()).unwrap();
+        fs::write(&self.release,"release").unwrap();
+        let row = wait_status(&self.state,id,"passed");
+        fs::remove_file(&self.release).unwrap();
+        fs::remove_file(&self.entered).unwrap();
+        row
+    }
+
+    fn seed(&self) {
+        for index in 0..3 {
+            let id = format!("sample-{index}");
+            self.submit(&id,self.command(),8*GIB,&[]);
+            self.finish(&id,GIB);
+        }
+    }
+}
+
+impl Drop for LearnedClaimsFixture {
+    fn drop(&mut self) {
+        // All workers, even those left by a failed assertion, end before their broker.
+        fs::write(&self.release,"release").unwrap();
+        if self.broker.child.is_some() { assert!(self.broker.terminate().success()); }
+    }
+}
+
+#[test]
+fn learned_claims_use_three_enforced_samples_and_preserve_other_resources() {
+    let fixture = LearnedClaimsFixture::new();
+    for index in 0..3 {
+        let id = format!("sample-{index}");
+        let row = fixture.submit(&id,fixture.command(),8*GIB,&[]);
+        assert_eq!(row["resources"]["memory"],8*GIB);
+        fixture.finish(&id,GIB);
+    }
+    let row = fixture.submit("learned",fixture.command(),8*GIB,&[]);
+    assert_eq!(row["resources"]["memory"],2*GIB);
+    assert_eq!(row["resources"]["tmpfs"],GIB);
+    assert_eq!(row["resources"]["tmpfs_inodes"],128);
+    assert_eq!(row["submitted_resources"]["memory"],8*GIB);
+    assert_eq!(row["claim_basis"]["memory"],json!({"samples":3,"highest_peak":GIB}));
+    fixture.finish("learned",GIB);
+}
+
+#[test]
+fn learned_claims_are_capped_and_opt_out_uses_the_submission_exactly() {
+    let fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let row = fixture.submit("capped",fixture.command(),GIB/2,&[]);
+    assert_eq!(row["resources"]["memory"],GIB/2);
+    assert_eq!(row["resources"]["tmpfs"],GIB/4);
+    fixture.finish("capped",GIB/4);
+    let row = fixture.submit("opt-out",fixture.command(),8*GIB,&[("_AGCOORD_NO_LEARNED_CLAIMS","1")]);
+    assert_eq!(row["resources"],row["submitted_resources"]);
+    assert_eq!(row["claim_learning"],false);
+    fixture.finish("opt-out",GIB);
+}
+
+#[test]
+fn learned_claims_identity_removes_full_git_ids_but_keeps_commands_distinct() {
+    let fixture = LearnedClaimsFixture::new();
+    let mut command = fixture.command();
+    command.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());
+    let first = fixture.submit("first",command.clone(),8*GIB,&[]);
+    fixture.finish("first",GIB);
+    *command.last_mut().unwrap() = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+    let second = fixture.submit("second",command.clone(),8*GIB,&[]);
+    assert_eq!(first["claim_identity"],second["claim_identity"]);
+    assert!(first["claim_identity"].is_object());
+    fixture.finish("second",GIB);
+    command.push("different-command".into());
+    let third = fixture.submit("third",command,8*GIB,&[]);
+    assert_ne!(first["claim_identity"],third["claim_identity"]);
+    fixture.finish("third",GIB);
+}
+
+#[test]
+fn learned_claims_memory_hit_retries_once_at_cap_at_the_original_sequence() {
+    let fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let row = fixture.submit("retry",fixture.command(),8*GIB,&[]);
+    assert_eq!(row["resources"]["memory"],2*GIB);
+    let leaf = only_cgroup_leaf(&fixture.root);
+    fs::write(leaf.join("memory.events"),"high 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n").unwrap();
+    wait_for(|| status(&fixture.state,"retry")["resource_receipt"]["events"].as_array().unwrap()
+        .iter().any(|event|event["code"]=="memory-max-hit"));
+    // Kill the observed first attempt; its receipt supplies the lower bound sample.
+    signal_process(row["worker_pid"].as_u64().unwrap() as u32,"-KILL");
+    wait_for(||status(&fixture.state,"retry")["memory_retry"]==true);
+    let retried = wait_status(&fixture.state,"retry","running");
+    assert_eq!(retried["sequence"],row["sequence"]);
+    assert_eq!(retried["resources"]["memory"],8*GIB);
+    assert_ne!(retried["worker_pid"],row["worker_pid"]);
+    fixture.finish("retry",GIB);
+    let next = fixture.submit("after-hit",fixture.command(),8*GIB,&[]);
+    assert_eq!(next["resources"]["memory"],3*GIB);
+    fixture.finish("after-hit",GIB);
+}
