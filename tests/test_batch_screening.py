@@ -12,7 +12,10 @@ import sys
 import pytest
 
 from agcoord.queue import CoordinatorError, wait
-from conftest import HANG_GUARD, RunningCoordinator, caller_environment, native_broker_executable
+from conftest import (
+    HANG_GUARD, RunningCoordinator, _broker_listening, caller_environment,
+    native_broker_executable, wait_for, write_broker_config,
+)
 from test_land_batch import _env_with_gh, _install_stateful_gh, _python, _setup_remote_and_worktrees
 
 
@@ -235,6 +238,78 @@ def test_incompatibilities_take_precedence_over_batch_size(tmp_path, limit):
                 client.cancel(run_id)
             assert queued == expected
         assert wait(client, ids[1])["status"] == "passed"
+
+
+@pytest.mark.parametrize("released", [False, True], ids=["fixture", "0.17.1"])
+def test_offline_status_of_queued_land_before_upgrade(tmp_path, released):
+    if released:
+        executable = os.environ.get("AGCOORD_TEST_LEGACY_BROKER")
+        python = os.environ.get("AGCOORD_TEST_RELEASED_CLIENT_PYTHON")
+        if not executable or not python:
+            pytest.skip("provide a test-owned 0.17.1 broker and released-client Python")
+    else:
+        executable = str(native_broker_executable())
+        python = sys.executable
+
+    state = tmp_path / "state"
+    checkouts, env = requests(tmp_path, 1)
+    write_broker_config(
+        state, native_broker={"path": executable, "allow_development": True}, stop_grace=0,
+    )
+    with pause(tmp_path, "hold") as (code, entered):
+        owner = subprocess.Popen([
+            executable, "serve", "--state-dir", str(state), "--capacity", "jobs=1",
+        ], stderr=subprocess.PIPE)
+        try:
+            wait_for(lambda: _broker_listening(state), "broker did not listen", timeout=HANG_GUARD)
+            submitted = subprocess.run([
+                python, *(["-I"] if released else []), "-c", """
+import os, sys
+from agcoord.queue import CoordinatorClient
+client = CoordinatorClient(state_dir=sys.argv[1], autostart=False)
+options = dict(checkout=sys.argv[2], label="before upgrade", resources={"jobs": 1},
+               caller_pid=os.getppid())
+client.submit([sys.executable, "-c", sys.argv[3]], kind="check", **options)
+print(client.submit_land("github", 1, ["true"], **options))
+""", str(state), str(checkouts[1]), code,
+            ], env=env, capture_output=True, text=True, timeout=HANG_GUARD)
+            assert submitted.returncode == 0, submitted.stderr
+            land = submitted.stdout.strip()
+            entered()
+        finally:
+            owner.terminate()
+            try:
+                _, stderr = owner.communicate(timeout=HANG_GUARD)
+            except subprocess.TimeoutExpired:
+                owner.kill()
+                owner.wait()
+                raise
+        assert owner.returncode == 0, stderr
+
+    with closing(sqlite3.connect(state / "queue.sqlite3")) as db:
+        if not released:
+            # Exercise the same protocol-5 layout in CI without a release binary.
+            db.executescript("""
+                DROP TRIGGER clear_land_batch_wait;
+                DROP TABLE land_batch_wait;
+                DROP TABLE land_gate_paths;
+                DELETE FROM coordinator_meta WHERE key = 'gate_path';
+            """)
+        def schema():
+            return db.execute("""
+                SELECT key FROM coordinator_meta WHERE key = 'gate_path'
+                UNION SELECT name FROM sqlite_master WHERE name IN ('land_gate_paths', 'land_batch_wait')
+            """).fetchall()
+
+        assert schema() == []
+        result = subprocess.run([
+            native_broker_executable(), "status", "--state-dir", str(state), "--run-id", land,
+        ], capture_output=True, text=True, timeout=HANG_GUARD)
+        assert result.returncode == 0, result.stderr
+        row = json.loads(result.stdout)
+        assert row["status"] == "queued"
+        assert row["not_batched"] is None
+        assert schema() == []
 
 
 def test_missing_batch_wait_table_is_not_a_null_reason(tmp_path):
