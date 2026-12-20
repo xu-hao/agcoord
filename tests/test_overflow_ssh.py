@@ -217,6 +217,14 @@ elif argv[0] == "build":
     identifier = (state / "build-id").read_text() if (state / "build-id").exists() else "ab" * 32
     print("sha256:" + identifier)
 elif argv[0] == "run":
+    if (state / "image-path").exists():
+        image = next(i for i, arg in enumerate(argv) if arg.startswith("agcoord-run:"))
+        environment = {"PATH": (state / "image-path").read_text()}
+        for option in argv[:image]:
+            if option.startswith("--env="):
+                name, value = option[6:].split("=", 1)
+                environment[name] = value
+        os.execve(argv[image + 1], argv[image + 1:], environment)
     (state / "run-started").touch()
     print("remote output", flush=True)
     deadline = time.monotonic() + 20

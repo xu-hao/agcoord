@@ -321,12 +321,13 @@ class RunningCoordinator:
             except subprocess.TimeoutExpired:
                 process.send_signal(signal.SIGTERM)
             try:
-                process.wait(timeout=10)
+                process.wait(timeout=HANG_GUARD)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=10)
                 raise AssertionError(
-                    f"the native broker did not stop on SIGTERM: {self.stderr_text()}"
+                    f"the native broker failed to stop on SIGTERM "
+                    f"(exit {process.returncode} after kill): {self.stderr_text()}"
                 )
         assert process.returncode == 0, (
             f"the native broker exited with {process.returncode}: {self.stderr_text()}"

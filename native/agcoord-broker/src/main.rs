@@ -1,3 +1,4 @@
+mod batch_wait;
 mod broker;
 mod cgroup;
 mod claims;
@@ -913,6 +914,7 @@ struct BatchArgs {
     checkout: Option<PathBuf>,
     head_sha: Option<String>,
     members_json: Option<String>,
+    screened_json: Option<String>,
     target_branch: Option<String>,
     max_batch_size: Option<u64>,
     step_json: Option<String>,
@@ -962,6 +964,7 @@ fn parse_batch_args(arguments: &[String], allowed: &[&str]) -> Result<(Paths, Ba
             "--checkout" => parsed.checkout = Some(PathBuf::from(value)),
             "--head" => parsed.head_sha = Some(value),
             "--members-json" => parsed.members_json = Some(value),
+            "--screened-json" => parsed.screened_json = Some(value),
             "--target-branch" => parsed.target_branch = Some(value),
             "--max-batch-size" => {
                 parsed.max_batch_size = Some(
@@ -1037,7 +1040,12 @@ fn require_batch_identity(args: &BatchArgs) -> Result<(String, u32, String, Path
 fn parse_claim_batch(arguments: &[String]) -> Result<(Paths, BatchClaimRequest)> {
     let (paths, args) = parse_batch_args(
         arguments,
-        &["--members-json", "--target-branch", "--max-batch-size"],
+        &[
+            "--members-json",
+            "--target-branch",
+            "--max-batch-size",
+            "--screened-json",
+        ],
     )?;
     let (run_id, worker_pid, worker_start_token, checkout, head_sha) =
         require_batch_identity(&args)?;
@@ -1055,6 +1063,12 @@ fn parse_claim_batch(arguments: &[String]) -> Result<(Paths, BatchClaimRequest)>
             checkout,
             head_sha,
             member_run_ids,
+            screened: args
+                .screened_json
+                .as_deref()
+                .map(batch_wait::parse_screened)
+                .transpose()?
+                .unwrap_or_default(),
             target_branch: args.target_branch,
             max_batch_size: args.max_batch_size,
         },
