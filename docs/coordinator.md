@@ -1316,8 +1316,9 @@ without Docker, Podman. The steps have these names in messages:
 
 The copies are in `<state-dir>/images/`, one directory per content ID:
 
-- `rootfs/` holds the image's files. All of them belong to the user who ran `prepare`, and the
-  image's own device files in `/dev` are left out.
+- `rootfs/` holds the image's files. All of them belong to the user who ran `prepare`. The image's
+  own device files in `/dev` are left out, and a directory that its owner may not list is opened
+  to the owner.
 - `image.json` holds what an image keeps outside its files (`environment`, `user` and
   `working_directory`), the number of entries, the disk they use, and a digest for the check.
 - `use.json` holds the time of the last use and the processes that use the copy.
