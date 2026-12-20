@@ -108,3 +108,18 @@ does not support privileged containers. See the
 Every overflow pool uses submitted memory and tmpfs claims. Local admission and
 enforcement keep learning; pool capabilities do not enable overflow learning.
 See [overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615) for the attestation work.
+
+Review `agc repo-config`. Remove `no_overflow = true` from the applicable table when
+portable jobs should overflow by default, or retain it and pass `--overflow` explicitly
+for selected jobs. `--overflow` requires a valid declaration and overrides that TOML
+default; it does not force remote placement. The local runtime remains preferred when
+allowed and suitable. Select a pool with `--runtime POOL_NAME` to test remote placement.
+
+## 4. Register a pool and validate a real job
+
+Continue with [Set up an SSH overflow pool](overflow_ssh.md) or
+[Set up a Google Cloud overflow pool](overflow_gcp.md). Both guides register a pool,
+route a smoke test, inspect the job's placement and output, and check cleanup. Every
+resource in the effective job claim must appear in the pool's capacities, including
+repository defaults and the implicit `jobs=1` claim. A missing declaration keeps default
+jobs local; an invalid declaration refuses submission unless `--no-overflow` skips it.

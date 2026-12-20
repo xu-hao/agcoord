@@ -841,7 +841,7 @@ built-in executors report what they observe:
 | --- | --- | --- | --- | --- |
 | `overflow-gcp-batch` | job image pushed | Batch job submitted | job first seen `SCHEDULED` | job first seen `RUNNING` or `SUCCEEDED` |
 | `overflow-gcp-run` | job image pushed | execution started | never | execution first seen with a running task, or succeeded |
-| `overflow-ssh` | job image built on the destination | never | never | just before the remote command is authorized |
+| `overflow-ssh` | job image built on the destination | never | never | just before the remote container is started |
 
 A failed `image-pushed` or `scheduled` report is written to the job's log and not sent again. The
 Batch and Cloud Run executors send a failed or refused `submitted` report again at each later
@@ -849,7 +849,7 @@ state poll, up to 12 reports, so a lost report does not turn a wait for a machin
 failure. A `running` report that fails or is refused is retried: the Batch and Cloud Run executors
 send it again at each later state poll, and after 12 failed reports they end the job without a
 verdict (exit status 125, `failure_reason=overflow-executor-failed`) and delete the remote job.
-The SSH executor sends it up to three times, a second apart, before it starts the command, and
+The SSH executor sends it up to three times, a second apart, before it starts the container, and
 if none is accepted it exits 123 without starting anything, so the job is requeued. An executor
 that never reports `running`, such as one written before this callback existed, is bounded by the
 start wait alone and is stopped when it runs out.
@@ -863,9 +863,8 @@ its placement, and the broker refuses a `running` report once the start wait has
 placement, so the runtime ends less than `max_start_wait` plus `max_runtime` after the task's
 start. The built-in executors therefore set the provider's limit to `max_start_wait` plus
 `max_runtime` plus 60 seconds, for the broker's pass, the stop, and any difference between the
-provider's clock and the broker's. The SSH executor reports `running` before it starts the
-command, so the destination's own runtime bound ends after the broker's. In measured mode
-the waiting supervisor may already exist while no carried command has been authorized.
+provider's clock and the broker's. The SSH executor reports `running` before it starts the container, so the destination's
+limit, `max_runtime` from the container's start, ends after the broker's.
 
 When the start wait runs out before `running` is reported, the broker stops the executor like a
 cancelled job with `failure_reason=overflow-start-wait-exceeded`. An executor that then exits

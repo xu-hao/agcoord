@@ -16,8 +16,7 @@ versioning; dates use ISO 8601.
   submitted and learned claims, sample basis, and retry receipt; `--no-learned-claims`
   uses the submitted envelope exactly. Once any batch member gains publication
   authority, no member restarts, including after the publishing member finishes.
-  Released 0.17.1 clients complete reduced land callbacks, and repeated overflow
-  placements preserve each attempt's budget charge. A pre-start overflow refusal restores
+  Released 0.17.1 clients complete reduced land callbacks. A pre-start overflow refusal restores
   the local learned claim and queue position. Recent receipts seed learning
   in one atomic startup transaction.
 
