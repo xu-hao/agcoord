@@ -17941,7 +17941,7 @@ fn learned_claims_placement_and_pool_max_claim_use_the_learned_envelope() {
 
 #[test]
 fn learned_claims_refuse_deleted_or_extra_current_decision_fields() {
-    let fixture = LearnedClaimsFixture::new();
+    let mut fixture = LearnedClaimsFixture::new();
     fixture.submit("current", fixture.command(), 8 * GIB, &[]);
     fixture.finish("current", GIB);
     let database = Connection::open(fixture.state.join("queue.sqlite3")).unwrap();
@@ -17979,6 +17979,31 @@ fn learned_claims_refuse_deleted_or_extra_current_decision_fields() {
             "broker-row-invalid"
         );
     }
+    assert!(fixture.broker.terminate().success());
+    let refused = output_within_hang_guard(Command::new(BROKER).args([
+        "serve",
+        "--state-dir",
+        state_argument(&fixture.state),
+        "--idle-timeout",
+        "1",
+        "--capacity",
+        "jobs=1",
+        "--capacity",
+        "cpu=2",
+        "--capacity",
+        "memory=17179869184",
+        "--capacity",
+        "tmpfs=8589934592",
+        "--capacity",
+        "tmpfs_inodes=128",
+        "--cgroup-fixture",
+        fixture.root.to_str().unwrap(),
+    ]));
+    assert!(!refused.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
+        "broker-row-invalid"
+    );
 }
 
 #[test]
