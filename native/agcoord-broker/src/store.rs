@@ -7955,6 +7955,8 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
                  SELECT child_cpu_leases.* FROM child_cpu_leases
                  JOIN runs USING (run_id)
                  WHERE runs.status IN ('passed', 'failed', 'cancelled', 'interrupted');
+             DROP TABLE IF EXISTS claim_samples;
+             DROP TABLE IF EXISTS run_claims;
              DELETE FROM child_cpu_leases;
              DELETE FROM runs;
              DELETE FROM coordinator_meta;
@@ -7966,7 +7968,8 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
              INSERT INTO child_cpu_leases
                  SELECT * FROM rollback_backup.child_cpu_leases ORDER BY sequence;
              INSERT OR IGNORE INTO child_cpu_leases
-                 SELECT * FROM native_terminal_leases ORDER BY sequence;",
+                 SELECT * FROM native_terminal_leases ORDER BY sequence;
+             DELETE FROM coordinator_meta WHERE key = 'claim_learning_floor';",
         ))
         .map_err(map_database_error)?;
     connection
