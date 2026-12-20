@@ -342,6 +342,7 @@ def _parser() -> argparse.ArgumentParser:
         help="seconds between checks of the job's state and output (default: 5)",
     )
     add_build_cache_option(parser)
+    parser.add_argument("--memory-readings-v1", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     return parser
 

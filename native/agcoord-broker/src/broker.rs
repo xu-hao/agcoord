@@ -194,6 +194,11 @@ impl Broker {
         let submitted = match pool {
             Some(pool) => {
                 let mut command = pool.executor.clone();
+                // A current-release executor must refuse before launching reduced work,
+                // rather than silently ignoring a newer broker's reading environment.
+                if crate::overflow_memory::measures(pool) {
+                    command.push("--memory-readings-v1".to_owned());
+                }
                 command.push("--".to_owned());
                 command.extend(run.command.clone());
                 command

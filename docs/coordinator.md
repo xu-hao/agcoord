@@ -918,7 +918,9 @@ serving broker, adds the stage columns to a placements table written before they
 The broker selects an envelope by executor implementation. Direct `agc overflow-ssh`
 and `agc overflow-gcp-batch` commands (including their `python -m` entry points) learn
 memory. Shell wrappers, custom executors and Cloud Run use all submitted claims.
-Capability strings do not enable learning. Local enforcement still learns memory and
+Capability strings do not enable learning. The broker adds `--memory-readings-v1`
+to supported executor commands; an older executor rejects this option before running
+the job rather than silently ignoring the reading environment. Local enforcement still learns memory and
 tmpfs. On SSH and Batch, all other claims stay submitted; memory is never below
 submitted tmpfs. Admission, pool `max_claim`, budget reservation and waiting demand
 use the same destination envelope. An unsupported or unavailable measurement never
