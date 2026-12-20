@@ -1423,7 +1423,8 @@ class CoordinatorClient:
             raise CoordinatorError(
                 "live protocol-5 owner is not the native Rust broker"
             )
-        if owner.get("phase") not in {"starting", "serving"} and not self.host_maintenance:
+        legacy_maintenance = self.host_maintenance and "phase" not in owner
+        if owner.get("phase") not in {"starting", "serving"} and not legacy_maintenance:
             raise CoordinatorError(
                 "native broker lacks current startup ownership metadata; drain it with "
                 "its matching client before upgrading",
