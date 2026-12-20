@@ -1916,6 +1916,7 @@ pub fn handle_unstarted_exit(
         None
     };
     let excluded = excluded_pools(connection, &run.run_id)?;
+    let local_resources = crate::claims::local_resources(connection, run)?;
     let runtime_left = backoff.is_some()
         || environment_json
             .as_deref()
@@ -1923,6 +1924,7 @@ pub fn handle_unstarted_exit(
             .is_none_or(|environment| {
                 runtime_remains(
                     &environment,
+                    &local_resources,
                     &run.resources,
                     pools,
                     local_runtime,
@@ -1953,7 +1955,7 @@ pub fn handle_unstarted_exit(
                 params![run.run_id, next_returns as i64],
             )
             .map_err(map_database_error)?;
-        let fresh_receipt = serde_json::to_string(&initial_receipt(&run.resources)).unwrap();
+        let fresh_receipt = serde_json::to_string(&initial_receipt(&local_resources)).unwrap();
         connection
             .execute(
                 "UPDATE runs
@@ -1973,9 +1975,16 @@ pub fn handle_unstarted_exit(
                         checkout = ?1,
                         resource_receipt_json = ?2,
                         resource_state_json = '{}',
-                        environment_json = ?3
+                        environment_json = ?3,
+                        resources_json = ?5
                   WHERE run_id = ?4",
-                params![orig_checkout, fresh_receipt, orig_env, run.run_id],
+                params![
+                    orig_checkout,
+                    fresh_receipt,
+                    orig_env,
+                    run.run_id,
+                    serde_json::to_string(&local_resources).unwrap()
+                ],
             )
             .map_err(map_database_error)?;
         return Ok(Some(match backoff {
@@ -2029,6 +2038,7 @@ pub fn handle_unstarted_exit(
 /// excluded from.
 pub fn runtime_remains(
     environment: &BTreeMap<String, String>,
+    local_resources: &BTreeMap<String, u64>,
     resources: &BTreeMap<String, u64>,
     pools: &[Pool],
     local_runtime: &Runtime,
@@ -2042,7 +2052,7 @@ pub fn runtime_remains(
             .as_ref()
             .is_none_or(|allowed| allowed.contains(name))
     };
-    (may(LOCAL_RUNTIME) && local_runtime.satisfies(resources, &required))
+    (may(LOCAL_RUNTIME) && local_runtime.satisfies(local_resources, &required))
         || pools.iter().any(|pool| {
             may(&pool.name)
                 && !excluded.contains(&pool.name)
@@ -2548,6 +2558,15 @@ pub fn public_pools(
     placed: &BTreeMap<String, String>,
     now: &str,
 ) -> Result<Value> {
+    // Waiting demand uses the same envelope as placement and pool max_claim.
+    let queued = queued
+        .iter()
+        .map(|run| {
+            let mut submitted = run.clone();
+            submitted.resources = crate::claims::submitted_resources(connection, run)?;
+            Ok(submitted)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let has_state_table = table_present(connection, "overflow_pool_state")?;
     let exclusions = exclusions(connection)?;
     let mut selected = Vec::new();
@@ -2611,7 +2630,7 @@ pub fn public_pools(
         object.insert("allocations".to_owned(), json!(allocations));
         object.insert(
             "waiting".to_owned(),
-            json!(waiting_claims(&pool.capacities, queued, |run| {
+            json!(waiting_claims(&pool.capacities, &queued, |run| {
                 crate::store::overflow_candidate(&run.kind, &run.environment)
                     && parse_placement_constraints(&run.environment).is_ok_and(
                         |(allowed, required)| {

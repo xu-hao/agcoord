@@ -278,6 +278,53 @@ or tmpfs, and `events` records throttling or limit hits with stable codes. A CPU
 below the claim means the next claim can shrink; a throttle event means it should grow.
 Admission-only names carry empty `applied`, `peak`, and `events` fields.
 
+### Read learned claims
+
+Memory and tmpfs submissions are ceilings. After three eligible receipts for the same
+repository, kind, and command, the broker may reserve and enforce less, using the
+[learned claims rule](concepts.md#learned-memory-and-tmpfs-claims). Keep a ceiling that
+can accommodate the command's largest expected use. Use `--no-learned-claims` when a
+submission must use that exact envelope.
+
+Every overflow pool runs at all submitted claims, including SSH, Batch, Cloud Run
+and custom executors, regardless of capabilities. Pool capacity, `max_claim`, budget
+reservations and waiting demand use that envelope. Learning applies to local
+admission and enforcement. Attested overflow learning is deferred to
+[overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
+
+`agc show` and the TUI display the claim identity, submitted resources, learned
+resources, and basis for each byte resource. For the example with an 8 GiB ceiling
+and a highest peak of 2.6 GiB, the relevant `agc show` lines are:
+
+```text
+Submitted resources: jobs=1, memory=8589934592
+Learned resources: jobs=1, memory=4294967296
+Claim basis: memory: 3 samples, highest peak 2791728742
+Claim learning: enabled · Memory retry: no
+```
+
+JSON exposes `claim_identity`, `submitted_resources`, `learned_resources`,
+`claim_basis` (`samples` and `highest_peak` per resource), `claim_learning`,
+`memory_retry`, and `memory_retry_receipt`. `resources` and the receipt's `requested`
+are the effective envelope for the current attempt. They show the submitted envelope
+on every overflow destination and after a limit-hit retry; `learned_resources` retains the first recommendation
+and `memory_retry_receipt` retains the hit attempt's receipt. Readable show and the
+TUI modal print this prior receipt under `Memory retry receipt`, including its
+applied limit, peak and hit events. A pre-start overflow refusal returns the row
+to local admission at its learned claim, unless it already used its capped retry.
+A retry appears in the
+log as:
+
+```text
+AGCoord: learned memory or tmpfs limit hit; requeued once at the submitted claim at its original position
+```
+
+Wait for that row; its original submission still returns the final attempt's result.
+
+If a hit cannot be retried because no allowed runtime fits the submitted ceiling,
+the row ends with `failure_reason: memory-retry-unavailable`. Allow a runtime that
+can hold that ceiling before resubmitting.
+
 ## Parallel tools inside one job
 
 One job owns one CPU budget for its entire process tree. Tools that fan out must divide it
