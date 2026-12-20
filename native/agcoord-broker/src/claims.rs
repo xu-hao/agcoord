@@ -411,12 +411,7 @@ pub fn decision(connection: &Connection, run: &RunRecord) -> Result<Value> {
     let learned = resource_map(&value["learned"]).ok_or_else(invalid)?;
     if submitted.keys().ne(learned.keys())
         || learned.iter().any(|(name, units)| *units > submitted[name])
-        || run.resources
-            != if value["retried"] == true {
-                submitted.clone()
-            } else {
-                learned.clone()
-            }
+        || (run.resources != submitted && (value["retried"] == true || run.resources != learned))
         || (value["enabled"] == false && submitted != learned)
         || !value["basis"].as_object().is_some_and(|basis| {
             basis.iter().all(|(name, basis)| {
@@ -560,6 +555,40 @@ pub fn insert(connection: &Connection, run_id: &str, decision: &Value) -> Result
         )
         .map_err(map_database_error)?;
     Ok(())
+}
+
+pub fn pool_claims(
+    resources: &BTreeMap<String, u64>,
+    submitted: &BTreeMap<String, u64>,
+    pool: &crate::overflow::Pool,
+    kind: impl Fn(&str) -> String,
+) -> BTreeMap<String, u64> {
+    let unmeasured = resources.iter().any(|(name, units)| {
+        submitted[name] > *units
+            && !pool
+                .capabilities
+                .contains(&format!("{}-receipts-v1", kind(name)))
+    });
+    if unmeasured {
+        submitted.clone()
+    } else {
+        resources.clone()
+    }
+}
+
+pub fn for_pool(
+    connection: &Connection,
+    run: &RunRecord,
+    pool: &crate::overflow::Pool,
+) -> Result<BTreeMap<String, u64>> {
+    let decision = decision(connection, run)?;
+    let submitted = resource_map(&decision["submitted"]).ok_or_else(invalid)?;
+    Ok(pool_claims(&run.resources, &submitted, pool, |name| {
+        run.resource_contract[name]["kind"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }))
 }
 
 fn parse_peaks(raw: &str) -> Result<Value> {

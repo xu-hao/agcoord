@@ -1095,10 +1095,11 @@ impl Broker {
             let waited = overflow::waited(connection, &run.created_at)?;
             let excluded = exclusions.get(&run.run_id).unwrap_or(&none_excluded);
             for pool in &self.overflow_pools {
+                let resources = crate::claims::for_pool(connection, run, pool)?;
                 let (offer, retry_in) = overflow::pool_offer_wait(
                     connection,
                     pool,
-                    &run.resources,
+                    &resources,
                     allowed_runtimes.as_ref(),
                     &required_capabilities,
                     excluded,
@@ -2859,12 +2860,26 @@ impl Broker {
         connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(map_database_error)?;
-        let current = load_run(&connection, &queued.run_id)?;
+        let mut current = load_run(&connection, &queued.run_id)?;
         if current.status != "queued" {
             connection
                 .execute_batch("ROLLBACK")
                 .map_err(map_database_error)?;
             return Ok(());
+        }
+        if let Some(pool) = pool {
+            current.resources = crate::claims::for_pool(&connection, &current, pool)?;
+            current.resource_receipt = resources::initial_receipt(&current.resources);
+            connection
+                .execute(
+                    "UPDATE runs SET resources_json=?1,resource_receipt_json=?2 WHERE run_id=?3",
+                    params![
+                        serde_json::to_string(&current.resources).unwrap(),
+                        current.resource_receipt.to_string(),
+                        current.run_id
+                    ],
+                )
+                .map_err(map_database_error)?;
         }
         let phase = if current.kind == "land" {
             "preflight"

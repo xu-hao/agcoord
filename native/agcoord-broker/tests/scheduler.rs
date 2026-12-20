@@ -18011,6 +18011,154 @@ fn learned_claims_unattested_overflow_uses_the_submitted_envelope() {
     assert_eq!(ended["resource_receipt"]["peak"], json!({}));
 }
 
+fn assert_attested_overflow_retry(retry_overflow: bool) {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    assert!(fixture.broker.terminate().success());
+    let hit_release = fixture._directory.path().join("hit-release");
+    let holder_entered = fixture._directory.path().join("holder-entered");
+    let holder_release = fixture._directory.path().join("holder-release");
+    let _releases = ReleaseFiles(vec![hit_release.clone(), holder_release.clone()]);
+    let executor = fixture._directory.path().join("attesting-executor");
+    fs::write(&executor, format!(r#"#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+from agcoord.queue import CoordinatorClient
+client = CoordinatorClient(state_dir=os.environ['AGCOORD_STATE_DIR'], autostart=False)
+resources = json.loads(os.environ['AGCOORD_OVERFLOW_RESOURCES'])
+hit = resources['memory'] < {cap}
+def report(complete, hit=False):
+    receipt = {{'complete':complete, 'resources':{{
+        'memory':{{'applied':resources['memory'],'peak':resources['memory'] if hit else {gib},'limit_hit':hit,'oom_killed':hit}},
+        'tmpfs':{{'applied':resources['tmpfs'],'peak':0,'limit_hit':False,'oom_killed':False}},
+    }}}}
+    try:
+        client.report_overflow_resources(receipt)
+    except Exception as error:
+        print(str(error), file=sys.stderr, flush=True)
+report(False)
+client.report_overflow_stage('running')
+if hit:
+    Path({entered:?}).touch()
+    while not Path({hit_release:?}).exists():
+        time.sleep(0.01)
+    report(True, True)
+    raise SystemExit(137)
+report(True)
+args = sys.argv[sys.argv.index('--')+1:]
+os.execvp(args[0], args)
+"#,cap=8*GIB,gib=GIB,entered=fixture.entered.to_string_lossy(),hit_release=hit_release.to_string_lossy())).unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = fixture.state.join("config.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    document["native_broker"] = json!({"path":BROKER,"allow_development":true});
+    document["overflow_pools"] = json!([{
+        "name":"measured", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+        "capabilities":["memory-receipts-v1","tmpfs-receipts-v1"],
+        "executor":[executor],"wait_threshold":0,"max_start_wait":120,"max_runtime":600,
+        "budget":{"cpu_hours_per_day":100}
+    }]);
+    fs::write(config, serde_json::to_vec(&document).unwrap()).unwrap();
+    fixture.broker = RunningBroker::start_with_options(
+        &fixture.state,
+        &[
+            ("jobs", 1),
+            ("cpu", 2),
+            ("memory", 16 * GIB),
+            ("tmpfs", 8 * GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &["--cgroup-fixture", fixture.root.to_str().unwrap()],
+    );
+    submit_ok(
+        &fixture.state,
+        &Submission {
+            run_id: "local-holder",
+            kind: "check",
+            repository: "holder",
+            checkout: &fixture.checkout,
+            command: blocking_command(&holder_entered, &holder_release, None),
+            gate_run_id: None,
+        },
+    );
+    wait_for(|| holder_entered.exists());
+    let path = std::env::var("PATH").unwrap();
+    let pythonpath = std::env::var("PYTHONPATH").unwrap_or_default();
+    let row = fixture.submit(
+        "attested-hit",
+        fixture.command(),
+        8 * GIB,
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("PATH", &path),
+            ("PYTHONPATH", &pythonpath),
+        ],
+    );
+    assert_eq!(row["pool"], "measured");
+    assert_eq!(row["resources"]["memory"], 2 * GIB);
+    if !retry_overflow {
+        fs::write(&holder_release, "release").unwrap();
+        wait_status(&fixture.state, "local-holder", "passed");
+    }
+    set_overflow_clock(&fixture.state, 10);
+    fs::remove_file(&fixture.entered).unwrap();
+    fs::write(&hit_release, "release").unwrap();
+    wait_for(|| {
+        let row = status(&fixture.state, "attested-hit");
+        row["memory_retry"] == true || row["status"] == "failed"
+    });
+    let decision = status(&fixture.state, "attested-hit");
+    assert_eq!(decision["memory_retry"], true, "{decision}");
+    wait_for(|| fixture.entered.exists());
+    let retried = wait_status(&fixture.state, "attested-hit", "running");
+    assert_eq!(retried["sequence"], row["sequence"]);
+    assert_eq!(retried["resources"]["memory"], 8 * GIB);
+    assert_eq!(retried["memory_retry_receipt"]["peak"]["memory"], 2 * GIB);
+    assert!(
+        retried["memory_retry_receipt"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["code"] == "memory-max-hit")
+    );
+    if retry_overflow {
+        assert_eq!(retried["pool"], "measured");
+        let used =
+            snapshot(&fixture.state).unwrap()["overflow_pools"][0]["budget"]["used_cpu_hours"]
+                .as_f64()
+                .unwrap()
+                * 3600.0;
+        assert!(
+            used >= 610.0,
+            "first charge disappeared from the second reservation: {used}"
+        );
+        fs::write(&fixture.release, "release").unwrap();
+        wait_status(&fixture.state, "attested-hit", "passed");
+        fs::write(&holder_release, "release").unwrap();
+        wait_status(&fixture.state, "local-holder", "passed");
+        let settled =
+            snapshot(&fixture.state).unwrap()["overflow_pools"][0]["budget"]["used_cpu_hours"]
+                .as_f64()
+                .unwrap()
+                * 3600.0;
+        assert!(
+            settled >= 11.0,
+            "the two attempts must both retain their charges: {settled}"
+        );
+    } else {
+        assert!(retried["pool"].is_null());
+        fixture.finish("attested-hit", GIB);
+        let next = fixture.submit("after-overflow-hit", fixture.command(), 8 * GIB, &[]);
+        assert_eq!(next["resources"]["memory"], 3 * GIB);
+        fixture.finish("after-overflow-hit", GIB);
+    }
+}
+
+#[test]
+fn learned_claims_attested_overflow_hit_retries_and_corrects_history() {
+    assert_attested_overflow_retry(false);
+}
+
 #[test]
 fn learned_claims_refuse_deleted_or_extra_current_decision_fields() {
     let mut fixture = LearnedClaimsFixture::new();

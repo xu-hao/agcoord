@@ -2644,10 +2644,11 @@ pub fn overflow_blockers(
     let excluded = crate::overflow::excluded_pools(connection, &run.run_id)?;
     let mut reasons = Vec::new();
     for pool in pools {
+        let resources = crate::claims::for_pool(connection, run, pool)?;
         match crate::overflow::pool_offer(
             connection,
             pool,
-            &run.resources,
+            &resources,
             allowed_runtimes.as_ref(),
             &required_capabilities,
             &excluded,
@@ -4434,6 +4435,16 @@ pub(crate) fn validate_claim_placement(
     environment: &BTreeMap<String, String>,
     owner: &OwnerInfo,
 ) -> Result<()> {
+    validate_placement_claims(resources, resources, kind, environment, owner)
+}
+
+fn validate_placement_claims(
+    resources: &BTreeMap<String, u64>,
+    submitted: &BTreeMap<String, u64>,
+    kind: &str,
+    environment: &BTreeMap<String, String>,
+    owner: &OwnerInfo,
+) -> Result<()> {
     let (allowed_runtimes, required_capabilities) =
         crate::overflow::parse_placement_constraints(environment)?;
     let mut permitted_runtimes = Vec::new();
@@ -4441,7 +4452,7 @@ pub(crate) fn validate_claim_placement(
         .as_ref()
         .is_none_or(|allowed| allowed.contains(crate::overflow::LOCAL_RUNTIME))
     {
-        permitted_runtimes.push(owner.local_runtime.clone());
+        permitted_runtimes.push((owner.local_runtime.clone(), resources.clone()));
     }
     // A pool whose whole daily budget is smaller than the claim's worst-case reservation
     // can never place it, so it does not count as a runtime that may hold the claim.
@@ -4453,20 +4464,27 @@ pub(crate) fn validate_claim_placement(
                 .is_none_or(|allowed| allowed.contains(&pool.name))
             {
                 let runtime = pool.runtime();
-                match crate::overflow::budget_never_covers(pool, resources) {
+                let pool_resources =
+                    crate::claims::pool_claims(resources, submitted, pool, |name| {
+                        owner
+                            .resource_bindings
+                            .get(name)
+                            .map_or_else(|| "generic".to_owned(), |binding| binding.kind.clone())
+                    });
+                match crate::overflow::budget_never_covers(pool, &pool_resources) {
                     Some(refusal) => {
-                        if runtime.satisfies(resources, &required_capabilities) {
+                        if runtime.satisfies(&pool_resources, &required_capabilities) {
                             budget_refusals.push(refusal);
                         }
                     }
-                    None => permitted_runtimes.push(runtime),
+                    None => permitted_runtimes.push((runtime, pool_resources)),
                 }
             }
         }
     }
     if !permitted_runtimes
         .iter()
-        .any(|runtime| runtime.satisfies(resources, &required_capabilities))
+        .any(|(runtime, claim)| runtime.satisfies(claim, &required_capabilities))
     {
         if !budget_refusals.is_empty() {
             return Err(AppError::new(
@@ -4475,7 +4493,8 @@ pub(crate) fn validate_claim_placement(
             ));
         }
         for (name, units) in resources {
-            let resource_fits_any = permitted_runtimes.iter().any(|runtime| {
+            let resource_fits_any = permitted_runtimes.iter().any(|(runtime, claim)| {
+                let units = &claim[name];
                 runtime.capacities.get(name).is_some_and(|cap| units <= cap)
                     && runtime
                         .max_claim
@@ -4492,7 +4511,7 @@ pub(crate) fn validate_claim_placement(
         for capability in &required_capabilities {
             let cap_fits_any = permitted_runtimes
                 .iter()
-                .any(|runtime| runtime.capabilities.contains(capability));
+                .any(|(runtime, _)| runtime.capabilities.contains(capability));
             if !cap_fits_any {
                 return Err(AppError::new(
                     "broker-resource-unavailable",
@@ -4612,7 +4631,13 @@ pub fn submit(paths: &Paths, request: &SubmitRequest) -> Result<Value> {
     }
     let (effective_request, decision) =
         crate::claims::recommend(&connection, request, &owner.resource_bindings)?;
-    validate_placement(&effective_request, &owner)?;
+    validate_placement_claims(
+        &effective_request.resources,
+        &request.resources,
+        &request.kind,
+        &request.environment,
+        &owner,
+    )?;
     let request = &effective_request;
     let mut selected_gate_run_id = request.gate_run_id.clone();
     if request.kind == "merge" {
