@@ -275,7 +275,7 @@ class RunningCoordinator:
                     f"{self.process.returncode} before serving: {self.stderr_text()}"
                 )
             return (
-                _broker_listening(state_dir)
+                broker_listening(state_dir)
                 and client.snapshot()["broker_pid"] == self.process.pid
             )
 
@@ -333,7 +333,7 @@ class RunningCoordinator:
         )
 
 
-def _broker_listening(state_dir: Path) -> bool:
+def broker_listening(state_dir: Path) -> bool:
     """Whether a live broker accepts connections on ``state_dir``'s socket.
 
     A broker binds its socket only after it has created, migrated and opened its spool, so a
