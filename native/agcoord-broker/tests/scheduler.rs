@@ -14707,15 +14707,15 @@ fn a_declared_gate_in_a_pool_names_its_variables_to_the_executor_and_batches_on_
     )
     .unwrap();
     fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
-    write_broker_config(
+    write_overflow_config(
         &state,
-        json!({"overflow_pools": [{
+        json!({
             "name": "elsewhere",
             "capacities": {"jobs": 1},
             "executor": [executor.to_str().unwrap()],
             "wait_threshold": 0,
             "max_runtime": 60,
-        }]}),
+        }),
     );
     fs::write(state.join("gate.json"), r#"{"gate_path":"/host-only/bin"}"#).unwrap();
     let _broker = RunningBroker::start(&state, &[("jobs", 4)]);

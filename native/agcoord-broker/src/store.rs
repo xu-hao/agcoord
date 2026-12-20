@@ -1940,20 +1940,7 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
     paths.prepare()?;
     let mut connection = connect(paths)?;
     let tables = table_names(&connection)?;
-    if tables.is_empty() {
-        let transaction = connection.transaction().map_err(map_database_error)?;
-        transaction
-            .execute_batch(RUNS_SCHEMA)
-            .map_err(map_database_error)?;
-        transaction
-            .execute_batch(LEASE_SCHEMA)
-            .map_err(map_database_error)?;
-        set_metadata(&transaction, "protocol", &PROTOCOL.to_string())?;
-        set_metadata(&transaction, "owner_implementation", "rust-native")?;
-        set_metadata(&transaction, "schema_fingerprint", SCHEMA_FINGERPRINT)?;
-        set_metadata(&transaction, "native_gate_floor", "1")?;
-        transaction.commit().map_err(map_database_error)?;
-    } else {
+    if !tables.is_empty() {
         let selected_protocol = protocol(&connection)?;
         if selected_protocol != PROTOCOL {
             return Err(AppError::new(
@@ -1975,10 +1962,26 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
         // Validate all client-authored rows before journal or activity metadata can change.
         load_runs(&connection)?;
     }
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_database_error)?;
+    if tables.is_empty() {
+        transaction
+            .execute_batch(RUNS_SCHEMA)
+            .map_err(map_database_error)?;
+        transaction
+            .execute_batch(LEASE_SCHEMA)
+            .map_err(map_database_error)?;
+        set_metadata(&transaction, "protocol", &PROTOCOL.to_string())?;
+        set_metadata(&transaction, "owner_implementation", "rust-native")?;
+        set_metadata(&transaction, "schema_fingerprint", SCHEMA_FINGERPRINT)?;
+        set_metadata(&transaction, "native_gate_floor", "1")?;
+    }
+    batch_wait::ensure_schema(&transaction, &paths.gate_path)?;
+    transaction.commit().map_err(map_database_error)?;
     crate::overflow::ensure_schema(&connection)?;
     crate::preempt::ensure_schema(&connection)?;
     ensure_land_batch_schema(&connection)?;
-    batch_wait::ensure_schema(&connection)?;
     crate::overflow::record_missing_placement_scopes(&connection)?;
     connection
         .execute_batch(SNAPSHOT_INDEXES_SCHEMA)
@@ -1995,7 +1998,6 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
             "coordinator database refused WAL journal mode",
         ));
     }
-    set_metadata(&connection, "gate_path", &paths.gate_path)?;
     set_metadata(
         &connection,
         "capacities_json",
@@ -2034,6 +2036,9 @@ pub fn open_protocol5(paths: &Paths) -> Result<Connection> {
         ));
     }
     validate_schema(&connection)?;
+    if metadata(&connection, "gate_path")?.is_some() {
+        batch_wait::validate_schema(&connection)?;
+    }
     ensure_land_batch_schema(&connection)?;
     crate::preempt::ensure_schema(&connection)?;
     crate::overflow::ensure_stage_columns(&connection)?;
@@ -5883,6 +5888,16 @@ pub fn record_gate_environment(
     local_gate_path: Option<&str>,
 ) -> Result<()> {
     ensure_gate_environment_schema(connection)?;
+    if run.kind == "land"
+        && let Some(path) = local_gate_path
+    {
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO land_gate_paths(run_id, gate_path) VALUES (?1, ?2)",
+                params![run.run_id, path],
+            )
+            .map_err(map_database_error)?;
+    }
     connection
         .execute(
             "INSERT OR REPLACE INTO gate_environment_digests (run_id, digest) VALUES (?1, ?2)",
@@ -5959,13 +5974,12 @@ impl<'a> BatchSelectionContext<'a> {
         live: &'a [RunRecord],
         target_runtime: &'a crate::overflow::Runtime,
         leader_gate_environment: Option<String>,
-        gate_path: &'a str,
+        local_gate_path: Option<&'a str>,
     ) -> Self {
         Self {
             leader,
             leader_gate_environment,
-            local_gate_path: (target_runtime.name == crate::overflow::LOCAL_RUNTIME)
-                .then_some(gate_path),
+            local_gate_path,
             leader_command: normalize_gate_command(&leader.command),
             same_active: live
                 .iter()
@@ -6080,14 +6094,15 @@ pub fn select_land_batch_candidates(
     let max_batch_size =
         compute_adaptive_land_batch_size(paths, connection, &leader.repository_id)?;
     let live = load_live_runs(connection)?;
-    let local = target_runtime.name == crate::overflow::LOCAL_RUNTIME;
-    let leader_key = gate_environment_key(&leader.environment, local.then_some(&paths.gate_path))?;
+    let local_gate_path =
+        (target_runtime.name == crate::overflow::LOCAL_RUNTIME).then_some(paths.gate_path.as_str());
+    let leader_key = gate_environment_key(&leader.environment, local_gate_path)?;
     let context = BatchSelectionContext::from_live(
         leader,
         &live,
         target_runtime,
         Some(gate_environment_digest(&leader_key)),
-        &paths.gate_path,
+        local_gate_path,
     );
     let mut seen_branches = BTreeSet::new();
     seen_branches.insert(leader.branch.clone());
@@ -6102,11 +6117,8 @@ pub fn select_land_batch_candidates(
             continue;
         }
         screened = true;
-        let rejection = if max_batch_size <= 1 {
-            Some(batch_wait::SIZE.to_owned())
-        } else {
-            context.rejection(candidate, &seen_branches, &seen_requests, Some(&leader_key))
-        };
+        let rejection =
+            context.rejection(candidate, &seen_branches, &seen_requests, Some(&leader_key));
         batch_wait::stage(
             connection,
             &leader.run_id,
@@ -6680,13 +6692,25 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
         }
         None => adaptive_max,
     };
-    let gate_path = metadata(&connection, "gate_path")?;
+    let gate_path: Option<String> = if target_runtime.name == crate::overflow::LOCAL_RUNTIME {
+        Some(
+            connection
+                .query_row(
+                    "SELECT gate_path FROM land_gate_paths WHERE run_id = ?1",
+                    [&leader.run_id],
+                    |row| row.get(0),
+                )
+                .map_err(map_database_error)?,
+        )
+    } else {
+        None
+    };
     let context = BatchSelectionContext::from_live(
         &leader,
         &live,
         &target_runtime,
         recorded_gate_environment(&connection, &leader.run_id)?,
-        gate_path.as_deref().unwrap_or(DEFAULT_GATE_PATH),
+        gate_path.as_deref(),
     );
     for (id, reason) in &request.screened {
         if !identifier_valid(id)
@@ -6718,15 +6742,6 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
     let max_followers = effective_max_batch_size.saturating_sub(1) as usize;
 
     for member_id in &request.member_run_ids {
-        if eligible_candidates.len() >= max_followers {
-            batch_wait::record(
-                &connection,
-                &leader.run_id,
-                member_id,
-                Some(batch_wait::SIZE),
-            )?;
-            continue;
-        }
         let Some(candidate) = context
             .repo_queued
             .iter()
@@ -6737,6 +6752,15 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
         };
         if let Some(reason) = context.rejection(candidate, &seen_branches, &seen_requests, None) {
             batch_wait::record(&connection, &leader.run_id, member_id, Some(&reason))?;
+            continue;
+        }
+        if eligible_candidates.len() >= max_followers {
+            batch_wait::record(
+                &connection,
+                &leader.run_id,
+                member_id,
+                Some(batch_wait::SIZE),
+            )?;
             continue;
         }
         let (orig_checkout, orig_env): (String, String) = connection

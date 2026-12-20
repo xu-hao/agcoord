@@ -1659,18 +1659,14 @@ def _execute_batch_if_applicable(
     selected_ids: list[str] = []
     for entry in raw_candidates:
         cand_run_id = entry["run_id"]
-        screened[cand_run_id] = "readiness"
         try:
             cand_pr_num = int(entry["publication_request"])
             cand_pr = metadata_client.pull_request(cand_pr_num)
         except Exception:
             continue
         if cand_pr.get("base_ref") != target_branch:
-            del screened[cand_run_id]
             continue
-        if len(selected_ids) >= max_batch_size - 1:
-            screened[cand_run_id] = "size"
-            continue
+        screened[cand_run_id] = "readiness"
         try:
             cand_branch = str(entry["branch"])
             cand_head = str(entry["head_sha"])
@@ -1705,6 +1701,9 @@ def _execute_batch_if_applicable(
             continue
         merged_tip = _merge_in_object_store(checkout_path, acc_tip, cand_head)
         if merged_tip is None:
+            continue
+        if len(selected_ids) >= max_batch_size - 1:
+            screened[cand_run_id] = "size"
             continue
         acc_tip = merged_tip
         del screened[cand_run_id]

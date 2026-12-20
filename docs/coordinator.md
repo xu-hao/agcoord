@@ -228,9 +228,9 @@ and its own gate cache. On managed hosts, only the trusted launcher enters the f
 disabled, helper programs transition to admitted restrictions, and submitted Git retains
 its ordinary admitted profile.
 
-One JSON file, `config.json` in the state directory, configures the broker that owns that
-directory. It holds at most `capacities`, `capabilities`, `bindings`, `cgroup_root`, `cgroup_io`,
-`database_timeout`, `gate_path`, `land_gate_reuse_max_age`, `land_max_batch_size`, `stop_grace`,
+The client and broker share `config.json` in the state directory.
+It holds at most `capacities`, `capabilities`, `bindings`, `cgroup_root`, `cgroup_io`,
+`database_timeout`, `land_gate_reuse_max_age`, `land_max_batch_size`, `stop_grace`,
 `preempt_after`, `native_broker`, and `overflow_pools`; invalid JSON, a top-level
 value that is not an object,
 an unknown key, a section that is not an object, or an empty `cgroup_root` is refused when the
@@ -238,11 +238,19 @@ client or broker loads its configuration. When present, `cgroup_io` contains exa
 nonempty `paths` list of unique absolute strings. `database_timeout` is a positive finite number
 of seconds no greater than `2147483.647` (SQLite's millisecond limit) and defaults to `10`.
 
-`gate_path` sets the search path for local gates whose [environment declaration](#declared-gate-environment)
-omits `PATH`. The broker reads this host setting at startup. Use a colon-separated string of
-absolute directories, with no empty entries or ASCII control characters. For example, a host
-can set `"gate_path": "/opt/tools/bin:/usr/bin:/bin"`. The default is `/usr/bin:/bin`.
-`agc list --json` reports the effective `gate_path`. A repository cannot set this key.
+Only the broker reads the optional **`gate.json`** beside `config.json`, at startup.
+This keeps the shared configuration readable by clients pinned to 0.17.1. Use a JSON
+object with at most one key, `gate_path`. For example:
+
+```json
+{"gate_path": "/opt/tools/bin:/usr/bin:/bin"}
+```
+
+This host setting supplies the search path for local gates whose
+[environment declaration](#declared-gate-environment) omits `PATH`. Use colon-separated
+absolute directories with no empty entries or ASCII control characters. The default is
+`/usr/bin:/bin`. Check the effective `gate_path` in `agc list --json`. A repository
+cannot set this key.
 
 `land_gate_reuse_max_age` is a finite number of seconds from `0` to `2147483.647`, defaults to
 `3600`, and bounds how long a passed `full` receipt may stand in for a land gate; `0` refuses
@@ -2466,13 +2474,18 @@ leader claims them, so a claim cannot add a request the rule excludes. A row dro
 environment once its worker exists, so when a `full` or `land` worker starts the broker
 records a SHA-256 digest of the compared names and values, and compares digests afterwards.
 The digest includes the host search path for a local declared gate that omits `PATH`.
-Changing that path prevents reuse of a verdict from the old path. No variable value is
-kept for this comparison.
+Changing that path prevents reuse of a verdict from the old path. A queued request uses
+the path in effect when its gate starts. A leader that survives a broker restart keeps
+its original host path for the gate and for claims against its offer. The broker retains
+that host setting until the leader exits. It retains no submitter values for comparison.
 
 A request left out stays queued and can lead or join a later batch. The broker stages the
 result of its checks while it still has both environments. The leader checks the target
 branch even for incompatible requests and reports screening results when it claims
-followers, including when it claims none. A different target leaves the last reason alone.
+followers, including when it claims none. A different or unknown target leaves the last
+confirmed reason alone. The broker discards a failed leader's screening state and removes
+stale decisions on restart. A surviving leader can still claim its offer. The size limit
+explains a missed batch only after the request passes compatibility and readiness checks.
 
 The `not_batched` field on a waiting land in `agc show --json` and `agc list --json`
 holds the latest reason for its repository and target. It is `null` until a reason is

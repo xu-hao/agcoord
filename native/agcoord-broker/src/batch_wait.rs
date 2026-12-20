@@ -12,34 +12,74 @@ pub const SIZE: &str = "batch size reached";
 pub const READINESS: &str = "merge or readiness screening failed";
 pub const RESOURCES: &str = "resource envelope differs";
 
-pub fn ensure_schema(connection: &Connection) -> Result<()> {
-    const SCHEMA: &str = "
-        CREATE TABLE IF NOT EXISTS land_batch_wait (
-            run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
-            leader_run_id TEXT NOT NULL,
-            pending TEXT,
-            reason TEXT
-        );
-        CREATE TRIGGER IF NOT EXISTS clear_land_batch_wait AFTER UPDATE OF status ON runs
-        WHEN OLD.status = 'queued' AND NEW.status != 'queued' AND OLD.kind = 'land'
-        BEGIN
-            DELETE FROM land_batch_wait WHERE run_id = OLD.run_id;
-        END;";
-    connection
-        .execute_batch(SCHEMA)
+// The path captured at admission is host configuration, never a submitter's PATH.
+// A surviving worker keeps that path even if the next broker starts with another.
+const SCHEMA: &str = "
+    CREATE TABLE land_gate_paths (
+        run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+        gate_path TEXT NOT NULL
+    );
+    CREATE TABLE land_batch_wait (
+        run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+        leader_run_id TEXT,
+        pending TEXT,
+        reason TEXT
+    );
+    CREATE INDEX land_batch_wait_leader ON land_batch_wait(leader_run_id);
+    CREATE TRIGGER clear_land_batch_wait AFTER UPDATE OF status ON runs
+    WHEN OLD.kind = 'land' AND OLD.status != NEW.status
+    BEGIN
+        DELETE FROM land_batch_wait WHERE run_id = OLD.run_id;
+        DELETE FROM land_gate_paths WHERE run_id = OLD.run_id AND NEW.status != 'running';
+        -- Keep confirmed reasons after success, including an earlier matching target's
+        -- decision if this leader could not confirm the target. Discard failed screens.
+        UPDATE land_batch_wait SET leader_run_id = NULL, pending = NULL
+          WHERE leader_run_id = OLD.run_id AND NEW.status = 'passed' AND reason IS NOT NULL;
+        DELETE FROM land_batch_wait WHERE leader_run_id = OLD.run_id AND NEW.status != 'running';
+    END;";
+
+pub fn ensure_schema(transaction: &rusqlite::Transaction<'_>, gate_path: &str) -> Result<()> {
+    // The first owner after a release upgrade installs both tables and the trigger
+    // together with the setting. A current spool must already have all three.
+    if crate::store::metadata(transaction, "gate_path")?.is_none() {
+        transaction
+            .execute_batch(SCHEMA)
+            .map_err(map_database_error)?;
+    }
+    validate_schema(transaction)?;
+    transaction
+        .execute_batch(
+            "DELETE FROM land_batch_wait
+           WHERE NOT EXISTS (SELECT 1 FROM runs WHERE run_id = land_batch_wait.run_id
+                             AND kind = 'land' AND status = 'queued')
+              OR (leader_run_id IS NOT NULL AND NOT EXISTS (
+                   SELECT 1 FROM runs WHERE run_id = land_batch_wait.leader_run_id
+                   AND kind = 'land' AND status = 'running'));
+         DELETE FROM land_gate_paths WHERE NOT EXISTS (
+             SELECT 1 FROM runs WHERE run_id = land_gate_paths.run_id
+             AND kind = 'land' AND status = 'running');",
+        )
         .map_err(map_database_error)?;
-    let mut statement = connection
-        .prepare("PRAGMA table_info(land_batch_wait)")
+    crate::store::set_metadata(transaction, "gate_path", gate_path)
+}
+
+pub fn validate_schema(connection: &Connection) -> Result<()> {
+    let valid: bool = connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger'
+                        AND name = 'clear_land_batch_wait' AND tbl_name = 'runs')
+           AND (SELECT group_concat(name) FROM pragma_table_info('land_batch_wait'))
+               IS 'run_id,leader_run_id,pending,reason'
+           AND (SELECT group_concat(name) FROM pragma_table_info('land_gate_paths'))
+               IS 'run_id,gate_path'",
+            [],
+            |row| row.get(0),
+        )
         .map_err(map_database_error)?;
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(map_database_error)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(map_database_error)?;
-    if columns != ["run_id", "leader_run_id", "pending", "reason"] {
+    if !valid {
         return Err(AppError::new(
             "broker-schema-invalid",
-            "invalid land_batch_wait columns",
+            "invalid land_batch_wait schema",
         ));
     }
     Ok(())
@@ -102,13 +142,6 @@ pub fn record(
 
 pub fn reason(connection: &Connection, run: &RunRecord) -> Result<Value> {
     if run.kind != "land" || run.status != "queued" {
-        return Ok(Value::Null);
-    }
-    // A read-only client may be viewing a drained spool before the first new owner starts.
-    if !connection
-        .table_exists(None, "land_batch_wait")
-        .map_err(map_database_error)?
-    {
         return Ok(Value::Null);
     }
     let reason: Option<String> = connection
@@ -186,23 +219,40 @@ pub fn parse_screened(raw: &str) -> Result<BTreeMap<String, Option<&'static str>
 mod tests {
     use super::*;
 
+    fn spool() -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("CREATE TABLE coordinator_meta (key TEXT PRIMARY KEY, value TEXT);")
+            .unwrap();
+        connection
+    }
+
+    fn initialize(connection: &Connection) -> Result<()> {
+        let transaction = connection
+            .unchecked_transaction()
+            .map_err(map_database_error)?;
+        ensure_schema(&transaction, "/bin")?;
+        transaction.commit().map_err(map_database_error)
+    }
+
     #[test]
     fn failed_trigger_creation_rolls_back_the_diagnostic_table() {
         // With no runs table the trigger cannot be installed.
-        let connection = Connection::open_in_memory().unwrap();
-        assert!(ensure_schema(&connection).is_err());
+        let connection = spool();
+        assert!(initialize(&connection).is_err());
         assert!(!connection.table_exists(None, "land_batch_wait").unwrap());
+        assert!(!connection.table_exists(None, "land_gate_paths").unwrap());
     }
 
     #[test]
     fn failed_leader_and_startup_discard_unconfirmed_screens() {
         for restart in [false, true] {
-            let connection = Connection::open_in_memory().unwrap();
+            let connection = spool();
             connection.execute_batch(
                 "CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT, kind TEXT);
                  INSERT INTO runs VALUES ('leader', 'running', 'land'), ('peer', 'queued', 'land');"
             ).unwrap();
-            ensure_schema(&connection).unwrap();
+            initialize(&connection).unwrap();
             let fail = || {
                 connection
                     .execute(
@@ -219,7 +269,7 @@ mod tests {
             record(&connection, "leader", "peer", None).unwrap();
             stage(&connection, "leader", "peer", Some(READINESS)).unwrap();
             if restart {
-                ensure_schema(&connection).unwrap();
+                initialize(&connection).unwrap();
             } else {
                 fail();
             }
