@@ -18952,10 +18952,17 @@ fn memory_executor(fixture: &LearnedClaimsFixture, mode: &str) -> PathBuf {
         &path,
         format!(
             r#"#!/usr/bin/python3
-import json, os, pathlib
+import json, os, pathlib, sys
+mode = {mode:?}
+if '--describe-memory' in sys.argv:
+    if mode == 'undeclared': raise SystemExit(2)
+    print('{{"memory_readings":1}}')
+    raise SystemExit(0)
 limit = json.loads(os.environ['AGCOORD_OVERFLOW_RESOURCES'])['memory']
 with open(__file__ + '.seen', 'a') as f: f.write(str(limit) + '\n')
-mode = {mode:?}
+if mode == 'refuse' and 'AGCOORD_OVERFLOW_READING' in os.environ:
+    pathlib.Path(os.environ['AGCOORD_OVERFLOW_READING']).write_text(json.dumps(dict(attempt=os.environ['AGCOORD_OVERFLOW_ATTEMPT'], unavailable=True)))
+    raise SystemExit(123)
 reading = dict(attempt=os.environ.get('AGCOORD_OVERFLOW_ATTEMPT', ''),
                limit=limit, peak=limit if limit < 8589934592 else 1073741824,
                oom_kill=1 if limit < 8589934592 else 0)
@@ -19035,7 +19042,7 @@ fn overflow_memory_rejects_output_oversized_and_stale_readings() {
         );
         submit_measured_overflow(&fixture, "invalid-reading");
         let ended = wait_status(&fixture.state, "invalid-reading", "failed");
-        assert_eq!(ended["failure_reason"], "overflow-executor-failed");
+        assert_eq!(ended["exit_status"], 137);
         assert_eq!(ended["memory_retry"], false);
         assert_eq!(ended["resource_receipt"]["peak"], json!({}));
     }
@@ -19132,4 +19139,47 @@ fn overflow_memory_waiting_and_maximum_follow_executor_measurements() {
     assert_eq!(view["overflow_pools"][1]["waiting"]["memory"], 2 * GIB);
     assert_eq!(view["overflow_pools"][2]["waiting"]["memory"], 0);
     assert!(!executor.with_file_name("agc.seen").exists());
+}
+
+#[test]
+fn overflow_memory_undeclared_executor_runs_submitted_claim() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "undeclared");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"old-client", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    submit_measured_overflow(&fixture, "old-client-row");
+    let ended = wait_status(&fixture.state, "old-client-row", "passed");
+    assert_eq!(ended["memory_retry"], false);
+    assert_eq!(
+        fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),
+        format!("{}\n", 8 * GIB)
+    );
+}
+
+#[test]
+fn overflow_memory_refusal_is_remembered_without_disabling_pool() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "refuse");
+    let pools = json!([{
+        "name":"unmeasurable", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+        "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600,"failure_threshold":1
+    }]);
+    restart_learned_overflow(&mut fixture, pools.clone(), GIB);
+    submit_measured_overflow(&fixture, "refused-measurement");
+    wait_status(&fixture.state, "refused-measurement", "passed");
+    restart_learned_overflow(&mut fixture, pools, GIB);
+    submit_measured_overflow(&fixture, "ordinary-row");
+    wait_status(&fixture.state, "ordinary-row", "passed");
+    assert_eq!(
+        fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),
+        format!("{}\n{}\n{}\n", 2 * GIB, 8 * GIB, 8 * GIB)
+    );
 }

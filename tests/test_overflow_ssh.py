@@ -1092,9 +1092,10 @@ def test_a_destination_on_the_containerd_image_store_pulls_the_toolchain(
     assert toolchain in destination.state.joinpath("images.json").read_text()
 
 
-def test_broker_memory_protocol_option_is_parsed_before_the_destination(destination: Destination):
-    completed = destination.run("true", options=("--memory-readings-v1",))
+def test_memory_declaration_needs_no_destination_or_job():
+    completed = subprocess.run([sys.executable, '-m', 'agcoord.overflow_ssh', '--describe-memory'], capture_output=True, text=True)
     assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == {'memory_readings':1}
 
 
 def test_measurement_preparation_refuses_before_running(destination: Destination):
@@ -1103,3 +1104,47 @@ def test_measurement_preparation_refuses_before_running(destination: Destination
     assert not any(call[0] == 'run' for call in destination.calls(remote=True))
     reading = json.loads((destination.state / 'reading').read_text())
     assert reading == {'attempt':'attempt', 'unavailable':True}
+
+
+def test_released_client_executor_runs_submitted_claim(destination: Destination, tmp_path):
+    """Optional compatibility proof against an unmodified installed release, no network."""
+    from conftest import RunningCoordinator, write_broker_config, wait_for
+    executable = os.environ.get('AGCOORD_RELEASED_EXECUTOR')
+    if not executable:
+        pytest.skip('set AGCOORD_RELEASED_EXECUTOR to the unmodified 0.17.1 agc')
+    version = subprocess.run([executable, '--version'], capture_output=True, text=True, check=True)
+    assert '0.17.1' in version.stdout
+    state = tmp_path / 'owner'
+    root = tmp_path / 'cgroup'
+    root.mkdir()
+    write_broker_config(state, cgroup_root=str(root), bindings={
+        'cpu':{'backend':'cgroup-v2','kind':'cpu','mode':'required','unit':'logical-cpu'},
+        'memory':{'backend':'cgroup-v2','kind':'memory','mode':'required','unit':'bytes'},
+    }, overflow_pools=[{
+        'name':'released', 'capacities':{'jobs':1,'cpu':4,'memory':16*1024**3}, 'wait_threshold':0,
+        'max_runtime':60, 'executor':[executable,'overflow-ssh','builder@workstation'],
+    }])
+    running = RunningCoordinator(state, capacities={'jobs':1,'cpu':1,'memory':1024**3}, options=['--cgroup-fixture',str(root)])
+    client = running.start()
+    environment = destination.environment()
+    # Only stage reporting is doubled; imports resolve to the installed wheel.
+    environment['PYTHONPATH'] = str(Path(__file__).parent / 'stage_stand_in')
+    for key in list(environment):
+        if key.startswith('AGCOORD_'):
+            del environment[key]
+    try:
+        run_id = client.submit(['cat'], checkout=str(destination.repository),
+            label='released client compatibility', resources={'cpu':2,'memory':8*1024**3},
+            environment=environment, overflow=True, runtimes=['released'])
+        def terminal():
+            row = client.status(run_id)
+            return row if row['status'] in {'passed','failed','interrupted'} else None
+        row = wait_for(terminal, 'released executor did not finish', timeout=60)
+        assert row['status'] == 'passed', (row, (state/'logs'/f'{run_id}.log').read_text())
+        runs = [call for call in destination.calls(remote=True) if call[0] == 'run']
+        assert len(runs) == 1
+        assert '--cpus=2' in runs[0]
+        assert '--memory=8589934592' in runs[0]
+        assert row['resources']['memory'] == 8*1024**3
+    finally:
+        running.stop()

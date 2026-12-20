@@ -172,8 +172,7 @@ def test_success_survives_missing_reading_or_failed_removal(tmp_path, monkeypatc
     monkeypatch.setattr(executor, 'remote', remote)
     assert executor.run(name='test', image='untrusted-image', limits=ContainerLimits(memory=1024), max_runtime=60, command=['true']) == 0
     assert any('remove' in call for call in calls)
-    if failure == 'read':
-        assert not result.exists()
+    assert not result.exists()
 
 
 def test_rootful_management_uses_only_destination_binaries(tmp_path, monkeypatch):
@@ -210,3 +209,32 @@ def test_batch_removes_slice_even_when_counter_read_fails(tmp_path, monkeypatch)
     assert removed.exists()
     assert result.returncode == 0
     assert not result.stdout
+
+
+def test_later_connection_removes_only_expired_owned_slices(tmp_path, monkeypatch):
+    from agcoord.overflow_memory import PARENT_SCRIPT
+    binary = tmp_path / 'bin'
+    binary.mkdir()
+    removed = tmp_path / 'removed'
+    programs = {
+        'id':'echo 0', 'docker':'echo systemd',
+        'systemctl': '''case "$1" in
+list-units) printf '%s\\n' agcoordold.slice agcoordlive.slice agcoordother.slice;;
+show) case "$2" in
+agcoordold.slice) echo agcoord-memory-expiry=100;;
+agcoordlive.slice) echo agcoord-memory-expiry=300;;
+agcoordother.slice) echo unrelated;; esac;;
+stop) echo "$2" >> "$REMOVED";;
+esac''',
+    }
+    for name, body in programs.items():
+        path = binary/name
+        path.write_text('#!/bin/sh\n'+body+'\n')
+        path.chmod(0o755)
+    uptime = tmp_path/'uptime'
+    uptime.write_text('200.00 0.00\n')
+    monkeypatch.setenv('PATH', str(binary)+os.pathsep+os.environ['PATH'])
+    monkeypatch.setenv('REMOVED', str(removed))
+    result = subprocess.run(['sh','-c',PARENT_SCRIPT.replace('/proc/uptime',str(uptime)),'test','prune','agcoordtest.slice','0','docker'],capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert removed.read_text().splitlines() == ['agcoordold.slice']
