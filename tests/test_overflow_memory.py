@@ -156,3 +156,57 @@ def test_each_land_gate_clears_previous_measurement_even_when_exec_fails(tmp_pat
     assert _run_gate([str(tmp_path / 'missing-executor')], checkout=tmp_path,
                      environment={**os.environ, 'AGCOORD_OVERFLOW_READING': str(result)}, out=output) == 127
     assert not result.exists()
+
+@pytest.mark.parametrize('failure', ['read', 'remove'])
+def test_success_survives_missing_reading_or_failed_removal(tmp_path, monkeypatch, failure):
+    result = tmp_path / 'result'
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(result))
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'attempt')
+    executor = SshExecutor(destination='double', ssh_options=[], local_tool='docker', remote_tool='docker', passed_environment=[])
+    calls = []
+    def remote(argv, **options):
+        calls.append(argv)
+        if failure in argv:
+            return RemoteProcess(status=1)
+        return RemoteProcess(b'{"limit":1024,"peak":500,"oom_kill":0}')
+    monkeypatch.setattr(executor, 'remote', remote)
+    assert executor.run(name='test', image='untrusted-image', limits=ContainerLimits(memory=1024), max_runtime=60, command=['true']) == 0
+    assert any('remove' in call for call in calls)
+    if failure == 'read':
+        assert not result.exists()
+
+
+def test_rootful_management_uses_only_destination_binaries(tmp_path, monkeypatch):
+    from agcoord.overflow_memory import parent_command
+    binary = tmp_path / 'bin'
+    binary.mkdir()
+    seen = tmp_path / 'seen'
+    for name, body in {
+        'id': 'echo 1000',
+        'docker': 'if [ "$1" = info ]; then echo "[]"; else echo image-code-executed; exit 99; fi',
+        'sudo': 'printf "%s\\n" "$@" > "$SEEN"',
+    }.items():
+        p = binary / name
+        p.write_text('#!/bin/sh\n' + body + '\n')
+        p.chmod(0o755)
+    monkeypatch.setenv('PATH', str(binary) + os.pathsep + os.environ['PATH'])
+    monkeypatch.setenv('SEEN', str(seen))
+    completed = subprocess.run(parent_command('prepare', 'attempt', 1024, 'docker', 'image-with-broken-chroot'), capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert seen.read_text().startswith('-n\n/bin/sh\n')
+    assert 'image-with-broken-chroot' not in seen.read_text()
+
+
+def test_batch_removes_slice_even_when_counter_read_fails(tmp_path, monkeypatch):
+    from agcoord import overflow_memory
+    removed = tmp_path / 'removed'
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(tmp_path / 'result'))
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'attempt')
+    monkeypatch.setattr(overflow_memory, 'batch_script', lambda action, *args: 'false' if action == 'read' else f'touch {removed}')
+    placed = Placement('test-run', 60, 60, {'memory':1024}, ContainerLimits(memory=1024))
+    config = job_config(image='image', command=['true'], placed=placed, options=BatchOptions('region', None, None, False, [], 1))
+    final = config['taskGroups'][0]['taskSpec']['runnables'][-1]
+    result = subprocess.run(['sh','-c',final['script']['text']], capture_output=True)
+    assert removed.exists()
+    assert result.returncode == 0
+    assert not result.stdout

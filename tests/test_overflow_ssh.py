@@ -1095,3 +1095,11 @@ def test_a_destination_on_the_containerd_image_store_pulls_the_toolchain(
 def test_broker_memory_protocol_option_is_parsed_before_the_destination(destination: Destination):
     completed = destination.run("true", options=("--memory-readings-v1",))
     assert completed.returncode == 0, completed.stderr
+
+
+def test_measurement_preparation_refuses_before_running(destination: Destination):
+    completed = destination.run('true', AGCOORD_OVERFLOW_READING=str(destination.state / 'reading'), AGCOORD_OVERFLOW_ATTEMPT='attempt')
+    assert completed.returncode == 123, completed.stderr
+    assert not any(call[0] == 'run' for call in destination.calls(remote=True))
+    reading = json.loads((destination.state / 'reading').read_text())
+    assert reading == {'attempt':'attempt', 'unavailable':True}
