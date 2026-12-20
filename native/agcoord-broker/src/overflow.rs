@@ -1153,6 +1153,29 @@ pub fn requested(environment: &BTreeMap<String, String>) -> bool {
 /// Create the overflow tables, and add the stage columns to a placements table written
 /// before they existed.  Its placements keep a null time for every stage.
 pub fn ensure_schema(connection: &Connection) -> Result<()> {
+    let columns = connection
+        .prepare("PRAGMA table_info(overflow_charge_history)")
+        .map_err(map_database_error)?
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(map_database_error)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(map_database_error)?;
+    if !columns.is_empty()
+        && columns
+            != [
+                "sequence",
+                "run_id",
+                "pool",
+                "budget_day",
+                "cpu_seconds",
+                "placed_at",
+            ]
+    {
+        return Err(AppError::new(
+            "broker-schema-invalid",
+            "overflow charge history has an unsupported shape",
+        ));
+    }
     connection
         .execute_batch(SCHEMA)
         .map_err(map_database_error)?;

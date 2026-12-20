@@ -158,6 +158,9 @@ impl IdentityResolver {
         command: &[String],
     ) -> Value {
         let mut is_object = |word: &str| {
+            if !self.0.contains_key(checkout) && self.0.len() >= 8 {
+                self.0.pop_first();
+            }
             self.0
                 .entry(checkout.to_owned())
                 .or_insert_with(|| ObjectStore::open(checkout))
@@ -279,11 +282,13 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
                 let run = crate::store::load_run(connection, &id)?;
                 let identity =
                     identities.identity(&run.checkout, &run.repository_id, &run.kind, &run.command);
-                insert(
-                    connection,
-                    &run.run_id,
-                    &default_decision(identity, &run.resources),
-                )?;
+                if identity != literal_identity(&run.repository_id, &run.kind, &run.command) {
+                    insert(
+                        connection,
+                        &run.run_id,
+                        &default_decision(identity, &run.resources),
+                    )?;
+                }
                 record(
                     connection,
                     &run,

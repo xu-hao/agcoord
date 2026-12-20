@@ -415,6 +415,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     try:
         command = command_line(args.command)
         placed = placement(os.environ, CLOUD_RUN)
+        if placed.receipts:
+            raise PlacementRefused("Cloud Run does not attest enforced peaks and limit hits; do not advertise receipt capabilities")
         if args.privileged or placed.privileged:
             raise PlacementRefused("Cloud Run does not support privileged containers")
         # A job Cloud Run cannot hold is refused before anything is built or pushed.

@@ -60,6 +60,7 @@ fn print_help() {
             "  {NAME} lease-request|lease-status|lease-list --state-dir PATH [OPTIONS]\n",
             "  {NAME} lease-release|lease-cancel --state-dir PATH [OPTIONS]\n",
             "  {NAME} overflow-stage --state-dir PATH [OPTIONS]\n",
+            "  {NAME} overflow-resources --state-dir PATH [OPTIONS]\n",
             "  {NAME} migrate|rollback --state-dir PATH\n\n",
             "Commands:\n",
             "  identity --json  Report the exact build and durable protocol identity\n",
@@ -87,6 +88,7 @@ fn print_help() {
             "  report           Durably report a land publication result\n",
             "  lease-*          Manage authenticated child CPU leases\n",
             "  overflow-stage   Record an overflow executor's stage report\n",
+            "  overflow-resources Record an overflow executor's enforced usage\n",
             "  migrate          Explicitly migrate an idle protocol-4 spool\n",
             "  rollback         Explicitly return an idle migrated spool to protocol 4"
         ),
