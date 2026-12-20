@@ -47,6 +47,22 @@ with open(state / "destinations", "a", encoding="utf-8") as log:
     log.write(destination + "\\n")
 if (state / "ssh-fails").exists():
     raise SystemExit(255)
+if "AGCOORD_MEMORY_OBSERVER_V1" in command and (state / "observer-result.json").exists():
+    import json
+    final = json.loads((state / "observer-result.json").read_text())
+    initial = json.loads(json.dumps(final))
+    initial["exit_status"] = None
+    initial["receipt"]["complete"] = False
+    for value in initial["receipt"]["resources"].values():
+        value.update(peak=0, limit_hit=False, oom_killed=False)
+    print(json.dumps(initial), flush=True)
+    assert sys.stdin.readline() == "start\\n"
+    assert (state / "resources.log").exists()
+    assert "running" in (state / "stages.log").read_text().splitlines()
+    (state / "observer-started").touch()
+    print("remote output", file=sys.stderr, flush=True)
+    print(json.dumps(final), flush=True)
+    raise SystemExit(0)
 if forward is not None:
     if (state / "forward-refused").exists():
         sys.stderr.write("Warning: remote port forwarding failed for listen port 1\\n")
@@ -408,6 +424,22 @@ def test_the_command_runs_in_a_container_sized_to_the_claim(destination: Destina
     # Nothing of the job is left on the destination.
     assert ["rm", "-f", f"agcoord-{attempt}"] in remote
     assert ["rmi", "-f", f"agcoord-run:{attempt}"] in remote
+
+
+@pytest.mark.parametrize(("exit_status", "hit"), [(0, False), (137, False), (137, True)])
+def test_ssh_reports_enforced_peaks_and_attested_hits(destination: Destination, exit_status, hit):
+    final = {"exit_status": exit_status, "receipt": {"complete": True, "resources": {
+        "memory": {"applied": MEMORY, "peak": MEMORY if hit else MEMORY // 2,
+                   "limit_hit": hit, "oom_killed": hit},
+    }}}
+    (destination.state / "observer-result.json").write_text(json.dumps(final))
+    result = destination.run("true", AGCOORD_OVERFLOW_RECEIPTS='["memory"]')
+    assert result.returncode == exit_status, result.stderr
+    assert result.stdout == "remote output\n"
+    assert (destination.state / "observer-started").exists()
+    receipts = [json.loads(line) for line in (destination.state / "resources.log").read_text().splitlines()]
+    assert [item["complete"] for item in receipts] == [False, True]
+    assert receipts[-1] == final["receipt"]
 
 
 def test_a_toolchain_the_destination_already_holds_is_not_sent_again(destination: Destination):
