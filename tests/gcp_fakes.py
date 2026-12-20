@@ -219,13 +219,17 @@ elif argv[:4] == ["artifacts", "docker", "images", "delete"]:
         refuse(f"FAILED_PRECONDITION: image {{reference}} has other tags")
     for tag in holders:
         del current[tag]
-    registry.write_text(json.dumps(current))
+    temporary = registry.with_suffix(f".{{os.getpid()}}.tmp")
+    temporary.write_text(json.dumps(current))
+    temporary.replace(registry)
 elif argv[:4] == ["artifacts", "docker", "tags", "delete"]:
     current = tags()
     if argv[4] not in current:
         refuse(f"NOT_FOUND: tag {{argv[4]}} does not exist")
     del current[argv[4]]
-    registry.write_text(json.dumps(current))
+    temporary = registry.with_suffix(f".{{os.getpid()}}.tmp")
+    temporary.write_text(json.dumps(current))
+    temporary.replace(registry)
 
 # --- Batch
 elif verb == ["batch", "jobs", "submit"]:
@@ -479,7 +483,9 @@ elif argv[0] == "push":
     registry = state / "registry.json"
     tags = json.loads(registry.read_text()) if registry.exists() else {{}}
     tags[argv[-1]] = "sha256:" + "12" * 32
-    registry.write_text(json.dumps(tags))
+    temporary = registry.with_suffix(f".{{os.getpid()}}.tmp")
+    temporary.write_text(json.dumps(tags))
+    temporary.replace(registry)
 """
 
 PROJECT = "example-project"
