@@ -347,11 +347,11 @@ fn managed_service_publishes_configured_capacity_and_requires_drain_for_activati
             .spawn()
             .unwrap(),
     );
-    let lock = fixture.state.join("broker.lock");
+    let owner_record = fixture.state.join("broker.owner");
     let deadline = std::time::Instant::now() + HANG_GUARD;
     let owner = loop {
         if connect_broker_socket(&fixture.state).is_ok()
-            && let Ok(owner) = fs::read_to_string(&lock)
+            && let Ok(owner) = fs::read_to_string(&owner_record)
             && owner.contains("phase=serving\n")
         {
             break owner;
@@ -507,11 +507,12 @@ fn managed_service_waits_for_what_is_left_in_its_supervisor_subgroup_after_a_dra
             thread::sleep(Duration::from_millis(20));
         }
     };
-    let lock = fixture.state.join("broker.lock");
+    let owner_record = fixture.state.join("broker.owner");
     wait_until(
         &mut || {
             connect_broker_socket(&fixture.state).is_ok()
-                && fs::read_to_string(&lock).is_ok_and(|owner| owner.contains("phase=serving\n"))
+                && fs::read_to_string(&owner_record)
+                    .is_ok_and(|owner| owner.contains("phase=serving\n"))
         },
         "managed broker did not start",
     );
