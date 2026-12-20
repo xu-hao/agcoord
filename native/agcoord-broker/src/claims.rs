@@ -542,8 +542,10 @@ pub fn retry(
     let owner = crate::store::owner_info(paths)?;
     if let Err(error) =
         crate::store::validate_claim_placement(&submitted, &run.kind, &environment_values, &owner)
-            .is_err()
     {
+        if error.code != "broker-resource-unavailable" {
+            return Err(error);
+        }
         return Ok(Retry::Unavailable);
     }
     decision["retried"] = json!(true);
