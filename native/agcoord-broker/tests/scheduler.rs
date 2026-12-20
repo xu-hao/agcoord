@@ -17964,6 +17964,54 @@ fn learned_claims_placement_and_pool_max_claim_use_the_learned_envelope() {
 }
 
 #[test]
+fn learned_claims_unattested_overflow_uses_the_submitted_envelope() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    assert!(fixture.broker.terminate().success());
+    let executor = write_overflow_executor(fixture._directory.path());
+    let config = fixture.state.join("config.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    document["overflow_pools"] = json!([{
+        "name":"unmeasured", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+        "executor":[executor],"wait_threshold":0,"max_runtime":60
+    }]);
+    fs::write(config, serde_json::to_vec(&document).unwrap()).unwrap();
+    fixture.broker = RunningBroker::start_with_options(
+        &fixture.state,
+        &[
+            ("jobs", 1),
+            ("cpu", 2),
+            ("memory", GIB),
+            ("tmpfs", GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &["--cgroup-fixture", fixture.root.to_str().unwrap()],
+    );
+    let row = fixture.submit(
+        "unattested",
+        fixture.command(),
+        8 * GIB,
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_RUNTIMES", r#"["unmeasured"]"#),
+        ],
+    );
+    assert_eq!(row["pool"], "unmeasured");
+    assert_eq!(row["learned_resources"]["memory"], 2 * GIB);
+    assert_eq!(row["resources"], row["submitted_resources"]);
+    assert_eq!(
+        row["resource_receipt"]["requested"],
+        row["submitted_resources"]
+    );
+    signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
+    let ended = wait_status(&fixture.state, "unattested", "failed");
+    assert_eq!(ended["exit_status"], 137);
+    assert_eq!(ended["memory_retry"], false);
+    assert_eq!(ended["resource_receipt"]["applied"], json!({}));
+    assert_eq!(ended["resource_receipt"]["peak"], json!({}));
+}
+
+#[test]
 fn learned_claims_refuse_deleted_or_extra_current_decision_fields() {
     let mut fixture = LearnedClaimsFixture::new();
     fixture.submit("current", fixture.command(), 8 * GIB, &[]);
