@@ -19164,3 +19164,22 @@ fn learned_claims_prestart_overflow_refusal_restores_local_learned_claim() {
     assert_eq!(local["resources"]["memory"],2*GIB);
     fixture.finish("refused",GIB);
 }
+
+
+#[test]
+fn learned_claims_pool_max_claim_refuses_the_submitted_ceiling() {
+    let mut fixture=LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor=write_overflow_executor(fixture._directory.path());
+    restart_learned_overflow(&mut fixture,json!([{
+        "name":"small","capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+        "max_claim":{"memory":4*GIB},"capabilities":["memory-receipts-v1","tmpfs-receipts-v1"],
+        "executor":[executor],"wait_threshold":0,"max_runtime":600
+    }]),4*GIB);
+    let refused=submit_with_resources_and_environment(&fixture.state,&Submission {
+        run_id:"too-large-for-pool",kind:"check",repository:"repo-a",checkout:&fixture.checkout,
+        command:fixture.command(),gate_run_id:None,
+    },&[("cpu",1),("memory",8*GIB),("tmpfs",4*GIB),("tmpfs_inodes",128)],
+    &[("_AGCOORD_OVERFLOW","1"),("_AGCOORD_RUNTIMES",r#"["small"]"#)]);
+    assert!(!refused.status.success(),"a pool cannot accept a submitted ceiling above max_claim");
+}
