@@ -238,3 +238,15 @@ esac''',
     result = subprocess.run(['sh','-c',PARENT_SCRIPT.replace('/proc/uptime',str(uptime)),'test','prune','agcoordtest.slice','0','docker'],capture_output=True)
     assert result.returncode == 0, result.stderr
     assert removed.read_text().splitlines() == ['agcoordold.slice']
+
+
+def test_pool_learning_incident_is_visible_in_tui():
+    from agcoord.tui import _overflow_pools_summary, _breaker_text
+    pool = {'name':'builder','available':True,'capacities':{'jobs':1},
+            'memory_learning':{'state':'incident','reason':'memory.peak unavailable',
+                               'retry_at':'2030-01-01T00:30:00Z','failures':2}}
+    for text in (_overflow_pools_summary({'overflow_pools':[pool]}),
+                 _breaker_text({'pool':pool,'now':None})):
+        assert 'learning unavailable' in text
+        assert 'memory.peak unavailable' in text
+        assert '2030-01-01T00:30:00Z' in text

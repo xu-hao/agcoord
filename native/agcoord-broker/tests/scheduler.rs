@@ -18955,12 +18955,13 @@ fn memory_executor(fixture: &LearnedClaimsFixture, mode: &str) -> PathBuf {
 import json, os, pathlib, sys
 mode = {mode:?}
 if '--describe-memory' in sys.argv:
+    with open(__file__ + '.probes', 'a') as f: f.write('probe\n')
     if mode == 'undeclared' or (mode == 'environment' and os.environ.get('MEASUREMENT_DISABLED') == '1'): raise SystemExit(2)
     print('{{"memory_readings":1}}')
     raise SystemExit(0)
 limit = json.loads(os.environ['AGCOORD_OVERFLOW_RESOURCES'])['memory']
 with open(__file__ + '.seen', 'a') as f: f.write(str(limit) + '\n')
-if mode == 'refuse' and 'AGCOORD_OVERFLOW_READING' in os.environ:
+if mode == 'refuse' and not pathlib.Path(__file__ + '.repaired').exists() and 'AGCOORD_OVERFLOW_READING' in os.environ:
     pathlib.Path(os.environ['AGCOORD_OVERFLOW_READING']).write_text(json.dumps(dict(attempt=os.environ['AGCOORD_OVERFLOW_ATTEMPT'], unavailable=True)))
     raise SystemExit(123)
 reading = dict(attempt=os.environ.get('AGCOORD_OVERFLOW_ATTEMPT', ''),
@@ -19222,4 +19223,57 @@ fn overflow_memory_declaration_uses_the_jobs_environment() {
         fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),
         format!("{}\n", 8 * GIB)
     );
+}
+
+#[test]
+fn overflow_memory_refusal_retries_then_reports_incident_and_recovers() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "refuse");
+    restart_learned_overflow(&mut fixture, json!([{
+        "name":"repairable", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+        "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
+    }]), GIB);
+    set_overflow_clock(&fixture.state, 0);
+    submit_measured_overflow(&fixture, "first-refusal");
+    wait_status(&fixture.state, "first-refusal", "passed");
+    let view = snapshot(&fixture.state).unwrap();
+    assert_eq!(view["overflow_pools"][0]["memory_learning"]["state"], "cooldown");
+    assert_eq!(status(&fixture.state,"first-refusal")["memory_learning"]["state"],"cooldown");
+    set_overflow_clock(&fixture.state, 301);
+    submit_measured_overflow(&fixture, "retry-refusal");
+    wait_status(&fixture.state, "retry-refusal", "passed");
+    let view = snapshot(&fixture.state).unwrap();
+    assert_eq!(view["overflow_pools"][0]["memory_learning"]["state"], "incident");
+    assert!(view["overflow_pools"][0]["memory_learning"]["reason"].as_str().unwrap().contains("prepare"));
+    fs::write(executor.with_file_name("agc.repaired"), "repaired").unwrap();
+    set_overflow_clock(&fixture.state, 2102);
+    submit_measured_overflow(&fixture, "repaired");
+    wait_status(&fixture.state, "repaired", "passed");
+    assert_eq!(snapshot(&fixture.state).unwrap()["overflow_pools"][0]["memory_learning"]["state"],"available");
+    assert_eq!(fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),
+        format!("{}\n{}\n{}\n{}\n{}\n{}\n",2*GIB,8*GIB,2*GIB,8*GIB,2*GIB,8*GIB));
+}
+
+#[test]
+fn overflow_memory_declaration_cache_rechecks_replaced_executable() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "valid");
+    restart_learned_overflow(&mut fixture, json!([{
+        "name":"cached", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+        "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
+    }]), GIB);
+    submit_measured_overflow(&fixture,"cached-one");
+    wait_status(&fixture.state,"cached-one","passed");
+    let probes = fs::read_to_string(executor.with_file_name("agc.probes")).unwrap().lines().count();
+    // Client-side admission can also probe once; the serving broker must reuse its
+    // declaration through placement, begin, finish, and repeated scheduler passes.
+    assert!(probes <= 4, "declaration was probed {probes} times");
+    let replacement = executor.with_file_name("replacement");
+    fs::rename(&executor, &replacement).unwrap();
+    memory_executor(&fixture,"undeclared");
+    submit_measured_overflow(&fixture,"new-client");
+    wait_status(&fixture.state,"new-client","passed");
+    assert!(fs::read_to_string(executor.with_file_name("agc.seen")).unwrap().ends_with(&format!("{}\n",8*GIB)));
 }
