@@ -571,7 +571,7 @@ pub fn retry(
     connection
         .execute(
             "UPDATE runs SET status='queued',phase='queued',started_at=NULL,finished_at=NULL,
-        exit_status=NULL,reported_exit_status=NULL,failure_reason=NULL,gate_exit_status=NULL,
+        exit_status=NULL,reported_exit_status=NULL,failure_reason=NULL,gate_exit_status=NULL,gate_run_id=NULL,
         worker_pid=NULL,worker_start_token=NULL,resource_state_json='{}',resources_json=?1,
         resource_receipt_json=?2,environment_json=?3 WHERE run_id=?4",
             params![
