@@ -1157,5 +1157,8 @@ def test_released_client_executor_runs_submitted_claim(destination: Destination,
         assert '--cpus=2' in runs[0]
         assert '--memory=8589934592' in runs[0]
         assert row['resources']['memory'] == 8*1024**3
+        print(version.stdout.strip())
+        print('Released executor passed with --cpus=2 --memory=8589934592; stdin-reading command completed.')
+        print((state/'logs'/f'{run_id}.log').read_text())
     finally:
         running.stop()
