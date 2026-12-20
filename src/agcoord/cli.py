@@ -216,6 +216,8 @@ def _format_run_show(row: dict) -> str:
         f"Blocked by: {blockers}",
         f"May run on: {placement_summary(row)}",
     ]
+    if row.get("not_batched"):
+        lines.append(f"Not batched: {row['not_batched']}")
     if row.get("position") is not None:
         lines.append(f"Position: {row['position']}")
     lines.append(
@@ -1174,6 +1176,13 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
         detail = exc.describe(dict.fromkeys(defaults, source))
         raise CoordinatorError(f"{exc.code}: {detail}", code=REFUSED_CODE) from exc
 
+    if args.command in {"full", "land"} and repository_config.gate.environment is None:
+        print(
+            "AGCoord: no [gate] environment declared. Gates compare the whole submitter "
+            "environment, so lands from different shells or worktrees do not batch. "
+            "See https://agcoord.readthedocs.io/en/latest/coordinator.html#making-lands-batch",
+            file=sys.stderr,
+        )
     if args.detach:
         if emit:
             emit({"run_id": run_id})

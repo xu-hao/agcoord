@@ -229,14 +229,21 @@ disabled, helper programs transition to admitted restrictions, and submitted Git
 its ordinary admitted profile.
 
 One JSON file, `config.json` in the state directory, configures the broker that owns that
-directory. It holds at most `capacities`, `bindings`, `cgroup_root`, `cgroup_io`,
-`database_timeout`, `land_gate_reuse_max_age`, `land_max_batch_size`, `stop_grace`,
+directory. It holds at most `capacities`, `capabilities`, `bindings`, `cgroup_root`, `cgroup_io`,
+`database_timeout`, `gate_path`, `land_gate_reuse_max_age`, `land_max_batch_size`, `stop_grace`,
 `preempt_after`, `native_broker`, and `overflow_pools`; invalid JSON, a top-level
 value that is not an object,
 an unknown key, a section that is not an object, or an empty `cgroup_root` is refused when the
 client or broker loads its configuration. When present, `cgroup_io` contains exactly one
 nonempty `paths` list of unique absolute strings. `database_timeout` is a positive finite number
 of seconds no greater than `2147483.647` (SQLite's millisecond limit) and defaults to `10`.
+
+`gate_path` sets the search path for local gates whose [environment declaration](#declared-gate-environment)
+omits `PATH`. The broker reads this host setting at startup. Use a colon-separated string of
+absolute directories, with no empty entries or ASCII control characters. For example, a host
+can set `"gate_path": "/opt/tools/bin:/usr/bin:/bin"`. The default is `/usr/bin:/bin`.
+`agc list --json` reports the effective `gate_path`. A repository cannot set this key.
+
 `land_gate_reuse_max_age` is a finite number of seconds from `0` to `2147483.647`, defaults to
 `3600`, and bounds how long a passed `full` receipt may stand in for a land gate; `0` refuses
 every reuse on that host even when a caller asks for one. `land_max_batch_size` is an integer from
@@ -1957,8 +1964,10 @@ With `environment` present, an `agc full` or `agc land` gate that runs on this m
   batch slice, and a variable AGCoord supplies to jobs on this machine, such as the location
   of the [result-cache key](#gcp-result-cache), when the narrowed environment does not hold
   that name;
-- `PATH=/usr/bin:/bin` when the list leaves `PATH` out or the submitter has none. This is
-  the same fallback every worker without a `PATH` gets.
+- the broker's `gate_path` as `PATH` when the list omits `PATH`. If the list includes
+  `PATH`, the submitter supplies it as before, with the ordinary worker fallback
+  `/usr/bin:/bin` when unset. Overflow containers keep their image's search path when
+  the declaration omits `PATH`.
 
 Nothing else from the submitter's shell reaches the gate. An empty list is a valid declaration
 that passes nothing. The declaration belongs to the repository, so it applies whether the gate
@@ -1998,8 +2007,35 @@ broker validates again (`broker-submission-invalid`) and never passes to a job. 
 than this key ignores it and runs the gate with the whole environment, so upgrade the client
 and the host broker together.
 
-The declaration also decides which land requests may be
-[gated together](#batching-and-bisecting-queued-lands).
+When there is no declaration, `agc full` and `agc land` warn once on standard error that
+lands from different shells or worktrees do not batch. The warning also applies to a
+detached or JSON submission. An explicit empty list counts as a declaration.
+
+### Making lands batch
+
+Build the gate's dependencies **inside the gate checkout**, from the lock file in the
+tree being gated. Have the gate script synchronize a checkout-local environment to that
+lock on every run, including when a warm checkout already has one. This lets a batch
+test a dependency change from any member without relying on a submitter's virtual environment.
+
+This example assumes the only stable shell input the script needs is `HOME`.
+
+```toml
+[gate]
+command = ["./scripts/gate"]
+environment = ["HOME"]
+```
+
+Declare only names whose values are identical for every submitter. Leave `PATH` out and
+check `gate_path` in `agc list --json` for the tools that can bootstrap the gate. Leave out
+worktree-specific variables such as `PWD` and `VIRTUAL_ENV` too. Use `environment = []` if
+the gate needs no shell inputs.
+
+While a land waits, read `agc show <id>` or the TUI detail. For example,
+`Not batched: gate environment differs (PATH, PWD, VIRTUAL_ENV)` identifies the names to
+investigate. The same text after the label appears in `not_batched` in JSON. See
+[one gate environment per batch](#one-gate-environment-per-batch) for how the broker
+compares requests.
 
 ## Running checks and standalone full gates
 
@@ -2429,8 +2465,27 @@ The broker applies the rule when it offers candidates to a starting leader and a
 leader claims them, so a claim cannot add a request the rule excludes. A row drops its
 environment once its worker exists, so when a `full` or `land` worker starts the broker
 records a SHA-256 digest of the compared names and values, and compares digests afterwards.
-No variable value is kept for this. A request left out stays queued and leads or joins a
-later batch.
+The digest includes the host search path for a local declared gate that omits `PATH`.
+Changing that path prevents reuse of a verdict from the old path. No variable value is
+kept for this comparison.
+
+A request left out stays queued and can lead or join a later batch. The broker stages the
+result of its checks while it still has both environments. The leader checks the target
+branch even for incompatible requests and reports screening results when it claims
+followers, including when it claims none. A different target leaves the last reason alone.
+
+The `not_batched` field on a waiting land in `agc show --json` and `agc list --json`
+holds the latest reason for its repository and target. It is `null` until a reason is
+recorded and clears when the land leaves the queue. This is separate from `blocked_by`,
+which describes what currently prevents admission.
+
+| Reason | What to check |
+| --- | --- |
+| `gate environment differs (…)` | Compare the declarations and named inputs. Only names appear, never values. The broker shows up to 16 sorted names of at most 64 ASCII letters, digits or underscores each. An ellipsis marks omissions. |
+| `gate command differs` | Compare the normalized commands. |
+| `resource envelope differs` | Check that the leader covers the claims, resource contracts and runtime requirements. |
+| `merge or readiness screening failed` | Check the request's state, head, mergeability, target synchronization, avoided commits and queue conflicts. |
+| `batch size reached` | The current limit or power-of-two rounding left this request for the next batch. |
 
 A claimed follower's own submitted environment is kept in the owner-only spool only while it
 may be requeued unchanged: until it is published, fails, or is cancelled, or its leader ends.

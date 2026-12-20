@@ -5,6 +5,11 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Hosts can set `gate_path` for local gates that declare their environment and omit
+  `PATH`. See the effective path in `agc list --json`. `agc full` and `agc land` warn
+  when the declaration is missing. Waiting lands show the latest reason they missed a
+  batch in `agc show`, JSON (`not_batched`) and TUI detail, with variable names only.
+
 - Commit startup placement-scope backfills atomically in one transaction. Brokers publish
   their own `starting` identity before opening the spool, and clients retry startup without
   mistaking the previous owner for a version mismatch. Host install, upgrade, and recovery

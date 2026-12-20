@@ -251,9 +251,9 @@ impl Broker {
         ]);
         command.extend(land_request_options(run)?);
         let target_runtime = pool.map_or_else(|| self.local_runtime.clone(), Pool::runtime);
-        let (max_batch_size, candidates) =
+        let (max_batch_size, candidates, screened) =
             select_land_batch_candidates(&self.paths, connection, run, &target_runtime)?;
-        if !candidates.is_empty() {
+        if screened {
             command.push("--batch-max-size".to_owned());
             command.push(max_batch_size.to_string());
             command.push("--batch-candidates-json".to_owned());
@@ -2983,10 +2983,11 @@ impl Broker {
             "full" | "land" => parse_gate_environment(&current.environment)?,
             _ => None,
         };
+        let local_gate_path = pool.is_none().then_some(self.paths.gate_path.as_str());
         let narrowed = declared_gate
             .as_ref()
             .filter(|_names| pool.is_none())
-            .map(|names| narrow_gate_environment(&current.environment, names));
+            .map(|names| narrow_gate_environment(&current.environment, names, local_gate_path));
         let coordinator_environment = |mut environment: BTreeMap<String, String>| {
             environment.retain(|name, _value| {
                 !name.starts_with("_AGCOORD_") && !name.starts_with("AGCOORD_OVERFLOW_")
@@ -3005,7 +3006,7 @@ impl Broker {
             }
             environment
                 .entry("PATH".to_owned())
-                .or_insert_with(|| "/usr/bin:/bin".to_owned());
+                .or_insert_with(|| crate::store::DEFAULT_GATE_PATH.to_owned());
             environment.insert("AGCOORD_RUN_ID".to_owned(), current.run_id.clone());
             environment.insert("AGCOORD_RUN_KIND".to_owned(), current.kind.clone());
             environment.insert(
@@ -3078,7 +3079,7 @@ impl Broker {
             }
         };
         if matches!(current.kind.as_str(), "full" | "land") {
-            record_gate_environment(&connection, &current, pool.is_none())?;
+            record_gate_environment(&connection, &current, local_gate_path)?;
         }
         let worker_command = self.worker_command(&connection, &current, pool)?;
         let mut pending = match PendingWorker::spawn(

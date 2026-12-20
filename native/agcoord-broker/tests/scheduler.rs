@@ -14712,15 +14712,15 @@ fn a_declared_gate_in_a_pool_names_its_variables_to_the_executor_and_batches_on_
     )
     .unwrap();
     fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
-    write_overflow_config(
+    write_broker_config(
         &state,
-        json!({
+        json!({"gate_path": "/host-only/bin", "overflow_pools": [{
             "name": "elsewhere",
             "capacities": {"jobs": 1},
             "executor": [executor.to_str().unwrap()],
             "wait_threshold": 0,
             "max_runtime": 60,
-        }),
+        }]}),
     );
     let _broker = RunningBroker::start(&state, &[("jobs", 4)]);
     let entered_hold = temporary.path().join("hold-entered");
@@ -14794,6 +14794,7 @@ fn a_declared_gate_in_a_pool_names_its_variables_to_the_executor_and_batches_on_
     );
     assert!(seen.contains(&"GATE_MODE=a"));
     assert!(seen.contains(&"CHECK_MODE=strict"));
+    assert!(!seen.contains(&"PATH=/host-only/bin"));
 
     // Only the request with the same declared values may share the gate.
     let recorded = fs::read_to_string(worktrees[1].join("agcoord-test-land-python.argv")).unwrap();

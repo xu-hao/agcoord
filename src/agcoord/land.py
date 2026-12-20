@@ -1570,8 +1570,8 @@ def _execute_batch_if_applicable(
     if not args.batch_candidates_json:
         return None
     raw_candidates = json.loads(args.batch_candidates_json)
-    if not isinstance(raw_candidates, list) or not raw_candidates:
-        return None
+    if not isinstance(raw_candidates, list):
+        raise ValueError("batch candidates must be a list")
 
     from .avoid import resolve_avoid_commits
 
@@ -1595,7 +1595,33 @@ def _execute_batch_if_applicable(
         if getattr(args, "batch_max_size", None) is not None
         else 4
     )
-    if max_batch_size <= 1:
+    # Only the forge knows the target. Incompatible requests need a target lookup
+    # too, but must never enter the fetch, merge or claim lists.
+    status = client.batch_status(args.run_id, worker_pid=os.getpid())
+    screened: dict[str, str] = {}
+    for entry in status["excluded"]:
+        try:
+            peer = metadata_client.pull_request(entry["publication_request"])
+        except Exception:
+            # The target of an otherwise incompatible request is unknown.
+            continue
+        if peer.get("base_ref") == target_branch:
+            screened[entry["run_id"]] = "excluded"
+
+    def claim(selected: list[str]) -> list[dict[str, object]]:
+        if not selected and not screened:
+            return []
+        return client.claim_batch(
+            args.run_id,
+            member_run_ids=selected,
+            worker_pid=os.getpid(),
+            target_branch=target_branch,
+            max_batch_size=max_batch_size,
+            screened=screened,
+        )
+
+    if not raw_candidates:
+        claim([])
         return None
 
     checkout_path = Path(args.checkout).expanduser().resolve()
@@ -1623,18 +1649,29 @@ def _execute_batch_if_applicable(
             avoided=avoid_commits,
         )
     ):
+        claim([])
         return None
     acc_tip = _merge_in_object_store(checkout_path, t0_sha, args.head_sha)
     if acc_tip is None:
+        claim([])
         return None
 
     selected_ids: list[str] = []
     for entry in raw_candidates:
-        if len(selected_ids) >= max_batch_size - 1:
-            break
+        cand_run_id = entry["run_id"]
+        screened[cand_run_id] = "readiness"
         try:
-            cand_run_id = str(entry["run_id"])
             cand_pr_num = int(entry["publication_request"])
+            cand_pr = metadata_client.pull_request(cand_pr_num)
+        except Exception:
+            continue
+        if cand_pr.get("base_ref") != target_branch:
+            del screened[cand_run_id]
+            continue
+        if len(selected_ids) >= max_batch_size - 1:
+            screened[cand_run_id] = "size"
+            continue
+        try:
             cand_branch = str(entry["branch"])
             cand_head = str(entry["head_sha"])
             cand_opts = dict(entry.get("environment_options") or {})
@@ -1643,10 +1680,7 @@ def _execute_batch_if_applicable(
                 {},
                 requested=[str(s) for s in cand_opts.get("avoid", [])],
             )
-            cand_pr = metadata_client.pull_request(cand_pr_num)
         except Exception:
-            continue
-        if cand_pr.get("base_ref") != target_branch:
             continue
         if (
             cand_pr.get("state") != "OPEN"
@@ -1673,20 +1707,13 @@ def _execute_batch_if_applicable(
         if merged_tip is None:
             continue
         acc_tip = merged_tip
+        del screened[cand_run_id]
         selected_ids.append(cand_run_id)
 
     target_total = _largest_power_of_two_le(min(1 + len(selected_ids), max_batch_size))
-    selected_ids = selected_ids[: target_total - 1]
-    if not selected_ids:
-        return None
-
-    claimed = client.claim_batch(
-        args.run_id,
-        member_run_ids=selected_ids,
-        worker_pid=os.getpid(),
-        target_branch=target_branch,
-        max_batch_size=max_batch_size,
-    )
+    for run_id in selected_ids[target_total - 1:]:
+        screened[run_id] = "size"
+    claimed = claim(selected_ids[: target_total - 1])
     if len(claimed) <= 1:
         return None
 

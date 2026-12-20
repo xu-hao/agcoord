@@ -896,6 +896,12 @@ def _detail(row: dict | None) -> str:
         else ""
     )
     batch_phase_suffix, batch_branch_suffix = _compact_batch_detail(row)
+    # A queued land has no finish time. Keep the compact pane at ten lines.
+    last_line = (
+        f"not batched: {row['not_batched']}"
+        if row.get("not_batched")
+        else f"finished: {row['finished_at'] or '—'}"
+    )
     return (
         f"{row['run_id']} · {row['kind']} · {row['repository']}{target}\n"
         f"phase: {row['phase']} · pool: {pool} · gate exit: "
@@ -909,7 +915,7 @@ def _detail(row: dict | None) -> str:
         f"{process}{result}{failure}{cancel}{publication_cancel}{preemption} · log {row['log_bytes']} bytes\n"
         f"created: {row['created_at']}\n"
         f"started: {row['started_at'] or '—'}\n"
-        f"finished: {row['finished_at'] or '—'}"
+        f"{last_line}"
     )
 
 
@@ -917,6 +923,7 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
     command = shlex.join(row["command"])
     reason = row.get("cancellation_reason")
     cancellation = f"Cancellation reason: {reason!r}\n" if reason is not None else ""
+    not_batched = f"Not batched: {row['not_batched']}\n" if row.get("not_batched") else ""
     base = (
         f"Status: {display_status(row)}\n"
         f"Kind: {row['kind']}\n"
@@ -931,6 +938,7 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
         f"Resource contract: {json.dumps(row['resource_contract'], sort_keys=True)}\n"
         f"Resource receipt: {json.dumps(row['resource_receipt'], sort_keys=True)}\n"
         f"Blocked by: {', '.join(row['blocked_by']) or '—'}\n"
+        f"{not_batched}"
         f"May run on: {placement_summary(row)}\n"
         f"Label: {row['label']}\n"
         f"Run: {row['run_id']}\n"

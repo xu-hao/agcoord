@@ -1,3 +1,4 @@
+use crate::batch_wait;
 use crate::error::{AppError, Result};
 use crate::overflow::Pool;
 use crate::platform::{
@@ -27,6 +28,7 @@ const DATABASE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause between attempts of a step that SQLite refused as busy without waiting.
 const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const LAND_GATE_REUSE_MAX_AGE: Duration = Duration::from_secs(3600);
+pub const DEFAULT_GATE_PATH: &str = "/usr/bin:/bin";
 const DEFAULT_LAND_MAX_BATCH_SIZE: u64 = 8;
 const MAX_LAND_MAX_BATCH_SIZE: u64 = 1024;
 const LAND_BATCH_HISTORY_WINDOW: usize = 16;
@@ -276,6 +278,7 @@ pub struct Paths {
     pub state_dir: PathBuf,
     pub database: PathBuf,
     pub logs: PathBuf,
+    pub gate_path: String,
     database_timeout: Duration,
 }
 
@@ -285,12 +288,13 @@ impl Paths {
             state_dir: state_dir.to_owned(),
             database: state_dir.join("queue.sqlite3"),
             logs: state_dir.join("logs"),
+            gate_path: DEFAULT_GATE_PATH.to_owned(),
             database_timeout: DATABASE_TIMEOUT,
         }
     }
 
     pub fn configured(mut self) -> Result<Self> {
-        self.database_timeout = database_timeout(&self)?;
+        (self.database_timeout, self.gate_path) = broker_settings(&self)?;
         Ok(self)
     }
 
@@ -418,6 +422,7 @@ pub struct BatchClaimRequest {
     pub checkout: PathBuf,
     pub head_sha: String,
     pub member_run_ids: Vec<String>,
+    pub screened: BTreeMap<String, Option<&'static str>>,
     pub target_branch: Option<String>,
     pub max_batch_size: Option<u64>,
 }
@@ -846,11 +851,13 @@ pub fn connect(paths: &Paths) -> Result<Connection> {
     Ok(connection)
 }
 
-fn database_timeout(paths: &Paths) -> Result<Duration> {
+fn broker_settings(paths: &Paths) -> Result<(Duration, String)> {
     let path = paths.state_dir.join("config.json");
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(DATABASE_TIMEOUT),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((DATABASE_TIMEOUT, DEFAULT_GATE_PATH.to_owned()));
+        }
         Err(error) => {
             return Err(AppError::new(
                 "broker-config-invalid",
@@ -879,6 +886,7 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
         "database_timeout",
         "land_gate_reuse_max_age",
         "land_max_batch_size",
+        "gate_path",
         "stop_grace",
         "preempt_after",
         "native_broker",
@@ -1049,8 +1057,24 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
         ));
     }
     crate::overflow::parse_capabilities_field(object.get("capabilities"), "broker configuration")?;
+    let gate_path = match object.get("gate_path") {
+        None => DEFAULT_GATE_PATH,
+        Some(value) => value
+            .as_str()
+            .filter(|path| {
+                path.split(':').all(|part| part.starts_with('/'))
+                    && !path.bytes().any(|byte| byte.is_ascii_control())
+            })
+            .ok_or_else(|| {
+                AppError::new(
+                    "broker-config-invalid",
+                    "gate_path must be colon-separated absolute paths without control characters",
+                )
+            })?,
+    }
+    .to_owned();
     let Some(value) = object.get("database_timeout") else {
-        return Ok(DATABASE_TIMEOUT);
+        return Ok((DATABASE_TIMEOUT, gate_path));
     };
     let seconds = value
         .as_f64()
@@ -1061,7 +1085,7 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
                 "database_timeout must be a positive finite number no greater than 2147483.647",
             )
         })?;
-    Ok(Duration::from_secs_f64(seconds))
+    Ok((Duration::from_secs_f64(seconds), gate_path))
 }
 
 /// How long a gracefully stopping broker lets running jobs finish; zero interrupts them at once.
@@ -1922,6 +1946,7 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
     crate::overflow::ensure_schema(&connection)?;
     crate::preempt::ensure_schema(&connection)?;
     ensure_land_batch_schema(&connection)?;
+    batch_wait::ensure_schema(&connection)?;
     crate::overflow::record_missing_placement_scopes(&connection)?;
     connection
         .execute_batch(SNAPSHOT_INDEXES_SCHEMA)
@@ -1938,6 +1963,7 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
             "coordinator database refused WAL journal mode",
         ));
     }
+    set_metadata(&connection, "gate_path", &paths.gate_path)?;
     set_metadata(
         &connection,
         "capacities_json",
@@ -2884,6 +2910,7 @@ pub fn public_run(
         "resource_contract": run.resource_contract,
         "resource_receipt": run.resource_receipt,
         "blocked_by": blockers,
+        "not_batched": null,
         "allowed_runtimes": scope.allowed_runtimes,
         "required_capabilities": scope.required_capabilities,
         "pool": placed.get(&run.run_id),
@@ -3229,6 +3256,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &scopes[&run.run_id],
         );
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
+        row["not_batched"] = batch_wait::reason(&connection, run)?;
         queued_public.push(row);
     }
     let mut recent = Vec::with_capacity(recent_runs.len());
@@ -3252,6 +3280,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
         "broker_pid": owner.as_ref().map(|owner| owner.pid),
         "captured_at": now(&connection)?,
         "capacities": capacities,
+        "gate_path": metadata(&connection, "gate_path")?.as_deref().unwrap_or(DEFAULT_GATE_PATH),
         "allocations": selected_allocations,
         "resource_bindings": resource_bindings,
         "resource_capabilities": resource_capabilities,
@@ -3368,6 +3397,7 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
         Some(&attempts),
         &crate::overflow::placement_scopes(connection, [run.run_id.as_str()])?[&run.run_id],
     );
+    result["not_batched"] = batch_wait::reason(connection, &run)?;
     result["batch_slice"] = batch_slice(connection, &run.run_id)?;
     result["overflow_stages"] = crate::overflow::stages_of(connection, &run)?;
     Ok(result)
@@ -5740,25 +5770,40 @@ pub fn parse_gate_environment(
     Ok(Some(names.into_iter().collect()))
 }
 
-/// Keep only the declared variables of a submitted environment.
+/// Apply the declaration, using the host search path only for a local gate that omits PATH.
 pub fn narrow_gate_environment(
     environment: &BTreeMap<String, String>,
     declared: &BTreeSet<String>,
+    local_gate_path: Option<&str>,
 ) -> BTreeMap<String, String> {
-    environment
+    let mut received: BTreeMap<_, _> = environment
         .iter()
         .filter(|(name, _value)| declared.contains(*name))
         .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+        .collect();
+    if let Some(path) = local_gate_path
+        && !declared.contains("PATH")
+    {
+        received.insert("PATH".to_owned(), path.to_owned());
+    }
+    received
 }
 
-/// What two requests must share for one gate verdict to stand for both: every submitter
-/// variable the gate may receive. In an overflow pool the executor passes on a subset of
-/// these, and `local` adds what the client resolved for jobs on this machine.
-pub fn gate_environment_key(environment: &BTreeMap<String, String>, local: bool) -> Result<Value> {
+/// The input to both the gate verdict digest and the names-only comparison.
+pub struct GateEnvironmentKey {
+    pub declared: Option<BTreeSet<String>>,
+    pub environment: BTreeMap<String, String>,
+}
+
+/// In an overflow pool the executor passes on a subset of these variables.
+/// Locally include what the client resolved for jobs on this machine.
+fn gate_environment_key(
+    environment: &BTreeMap<String, String>,
+    local_gate_path: Option<&str>,
+) -> Result<GateEnvironmentKey> {
     let declared = parse_gate_environment(environment)?;
     let mut received: BTreeMap<String, String> = match &declared {
-        Some(names) => narrow_gate_environment(environment, names),
+        Some(names) => narrow_gate_environment(environment, names, local_gate_path),
         None => environment
             .iter()
             // An undeclared gate outside a multi-request slice keeps the submitter's
@@ -5769,22 +5814,22 @@ pub fn gate_environment_key(environment: &BTreeMap<String, String>, local: bool)
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
     };
-    if local {
+    if local_gate_path.is_some() {
         // What the client resolved for jobs on this machine depends on the submitter too.
         for (name, value) in crate::overflow::parse_local_environment(environment)? {
             received.entry(name).or_insert(value);
         }
     }
-    Ok(json!({"declared": declared, "environment": received}))
+    Ok(GateEnvironmentKey {
+        declared,
+        environment: received,
+    })
 }
 
 /// A digest of [`gate_environment_key`], so that no variable outlives its row's environment.
-pub fn gate_environment_digest(
-    environment: &BTreeMap<String, String>,
-    local: bool,
-) -> Result<String> {
-    let key = gate_environment_key(environment, local)?.to_string();
-    Ok(crate::cgroup::sha256_prefix(key.as_bytes(), 32))
+fn gate_environment_digest(key: &GateEnvironmentKey) -> String {
+    let encoded = json!({"declared": key.declared, "environment": key.environment});
+    crate::cgroup::sha256_prefix(encoded.to_string().as_bytes(), 32)
 }
 
 fn ensure_gate_environment_schema(connection: &Connection) -> Result<()> {
@@ -5803,7 +5848,7 @@ fn ensure_gate_environment_schema(connection: &Connection) -> Result<()> {
 pub fn record_gate_environment(
     connection: &Connection,
     run: &RunRecord,
-    local: bool,
+    local_gate_path: Option<&str>,
 ) -> Result<()> {
     ensure_gate_environment_schema(connection)?;
     connection
@@ -5811,7 +5856,7 @@ pub fn record_gate_environment(
             "INSERT OR REPLACE INTO gate_environment_digests (run_id, digest) VALUES (?1, ?2)",
             params![
                 run.run_id,
-                gate_environment_digest(&run.environment, local)?
+                gate_environment_digest(&gate_environment_key(&run.environment, local_gate_path)?)
             ],
         )
         .map_err(map_database_error)?;
@@ -5869,6 +5914,7 @@ struct BatchSelectionContext<'a> {
     leader: &'a RunRecord,
     /// `None` when the leader's digest is unknown, which makes no candidate eligible.
     leader_gate_environment: Option<String>,
+    local_gate_path: Option<&'a str>,
     leader_command: Vec<String>,
     same_active: Vec<&'a RunRecord>,
     repo_queued: Vec<&'a RunRecord>,
@@ -5881,10 +5927,13 @@ impl<'a> BatchSelectionContext<'a> {
         live: &'a [RunRecord],
         target_runtime: &'a crate::overflow::Runtime,
         leader_gate_environment: Option<String>,
+        gate_path: &'a str,
     ) -> Self {
         Self {
             leader,
             leader_gate_environment,
+            local_gate_path: (target_runtime.name == crate::overflow::LOCAL_RUNTIME)
+                .then_some(gate_path),
             leader_command: normalize_gate_command(&leader.command),
             same_active: live
                 .iter()
@@ -5898,17 +5947,18 @@ impl<'a> BatchSelectionContext<'a> {
         }
     }
 
-    fn candidate_eligible(
+    fn rejection(
         &self,
         candidate: &RunRecord,
         seen_branches: &BTreeSet<String>,
         seen_requests: &[Option<Value>],
-    ) -> bool {
-        let on_overflow_pool = self.target_runtime.name != crate::overflow::LOCAL_RUNTIME;
+        leader_key: Option<&GateEnvironmentKey>,
+    ) -> Option<String> {
+        let on_overflow_pool = self.local_gate_path.is_none();
         let Ok((allowed_runtimes, required_capabilities)) =
             crate::overflow::parse_placement_constraints(&candidate.environment)
         else {
-            return false;
+            return Some(batch_wait::RESOURCES.to_owned());
         };
         if candidate.run_id == self.leader.run_id
             || candidate.kind != "land"
@@ -5918,11 +5968,13 @@ impl<'a> BatchSelectionContext<'a> {
             || candidate.publication_adapter != self.leader.publication_adapter
             || seen_branches.contains(&candidate.branch)
             || seen_requests.contains(&candidate.publication_request)
-            || normalize_gate_command(&candidate.command) != self.leader_command
-            || !resource_envelope_compatible(candidate, self.leader)
-            || self.leader_gate_environment.is_none()
-            || gate_environment_digest(&candidate.environment, !on_overflow_pool).ok()
-                != self.leader_gate_environment
+        {
+            return Some(batch_wait::READINESS.to_owned());
+        }
+        if normalize_gate_command(&candidate.command) != self.leader_command {
+            return Some("gate command differs".to_owned());
+        }
+        if !resource_envelope_compatible(candidate, self.leader)
             || (on_overflow_pool && !overflow_candidate(&candidate.kind, &candidate.environment))
             || allowed_runtimes
                 .as_ref()
@@ -5931,7 +5983,18 @@ impl<'a> BatchSelectionContext<'a> {
                 .target_runtime
                 .satisfies(&candidate.resources, &required_capabilities)
         {
-            return false;
+            return Some(batch_wait::RESOURCES.to_owned());
+        }
+        let Ok(key) = gate_environment_key(&candidate.environment, self.local_gate_path) else {
+            return Some(batch_wait::READINESS.to_owned());
+        };
+        if Some(gate_environment_digest(&key)) != self.leader_gate_environment {
+            return Some(match leader_key {
+                Some(leader) => batch_wait::environment_difference(leader, &key),
+                // At claim the leader's environment is gone. An incompatible offer
+                // already has the names staged, and cannot be claimed.
+                None => "gate environment differs".to_owned(),
+            });
         }
         let active_conflict = self.same_active.iter().any(|run| {
             run.run_id != self.leader.run_id
@@ -5941,7 +6004,7 @@ impl<'a> BatchSelectionContext<'a> {
                         && run.branch == candidate.branch))
         });
         if active_conflict {
-            return false;
+            return Some(batch_wait::READINESS.to_owned());
         }
         let earlier_blocker = self.repo_queued.iter().any(|run| {
             run.sequence < candidate.sequence
@@ -5951,7 +6014,7 @@ impl<'a> BatchSelectionContext<'a> {
                     || (matches!(run.kind.as_str(), "full" | "land")
                         && run.branch == candidate.branch))
         });
-        !earlier_blocker
+        earlier_blocker.then(|| batch_wait::READINESS.to_owned())
     }
 }
 
@@ -5981,35 +6044,50 @@ pub fn select_land_batch_candidates(
     connection: &Connection,
     leader: &RunRecord,
     target_runtime: &crate::overflow::Runtime,
-) -> Result<(u64, Vec<Value>)> {
-    if leader.kind != "land" {
-        return Ok((1, Vec::new()));
-    }
+) -> Result<(u64, Vec<Value>, bool)> {
     let max_batch_size =
         compute_adaptive_land_batch_size(paths, connection, &leader.repository_id)?;
-    if max_batch_size <= 1 {
-        return Ok((1, Vec::new()));
-    }
     let live = load_live_runs(connection)?;
     let local = target_runtime.name == crate::overflow::LOCAL_RUNTIME;
+    let leader_key = gate_environment_key(&leader.environment, local.then_some(&paths.gate_path))?;
     let context = BatchSelectionContext::from_live(
         leader,
         &live,
         target_runtime,
-        Some(gate_environment_digest(&leader.environment, local)?),
+        Some(gate_environment_digest(&leader_key)),
+        &paths.gate_path,
     );
     let mut seen_branches = BTreeSet::new();
     seen_branches.insert(leader.branch.clone());
     let mut seen_requests = vec![leader.publication_request.clone()];
     let mut selected = Vec::new();
+    let mut screened = false;
     for candidate in &context.repo_queued {
-        if context.candidate_eligible(candidate, &seen_branches, &seen_requests) {
+        if candidate.kind != "land"
+            || candidate.run_id == leader.run_id
+            || candidate.cancel_requested
+        {
+            continue;
+        }
+        screened = true;
+        let rejection = if max_batch_size <= 1 {
+            Some(batch_wait::SIZE.to_owned())
+        } else {
+            context.rejection(candidate, &seen_branches, &seen_requests, Some(&leader_key))
+        };
+        batch_wait::stage(
+            connection,
+            &leader.run_id,
+            &candidate.run_id,
+            rejection.as_deref(),
+        )?;
+        if rejection.is_none() {
             seen_branches.insert(candidate.branch.clone());
             seen_requests.push(candidate.publication_request.clone());
             selected.push(member_descriptor(candidate, false)?);
         }
     }
-    Ok((max_batch_size, selected))
+    Ok((max_batch_size, selected, screened))
 }
 
 fn load_verified_batch_leader(
@@ -6570,12 +6648,26 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
         }
         None => adaptive_max,
     };
+    let gate_path = metadata(&connection, "gate_path")?;
     let context = BatchSelectionContext::from_live(
         &leader,
         &live,
         &target_runtime,
         recorded_gate_environment(&connection, &leader.run_id)?,
+        gate_path.as_deref().unwrap_or(DEFAULT_GATE_PATH),
     );
+    for (id, reason) in &request.screened {
+        if !identifier_valid(id)
+            || request.member_run_ids.contains(id)
+            || request.target_branch.is_none()
+        {
+            return Err(AppError::new(
+                "broker-submission-invalid",
+                "screened requests require a batch target and distinct non-member run IDs",
+            ));
+        }
+        batch_wait::record(&connection, &leader.run_id, id, *reason)?;
+    }
     let started_at = now(&connection)?;
     let leader_env_json: String = connection
         .query_row(
@@ -6595,7 +6687,13 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
 
     for member_id in &request.member_run_ids {
         if eligible_candidates.len() >= max_followers {
-            break;
+            batch_wait::record(
+                &connection,
+                &leader.run_id,
+                member_id,
+                Some(batch_wait::SIZE),
+            )?;
+            continue;
         }
         let Some(candidate) = context
             .repo_queued
@@ -6605,7 +6703,8 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
         else {
             continue;
         };
-        if !context.candidate_eligible(candidate, &seen_branches, &seen_requests) {
+        if let Some(reason) = context.rejection(candidate, &seen_branches, &seen_requests, None) {
+            batch_wait::record(&connection, &leader.run_id, member_id, Some(&reason))?;
             continue;
         }
         let (orig_checkout, orig_env): (String, String) = connection
@@ -6764,6 +6863,7 @@ pub fn batch_status(paths: &Paths, request: &BatchStatusRequest) -> Result<Value
     Ok(json!({
         "leader_run_id": leader.run_id,
         "cancel_requested": leader.cancel_requested,
+        "excluded": batch_wait::exclusions(&connection, &leader.run_id)?,
         "members": members,
     }))
 }
