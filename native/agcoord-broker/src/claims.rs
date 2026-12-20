@@ -520,9 +520,7 @@ pub fn retry(
     paths: &crate::store::Paths,
 ) -> Result<Retry> {
     let mut decision = decision(connection, run)?;
-    if (run.kind == "land"
-        && run.phase == "publishing"
-        && run.failure_reason.as_deref() != Some("learned-limit-hit"))
+    if (run.kind == "land" && run.phase == "publishing")
         || run.cancel_requested
         || !matches!(status, "passed" | "failed")
         || !matches!(reason, None | Some("gate-failed" | "memory-oom"))

@@ -161,13 +161,14 @@
     {
       "id": "resources.learned-claims",
       "domain": "resources",
-      "description": "Measured enforced peaks reduce memory and tmpfs ceilings after three samples; a reduced-limit hit retries once at the submitted cap without moving its sequence, and gate publication waits for a fresh measurement.",
+      "description": "Measured enforced peaks reduce memory and tmpfs ceilings after three samples; a reduced-limit hit retries once at the submitted cap without moving its sequence, and gate publication waits for a fresh measurement without authorizing a restart after publication.",
       "tests": {
         "rust_native": [
           "scheduler::learned_claims_use_three_enforced_samples_and_preserve_other_resources",
           "scheduler::learned_claims_memory_hit_retries_once_at_cap_at_the_original_sequence",
           "scheduler::learned_claims_placement_and_pool_max_claim_use_the_learned_envelope",
-          "scheduler::learned_claims_land_waits_for_a_fresh_measurement_before_publication"
+          "scheduler::learned_claims_land_waits_for_a_fresh_measurement_before_publication",
+          "scheduler::learned_claims_never_restart_a_land_after_publication_is_authoritative"
         ]
       }
     },
