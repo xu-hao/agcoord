@@ -9556,6 +9556,26 @@ fn write_overflow_executor(directory: &Path) -> PathBuf {
     executor
 }
 
+fn write_learning_overflow_executor(directory: &Path) -> PathBuf {
+    let executor = write_overflow_executor(directory);
+    let script = fs::read_to_string(&executor).unwrap().replace("exec \"$@\"\n", r#"exec python3 -c '
+import json,os,subprocess,sys
+from agcoord.queue import CoordinatorClient
+c=CoordinatorClient(state_dir=os.environ["AGCOORD_STATE_DIR"],autostart=False)
+resources=json.loads(os.environ["AGCOORD_OVERFLOW_RESOURCES"])
+receipt={"complete":False,"resources":{name:{"applied":resources[name],"peak":0,"limit_hit":False,"oom_killed":False} for name in ("memory","tmpfs")}}
+c.report_overflow_resources(receipt)
+c.report_overflow_stage("running")
+result=subprocess.run(sys.argv[1:])
+receipt["complete"]=True
+c.report_overflow_resources(receipt)
+sys.exit(result.returncode)
+' "$@"
+"#);
+    fs::write(&executor, script).unwrap();
+    executor
+}
+
 fn write_overflow_config(state: &Path, pool: Value) {
     write_overflow_pools(state, vec![pool]);
 }
@@ -17925,12 +17945,13 @@ fn learned_claims_placement_and_pool_max_claim_use_the_learned_envelope() {
     let mut fixture = LearnedClaimsFixture::new();
     fixture.seed();
     assert!(fixture.broker.terminate().success());
-    let executor = write_overflow_executor(fixture._directory.path());
+    let executor = write_learning_overflow_executor(fixture._directory.path());
     let config = fixture.state.join("config.json");
     let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     document["overflow_pools"] = json!([{
         "name":"elsewhere", "capacities":{"jobs":1,"cpu":2,"memory":4*GIB,"tmpfs":2*GIB,"tmpfs_inodes":128},
         "max_claim":{"memory":2*GIB,"tmpfs":GIB},
+        "capabilities":["memory-receipts-v1","tmpfs-receipts-v1"],
         "executor":[executor],"wait_threshold":0,"max_runtime":60,
         "budget":{"cpu_hours_per_day":1,"rollover_utc":"06:00"},"cpu_hour_price":0.5
     }]);
@@ -17946,6 +17967,8 @@ fn learned_claims_placement_and_pool_max_claim_use_the_learned_envelope() {
         ],
         &["--cgroup-fixture", fixture.root.to_str().unwrap()],
     );
+    let path = std::env::var("PATH").unwrap();
+    let pythonpath = std::env::var("PYTHONPATH").unwrap_or_default();
     let row = fixture.submit(
         "overflow-learned",
         fixture.command(),
@@ -17953,6 +17976,8 @@ fn learned_claims_placement_and_pool_max_claim_use_the_learned_envelope() {
         &[
             ("_AGCOORD_OVERFLOW", "1"),
             ("_AGCOORD_RUNTIMES", "[\"elsewhere\"]"),
+            ("PATH", &path),
+            ("PYTHONPATH", &pythonpath),
         ],
     );
     assert_eq!(row["pool"], "elsewhere");
@@ -18021,7 +18046,7 @@ fn assert_attested_overflow_retry(retry_overflow: bool) {
     let _releases = ReleaseFiles(vec![hit_release.clone(), holder_release.clone()]);
     let executor = fixture._directory.path().join("attesting-executor");
     fs::write(&executor, format!(r#"#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 from agcoord.queue import CoordinatorClient
 client = CoordinatorClient(state_dir=os.environ['AGCOORD_STATE_DIR'], autostart=False)
@@ -18044,9 +18069,10 @@ if hit:
         time.sleep(0.01)
     report(True, True)
     raise SystemExit(137)
-report(True)
 args = sys.argv[sys.argv.index('--')+1:]
-os.execvp(args[0], args)
+result = subprocess.run(args)
+report(True)
+raise SystemExit(result.returncode)
 "#,cap=8*GIB,gib=GIB,entered=fixture.entered.to_string_lossy(),hit_release=hit_release.to_string_lossy())).unwrap();
     fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
     let config = fixture.state.join("config.json");

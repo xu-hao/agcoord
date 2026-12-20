@@ -3828,6 +3828,43 @@ pub fn report_overflow_stage(paths: &Paths, request: &OverflowStageRequest) -> R
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(map_database_error)?;
     let run = load_run(&connection, &request.run_id)?;
+    let pool = verified_overflow_executor(&connection, &owner, &run, request)?;
+    if request.stage == "running" {
+        crate::claims::require_overflow_ready(&connection, &run)?;
+    }
+    let now = crate::overflow::clock(&connection, &paths.state_dir)?;
+    let at = crate::overflow::record_stage(&connection, &run, &pool, &request.stage, &now)?;
+    connection
+        .execute_batch("COMMIT")
+        .map_err(map_database_error)?;
+    Ok(json!({"run_id": run.run_id, "stage": request.stage, "at": at}))
+}
+
+pub fn report_overflow_resources(
+    paths: &Paths,
+    request: &OverflowStageRequest,
+    receipt: &Value,
+) -> Result<Value> {
+    let owner = owner_info(paths)?;
+    let connection = open_protocol5(paths)?;
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(map_database_error)?;
+    let run = load_run(&connection, &request.run_id)?;
+    let pool = verified_overflow_executor(&connection, &owner, &run, request)?;
+    crate::claims::record_overflow(&connection, &run, &pool, receipt)?;
+    connection
+        .execute_batch("COMMIT")
+        .map_err(map_database_error)?;
+    Ok(json!({"run_id":run.run_id,"accepted":true}))
+}
+
+fn verified_overflow_executor(
+    connection: &Connection,
+    owner: &OwnerInfo,
+    run: &RunRecord,
+    request: &OverflowStageRequest,
+) -> Result<Pool> {
     let pool = crate::overflow::live_placements(&connection)?
         .get(&run.run_id)
         .and_then(|name| owner.overflow_pools.iter().find(|pool| pool.name == *name))
@@ -3854,18 +3891,7 @@ pub fn report_overflow_stage(paths: &Paths, request: &OverflowStageRequest) -> R
             ),
         ));
     }
-    let now = crate::overflow::clock(&connection, &paths.state_dir)?;
-    let at = crate::overflow::record_stage(
-        &connection,
-        &run,
-        pool.as_ref().unwrap(),
-        &request.stage,
-        &now,
-    )?;
-    connection
-        .execute_batch("COMMIT")
-        .map_err(map_database_error)?;
-    Ok(json!({"run_id": run.run_id, "stage": request.stage, "at": at}))
+    Ok(pool.unwrap())
 }
 
 pub fn request_child_cpu_lease(paths: &Paths, request: &ChildLeaseRequest) -> Result<Value> {
@@ -4492,7 +4518,7 @@ fn validate_placement_claims(
                 budget_refusals.join("; "),
             ));
         }
-        for (name, units) in resources {
+        for name in resources.keys() {
             let resource_fits_any = permitted_runtimes.iter().any(|(runtime, claim)| {
                 let units = &claim[name];
                 runtime.capacities.get(name).is_some_and(|cap| units <= cap)

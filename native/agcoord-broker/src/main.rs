@@ -1818,6 +1818,15 @@ pub(crate) fn dispatch_command(
             let (paths, request) = parse_overflow_stage(rest)?;
             store::report_overflow_stage(&paths, &request)
         }
+        "overflow-resources" => {
+            let (rest, raw) = take_option(rest, "--receipt-json")?;
+            let receipt = serde_json::from_str(&raw)
+                .map_err(|_| AppError::usage("--receipt-json must be JSON"))?;
+            let mut options = rest;
+            options.extend(["--stage".to_owned(), "resources".to_owned()]);
+            let (paths, request) = parse_overflow_stage(&options)?;
+            store::report_overflow_resources(&paths, &request, &receipt)
+        }
         "migrate" => store::migrate(&parse_state_only(rest)?),
         "rollback" => store::rollback(&parse_state_only(rest)?),
         unknown => Err(AppError::usage(format!("unknown command: {unknown}"))),

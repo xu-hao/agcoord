@@ -1472,6 +1472,20 @@ impl Broker {
             ));
         }
         let stop = preempt::pending_stop(connection, &current)?;
+        if matches!(status, "passed" | "failed")
+            && !crate::claims::overflow_complete(connection, &current)?
+        {
+            status = "failed";
+            exit_status = 125;
+            failure_reason = Some(overflow::EXECUTOR_FAILED);
+            self.log_finish(
+                &run.run_id,
+                &[
+                    "AGCoord: overflow executor ended without its required enforced usage receipt"
+                        .to_owned(),
+                ],
+            );
+        }
         let retry = if stop.is_none() {
             crate::claims::retry(connection, &current, status, failure_reason, &self.paths)?
         } else {
@@ -3065,6 +3079,14 @@ impl Broker {
             );
             if let Some(pool) = pool {
                 environment.insert("AGCOORD_OVERFLOW_POOL".to_owned(), pool.name.clone());
+                let receipts = ["memory", "tmpfs"]
+                    .into_iter()
+                    .filter(|kind| pool.capabilities.contains(&format!("{kind}-receipts-v1")))
+                    .collect::<Vec<_>>();
+                environment.insert(
+                    "AGCOORD_OVERFLOW_RECEIPTS".to_owned(),
+                    serde_json::to_string(&receipts).unwrap(),
+                );
                 environment.insert(
                     "AGCOORD_OVERFLOW_MAX_RUNTIME".to_owned(),
                     pool.max_runtime.to_string(),

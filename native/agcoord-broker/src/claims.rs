@@ -591,6 +591,140 @@ pub fn for_pool(
     }))
 }
 
+fn reduced_names<'a>(run: &'a RunRecord, decision: &Value) -> Vec<&'a str> {
+    run.resources
+        .iter()
+        .filter(|(name, units)| {
+            decision["submitted"][*name]
+                .as_u64()
+                .is_some_and(|cap| cap > **units)
+        })
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+fn overflow_event(run: &RunRecord, resource: &str, code: &str) -> bool {
+    run.resource_receipt["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| {
+            event["resource"] == resource && event["code"] == code && event["status"] == "recorded"
+        })
+}
+
+pub fn require_overflow_ready(connection: &Connection, run: &RunRecord) -> Result<()> {
+    let decision = decision(connection, run)?;
+    if reduced_names(run, &decision)
+        .iter()
+        .any(|name| !overflow_event(run, name, "overflow-enforced"))
+    {
+        return Err(AppError::new(
+            "broker-overflow-telemetry-required",
+            "a reduced overflow gate needs enforcement and measurement before its command starts",
+        ));
+    }
+    Ok(())
+}
+
+pub fn overflow_complete(connection: &Connection, run: &RunRecord) -> Result<bool> {
+    if !crate::overflow::live_placements(connection)?.contains_key(&run.run_id) {
+        return Ok(true);
+    }
+    let decision = decision(connection, run)?;
+    Ok(reduced_names(run, &decision)
+        .iter()
+        .all(|name| overflow_event(run, name, "overflow-measured")))
+}
+
+pub fn record_overflow(
+    connection: &Connection,
+    run: &RunRecord,
+    pool: &crate::overflow::Pool,
+    value: &Value,
+) -> Result<()> {
+    let refused = || {
+        AppError::new(
+            "broker-overflow-resources-invalid",
+            "overflow telemetry does not match this attempt's enforced resource contract",
+        )
+    };
+    if !keys(value, &["complete", "resources"]) || !value["complete"].is_boolean() {
+        return Err(refused());
+    }
+    let measurements = value["resources"]
+        .as_object()
+        .filter(|map| !map.is_empty())
+        .ok_or_else(refused)?;
+    let mut receipt = run.resource_receipt.clone();
+    for (name, measurement) in measurements {
+        let binding = &run.resource_contract[name];
+        let kind = binding["kind"].as_str().ok_or_else(refused)?;
+        if !keys(measurement, &["applied", "peak", "limit_hit", "oom_killed"])
+            || !matches!(kind, "memory" | "tmpfs")
+            || binding["unit"] != "bytes"
+            || binding["backend"].as_str().is_none()
+            || !pool.capabilities.contains(&format!("{kind}-receipts-v1"))
+            || measurement["applied"].as_u64() != run.resources.get(name).copied()
+            || !measurement["peak"]
+                .as_u64()
+                .is_some_and(|peak| peak <= i64::MAX as u64)
+            || !measurement["limit_hit"].is_boolean()
+            || !measurement["oom_killed"].is_boolean()
+            || (measurement["oom_killed"] == true
+                && (kind != "memory" || measurement["limit_hit"] != true))
+        {
+            return Err(refused());
+        }
+        receipt["applied"][name] = measurement["applied"].clone();
+        let peak = measurement["peak"]
+            .as_u64()
+            .unwrap()
+            .max(receipt["peak"][name].as_u64().unwrap_or(0))
+            .max(if measurement["limit_hit"] == true {
+                run.resources[name]
+            } else {
+                0
+            });
+        receipt["peak"][name] = json!(peak);
+        let mut codes = vec![("prepare", "overflow-enforced")];
+        if value["complete"] == true {
+            codes.push(("usage", "overflow-measured"));
+        }
+        if measurement["limit_hit"] == true {
+            codes.push((
+                "usage",
+                if kind == "memory" {
+                    "memory-max-hit"
+                } else {
+                    "tmpfs-byte-limit-hit"
+                },
+            ));
+        }
+        if measurement["oom_killed"] == true {
+            codes.push(("usage", "memory-oom"));
+        }
+        for (stage, code) in codes {
+            let events = receipt["events"].as_array_mut().unwrap();
+            if !events.iter().any(|event| {
+                event["resource"] == *name && event["stage"] == stage && event["code"] == code
+            }) {
+                events.push(json!({"at":now(connection)?,"backend":binding["backend"],"resource":name,"stage":stage,"status":"recorded","code":code}));
+            }
+        }
+    }
+    if !receipt_valid(&receipt, &run.resources) {
+        return Err(refused());
+    }
+    connection
+        .execute(
+            "UPDATE runs SET resource_receipt_json=?1 WHERE run_id=?2",
+            params![receipt.to_string(), run.run_id],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
 fn parse_peaks(raw: &str) -> Result<Value> {
     let value: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
     if !value.as_object().is_some_and(|peaks| {
@@ -831,8 +965,18 @@ pub fn gate_checkpoint(connection: &Connection, run: &RunRecord) -> Result<()> {
     if decision["enabled"] != true
         || decision["retried"] == true
         || decision["submitted"] == decision["learned"]
-        || run.resource_state.is_empty()
+        || run.resources == resource_map(&decision["submitted"]).ok_or_else(invalid)?
     {
+        return Ok(());
+    }
+    let remote = crate::overflow::live_placements(connection)?.contains_key(&run.run_id);
+    if remote && !overflow_complete(connection, run)? {
+        return Err(AppError::new(
+            "resource-enforcement-failed",
+            "the overflow gate did not finish its enforced resource measurement",
+        ));
+    }
+    if !remote && run.resource_state.is_empty() {
         return Ok(());
     }
     let state: i64 = connection
@@ -842,7 +986,7 @@ pub fn gate_checkpoint(connection: &Connection, run: &RunRecord) -> Result<()> {
             |row| row.get(0),
         )
         .map_err(map_database_error)?;
-    if state != 2 {
+    if !remote && state != 2 {
         connection
             .execute(
                 "UPDATE run_claims SET sample_state=1 WHERE run_id=?1",
