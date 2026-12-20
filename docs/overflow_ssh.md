@@ -15,6 +15,11 @@ SSH. For each attempt it sends source, builds a run image, runs the command, rel
 output, and removes the container and run image. The toolchain stays cached. Both
 machines must be able to run the image's architecture.
 
+SSH pools use all submitted claims, as do every other overflow destination.
+Learning remains local; the executor has no usage-receipt observer or telemetry
+capability. Attested overflow learning is deferred to
+[overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
+
 ## Step 1: Prepare the remote host
 
 Choose a Linux machine with enough free CPU, memory, and disk for your builds. The
