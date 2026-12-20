@@ -513,6 +513,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             )
     name = image = None
     executor = None
+    images: LocalImages | None = None
     started = False
     stops = stop_on_signals()
     try:
@@ -572,6 +573,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
         ignore_stop_signals()
         if executor is not None and name is not None and image is not None:
             executor.cleanup(name, image, detached=True)
+        if images is not None:
+            images.tidy_detached()
         if not started:
             _say("stopped before the remote container started")
             return EXIT_NOT_STARTED
@@ -580,11 +583,15 @@ def main(arguments: Sequence[str] | None = None) -> int:
         _say(str(error))
         if executor is not None and name is not None and image is not None:
             executor.cleanup(name, image, detached=False)
+        if images is not None:
+            images.tidy()
         return EXIT_NO_VERDICT
     except ExecutorError as error:
         _say(str(error))
         if executor is not None and name is not None and image is not None:
             executor.cleanup(name, image, detached=False)
+        if images is not None:
+            images.tidy()
         return EXIT_NO_VERDICT if started else EXIT_NOT_STARTED
     executor.cleanup(name, image, detached=False)
     if status == SSH_FAILED:

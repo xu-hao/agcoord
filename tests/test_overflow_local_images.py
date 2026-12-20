@@ -8,6 +8,7 @@ run each executor as the real subprocess the broker would start.
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import subprocess
 import time
 
@@ -197,4 +198,81 @@ def test_images_another_job_still_needs_stay_until_that_job_is_done_with_them(
     finally:
         hold.unlink(missing_ok=True)
         cloud.reap(second)
+    assert cloud.local_images() == toolchain(FIRST_TOOLCHAIN)
+
+
+#: The word in the ``gcloud`` call by which each executor hands the pool its job.
+SUBMISSION = {"overflow-gcp-batch": "submit", "overflow-gcp-run": "replace"}
+
+
+def test_a_job_the_pool_refused_leaves_no_job_image_behind(each_cloud: Cloud):
+    cloud = each_cloud
+    cloud.state.joinpath("gcloud-fails").write_text(SUBMISSION[cloud.executor])
+
+    completed = cloud.run("true")
+
+    assert completed.returncode == 123, completed.stderr
+    assert cloud.local_images() == toolchain(FIRST_TOOLCHAIN)
+
+
+def test_a_job_stopped_before_the_pool_accepted_it_leaves_no_job_image_behind(
+    each_cloud: Cloud, tmp_path: Path
+):
+    cloud = each_cloud
+    hold = tmp_path / "hold-job-push"
+    hold.touch()
+    process = cloud.start("true", leader=True, FAKE_HOLD_JOB_PUSH=str(hold))
+    try:
+        held = cloud.state / "job-push-held"
+        deadline = time.monotonic() + 10
+        while not held.exists():
+            assert time.monotonic() < deadline, process.communicate()
+            time.sleep(0.01)
+        assert len(job_images(cloud)) == 1
+
+        stop = cloud.stop_as_the_broker_does(process)
+
+        assert stop.returncode == 123 and not stop.killed
+        # The stopped executor leaves the removal to a process of its own, which outlives the
+        # broker's kill of the executor's process group.
+        deadline = time.monotonic() + 10
+        while job_images(cloud):
+            assert time.monotonic() < deadline, cloud.local_images()
+            time.sleep(0.01)
+        assert cloud.local_images() == toolchain(FIRST_TOOLCHAIN)
+    finally:
+        hold.unlink(missing_ok=True)
+        cloud.reap(process)
+
+
+def test_a_failed_trim_of_the_build_cache_leaves_the_row_passing(cloud: Cloud):
+    cloud.fail_build_cache_trims()
+
+    completed = passes(cloud.run("true"))
+
+    assert "cannot trim the build cache" in completed.stderr
+    assert cloud.local_images() == toolchain(FIRST_TOOLCHAIN)
+
+
+def test_the_toolchain_of_a_repository_that_is_gone_is_current_no_longer(
+    cloud: Cloud, tmp_path: Path
+):
+    other = tmp_path / "other-repository"
+    subprocess.run(["git", "clone", "-q", str(cloud.repository), str(other)], check=True)
+    cloud.change_toolchain(SECOND_TOOLCHAIN)
+    passes(
+        subprocess.run(
+            cloud.command("true"),
+            cwd=other,
+            env=cloud.environment(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    )
+    shutil.rmtree(other)
+    cloud.change_toolchain(FIRST_TOOLCHAIN)
+
+    passes(cloud.run("true"))
+
     assert cloud.local_images() == toolchain(FIRST_TOOLCHAIN)

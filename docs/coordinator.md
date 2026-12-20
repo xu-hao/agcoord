@@ -1017,24 +1017,29 @@ job of the same repository finds it instead of building it again. The executors 
 themselves:
 
 - **Job images.** A Google Cloud executor removes the local copy of the job's image once Batch or
-  Cloud Run has accepted the job, because the job's machine pulls the image from the registry.
+  Cloud Run has accepted the job, because the job's machine pulls the image from the registry, and
+  at the latest when the job ends, whether the pool refused it, it failed, or it was stopped.
   The SSH executor builds the job's image on the destination, never here.
 - **Superseded toolchains.** Once the destination holds a toolchain, pushed to the registry or sent
   to the SSH destination, its local tags become the current toolchain of that pool and repository,
   and the tags of the toolchain it replaces are removed. Every worktree of a repository counts as
   that repository, and each repository that shares a pool keeps its own current toolchain there.
-  Images left under these names by earlier versions go the same way: anything under them that is
-  current for no pool and repository.
+  A repository whose clone was deleted or moved has no current toolchain any more. Images left
+  under these names by earlier versions go the same way: anything under them that is current for
+  no pool and repository, so after an upgrade each pool and repository builds its toolchain once
+  more.
 - **Build cache.** After each build, Docker's build cache is trimmed, oldest entries first, to at
-  most `--build-cache-limit BYTES` (default `21474836480`, 20 GiB, the default Docker Desktop
-  gives its builder). Every built-in executor takes the option; add it to the pool's `executor`
+  most `--build-cache-limit BYTES` (default `21474836480`, 20 GiB, the
+  [default Docker Desktop gives its builder](https://docs.docker.com/build/cache/garbage-collection/)). Every built-in executor takes the option; add it to the pool's `executor`
   to change the cap. The trim is `docker builder prune --max-used-space`, which Docker 28 and later
   accept. It applies to the daemon's whole build cache, so builds of your own share the cap.
   Podman keeps no build cache apart from its images, so nothing is trimmed there.
 
-Removal is never forced, so an image that a container uses stays. A removal or trim that fails, for
-that or any other reason, is reported in the job's log and never fails the job; it is tried again
-after the next build.
+Every executor tidies, removing and trimming as above, once the destination holds what the job
+needs and again whenever the job ends. A stopped executor tidies from a process of its own, which
+outlives the broker's kill of the executor and reports in the job's log. Removal is never forced,
+so an image that a container uses stays. A removal or trim that fails, for that or any other
+reason, is reported in the job's log and never fails the job; it is tried again at the next tidy.
 
 While a job still needs its local images, from its toolchain build until the destination holds
 them, it holds a shared lock in the `overflow-images` directory of the broker's state directory.

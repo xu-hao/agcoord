@@ -12,10 +12,12 @@ Each executor therefore does three things:
   it holds this machine's images lock shared (:meth:`LocalImages.in_use`).
 - Once the destination holds a toolchain, it records that toolchain's local tags as current for
   its pool and repository (:meth:`LocalImages.keep`).
-- After that it tidies (:meth:`LocalImages.tidy`): when no job holds the lock, it removes every
-  image under the names the executors give their images that is current for no pool and
-  repository, and trims the build cache to its cap.  When another job holds the lock, that job
-  tidies once it is done, so the tidy is left to it.
+- After that, and at every end of its job however the job ends, it tidies
+  (:meth:`LocalImages.tidy`): when no job holds the lock, it removes every image under the names
+  the executors give their images that is current for no pool and repository, and trims the build
+  cache to its cap.  When another job holds the lock, that job tidies once it is done, so the tidy
+  is left to it.  A stopped executor tidies from a process of its own
+  (:meth:`LocalImages.tidy_detached`), because the broker kills it shortly after stopping it.
 
 Removal is never forced, so an image a container uses stays.  An image that stays, for that or any
 other reason, is tried again at every later tidy.  Nothing here fails a job: a failure is reported
@@ -31,6 +33,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
+import sys
 from typing import Callable, Iterator, Mapping, Sequence
 
 
@@ -184,7 +187,7 @@ class LocalImages:
             except BlockingIOError:
                 # The job that holds the images tidies once it is done with them.
                 return
-            record = self._update(lambda record: None)
+            record = self._update(_forget_missing_repositories)
             if record is None:
                 return
             current = {reference for kept in record["current"].values() for reference in kept}
@@ -194,6 +197,29 @@ class LocalImages:
             self._trim_build_cache()
         finally:
             os.close(descriptor)
+
+    def tidy_detached(self) -> None:
+        """Tidy from a process that outlives this executor, as a stopped executor must.
+
+        The process reports to this executor's standard error, which is the job's log.
+        """
+        try:
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "agcoord.overflow_local_images",
+                    f"--tool={self.tool}",
+                    f"--directory={self.directory}",
+                    f"--pool={self.pool}",
+                    f"{BUILD_CACHE_OPTION}={self.build_cache_limit}",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError as error:
+            self.say(f"cannot start removing unused images: {error}")
 
     def _open(self, name: str) -> int | None:
         try:
@@ -302,6 +328,20 @@ class LocalImages:
             )
 
 
+def _forget_missing_repositories(record: dict[str, object]) -> None:
+    """Drop the current toolchains of repositories that no longer exist here.
+
+    A repository whose clone was deleted or moved runs no more jobs from there, so its toolchain
+    is current for nothing.
+    """
+    current = record["current"]
+    assert isinstance(current, dict)
+    for key in list(current):
+        common = key.partition("\n")[2]
+        if not Path(common).is_dir():
+            del current[key]
+
+
 def _parse(text: str) -> dict[str, object] | None:
     try:
         record = json.loads(text)
@@ -325,3 +365,29 @@ def _parse(text: str) -> dict[str, object] | None:
 def _last_line(text: str) -> str:
     lines = text.strip().splitlines()
     return lines[-1].strip() if lines else "no reason given"
+
+
+def main(arguments: Sequence[str] | None = None) -> int:
+    """Tidy this machine's images once, for an executor that could not wait for it."""
+    parser = argparse.ArgumentParser(prog="python -m agcoord.overflow_local_images")
+    parser.add_argument("--tool", required=True)
+    parser.add_argument("--directory", type=Path, required=True)
+    parser.add_argument("--pool", required=True)
+    add_build_cache_option(parser)
+    args = parser.parse_args(arguments)
+
+    def say(message: str) -> None:
+        print(f"agc overflow: {message}", file=sys.stderr, flush=True)
+
+    LocalImages(
+        args.tool,
+        args.directory,
+        pool=args.pool,
+        build_cache_limit=args.build_cache_limit,
+        say=say,
+    ).tidy()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

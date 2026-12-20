@@ -446,6 +446,8 @@ elif argv[0] == "rmi":
         daemon.store("images.json", images)
     raise SystemExit(1 if failed else 0)
 elif argv[:2] == ["builder", "prune"]:
+    if (state / "prune-fails").exists():
+        fail("build cache prune failed")
     (limit,) = [int(word.split("=", 1)[1]) for word in argv if word.startswith("--max-used-space=")]
     with Daemon() as daemon:
         cache = daemon.load("build-cache.json", [])
@@ -674,6 +676,10 @@ class Cloud:
         self.state.joinpath("build-cache.json").write_text(
             json.dumps([{"id": f"earlier-{index}", "size": size} for index, size in enumerate(sizes)])
         )
+
+    def fail_build_cache_trims(self) -> None:
+        """Make every later trim of the build cache fail."""
+        self.state.joinpath("prune-fails").touch()
 
     def change_toolchain(self, image_id: str) -> None:
         """Make the next toolchain builds produce the image with this 64-digit ID."""

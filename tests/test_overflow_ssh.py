@@ -444,6 +444,21 @@ def test_only_the_current_toolchain_stays_on_this_machine_and_its_build_cache_is
     assert prunes == 2 * [["builder", "prune", "--force", f"--max-used-space={20 * 1024**3}"]]
 
 
+def test_a_toolchain_that_never_reached_the_destination_leaves_this_machine(
+    destination: Destination,
+):
+    assert destination.run("true").returncode == 0
+    destination.state.joinpath("build-id").write_text("ef" * 32)
+    destination.state.joinpath("forward-refused").touch()
+
+    completed = destination.run("true")
+
+    assert completed.returncode == 123, completed.stderr
+    # The new toolchain is current for nothing, so only the one the destination holds stays.
+    local_images = json.loads(destination.state.joinpath("local-images.json").read_text())
+    assert set(local_images) == {"agcoord-toolchain:" + ("ab" * 32)[:24]}
+
+
 def test_a_toolchain_the_destination_already_holds_is_not_sent_again(destination: Destination):
     destination.state.joinpath("remote-has-toolchain").touch()
 

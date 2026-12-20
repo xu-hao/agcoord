@@ -510,6 +510,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 else None
             ),
         )
+        if images is not None:
+            images.tidy_detached()
         if confirmed_not_started:
             _say("stopped before the Cloud Run execution started")
             return EXIT_NOT_STARTED

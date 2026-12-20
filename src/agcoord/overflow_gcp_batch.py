@@ -423,6 +423,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 else None
             ),
         )
+        if images is not None:
+            images.tidy_detached()
         if confirmed_not_started:
             _say("stopped before the Batch job started")
             return EXIT_NOT_STARTED
