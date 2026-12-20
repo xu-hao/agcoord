@@ -147,6 +147,12 @@ def test_native_broker_configuration_is_strict_and_defaults_to_host_package():
         with pytest.raises(BrokerConfigError, match="land_max_batch_size"):
             parse_broker_config(json.dumps({"land_max_batch_size": invalid}))
 
+    assert parse_broker_config(json.dumps({})).image_store_limit is None
+    assert parse_broker_config(json.dumps({"image_store_limit": 1})).image_store_limit == 1
+    for invalid in (0, -1, 2**63, 1.5, "20GiB", True):
+        with pytest.raises(BrokerConfigError, match="image_store_limit"):
+            parse_broker_config(json.dumps({"image_store_limit": invalid}))
+
 
 def test_explicit_development_selection_rejects_mutable_symlinked_and_wrong_target_binaries(
     tmp_path: Path,
