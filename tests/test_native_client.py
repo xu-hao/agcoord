@@ -33,7 +33,7 @@ from agcoord.queue import (
     CoordinatorError,
 )
 
-from conftest import native_broker_executable, write_broker_config
+from conftest import HANG_GUARD, native_broker_executable, write_broker_config
 
 
 
@@ -1646,7 +1646,7 @@ def test_owner_lock_publishes_starting_identity_before_opening_spool(tmp_path):
     result = subprocess.run(
         [str(native_broker_executable()), "serve", "--state-dir", str(state),
          "--capacity", "jobs=1", "--crash-after", "owner-lock"],
-        capture_output=True, timeout=120,
+        capture_output=True, timeout=HANG_GUARD,
     )
     assert result.returncode == 86, result.stderr
     record = dict(line.split("=", 1) for line in (state / "broker.lock").read_text().splitlines())
@@ -1670,6 +1670,7 @@ def test_clients_retry_expected_starting_owner_until_serving(tmp_path, monkeypat
     finally:
         broker.stop()
     record = dict(line.split("=", 1) for line in (state / "broker.lock").read_text().splitlines())
+    assert record["phase"] == "serving"
     record.update(
         pid=str(os.getpid()), phase="starting",
         process_start_token=Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19],
