@@ -1673,3 +1673,45 @@ def test_starting_host_has_a_bounded_phase_named_incident(monkeypatch, tmp_path)
     assert refused.value.code == "native-host-upgrade-verification-failed"
     assert "phase=starting" in str(refused.value)
     assert "600s" in str(refused.value)
+
+
+@pytest.mark.parametrize("starting", [False, True])
+@pytest.mark.parametrize("slow_success", [False, True])
+def test_ownership_deadline_rejects_late_success_on_every_path(monkeypatch, tmp_path, starting, slow_success):
+    from types import SimpleNamespace
+    from agcoord import native_host
+    clock = [0.0]
+    probes = []
+    bound = native_host.STARTUP_TIMEOUT if starting else native_host.OWNERSHIP_TIMEOUT
+    def ping(**_options):
+        probes.append(clock[0])
+        if len(probes) == 1 and (starting or not slow_success):
+            raise CoordinatorError("not ready", code="broker-starting" if starting else None)
+        clock[0] = bound + 1
+        return {"protocol": 5}
+    def poll(_interval):
+        if not slow_success:
+            clock[0] = bound + 1
+    monkeypatch.setattr(native_host, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=poll))
+    with pytest.raises(CoordinatorError, match=f"within {bound:.0f}s"):
+        native_host._await_spool_ownership(SimpleNamespace(ping=ping), operation="upgrade", state_dir=tmp_path)
+    if not slow_success:
+        assert len(probes) == 1
+
+
+def test_ownership_probe_receives_remaining_transport_budget(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from agcoord import native_host
+    clock = [0.0]
+    budgets = []
+    def ping(**options):
+        budgets.append(options.get("timeout"))
+        if len(budgets) == 1:
+            clock[0] = 29.0
+            raise CoordinatorError("not ready")
+        return {"protocol": 5}
+    monkeypatch.setattr(native_host, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda interval: clock.__setitem__(0, clock[0] + interval),
+    ))
+    native_host._await_spool_ownership(SimpleNamespace(ping=ping), operation="upgrade", state_dir=tmp_path)
+    assert budgets == pytest.approx([30.0, 0.9])

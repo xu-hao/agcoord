@@ -1694,6 +1694,10 @@ def test_clients_retry_expected_starting_owner_until_serving(tmp_path, monkeypat
             publish()
         monkeypatch.setattr(queue.time, "monotonic", lambda: clock[0])
         monkeypatch.setattr(queue.time, "sleep", serve)
+        # An unrelated standard-library wait must not publish readiness for this test.
+        import time as standard_time
+        standard_time.sleep(0)
+        assert transitions == []
         client = CoordinatorClient(state_dir=state, autostart=False)
         if command == "snapshot":
             assert client.snapshot()["broker_pid"] == os.getpid()
