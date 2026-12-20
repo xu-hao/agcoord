@@ -17609,7 +17609,21 @@ impl LearnedClaimsFixture {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        wait_for(|| self.entered.exists());
+        wait_for(|| {
+            if self.entered.exists() {
+                return true;
+            }
+            let row = status(&self.state, id);
+            assert!(
+                !matches!(
+                    row["status"].as_str(),
+                    Some("failed" | "cancelled" | "interrupted")
+                ),
+                "worker never entered: {row}\n{}",
+                run_log(&self.state, id)
+            );
+            false
+        });
         wait_status(&self.state, id, "running")
     }
 
@@ -17948,6 +17962,7 @@ fn learned_claims_placement_and_pool_max_claim_use_the_learned_envelope() {
     let executor = write_learning_overflow_executor(fixture._directory.path());
     let config = fixture.state.join("config.json");
     let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    document["native_broker"] = json!({"path":BROKER,"allow_development":true});
     document["overflow_pools"] = json!([{
         "name":"elsewhere", "capacities":{"jobs":1,"cpu":2,"memory":4*GIB,"tmpfs":2*GIB,"tmpfs_inodes":128},
         "max_claim":{"memory":2*GIB,"tmpfs":GIB},
@@ -17969,6 +17984,12 @@ fn learned_claims_placement_and_pool_max_claim_use_the_learned_envelope() {
     );
     let path = std::env::var("PATH").unwrap();
     let pythonpath = std::env::var("PYTHONPATH").unwrap_or_default();
+    let client_home = fixture
+        ._directory
+        .path()
+        .join("client-home")
+        .to_string_lossy()
+        .into_owned();
     let row = fixture.submit(
         "overflow-learned",
         fixture.command(),
@@ -17978,6 +17999,7 @@ fn learned_claims_placement_and_pool_max_claim_use_the_learned_envelope() {
             ("_AGCOORD_RUNTIMES", "[\"elsewhere\"]"),
             ("PATH", &path),
             ("PYTHONPATH", &pythonpath),
+            ("HOME", &client_home),
         ],
     );
     assert_eq!(row["pool"], "elsewhere");
@@ -18117,6 +18139,12 @@ raise SystemExit(result.returncode)
     wait_for(|| holder_entered.exists());
     let path = std::env::var("PATH").unwrap();
     let pythonpath = std::env::var("PYTHONPATH").unwrap_or_default();
+    let client_home = fixture
+        ._directory
+        .path()
+        .join("client-home")
+        .to_string_lossy()
+        .into_owned();
     let row = fixture.submit(
         "attested-hit",
         fixture.command(),
@@ -18125,6 +18153,7 @@ raise SystemExit(result.returncode)
             ("_AGCOORD_OVERFLOW", "1"),
             ("PATH", &path),
             ("PYTHONPATH", &pythonpath),
+            ("HOME", &client_home),
         ],
     );
     assert_eq!(row["pool"], "measured");

@@ -420,7 +420,8 @@ class SshExecutor:
                 value = json.loads(process.stdout.readline(65537))
             except (ValueError, OSError) as error:
                 raise ExecutorError("the destination did not provide its memory attestation") from error
-            if not isinstance(value, dict) or set(value) != {"receipt", "exit_status"}:
+            if (not isinstance(value, dict) or set(value) != {"receipt", "exit_status"}
+                    or not isinstance(value["receipt"], dict)):
                 raise ExecutorError(f"the destination memory observer refused: {value}")
             return value
         try:
