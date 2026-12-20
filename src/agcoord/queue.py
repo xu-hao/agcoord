@@ -842,13 +842,13 @@ def broker_config(state_dir: str | os.PathLike[str]) -> BrokerConfig:
 def _spool_starting(error: CoordinatorError) -> bool:
     """Whether a refusal names one of the bounded windows a starting broker opens.
 
-    A broker creates its spool before its schema transaction commits, and takes ownership a
-    few instructions before it publishes its own identity, so both are transient rather than
-    a damaged state directory.
+    A broker publishes its starting identity before opening or migrating the spool.
+    Partial schema and metadata reads during publication are also transient.
     """
     return error.code in {
         "broker-schema-invalid",
         "broker-owner-metadata-invalid",
+        "broker-starting",
     }
 
 
@@ -1433,8 +1433,22 @@ class CoordinatorClient:
             raise CoordinatorError(
                 "live native broker does not match the selected executable: "
                 + ", ".join(mismatches)
-                + "; wait for the current owner to stop or restore its exact binary"
+                + "; wait for the current owner to stop or restore its exact binary",
+                code="broker-owner-mismatch",
             )
+        if owner.get("phase", "serving") == "starting":
+            raise CoordinatorError(
+                f"native broker {selected.version} ({selected.build}) is starting; "
+                "phase=starting; retry shortly",
+                code="broker-starting",
+            )
+
+    def _inspect_ready(self, *, admitted_callback: bool = False) -> dict[str, Any]:
+        spool = self._inspect(admitted_callback=admitted_callback)
+        owner = spool.get("owner")
+        if owner is not None:
+            self._validate_native_owner(owner, admitted_callback=admitted_callback)
+        return spool
 
     @staticmethod
     def _public_owner(owner: Mapping[str, Any]) -> dict[str, Any]:
@@ -1585,7 +1599,7 @@ class CoordinatorClient:
         maintenance: dict[str, Any] | None = None
         while True:
             try:
-                spool = self._inspect()
+                spool = self._inspect_ready()
             except CoordinatorError as exc:
                 if exc.code == "broker-state-missing":
                     spool = {"owner": None, "maintenance": None}
@@ -1606,7 +1620,6 @@ class CoordinatorClient:
             )
             break
         if owner is not None:
-            self._validate_native_owner(owner)
             return True
         if maintenance is not None:
             return self._recover_native_drain(maintenance)["broker_pid"] is not None
@@ -1633,7 +1646,7 @@ class CoordinatorClient:
         maintenance: dict[str, Any] | None = None
         while True:
             try:
-                spool = self._inspect(admitted_callback=admitted_callback)
+                spool = self._inspect_ready(admitted_callback=admitted_callback)
             except CoordinatorError as exc:
                 # A state directory holds no spool until its first broker creates one, so
                 # an absent spool is the ordinary state autostart exists to resolve rather
@@ -1668,10 +1681,6 @@ class CoordinatorClient:
                 break
             break
         if owner is not None:
-            self._validate_native_owner(
-                owner,
-                admitted_callback=admitted_callback,
-            )
             if for_submission and maintenance is not None:
                 raise CoordinatorError(
                     f"coordinator is {maintenance['state']} as "
@@ -3258,21 +3267,24 @@ class CoordinatorClient:
 
     def _start_broker(self) -> None:
         try:
-            self._inspect()
+            if self._inspect_ready().get("owner") is not None:
+                return
         except CoordinatorError as exc:
             if exc.code == "broker-state-missing":
                 pass
             elif _spool_starting(exc):
                 deadline = time.monotonic() + self.connect_timeout
+                last_error = exc
                 while True:
                     try:
-                        if self._inspect().get("owner") is not None:
+                        if self._inspect_ready().get("owner") is not None:
                             return
                     except CoordinatorError as retried:
                         if not _spool_starting(retried):
                             raise
+                        last_error = retried
                     if time.monotonic() >= deadline:
-                        raise exc
+                        raise last_error
                     time.sleep(0.01)
             else:
                 raise
@@ -3366,7 +3378,7 @@ class CoordinatorClient:
         last_error: CoordinatorError | None = None
         while time.monotonic() < deadline:
             try:
-                spool = self._inspect()
+                spool = self._inspect_ready()
             except CoordinatorError as exc:
                 if exc.code != "broker-state-missing" and not _spool_starting(exc):
                     raise
@@ -3378,7 +3390,6 @@ class CoordinatorClient:
                 continue
             owner = spool.get("owner")
             if owner is not None:
-                self._validate_native_owner(owner)
                 return
             raw_maintenance = spool.get("maintenance")
             if raw_maintenance is not None:
@@ -3389,6 +3400,8 @@ class CoordinatorClient:
                 f"no gate broker owns {self.paths.state_dir}"
             )
             time.sleep(0.05)
+        if last_error is not None and last_error.code == "broker-starting":
+            raise last_error
         detail = f": {last_error}" if last_error else ""
         raise CoordinatorError(
             f"gate coordinator did not start; inspect {self.paths.daemon_log}{detail}"

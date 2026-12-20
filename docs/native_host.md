@@ -288,6 +288,8 @@ directory; when invoked outside a Git repository, the enforcement proof runs in 
 temporary repository (`agcoord-native-host-proof`) that is removed once the proof finishes. An
 existing safe configuration without a
 queue is preserved. Use `agc host upgrade`, not install, when a queue already exists.
+Installation uses the same [startup ownership wait](#startup-ownership-wait) as upgrade
+and recovery, including the longer bound while the expected broker is starting.
 If activation succeeds but service verification or the enforcement proof fails, the command
 disables and stops the unproved fresh service before reporting recovery instructions.
 
@@ -617,6 +619,28 @@ and the JSON result's `drain` receipt reports the cancelled IDs and count. If th
 predates this option, the upgrade refuses before service stop or activation. Rerun without
 `--cancel-queued` to let accepted work finish under the normal drain.
 
+### Startup ownership wait
+
+A broker publishes its version, build, process identity, and `phase=starting` as soon as it
+acquires `broker.lock`, before it creates, migrates, or reconciles the spool. It publishes
+`phase=serving` when its client socket is ready. Startup backfills commit all their rows in
+one transaction; a failed placement-scope backfill leaves the recorded scopes unchanged.
+
+While the selected executable is still starting, client commands retry for their connection
+bound and then report `native broker <version> (<build>) is starting; phase=starting; retry
+shortly`. This message describes the new broker, even when the previous owner was another
+release. A version or build mismatch is reported only against a live owner with that different
+identity. Clients do not treat a dead previous owner's lock record as the current identity.
+
+`agc host upgrade`, `agc host install`, and `agc host recover` poll until the expected broker
+serves before submitting the enforcement proof. With no expected owner they wait up to 30
+seconds. Once they observe the expected identity in `starting`, they allow up to 600 seconds
+(10 minutes), measured from the beginning of the ownership wait, including time already spent
+waiting for an owner. This deadline never resets at each poll. A confirmed executable mismatch
+fails immediately. If the bound expires, the incident names the operation, elapsed bound, and
+last observed phase (for example, `phase=starting`); preserve it and inspect the broker's
+startup log before retrying.
+
 ### Upgrading across release lines
 
 A new minor version (or a new major version) is a new release line. When the active broker and
@@ -727,8 +751,10 @@ that recovery is verifying; it does not submit a duplicate or spend another proo
 The native hold, status, proof, completion, and park operations retain the exact recovery ID,
 replacement identity, helper path and digest, proof job ID, attempt count, phase, incident,
 and any original drain metadata. The completed recovery audit retains that original drain.
-Each host phase and enforcement proof is bounded to 120 seconds; owner acquisition and dead-row
-settlement waits are each bounded to 30 seconds. At most three proof attempts are allowed
+Each host command phase and enforcement proof is bounded to 120 seconds. The
+[startup ownership wait](#startup-ownership-wait) allows 30 seconds without an expected owner
+or up to 600 seconds while the expected broker is starting; dead-row settlement remains
+bounded to 30 seconds. At most three proof attempts are allowed
 across retries. Retrying must use the same exact verified replacement package and helper path;
 it continues the same recovery identity and never resets the attempt budget. Exhausted proof
 attempts require operator repair, with no reset bypass.

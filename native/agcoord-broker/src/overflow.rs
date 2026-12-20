@@ -439,6 +439,12 @@ pub fn placement_scopes<'a>(
 /// its scope is resolved as a new submission's would be.  A row that already started has
 /// dropped its environment; what remains known is the runtime it ran on, so that is its scope.
 pub fn record_missing_placement_scopes(connection: &Connection) -> Result<()> {
+    // One migration, one durable commit. Dropping the transaction on any refusal also
+    // undoes earlier rows, so a retry starts from the same spool.
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(map_database_error)?;
+    let connection = &*transaction;
     let missing: Vec<(String, String, String, String)> = {
         let mut statement = connection
             .prepare(
@@ -493,7 +499,7 @@ pub fn record_missing_placement_scopes(connection: &Connection) -> Result<()> {
         };
         scope.record(connection, &run_id)?;
     }
-    Ok(())
+    transaction.commit().map_err(map_database_error)
 }
 
 /// Read the variables a submission gives only to a run admitted on this machine.

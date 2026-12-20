@@ -59,6 +59,8 @@ SYSTEMCTL = Path("/usr/bin/systemctl")
 INSTALLED_BROKER = Path(DEFAULT_NATIVE_BROKER_PATH)
 SERVICE = "agcoord-broker.service"
 OWNERSHIP_TIMEOUT = 30.0
+# A known replacement can be migrating a large spool; keep a separate, finite bound.
+STARTUP_TIMEOUT = 600.0
 OWNERSHIP_POLL_INTERVAL = 0.1
 PACKAGE_NAME = "agcoord-native-host-x86_64-linux.tar.gz"
 PROOF_REPOSITORY = "agcoord-native-host-proof"
@@ -1139,21 +1141,27 @@ def _await_spool_ownership(
     operation: str,
     state_dir: Path,
 ) -> None:
-    """Wait for the restarted broker to own the spool before submitting the proof.
-
-    Starting the service and owning the state directory are separate events, so a
-    single probe can land in the gap and report a completed upgrade as a failure.
-    """
-    deadline = time.monotonic() + OWNERSHIP_TIMEOUT
+    """Wait for the expected executable to serve, with a bound on each startup phase."""
+    started = time.monotonic()
+    expected_starting = False
     while True:
         try:
             client.ping()
             return
         except CoordinatorError as exc:
-            if time.monotonic() >= deadline:
+            expected_starting |= exc.code == "broker-starting"
+            bound = STARTUP_TIMEOUT if expected_starting else OWNERSHIP_TIMEOUT
+            phase = "starting" if exc.code == "broker-starting" else "awaiting-owner"
+            if exc.code == "broker-owner-mismatch":
                 raise CoordinatorError(
-                    f"native-host {operation} started the service but no broker owned "
-                    f"{state_dir} within {OWNERSHIP_TIMEOUT:.0f}s: {exc}",
+                    f"native-host {operation} found an unexpected executable owning "
+                    f"{state_dir}; phase=identity-mismatch: {exc}",
+                    code=f"native-host-{operation}-verification-failed",
+                ) from exc
+            if time.monotonic() >= started + bound:
+                raise CoordinatorError(
+                    f"native-host {operation} started the service but the expected broker "
+                    f"did not serve {state_dir} within {bound:.0f}s; phase={phase}: {exc}",
                     code=f"native-host-{operation}-verification-failed",
                 ) from exc
         time.sleep(OWNERSHIP_POLL_INTERVAL)

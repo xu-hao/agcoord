@@ -13,10 +13,16 @@ pub struct OwnerLock {
 
 impl OwnerLock {
     pub fn acquire(state_dir: &Path) -> Result<Self> {
-        Self::acquire_with_retry(state_dir, Duration::ZERO)
+        Self::acquire_with_retry(state_dir, Duration::ZERO, None)
     }
 
-    pub fn acquire_with_retry(state_dir: &Path, retry_for: Duration) -> Result<Self> {
+    /// A broker supplies its starting identity, published before the guard is returned.
+    /// Maintenance callers acquire only the lock and publish no broker identity.
+    pub fn acquire_with_retry(
+        state_dir: &Path,
+        retry_for: Duration,
+        starting_metadata: Option<&str>,
+    ) -> Result<Self> {
         let path = state_dir.join("broker.lock");
         let file = OpenOptions::new()
             .read(true)
@@ -62,7 +68,11 @@ impl OwnerLock {
                 format!("cannot lock broker ownership file: {error}"),
             ));
         }
-        Ok(Self { file })
+        let mut owner = Self { file };
+        if let Some(metadata) = starting_metadata {
+            owner.publish(metadata)?;
+        }
+        Ok(owner)
     }
 
     pub fn publish(&mut self, metadata: &str) -> Result<()> {
