@@ -427,6 +427,7 @@ fn recovery_preserves_queued_work_and_guards_admission_across_restarts() {
     assert!(owner.contains("implementation=rust-native-maintenance\nphase=maintenance\n"));
     let inspection = parsed(fixture.command("inspect").output().unwrap());
     assert!(inspection["owner"].is_null());
+    assert!(inspection["maintenance"]["broker_pid"].is_null());
     assert_eq!(inspection["maintenance"]["state"], "recovering");
     assert_eq!(receipt["state"], "recovering");
     let recovery_id = receipt["recovery_id"].as_str().unwrap();
