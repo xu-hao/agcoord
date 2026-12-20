@@ -140,8 +140,9 @@ def test_legacy_reused_pid_cannot_become_the_current_owner(tmp_path):
 
 def test_new_client_limits_legacy_inspection_to_host_maintenance(tmp_path):
     executable = os.environ.get("AGCOORD_TEST_LEGACY_BROKER")
-    if executable is None:
-        pytest.skip("set AGCOORD_TEST_LEGACY_BROKER to a test-owned 0.17.1 broker")
+    python = os.environ.get("AGCOORD_TEST_RELEASED_CLIENT_PYTHON")
+    if executable is None or python is None:
+        pytest.skip("provide a test-owned 0.17.1 broker and released-client Python")
     state = tmp_path / "state"
     write_broker_config(state, native_broker={"path": executable, "allow_development": True})
     process = subprocess.Popen([
@@ -154,8 +155,20 @@ def test_new_client_limits_legacy_inspection_to_host_maintenance(tmp_path):
             CoordinatorClient(state_dir=state, autostart=False).ping()
         assert refused.value.code == "broker-owner-record-unsupported"
         assert "drain it with its matching client" in str(refused.value)
+        outgoing = subprocess.run([
+            python, "-I", "-c",
+            "import agcoord,json,sys; from agcoord.queue import CoordinatorClient; "
+            "assert agcoord.__version__ == '0.17.1'; "
+            "print(json.dumps(CoordinatorClient(state_dir=sys.argv[1],autostart=False).drain(reason='legacy upgrade')))",
+            str(state),
+        ], capture_output=True, text=True, timeout=HANG_GUARD)
+        assert outgoing.returncode == 0, outgoing.stderr
+        old_drain = json.loads(outgoing.stdout)
+        assert old_drain["state"] == "drained"
+        wait_for(lambda: process.poll() is not None, "outgoing broker did not stop", timeout=HANG_GUARD)
         drain = maintenance.drain(reason="legacy upgrade")
         assert drain["state"] == "drained"
+        assert drain["drain_id"] == old_drain["drain_id"]
     finally:
         process.terminate()
         process.communicate(timeout=HANG_GUARD)

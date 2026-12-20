@@ -557,10 +557,22 @@ How a managed host upgrades depends on whether it crosses a release line. A clie
 a broker of its own release line, the same major and minor version, and the overflow executors a
 broker starts run the installed client. A broker accepts executors of its own line, so within one
 line the single `agc host upgrade` command drains and switches the broker after the client
-changed. Across release lines the outgoing broker must drain before the client changes; see
+changed, except for the legacy ownership transition described below. Across release lines the outgoing broker must drain before the client changes; see
 [Upgrading across release lines](#upgrading-across-release-lines).
 
 ### Upgrading within a release line
+
+When upgrading from a broker on **0.17.1 or earlier**, first drain with the client that is
+installed now and wait for `drained`, before upgrading the Python client, even for a patch
+release:
+
+```bash
+agc drain --reason "upgrading startup ownership"
+```
+
+This finishes accepted work while its matching client is still installed. The new client's
+ordinary commands require startup-aware ownership inspection. Its host maintenance path can
+reuse the completed outgoing drain during the broker upgrade.
 
 For an upgrade within one release line, such as a patch release, upgrade the Python client with
 the **same installer** you used to install it (`pipx upgrade agcoord`, `uv tool upgrade agcoord`,
@@ -646,10 +658,10 @@ The new client's ordinary commands refuse a running 0.17.1 broker that lacks thi
 capability (`broker-owner-record-unsupported`). The host maintenance path alone retains the
 outgoing broker's inspection format so it can drain that broker during upgrade. It first
 requests current startup inspection and falls back only when the outgoing executable
-explicitly rejects that option. Drain with the
-outgoing client before replacing it when crossing release lines; within one line, the new
-client's `host upgrade` performs that outgoing drain before replacing the broker. Ordinary
-commands become available when the new broker serves.
+explicitly rejects that option. Drain with the outgoing client before replacing it when crossing
+release lines or moving from 0.17.1 or earlier, including a patch upgrade. The new client's
+`host upgrade` reuses that completed drain before replacing the broker. Ordinary commands
+become available when the new broker serves.
 
 `agc host upgrade`, `agc host install`, and `agc host recover` poll until the expected broker
 serves before submitting the enforcement proof. With no expected owner they wait up to 30

@@ -13,6 +13,8 @@ versioning; dates use ISO 8601.
   start token and phase. Released 0.17.1 clients receive a starting refusal until readiness;
   new clients accept legacy inspection only for outgoing host maintenance. Ownership waits
   budget every probe and reject readiness arriving after their deadline.
+  When upgrading from 0.17.1 or earlier, drain with the outgoing client before replacing it,
+  including for a patch release; the host upgrade retains that completed drain.
 
 ## 0.17.1 — 2026-12-19
 
