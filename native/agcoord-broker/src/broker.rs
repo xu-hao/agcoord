@@ -1440,9 +1440,9 @@ impl Broker {
         &self,
         connection: &Connection,
         run: &RunRecord,
-        status: &str,
-        exit_status: i64,
-        failure_reason: Option<&str>,
+        mut status: &str,
+        mut exit_status: i64,
+        mut failure_reason: Option<&str>,
     ) -> Result<()> {
         connection
             .execute_batch("BEGIN IMMEDIATE")
@@ -1458,7 +1458,18 @@ impl Broker {
             ));
         }
         let stop = preempt::pending_stop(connection, &current)?;
-        if stop.is_none() && crate::claims::retry(connection, &current, status, failure_reason)? {
+        let retry = if stop.is_none() {
+            crate::claims::retry(connection, &current, status, failure_reason, &self.paths)?
+        } else {
+            crate::claims::Retry::None
+        };
+        if matches!(retry, crate::claims::Retry::Unavailable) {
+            status = "failed";
+            exit_status = 137;
+            failure_reason = Some("memory-retry-unavailable");
+            self.log_finish(&run.run_id,&["AGCoord: learned limit hit; no allowed runtime can hold the submitted claim, so the capped retry is unavailable".to_owned()]);
+        }
+        if matches!(retry, crate::claims::Retry::Queued) {
             let settled_at = overflow::clock(connection, &self.paths.state_dir)?;
             overflow::settle(connection, &current, true, &settled_at)?;
             preempt::release(connection, &run.run_id)?;

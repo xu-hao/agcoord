@@ -4393,8 +4393,22 @@ fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<(
 }
 
 fn validate_placement(request: &SubmitRequest, owner: &OwnerInfo) -> Result<()> {
+    validate_claim_placement(
+        &request.resources,
+        &request.kind,
+        &request.environment,
+        owner,
+    )
+}
+
+pub(crate) fn validate_claim_placement(
+    resources: &BTreeMap<String, u64>,
+    kind: &str,
+    environment: &BTreeMap<String, String>,
+    owner: &OwnerInfo,
+) -> Result<()> {
     let (allowed_runtimes, required_capabilities) =
-        crate::overflow::parse_placement_constraints(&request.environment)?;
+        crate::overflow::parse_placement_constraints(environment)?;
     let mut permitted_runtimes = Vec::new();
     if allowed_runtimes
         .as_ref()
@@ -4405,16 +4419,16 @@ fn validate_placement(request: &SubmitRequest, owner: &OwnerInfo) -> Result<()> 
     // A pool whose whole daily budget is smaller than the claim's worst-case reservation
     // can never place it, so it does not count as a runtime that may hold the claim.
     let mut budget_refusals = Vec::new();
-    if overflow_candidate(&request.kind, &request.environment) {
+    if overflow_candidate(kind, environment) {
         for pool in &owner.overflow_pools {
             if allowed_runtimes
                 .as_ref()
                 .is_none_or(|allowed| allowed.contains(&pool.name))
             {
                 let runtime = pool.runtime();
-                match crate::overflow::budget_never_covers(pool, &request.resources) {
+                match crate::overflow::budget_never_covers(pool, resources) {
                     Some(refusal) => {
-                        if runtime.satisfies(&request.resources, &required_capabilities) {
+                        if runtime.satisfies(resources, &required_capabilities) {
                             budget_refusals.push(refusal);
                         }
                     }
@@ -4425,7 +4439,7 @@ fn validate_placement(request: &SubmitRequest, owner: &OwnerInfo) -> Result<()> 
     }
     if !permitted_runtimes
         .iter()
-        .any(|runtime| runtime.satisfies(&request.resources, &required_capabilities))
+        .any(|runtime| runtime.satisfies(resources, &required_capabilities))
     {
         if !budget_refusals.is_empty() {
             return Err(AppError::new(
@@ -4433,7 +4447,7 @@ fn validate_placement(request: &SubmitRequest, owner: &OwnerInfo) -> Result<()> 
                 budget_refusals.join("; "),
             ));
         }
-        for (name, units) in &request.resources {
+        for (name, units) in resources {
             let resource_fits_any = permitted_runtimes.iter().any(|runtime| {
                 runtime.capacities.get(name).is_some_and(|cap| units <= cap)
                     && runtime

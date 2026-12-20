@@ -231,7 +231,8 @@ sequence, so its caller continues waiting and it keeps its original queue positi
 The hit contributes a sample at least as high as the limit reached. A reduced land
 gate obtains a fresh broker measurement before publication; a limit hit refuses
 publication and returns it for the capped retry. Publication is never repeated to
-retry a limit hit that occurred after publication became authoritative. A second hit, or a
+retry a limit hit that occurred after publication became authoritative. If no allowed runtime can hold the ceiling, the row fails with
+`memory-retry-unavailable` instead of queuing an impossible retry. A second hit, or a
 hit when already using the submitted claim, follows the ordinary failure behavior.
 Pass `--no-learned-claims` to `agc run`, `agc full`, or `agc land` to use the submitted
 claim exactly. The native-host enforcement proof uses this opt-out.

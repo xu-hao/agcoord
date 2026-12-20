@@ -488,12 +488,19 @@ pub fn release(connection: &Connection, id: &str) -> Result<()> {
 
 // Called only after the worker group has emptied and all backends were reclaimed,
 // inside the same transaction that would otherwise commit the terminal verdict.
+pub enum Retry {
+    None,
+    Queued,
+    Unavailable,
+}
+
 pub fn retry(
     connection: &Connection,
     run: &RunRecord,
     status: &str,
     reason: Option<&str>,
-) -> Result<bool> {
+    paths: &crate::store::Paths,
+) -> Result<Retry> {
     let mut decision = decision(connection, run)?;
     if (run.kind == "land"
         && run.phase == "publishing"
@@ -505,7 +512,7 @@ pub fn retry(
         || decision["retried"] != false
         || crate::preempt::reclaim_failed(&run.resource_receipt)
     {
-        return Ok(false);
+        return Ok(Retry::None);
     }
     let reduced_hit = run.resources.iter().any(|(name, units)| {
         decision["submitted"][name]
@@ -518,7 +525,7 @@ pub fn retry(
                 })
     });
     if !reduced_hit {
-        return Ok(false);
+        return Ok(Retry::None);
     }
     let environment: Option<String> = connection
         .query_row(
@@ -528,11 +535,19 @@ pub fn retry(
         )
         .map_err(map_database_error)?;
     let environment = environment.ok_or_else(invalid)?;
-    let _: BTreeMap<String, String> = serde_json::from_str(&environment).map_err(|_| invalid())?;
+    let environment_values: BTreeMap<String, String> =
+        serde_json::from_str(&environment).map_err(|_| invalid())?;
     record(connection, run, status, reason, true)?;
+    let submitted = resource_map(&decision["submitted"]).ok_or_else(invalid)?;
+    let owner = crate::store::owner_info(paths)?;
+    if let Err(error) =
+        crate::store::validate_claim_placement(&submitted, &run.kind, &environment_values, &owner)
+            .is_err()
+    {
+        return Ok(Retry::Unavailable);
+    }
     decision["retried"] = json!(true);
     decision["retry_receipt"] = run.resource_receipt.clone();
-    let submitted = resource_map(&decision["submitted"]).ok_or_else(invalid)?;
     connection
         .execute(
             "UPDATE runs SET status='queued',phase='queued',started_at=NULL,finished_at=NULL,
@@ -553,7 +568,7 @@ pub fn retry(
             params![decision.to_string(), run.run_id],
         )
         .map_err(map_database_error)?;
-    Ok(true)
+    Ok(Retry::Queued)
 }
 
 pub fn recover(connection: &Connection) -> Result<()> {

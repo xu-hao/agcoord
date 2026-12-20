@@ -383,3 +383,7 @@ AGCoord: learned memory or tmpfs limit hit; requeued once at the submitted claim
 ```
 
 Wait for that row; its original submission still returns the final attempt's result.
+
+If a hit cannot be retried because no allowed runtime fits the submitted ceiling,
+the row ends with `failure_reason: memory-retry-unavailable`. Allow a runtime that
+can hold that ceiling before resubmitting.
