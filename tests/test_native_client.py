@@ -1697,3 +1697,36 @@ def test_clients_retry_expected_starting_owner_until_serving(tmp_path, monkeypat
         else:
             assert client.submit(["/bin/true"], checkout=str(checkout), label="after startup").startswith("check-")
         assert transitions == ["serving"]
+
+
+@pytest.mark.parametrize("new_record", [True, False])
+def test_phase_is_required_for_new_owner_records_but_legacy_owners_still_serve(
+    tmp_path, new_record,
+):
+    import fcntl
+    from conftest import RunningCoordinator
+
+    state = tmp_path / "state"
+    broker = RunningCoordinator(state, idle_timeout=None)
+    try:
+        broker.start()
+    finally:
+        broker.stop()
+    record = dict(line.split("=", 1) for line in (state / "broker.lock").read_text().splitlines())
+    record["pid"] = str(os.getpid())
+    record.pop("phase")
+    if new_record:
+        record["process_start_token"] = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    else:
+        record.pop("process_start_token")
+    with (state / "broker.lock").open("w+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock.write("".join(f"{key}={value}\n" for key, value in record.items()))
+        lock.flush()
+        client = CoordinatorClient(state_dir=state, autostart=False)
+        if new_record:
+            with pytest.raises(CoordinatorError) as refused:
+                client.ping()
+            assert refused.value.code == "broker-owner-metadata-invalid"
+        else:
+            assert client.ping()["broker_pid"] == os.getpid()
