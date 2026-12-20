@@ -44,6 +44,14 @@ def cloud(tmp_path: Path) -> Cloud:
     return Cloud(tmp_path, "overflow-gcp-batch")
 
 
+def test_batch_refuses_advertised_receipts_before_anything_is_built(cloud: Cloud):
+    result = cloud.run("true", AGCOORD_OVERFLOW_RECEIPTS='["memory"]')
+    assert result.returncode == 125
+    assert "does not attest" in result.stderr
+    assert cloud.docker() == []
+    assert cloud.gcloud() == []
+
+
 def test_the_command_runs_as_one_batch_job_sized_to_the_claim(cloud: Cloud):
     cloud.answer(
         "logs",
