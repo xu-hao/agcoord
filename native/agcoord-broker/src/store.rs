@@ -1588,8 +1588,7 @@ fn maintenance_owner_pid(state_dir: &Path) -> Result<Option<u32>> {
     let Some(raw) = live_owner_metadata(state_dir)? else {
         return Ok(None);
     };
-    raw.lines()
-        .find_map(|line| line.strip_prefix("pid="))
+    raw.get("pid")
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|pid| *pid > 0)
         .map(Some)
@@ -2005,27 +2004,12 @@ fn parse_capacities(value: &str) -> Result<BTreeMap<String, u64>> {
 }
 
 pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
-    let raw = live_owner_metadata(&paths.state_dir)?.ok_or_else(|| {
+    let fields = live_owner_metadata(&paths.state_dir)?.ok_or_else(|| {
         AppError::new(
             "broker-not-running",
             "no native broker owns this state directory",
         )
     })?;
-    let mut fields = BTreeMap::new();
-    for line in raw.lines() {
-        let (key, value) = line.split_once('=').ok_or_else(|| {
-            AppError::new(
-                "broker-owner-metadata-invalid",
-                "live owner metadata contains an invalid line",
-            )
-        })?;
-        if fields.insert(key, value).is_some() {
-            return Err(AppError::new(
-                "broker-owner-metadata-invalid",
-                "live owner metadata contains a duplicate key",
-            ));
-        }
-    }
     let pid = fields
         .get("pid")
         .and_then(|value| value.parse::<u32>().ok())
@@ -2033,25 +2017,7 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
         .ok_or_else(|| {
             AppError::new("broker-owner-metadata-invalid", "live owner PID is invalid")
         })?;
-    // A new lock holder may be between flock and publication, or replacing its
-    // starting record. Never attribute a dead previous owner's bytes to that holder.
-    let token = crate::platform::process_start_token(pid).ok_or_else(|| {
-        AppError::new(
-            "broker-owner-metadata-invalid",
-            "owner lock record has no live process; retry ownership inspection",
-        )
-    })?;
-    if !crate::platform::same_process(pid, &token)
-        || fields
-            .get("process_start_token")
-            .is_some_and(|expected| *expected != token.as_str())
-    {
-        return Err(AppError::new(
-            "broker-owner-metadata-invalid",
-            "owner lock record belongs to an earlier process; retry ownership inspection",
-        ));
-    }
-    let phase = fields.get("phase").copied().unwrap_or("serving");
+    let phase = fields.get("phase").map(String::as_str).unwrap_or("serving");
     if !matches!(phase, "starting" | "serving") {
         return Err(AppError::new(
             "broker-owner-metadata-invalid",

@@ -598,7 +598,7 @@ fn existing_maintenance_lock(state_dir: &Path, state: &fs::Metadata) -> Result<O
 
 fn maintenance_lock(state_dir: &Path, state: &fs::Metadata) -> Result<File> {
     let lock_path = state_dir.join("broker.lock");
-    let lock = match OpenOptions::new()
+    let mut lock = match OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
@@ -655,16 +655,21 @@ fn maintenance_lock(state_dir: &Path, state: &fs::Metadata) -> Result<File> {
     };
     validate_lock_file(&lock, state)?;
     lock_exclusively(&lock)?;
-    // This holder supervises maintenance, not runs. Do not leave the previous broker's
-    // identity under its lock: readers may still inspect the guarded spool.
-    lock.set_len(0)
-        .and_then(|()| lock.sync_all())
-        .map_err(|error| {
-            refusal(
-                "host-drain-lock-invalid",
-                format!("cannot clear the previous broker identity: {error}"),
-            )
-        })?;
+    // Publish this holder, rather than attributing the dead broker's record to it.
+    let pid = std::process::id();
+    let token = crate::platform::process_start_token(pid).ok_or_else(|| {
+        refusal(
+            "host-drain-lock-invalid",
+            "cannot identify the maintenance holder",
+        )
+    })?;
+    crate::platform::OwnerLock::publish_file(
+        &mut lock,
+        &format!(
+            "pid={pid}\nprocess_start_token={token}\nimplementation={}\nphase=maintenance\n",
+            crate::platform::MAINTENANCE_IMPLEMENTATION,
+        ),
+    )?;
     Ok(lock)
 }
 

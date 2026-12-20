@@ -422,11 +422,9 @@ fn recovery_preserves_queued_work_and_guards_admission_across_restarts() {
     assert_eq!(fixture.status("retained-running")["status"], "running");
 
     let (mut holder, receipt) = fixture.hold();
-    assert!(
-        fs::read_to_string(fixture.state.join("broker.lock"))
-            .unwrap()
-            .is_empty()
-    );
+    let owner = fs::read_to_string(fixture.state.join("broker.lock")).unwrap();
+    assert!(owner.contains(&format!("pid={}\n", holder.0.id())));
+    assert!(owner.contains("implementation=rust-native-maintenance\nphase=maintenance\n"));
     let inspection = parsed(fixture.command("inspect").output().unwrap());
     assert!(inspection["owner"].is_null());
     assert_eq!(inspection["maintenance"]["state"], "recovering");
