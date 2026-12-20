@@ -915,22 +915,29 @@ serving broker, adds the stage columns to a placements table written before they
 
 #### Overflow claims
 
-The broker selects an envelope by executor implementation. Direct `agc overflow-ssh`
-and `agc overflow-gcp-batch` commands (including their `python -m` entry points) learn
-memory. Shell wrappers, custom executors and Cloud Run use all submitted claims.
-Capability strings do not enable learning. The broker adds `--memory-readings-v1`
-to supported executor commands; an older executor rejects this option before running
-the job rather than silently ignoring the reading environment. Local enforcement still learns memory and
-tmpfs. On SSH and Batch, all other claims stay submitted; memory is never below
-submitted tmpfs. Admission, pool `max_claim`, budget reservation and waiting demand
-use the same destination envelope. An unsupported or unavailable measurement never
-allows an unmeasured reduced command to pass.
+The broker asks direct `agc overflow-ssh` and `agc overflow-gcp-batch` entry points
+(including their `python -m` forms) for a local `--describe-memory` declaration.
+The declaration receives no destination or job arguments, is bounded by two seconds
+with a one-second kill grace, and must return exactly `{"memory_readings":1}`.
+Names only select the probe grammar; the declaration enables learning. No new option
+is added to the job invocation. Released 0.17.1 clients, wrappers, custom executors
+and Cloud Run retain submitted claims and run normally. Capability strings alone
+cannot enable learning. The broker probes afresh rather than retaining positive
+support across a client replacement.
+
+Local enforcement still learns memory and tmpfs. SSH and Batch learn memory only;
+all other claims stay submitted, and memory is never below submitted tmpfs. Placement,
+pool `max_claim`, budget reservation and waiting demand use the destination envelope.
+An SSH preparation refusal is returned before `running`, remembers the pool and
+executor/destination as unmeasurable across broker restarts, and requeues without
+penalizing ordinary rows. Later placements there use submitted claims.
 
 The contract protects against accidents, not deliberately hostile jobs, executors or
 submission credentials. Kernel counters are read outside the carried container and
 separately from its output. SSH reads `memory.peak`, `memory.max` and the `oom_kill`
 counter in `memory.events` from an explicitly retained parent after container exit.
-It then removes that parent. Measurement requires the systemd cgroup v2 driver;
+It then attempts to remove that parent. A later connection also removes expired,
+executor-tagged slices after their start-wait, runtime and grace bounds. Measurement requires the systemd cgroup v2 driver;
 other drivers are refused before the command. An OOM kill and child-cgroup deletion cannot remove the
 parent counters. No observer runs alongside the job, whose stdin remains `/dev/null`.
 
@@ -938,7 +945,9 @@ Batch has three foreground runnables: prepare the parent on the VM, run the cont
 with `--cgroup-parent`, and read/remove the parent on the VM. The final runnable uses
 [`alwaysRun`](https://docs.cloud.google.com/batch/docs/reference/rest/v1/projects.locations.jobs#Runnable),
 so a container failure or OOM still reaches it. VM loss and the provider's overall
-timeout can prevent it; these yield no usable reading. The final step emits a
+timeout can prevent it; these yield no usable reading. The final step attempts removal
+even when reading fails. A missing post-exit reading supplies no sample and does not
+turn a successful command into a failed job. The final step emits a
 structured Cloud Logging result labelled with the placement token. The executor
 selects that result by the provider job UID and label. Carried command output stays
 sequence-framed and cannot accidentally become this structured result. No job-output
@@ -947,8 +956,9 @@ text is parsed as a measurement.
 The broker creates a fresh placement token and separate result-file path in its spool.
 Executors atomically write exactly `attempt`, `limit`, `peak`, and `oom_kill`. The
 broker requires the current token, an exact applied limit, nonnegative integer counters
-and `peak <= limit`. Missing, malformed, stale and oversized readings fail the verdict
-and never train history. The ordinary stage callback remains separate; there is no
+and `peak <= limit`. Missing, malformed, stale and oversized readings never train history and do not
+change the carried command’s verdict. A pre-start refusal instead has exactly
+`attempt` and `unavailable: true`; only a matching live attempt can disable measurement. The ordinary stage callback remains separate; there is no
 resource-receipt callback. Each land gate clears its predecessor's result before
 starting, including before an exec failure. These files are accidental-mixup guards,
 not secrets or a security boundary against someone deliberately using executor access.

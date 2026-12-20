@@ -155,7 +155,8 @@ def job_config(
         prepare = overflow_memory.batch_script("prepare", attempt, limit)
         read = overflow_memory.batch_script("read", attempt, limit)
         remove = overflow_memory.batch_script("remove", attempt, limit)
-        final = ("set -eu\nvalue=$(" + read + ")\n" + remove + "\n"
+        final = ("value=$(" + read + "); read_status=$?\n" + remove + " || true\n"
+                 + "[ \"$read_status\" = 0 ] || exit 0\n"
                  + "printf '%s%s%s\\n' '{\"logging.googleapis.com/labels\":{\"agcoord-reading\":\""
                  + attempt + "\"},\"agcoord_memory\":' \"$value\" '}'")
         task["runnables"] = [{"script": {"text": prepare}}, runnable,
@@ -342,7 +343,7 @@ def _parser() -> argparse.ArgumentParser:
         help="seconds between checks of the job's state and output (default: 5)",
     )
     add_build_cache_option(parser)
-    parser.add_argument("--memory-readings-v1", action="store_true", help=argparse.SUPPRESS)
+    overflow_memory.add_declaration(parser)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     return parser
 
@@ -441,10 +442,14 @@ def main(arguments: Sequence[str] | None = None) -> int:
             raise ExecutorError(f"the Batch job ended as {state} without a verdict")
         if overflow_memory.enabled() and placed.limits.memory is not None:
             for read_attempt in range(LOST_CONTACT_CHECKS):
-                if job.memory_reading(placed.limits.memory):
+                try:
+                    if job.memory_reading(placed.limits.memory):
+                        break
+                except ExecutorError as error:
+                    _say(f"memory reading unavailable: {error}")
                     break
                 if read_attempt == LOST_CONTACT_CHECKS - 1:
-                    raise ExecutorLostContact("Batch ended without its final parent memory reading")
+                    _say("Batch ended without its final parent memory reading; no sample recorded")
                 stops.sleep(options.poll_interval)
     except Stopped:
         ignore_stop_signals()

@@ -48,7 +48,7 @@ def unit(attempt: str) -> str:
 # an explicitly started systemd slice holds it until cleanup.
 PARENT_SCRIPT = r'''
 set -eu
-action=$1; unit=$2; limit=$3; tool=$4
+action=$1; unit=$2; limit=$3; tool=$4; lifetime=${5:-600}
 case "$unit" in agcoord*.slice) ;; *) exit 125;; esac
 user=
 if [ "$(id -u)" != 0 ]; then user=--user; fi
@@ -59,8 +59,20 @@ else
 fi
 case "$driver" in
 systemd)
+    if [ "$action" = prune ]; then
+        now=$(cut -d. -f1 /proc/uptime)
+        for stale in $(systemctl $user list-units 'agcoord*.slice' --all --plain --no-legend | awk '{print $1}'); do
+            case "$stale" in agcoord*.slice) ;; *) continue;; esac
+            description=$(systemctl $user show "$stale" --property=Description --value) || continue
+            case "$description" in agcoord-memory-expiry=*) expiry=${description#*=};; *) continue;; esac
+            case "$expiry" in ''|*[!0-9]*) continue;; esac
+            if [ "$expiry" -le "$now" ]; then systemctl $user stop "$stale" || true; fi
+        done
+        exit 0
+    fi
     if [ "$action" = prepare ]; then
-        busctl $user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' "$unit" fail 3 MemoryAccounting b true MemoryMax t "$limit" StopWhenUnneeded b false 0 >/dev/null
+        expiry=$(( $(cut -d. -f1 /proc/uptime) + lifetime ))
+        busctl $user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' "$unit" fail 4 MemoryAccounting b true MemoryMax t "$limit" StopWhenUnneeded b false Description s "agcoord-memory-expiry=$expiry" 0 >/dev/null
         # StartTransientUnit returns a queued job, not an activation barrier.
         systemctl $user start "$unit"
     fi
@@ -89,24 +101,36 @@ esac
 '''
 
 
-def parent_command(action: str, attempt: str, limit: int, tool: str, image: str) -> list[str]:
-    """Use existing daemon authority for rootful Docker; rootless uses its user manager.
+def parent_command(action: str, attempt: str, limit: int, tool: str, image: str, lifetime: int = 600) -> list[str]:
+    """Only destination-owned binaries may execute with destination host access.
 
-    The short-lived management container finishes before/after the carried container;
-    it neither joins the measured parent nor shares a host namespace.
+    Existing noninteractive sudo is optional: absent authority refuses measurement,
+    allowing the broker to retry this destination at submitted claims.
     """
     script = r'''
 set -eu
-action=$1; unit=$2; limit=$3; tool=$4; image=$5; program=$6
+action=$1; unit=$2; limit=$3; tool=$4; program=$5; lifetime=$6
 if [ "$(id -u)" = 0 ] || [ "${tool##*/}" = podman ] || "$tool" info --format '{{json .SecurityOptions}}' | grep -q rootless; then
-    exec sh -c "$program" agcoord-memory "$action" "$unit" "$limit" "$tool"
+    exec /bin/sh -c "$program" agcoord-memory "$action" "$unit" "$limit" "$tool" "$lifetime"
 fi
-exec "$tool" run --rm --privileged --cgroupns=private --user=0 --entrypoint=chroot \
-    --mount=type=bind,source=/,target=/agcoord-host \
-    "$image" /agcoord-host /bin/sh -c "$program" agcoord-memory "$action" "$unit" "$limit" "$tool"
+exec sudo -n /bin/sh -c "$program" agcoord-memory "$action" "$unit" "$limit" "$tool" "$lifetime"
 '''
-    return ['sh', '-c', script, 'agcoord-parent', action, unit(attempt), str(limit), tool, image, PARENT_SCRIPT]
+    return ['sh', '-c', script, 'agcoord-parent', action, unit(attempt), str(limit), tool, PARENT_SCRIPT, str(lifetime)]
 
 
 def batch_script(action: str, attempt: str, limit: int) -> str:
     return shlex.join(['sh', '-c', PARENT_SCRIPT, 'agcoord-parent', action, unit(attempt), str(limit), 'docker'])
+
+
+def unavailable() -> None:
+    target = Path(os.environ['AGCOORD_OVERFLOW_READING'])
+    target.write_text(json.dumps({'attempt': os.environ['AGCOORD_OVERFLOW_ATTEMPT'], 'unavailable': True}))
+
+
+def add_declaration(parser) -> None:
+    import argparse
+    class Declare(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            print('{"memory_readings":1}')
+            parser.exit()
+    parser.add_argument('--describe-memory', action=Declare, nargs=0, help=argparse.SUPPRESS)

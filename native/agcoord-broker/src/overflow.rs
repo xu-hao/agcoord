@@ -108,6 +108,9 @@ CREATE TABLE IF NOT EXISTS overflow_charge_history (
 );
 CREATE INDEX IF NOT EXISTS overflow_charge_history_budget
     ON overflow_charge_history(pool,budget_day);
+CREATE TABLE IF NOT EXISTS overflow_memory_disabled (
+    destination TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS overflow_memory_attempts (
     run_id TEXT PRIMARY KEY, token TEXT NOT NULL
 );
@@ -1157,6 +1160,20 @@ pub fn requested(environment: &BTreeMap<String, String>) -> bool {
 /// before they existed.  Its placements keep a null time for every stage.
 pub fn ensure_schema(connection: &Connection) -> Result<()> {
     let columns = connection
+        .prepare("PRAGMA table_info(overflow_memory_disabled)")
+        .map_err(map_database_error)?
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(map_database_error)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(map_database_error)?;
+    if !columns.is_empty() && columns != ["destination"] {
+        return Err(AppError::new(
+            "broker-schema-invalid",
+            "overflow memory destination cache has an unsupported shape",
+        ));
+    }
+
+    let columns = connection
         .prepare("PRAGMA table_info(overflow_memory_attempts)")
         .map_err(map_database_error)?
         .query_map([], |row| row.get::<_, String>(1))
@@ -1940,6 +1957,10 @@ pub fn handle_unstarted_exit(
         return Ok(None);
     };
     let configured = pools.iter().find(|pool| pool.name == pool_name);
+    let measurement_refused = match configured {
+        Some(pool) => crate::overflow_memory::refusal(connection, run, pool, log_dir)?,
+        None => false,
+    };
     let threshold = configured.map_or(DEFAULT_FAILURE_THRESHOLD, |pool| pool.failure_threshold);
     let accepted: bool = connection
         .query_row(
@@ -1963,7 +1984,9 @@ pub fn handle_unstarted_exit(
         attempt.unwrap_or((0, None, None, 0));
     let returns = returns_raw.max(0) as u64;
     let log_offset = log_offset_raw.max(0) as u64;
-    let backoff = if capacity_timeout {
+    let backoff = if measurement_refused {
+        None
+    } else if capacity_timeout {
         let probe_after = configured.map_or(DEFAULT_PROBE_AFTER, |pool| pool.probe_after);
         Some(record_capacity_timeout(
             connection,
@@ -2004,7 +2027,8 @@ pub fn handle_unstarted_exit(
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let runtime_left = backoff.is_some()
+    let runtime_left = measurement_refused
+        || backoff.is_some()
         || environment_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(raw).ok())
@@ -2019,10 +2043,12 @@ pub fn handle_unstarted_exit(
                 )
             });
 
-    if (backoff.is_some() || (returns < MAX_UNSTARTED_RETURNS && runtime_left))
+    if (measurement_refused
+        || backoff.is_some()
+        || (returns < MAX_UNSTARTED_RETURNS && runtime_left))
         && let (Some(orig_checkout), Some(orig_env)) = (original_checkout, environment_json)
     {
-        let next_returns = if backoff.is_some() {
+        let next_returns = if measurement_refused || backoff.is_some() {
             returns
         } else {
             returns + 1

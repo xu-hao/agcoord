@@ -842,12 +842,7 @@ pub fn gate_checkpoint(connection: &Connection, run: &RunRecord) -> Result<()> {
                 .parent()
                 .ok_or_else(invalid)?,
         );
-        if !crate::overflow_memory::collect(connection, run, &paths)? {
-            return Err(AppError::new(
-                "resource-enforcement-failed",
-                "overflow memory reading missing or invalid",
-            ));
-        }
+        crate::overflow_memory::collect(connection, run, &paths)?;
         measured = crate::store::load_run(connection, &run.run_id)?;
         &measured
     } else {

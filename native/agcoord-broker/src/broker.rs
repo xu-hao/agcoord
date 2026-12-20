@@ -194,20 +194,6 @@ impl Broker {
         let submitted = match pool {
             Some(pool) => {
                 let mut command = pool.executor.clone();
-                // A current-release executor must refuse before launching reduced work,
-                // rather than silently ignoring a newer broker's reading environment.
-                if crate::overflow_memory::measures(pool) {
-                    let position = if command.get(1).is_some_and(|s| s == "-m") {
-                        if command.get(2).is_some_and(|s| s == "agcoord") {
-                            4
-                        } else {
-                            3
-                        }
-                    } else {
-                        2
-                    };
-                    command.insert(position, "--memory-readings-v1".to_owned());
-                }
                 command.push("--".to_owned());
                 command.extend(run.command.clone());
                 command
@@ -1494,11 +1480,7 @@ impl Broker {
             failure_reason = Some(overflow::EXECUTOR_NOT_STARTED);
         }
         let current = if matches!(status, "passed" | "failed") {
-            if !crate::overflow_memory::collect(connection, &current, &self.paths)? {
-                status = "failed";
-                exit_status = 125;
-                failure_reason = Some(overflow::EXECUTOR_FAILED);
-            }
+            crate::overflow_memory::collect(connection, &current, &self.paths)?;
             load_run(connection, &run.run_id)?
         } else {
             current

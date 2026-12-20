@@ -29,7 +29,13 @@ versioning; dates use ISO 8601.
   SSH and Cloud Batch also learn memory from post-exit parent cgroup counters,
   separately from command output, with attempt and limit validation and one capped OOM
   retry. Cloud Run and custom executors retain submitted claims; capability strings do
-  not enable learning. Batch uses a final always-run VM step, without changing machine
+  not enable learning. Executors declare support locally before any reduced placement;
+  released clients keep submitted claims. SSH prepares before reporting running and
+  remembers unmeasurable destinations without disabling ordinary work. Management uses
+  destination-owned binaries with existing authority, never job-image code. Failed
+  post-exit reads supply no sample without changing successful command status; later
+  SSH connections reap expired slices. Batch always attempts final cleanup.
+  Batch uses a final always-run VM step, without changing machine
   selection. Only verified repository object ids are removed from command identities;
   unrelated hexadecimal arguments remain distinct. A reduced-limit hit retries once at the submitted ceiling at the
   original queue position. `agc show`, JSON, and the TUI expose the identity,

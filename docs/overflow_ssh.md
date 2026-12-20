@@ -24,14 +24,26 @@ active explicitly until cleanup. Measurement requires the systemd cgroup driver;
 cgroupfs is refused before the carried command starts because its relative parent
 path depends on daemon configuration. The destination must expose cgroup v2 `memory.peak`, `memory.max` and `memory.events`.
 
-This uses existing destination authority: root runs the management commands directly;
-rootless runtimes use the login's user manager; rootful Docker uses short-lived
-privileged management containers with the job image's `chroot` and the destination
-root mounted inside. They run before and after the job, outside its parent, with no
-host namespace sharing. The image must provide `chroot`; the host supplies `sh`,
-`cat`, `awk`, and, for a systemd driver, `busctl` and `systemctl`. A setup or read
-failure supplies no sample and fails closed. No SSH credentials or destination
-services are installed or changed. See [overflow claims](coordinator.md#overflow-claims).
+Management uses only destination-owned binaries. Root runs them directly; rootless
+runtimes use the login's user manager. Rootful Docker management uses existing
+non-interactive `sudo -n /bin/sh` authority. It never starts a management container
+or executes anything from the job image with host access. No credentials, sudo rules,
+images or destination services are provisioned or changed.
+
+Preparation finishes before the executor reports `running`. If counters, the driver,
+or existing authority are unavailable, the executor returns 123 with an attempt-bound
+measurement refusal. The broker remembers that pool and executor/destination command
+in its spool, including across restarts, and uses submitted claims there. It requeues
+the row without excluding the pool, charging it, or tripping its circuit breaker.
+Changing the configured destination command creates a new measurement decision.
+A pool that cannot fit the submitted ceiling leaves the row queued for another runtime.
+
+A failed post-exit read yields no sample; it does not change the command's verdict.
+Removal is always attempted. Each slice records a monotonic expiry covering the
+start-wait bound, runtime and termination grace. On later SSH connections, the executor
+removes only its tagged slices whose expiry has passed. Until another connection can
+perform cleanup, a dropped connection can leave an empty retained slice behind.
+See [overflow claims](coordinator.md#overflow-claims).
 
 ## Step 1: Prepare the remote host
 

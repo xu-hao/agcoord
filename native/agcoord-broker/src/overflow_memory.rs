@@ -28,7 +28,33 @@ pub fn measures(pool: &Pool) -> bool {
     } else {
         None
     };
-    matches!(command, Some("overflow-ssh" | "overflow-gcp-batch"))
+    if !matches!(command, Some("overflow-ssh" | "overflow-gcp-batch")) {
+        return false;
+    }
+    // Ask only the local CLI, with no destination or submitted command. The current
+    // release rejects this option before doing any work. Names select a safe probe
+    // grammar; only an exact declaration enables measurement.
+    let prefix = if argv.get(1).is_some_and(|s| s == "-m") {
+        if argv.get(2).is_some_and(|s| s == "agcoord") {
+            4
+        } else {
+            3
+        }
+    } else {
+        2
+    };
+    let output = std::process::Command::new("timeout")
+        .args(["--kill-after=1", "2"])
+        .args(&argv[..prefix])
+        .arg("--describe-memory")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    output.is_ok_and(|out| {
+        out.status.success()
+            && serde_json::from_slice::<Value>(&out.stdout).ok()
+                == Some(json!({"memory_readings":1}))
+    })
 }
 
 pub fn envelope(
@@ -59,6 +85,9 @@ pub fn for_pool(
     run: &RunRecord,
     pool: &Pool,
 ) -> Result<BTreeMap<String, u64>> {
+    if disabled(connection, pool)? {
+        return crate::claims::submitted_resources(connection, run);
+    }
     Ok(envelope(
         &run.resources,
         &crate::claims::submitted_resources(connection, run)?,
@@ -105,7 +134,7 @@ pub fn begin(connection: &Connection, run: &RunRecord, pool: &Pool, paths: &Path
         )
         .map_err(map_database_error)?;
     let _ = std::fs::remove_file(file(paths, run));
-    if measures(pool) && memory(run).is_some() {
+    if !disabled(connection, pool)? && measures(pool) && memory(run).is_some() {
         connection.execute("INSERT INTO overflow_memory_attempts(run_id,token) VALUES (?1,lower(hex(randomblob(16))))",params![run.run_id]).map_err(map_database_error)?;
     }
     Ok(())
@@ -206,4 +235,47 @@ pub fn forget(connection: &Connection, run: &RunRecord) -> Result<()> {
 }
 pub fn remove_file(paths: &Paths, run: &RunRecord) {
     let _ = std::fs::remove_file(file(paths, run));
+}
+
+fn destination_key(pool: &Pool) -> String {
+    json!([pool.name, pool.executor]).to_string()
+}
+fn disabled(connection: &Connection, pool: &Pool) -> Result<bool> {
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='overflow_memory_disabled')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_database_error)?;
+    if !exists {
+        return Ok(false);
+    }
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM overflow_memory_disabled WHERE destination=?1)",
+            params![destination_key(pool)],
+            |r| r.get(0),
+        )
+        .map_err(map_database_error)
+}
+pub fn refusal(connection: &Connection, run: &RunRecord, pool: &Pool, logs: &Path) -> Result<bool> {
+    let Some(token) = token(connection, run)? else {
+        return Ok(false);
+    };
+    let path = logs.join(format!("{}.memory.json", run.run_id));
+    let value = std::fs::read(path)
+        .ok()
+        .filter(|v| v.len() < 4096)
+        .and_then(|v| serde_json::from_slice::<Value>(&v).ok());
+    if value != Some(json!({"attempt":token,"unavailable":true})) {
+        return Ok(false);
+    }
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO overflow_memory_disabled(destination) VALUES (?1)",
+            params![destination_key(pool)],
+        )
+        .map_err(map_database_error)?;
+    Ok(true)
 }

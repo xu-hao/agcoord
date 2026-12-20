@@ -357,6 +357,14 @@ class SshExecutor:
             raise ExecutorError("cannot build the job's image on the destination")
         _say(f"built {image} from {count} source files")
 
+    def prepare_memory(self, name: str, image: str, limits: ContainerLimits, lifetime: int = 600) -> None:
+        if overflow_memory.enabled() and limits.memory is not None:
+            overflow_memory.clear()
+            prepared = self.remote(overflow_memory.parent_command("prepare", name, limits.memory, self.remote_tool, image, lifetime), stdin=subprocess.DEVNULL)
+            if prepared.wait() != 0:
+                overflow_memory.unavailable()
+                raise ExecutorError("destination cannot measure memory; retry with submitted claims")
+
     def run(
         self,
         *,
@@ -368,11 +376,6 @@ class SshExecutor:
     ) -> int:
         """Run the command in its limited container and return its exit status."""
         measured = overflow_memory.enabled() and limits.memory is not None
-        if measured:
-            overflow_memory.clear()
-            prepared = self.remote(overflow_memory.parent_command("prepare", name, limits.memory, self.remote_tool, image), stdin=subprocess.DEVNULL)
-            if prepared.wait() != 0:
-                raise ExecutorError("cannot prepare the destination parent memory cgroup")
         environment = container_environment(os.environ, self.passed_environment, limits)
         wrapped_command = container_command(command)
         process = self.remote(
@@ -416,10 +419,19 @@ class SshExecutor:
                     overflow_memory.write(json.loads(output), limits.memory)
                 except ValueError as error:
                     raise ExecutorError("invalid destination memory reading") from error
+            except (ExecutorError, ValueError, OSError) as error:
+                _say(f"memory reading unavailable: {error}")
             finally:
-                removal = self.remote(overflow_memory.parent_command("remove", name, limits.memory, self.remote_tool, image), stdin=subprocess.DEVNULL)
-                if removal.wait() != 0:
-                    raise ExecutorError("cannot remove the destination parent memory cgroup")
+                try:
+                    removal = self.remote(overflow_memory.parent_command("remove", name, limits.memory, self.remote_tool, image), stdin=subprocess.DEVNULL)
+                    if removal.wait() != 0:
+                        raise ExecutorError("cannot remove the destination parent memory cgroup")
+                except (ExecutorError, OSError) as error:
+                    _say(f"{error}; a later connection will retry cleanup")
+                    try:
+                        overflow_memory.clear()
+                    except OSError:
+                        pass
         return status
 
     def cleanup_command(self, name: str, image: str) -> list[str]:
@@ -521,7 +533,7 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     add_build_cache_option(parser)
-    parser.add_argument("--memory-readings-v1", action="store_true", help=argparse.SUPPRESS)
+    overflow_memory.add_declaration(parser)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     return parser
 
@@ -576,6 +588,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
         image = f"agcoord-run:{attempt}"
         executor.build_run_image(root, toolchain, image)
         report_stage("image-pushed", _say)
+        # Retry cleanup of this executor's expired, explicitly tagged slices. Failure
+        # affects neither ordinary work nor the measurement preparation verdict.
+        try:
+            executor.remote(overflow_memory.parent_command("prune", name, 0, executor.remote_tool, image), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait()
+        except OSError:
+            pass
+        executor.prepare_memory(name, image, placed.limits, placed.max_start_wait + placed.max_runtime + STOP_GRACE)
         # The broker counts the runtime from this report and the destination's own limit
         # from the container's start, which follows it, so the broker ends the job first.
         # Nothing has run yet, so a report the broker never accepts ends as not started.
