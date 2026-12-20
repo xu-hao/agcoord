@@ -18945,11 +18945,13 @@ fn learned_claims_pool_max_claim_refuses_the_submitted_ceiling() {
     );
 }
 
-
 // External executor doubles write a separate attempt result, never job output.
 fn memory_executor(fixture: &LearnedClaimsFixture, mode: &str) -> PathBuf {
     let path = fixture._directory.path().join("agc");
-    fs::write(&path, format!(r#"#!/usr/bin/python3
+    fs::write(
+        &path,
+        format!(
+            r#"#!/usr/bin/python3
 import json, os, pathlib
 limit = json.loads(os.environ['AGCOORD_OVERFLOW_RESOURCES'])['memory']
 with open(__file__ + '.seen', 'a') as f: f.write(str(limit) + '\n')
@@ -18963,7 +18965,10 @@ print(json.dumps(reading), flush=True)
 if mode != 'output-only' and 'AGCOORD_OVERFLOW_READING' in os.environ:
     pathlib.Path(os.environ['AGCOORD_OVERFLOW_READING']).write_text(json.dumps(reading))
 raise SystemExit(137 if reading['oom_kill'] else 0)
-"#)).unwrap();
+"#
+        ),
+    )
+    .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
@@ -18974,18 +18979,43 @@ fn overflow_memory_hit_retries_at_ceiling_and_corrects_history() {
         let mut fixture = LearnedClaimsFixture::new();
         fixture.seed();
         let executor = memory_executor(&fixture, "valid");
-        restart_learned_overflow(&mut fixture, json!([{
-            "name":"measured", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
-            "executor":[executor,kind], "wait_threshold":0,"max_runtime":600
-        }]), GIB);
+        restart_learned_overflow(
+            &mut fixture,
+            json!([{
+                "name":"measured", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+                "executor":[executor,kind], "wait_threshold":0,"max_runtime":600
+            }]),
+            GIB,
+        );
         submit_measured_overflow(&fixture, "remote-hit");
         let ended = wait_status(&fixture.state, "remote-hit", "passed");
         assert_eq!(ended["memory_retry"], true, "{ended}");
         assert_eq!(ended["resource_receipt"]["peak"]["memory"], GIB);
-        assert_eq!(fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(), format!("{}\n{}\n",2*GIB,8*GIB));
+        assert_eq!(
+            fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),
+            format!("{}\n{}\n", 2 * GIB, 8 * GIB)
+        );
         let connection = Connection::open(fixture.state.join("queue.sqlite3")).unwrap();
-        let count: i64 = connection.query_row("SELECT count(*) FROM claim_samples WHERE run_id='remote-hit'", [], |r| r.get(0)).unwrap();
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM claim_samples WHERE run_id='remote-hit'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(count, 2);
+        let archived: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM overflow_charge_history WHERE run_id='remote-hit'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(archived, 1);
+        restart_learned_overflow(&mut fixture, json!([]), 16 * GIB);
+        let next = fixture.submit("corrected", fixture.command(), 8 * GIB, &[]);
+        assert_eq!(next["resources"]["memory"], 3 * GIB);
+        fixture.finish("corrected", GIB);
     }
 }
 
@@ -18995,10 +19025,14 @@ fn overflow_memory_rejects_output_oversized_and_stale_readings() {
         let mut fixture = LearnedClaimsFixture::new();
         fixture.seed();
         let executor = memory_executor(&fixture, mode);
-        restart_learned_overflow(&mut fixture, json!([{
-            "name":"measured", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
-            "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
-        }]), GIB);
+        restart_learned_overflow(
+            &mut fixture,
+            json!([{
+                "name":"measured", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+                "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
+            }]),
+            GIB,
+        );
         submit_measured_overflow(&fixture, "invalid-reading");
         let ended = wait_status(&fixture.state, "invalid-reading", "failed");
         assert_eq!(ended["failure_reason"], "overflow-executor-failed");
@@ -19012,16 +19046,36 @@ fn overflow_memory_cloud_run_maximum_uses_submitted_claim() {
     let mut fixture = LearnedClaimsFixture::new();
     fixture.seed();
     let executor = memory_executor(&fixture, "valid");
-    restart_learned_overflow(&mut fixture, json!([{
-        "name":"cloud-run", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
-        "max_claim":{"memory":2*GIB},"capabilities":["memory-receipts-v1"],
-        "executor":[executor,"overflow-gcp-run"], "wait_threshold":0,"max_runtime":600
-    }]), GIB);
-    let refused = submit_with_resources_and_environment(&fixture.state, &Submission {
-        run_id:"too-large",kind:"check",repository:"repo-a",checkout:&fixture.checkout,
-        command:fixture.command(),gate_run_id:None,
-    }, &[("cpu",1),("memory",8*GIB),("tmpfs",4*GIB),("tmpfs_inodes",128)],
-    &[("_AGCOORD_OVERFLOW","1"),("_AGCOORD_RUNTIMES",r#"["cloud-run"]"#)]);
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"cloud-run", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "max_claim":{"memory":2*GIB},"capabilities":["memory-receipts-v1"],
+            "executor":[executor,"overflow-gcp-run"], "wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    let refused = submit_with_resources_and_environment(
+        &fixture.state,
+        &Submission {
+            run_id: "too-large",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &fixture.checkout,
+            command: fixture.command(),
+            gate_run_id: None,
+        },
+        &[
+            ("cpu", 1),
+            ("memory", 8 * GIB),
+            ("tmpfs", 4 * GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_RUNTIMES", r#"["cloud-run"]"#),
+        ],
+    );
     assert!(!refused.status.success());
     assert!(!executor.with_file_name("agc.seen").exists());
 }
@@ -19050,4 +19104,32 @@ fn submit_measured_overflow(fixture: &LearnedClaimsFixture, id: &str) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+#[test]
+fn overflow_memory_waiting_and_maximum_follow_executor_measurements() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "valid");
+    let pools = [
+        ("ssh", "overflow-ssh"),
+        ("batch", "overflow-gcp-batch"),
+        ("run", "overflow-gcp-run"),
+    ]
+    .into_iter()
+    .map(|(name, kind)| {
+        json!({
+            "name":name,"executor":[executor,kind],"wait_threshold":86400,"max_runtime":600,
+            "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "max_claim":{"memory":2*GIB},"capabilities":["memory-receipts-v1"]
+        })
+    })
+    .collect::<Vec<_>>();
+    restart_learned_overflow(&mut fixture, json!(pools), GIB);
+    submit_measured_overflow(&fixture, "waiting-measured");
+    let view = snapshot(&fixture.state).unwrap();
+    assert_eq!(view["overflow_pools"][0]["waiting"]["memory"], 2 * GIB);
+    assert_eq!(view["overflow_pools"][1]["waiting"]["memory"], 2 * GIB);
+    assert_eq!(view["overflow_pools"][2]["waiting"]["memory"], 0);
+    assert!(!executor.with_file_name("agc.seen").exists());
 }

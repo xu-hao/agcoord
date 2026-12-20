@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path, PurePosixPath
 import random
@@ -57,6 +58,7 @@ from agcoord.overflow_image import (
     stop_on_signals,
     write_build_context,
 )
+from agcoord import overflow_memory
 from agcoord.overflow_local_images import LocalImages, add_build_cache_option
 from agcoord.overflow_registry import CertificateError, ImageArchiveError, ToolchainRegistry
 
@@ -365,6 +367,12 @@ class SshExecutor:
         command: Sequence[str],
     ) -> int:
         """Run the command in its limited container and return its exit status."""
+        measured = overflow_memory.enabled() and limits.memory is not None
+        if measured:
+            overflow_memory.clear()
+            prepared = self.remote(overflow_memory.parent_command("prepare", name, limits.memory, self.remote_tool, image), stdin=subprocess.DEVNULL)
+            if prepared.wait() != 0:
+                raise ExecutorError("cannot prepare the destination parent memory cgroup")
         environment = container_environment(os.environ, self.passed_environment, limits)
         wrapped_command = container_command(command)
         process = self.remote(
@@ -381,6 +389,7 @@ class SshExecutor:
                 *(["--privileged"] if self.privileged else []),
                 *container_security_options(),
                 *limits.run_options(),
+                *([f"--cgroup-parent={overflow_memory.unit(name)}"] if measured else []),
                 *(f"--env={name}={value}" for name, value in environment.items()),
                 *(
                     option
@@ -396,12 +405,29 @@ class SshExecutor:
             ],
             stdin=subprocess.DEVNULL,
         )
-        return process.wait()
+        status = process.wait()
+        if measured:
+            try:
+                measurement = self.remote(overflow_memory.parent_command("read", name, limits.memory, self.remote_tool, image), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+                output, _ = measurement.communicate()
+                if measurement.returncode != 0:
+                    raise ExecutorError("cannot read the destination parent memory cgroup")
+                try:
+                    overflow_memory.write(json.loads(output), limits.memory)
+                except ValueError as error:
+                    raise ExecutorError("invalid destination memory reading") from error
+            finally:
+                removal = self.remote(overflow_memory.parent_command("remove", name, limits.memory, self.remote_tool, image), stdin=subprocess.DEVNULL)
+                if removal.wait() != 0:
+                    raise ExecutorError("cannot remove the destination parent memory cgroup")
+        return status
 
     def cleanup_command(self, name: str, image: str) -> list[str]:
+        parent_cleanup = (shlex.join(overflow_memory.parent_command("remove", name, 0, self.remote_tool, image)) + " >/dev/null 2>&1; ") if overflow_memory.enabled() else ""
         script = (
             f"{shlex.quote(self.remote_tool)} rm -f {shlex.quote(name)} >/dev/null 2>&1; "
-            f"{shlex.quote(self.remote_tool)} rmi -f {shlex.quote(image)} >/dev/null 2>&1; "
+            + parent_cleanup
+            + f"{shlex.quote(self.remote_tool)} rmi -f {shlex.quote(image)} >/dev/null 2>&1; "
             "true"
         )
         return [*self.ssh[:1], "-o", "ConnectTimeout=10", *self.ssh[1:], script]

@@ -148,6 +148,12 @@ elif argv[:2] == ["logging", "read"]:
     import re
     from datetime import datetime, timezone
     query = argv[2] if len(argv) > 2 else ""
+    if 'jsonPayload.agcoord_memory:*' in query:
+        doc = json.loads((state / "job.json").read_text())
+        final = doc["taskGroups"][0]["taskSpec"]["runnables"][-1]
+        result = next_of("memory-readings", [None])
+        print(json.dumps([] if result is None else [{{"labels": final["labels"], "jsonPayload": {{"agcoord_memory": result}}}}]))
+        raise SystemExit(0)
 
     def stamp_key(raw):
         match = re.fullmatch(

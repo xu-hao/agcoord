@@ -925,3 +925,19 @@ def test_a_requeued_attempt_runs_while_the_cleanup_of_the_attempt_before_it_stil
                 if process.poll() is None:
                     process.kill()
                 process.communicate()
+
+
+@pytest.mark.parametrize("status", [0, 137])
+def test_batch_executor_collects_final_kernel_reading_after_container_exit(cloud: Cloud, status):
+    result = cloud.state / "memory-result"
+    cloud.answer("memory-readings", [{"limit": MEMORY, "peak": MEMORY // 2, "oom_kill": int(status == 137)}])
+    if status:
+        cloud.answer("states", ["RUNNING", "FAILED"])
+        (cloud.state / "exit-code").write_text(str(status))
+    completed = cloud.run("cat", AGCOORD_OVERFLOW_READING=str(result), AGCOORD_OVERFLOW_ATTEMPT="batch-attempt")
+    assert completed.returncode == status, completed.stderr
+    assert json.loads(result.read_text()) == {"attempt": "batch-attempt", "limit": MEMORY,
+                                              "peak": MEMORY // 2, "oom_kill": int(status == 137)}
+    steps = cloud.job()["taskGroups"][0]["taskSpec"]["runnables"]
+    assert len(steps) == 3 and steps[-1]["alwaysRun"]
+    assert "container" not in steps[-1]

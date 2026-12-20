@@ -17,10 +17,20 @@ destination; this machine keeps only the pool's current one and caps its build c
 [Images and build cache on this machine](coordinator.md#images-and-build-cache-on-this-machine)).
 Both machines must be able to run the image's architecture.
 
-SSH pools use all submitted claims, as do every other overflow destination.
-Learning remains local; the executor has no usage-receipt observer or telemetry
-capability. Attested overflow learning is deferred to
-[overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
+SSH learns memory from kernel counters in an attempt-specific parent cgroup,
+read after the container exits. Its stdin stays `/dev/null`; there is no observer
+beside the command. The parent is removed after reading. A systemd slice is held
+active explicitly, or a cgroupfs directory is held until cleanup. The destination
+must expose cgroup v2 `memory.peak`, `memory.max` and `memory.events`.
+
+This uses existing destination authority: root runs the management commands directly;
+rootless runtimes use the login's user manager; rootful Docker uses short-lived
+privileged management containers with the job image's `chroot` and the destination
+root mounted inside. They run before and after the job, outside its parent, with no
+host namespace sharing. The image must provide `chroot`; the host supplies `sh`,
+`cat`, `awk`, and, for a systemd driver, `busctl` and `systemctl`. A setup or read
+failure supplies no sample and fails closed. No SSH credentials or destination
+services are installed or changed. See [overflow claims](coordinator.md#overflow-claims).
 
 ## Step 1: Prepare the remote host
 

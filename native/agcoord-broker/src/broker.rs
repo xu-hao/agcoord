@@ -1096,7 +1096,7 @@ impl Broker {
             let waited = overflow::waited(connection, &run.created_at)?;
             let excluded = exclusions.get(&run.run_id).unwrap_or(&none_excluded);
             for pool in &self.overflow_pools {
-                let resources = crate::claims::submitted_resources(connection, run)?;
+                let resources = crate::overflow_memory::for_pool(connection, run, pool)?;
                 let (offer, retry_in) = overflow::pool_offer_wait(
                     connection,
                     pool,
@@ -1479,6 +1479,16 @@ impl Broker {
             status = "failed";
             failure_reason = Some(overflow::EXECUTOR_NOT_STARTED);
         }
+        let current = if matches!(status, "passed" | "failed") {
+            if !crate::overflow_memory::collect(connection, &current, &self.paths)? {
+                status = "failed";
+                exit_status = 125;
+                failure_reason = Some(overflow::EXECUTOR_FAILED);
+            }
+            load_run(connection, &run.run_id)?
+        } else {
+            current
+        };
         let retry = if stop.is_none() {
             crate::claims::retry(connection, &current, status, failure_reason, &self.paths)?
         } else {
@@ -1491,6 +1501,11 @@ impl Broker {
             self.log_finish(&run.run_id,&["AGCoord: learned limit hit; no allowed runtime can hold the submitted claim, so the capped retry is unavailable".to_owned()]);
         }
         if matches!(retry, crate::claims::Retry::Queued) {
+            if overflow::live_placements(connection)?.contains_key(&current.run_id) {
+                let at = overflow::clock(connection, &self.paths.state_dir)?;
+                overflow::settle(connection, &current, true, &at)?;
+                overflow::archive_settled_attempt(connection, &current.run_id)?;
+            }
             preempt::release(connection, &run.run_id)?;
             if current.kind == "land" {
                 reconcile_batch_on_leader_exit(
@@ -1722,6 +1737,7 @@ impl Broker {
             .map_err(map_database_error)?;
         crate::claims::record(connection, &current, status, failure_reason, false)?;
         crate::claims::release(connection, &run.run_id)?;
+        crate::overflow_memory::forget(connection, &current)?;
         preempt::release(connection, &run.run_id)?;
         let settled_at = overflow::clock(connection, &self.paths.state_dir)?;
         overflow::settle(connection, &current, started_remotely, &settled_at)?;
@@ -1736,6 +1752,7 @@ impl Broker {
         connection
             .execute_batch("COMMIT")
             .map_err(map_database_error)?;
+        crate::overflow_memory::remove_file(&self.paths, &current);
         self.stop_at("finish-commit");
         Ok(())
     }
@@ -2872,8 +2889,8 @@ impl Broker {
                 .map_err(map_database_error)?;
             return Ok(());
         }
-        if pool.is_some() {
-            current.resources = crate::claims::submitted_resources(&connection, &current)?;
+        if let Some(pool) = pool {
+            current.resources = crate::overflow_memory::for_pool(&connection, &current, pool)?;
             current.resource_receipt = resources::initial_receipt(&current.resources);
             connection
                 .execute(
@@ -2906,6 +2923,7 @@ impl Broker {
                     .map_or(0, |meta| meta.len());
             let placed_at = overflow::clock(&connection, &self.paths.state_dir)?;
             overflow::place(&connection, &current, pool, log_offset, &placed_at)?;
+            crate::overflow_memory::begin(&connection, &current, pool, &self.paths)?;
         } else {
             // A local check that may still be preempted keeps its submitted environment,
             // which the row itself drops once its worker exists, so it can be requeued.
@@ -3044,6 +3062,10 @@ impl Broker {
             .as_ref()
             .filter(|_names| pool.is_none())
             .map(|names| narrow_gate_environment(&current.environment, names, local_gate_path));
+        let mut memory_environment = BTreeMap::new();
+        if pool.is_some() {
+            crate::overflow_memory::environment(&connection, &current, &self.paths, &mut memory_environment)?;
+        }
         let coordinator_environment = |mut environment: BTreeMap<String, String>| {
             environment.retain(|name, _value| {
                 !name.starts_with("_AGCOORD_") && !name.starts_with("AGCOORD_OVERFLOW_")
@@ -3071,6 +3093,7 @@ impl Broker {
             );
             if let Some(pool) = pool {
                 environment.insert("AGCOORD_OVERFLOW_POOL".to_owned(), pool.name.clone());
+                environment.extend(memory_environment.clone());
                 environment.insert(
                     "AGCOORD_OVERFLOW_MAX_RUNTIME".to_owned(),
                     pool.max_runtime.to_string(),

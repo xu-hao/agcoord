@@ -80,6 +80,7 @@ from agcoord.overflow_image import (
     run_detached,
     stop_on_signals,
 )
+from agcoord import overflow_memory
 from agcoord.overflow_local_images import LocalImages, add_build_cache_option
 
 
@@ -147,6 +148,18 @@ def job_config(
         # A retry would run the command a second time without the broker knowing.
         "maxRetryCount": 0,
     }
+    if overflow_memory.enabled() and placed.limits.memory is not None:
+        attempt = os.environ["AGCOORD_OVERFLOW_ATTEMPT"]
+        limit = placed.limits.memory
+        container["options"] = str(container.get("options", "")) + f" --cgroup-parent={overflow_memory.unit(attempt)}"
+        prepare = overflow_memory.batch_script("prepare", attempt, limit)
+        read = overflow_memory.batch_script("read", attempt, limit)
+        remove = overflow_memory.batch_script("remove", attempt, limit)
+        final = ("set -eu\nvalue=$(" + read + ")\n" + remove + "\n"
+                 + "printf '%s%s%s\\n' '{\"logging.googleapis.com/labels\":{\"agcoord-reading\":\""
+                 + attempt + "\"},\"agcoord_memory\":' \"$value\" '}'")
+        task["runnables"] = [{"script": {"text": prepare}}, runnable,
+            {"alwaysRun": True, "labels": {"agcoord-reading": attempt}, "script": {"text": final}}]
     if compute:
         task["computeResource"] = compute
 
@@ -236,6 +249,22 @@ class BatchJob(CloudJobOutput):
         if code == 0:
             raise ExecutorLostContact("the Batch job failed although its command succeeded")
         return code
+
+    def memory_reading(self, limit: int) -> bool:
+        attempt = os.environ["AGCOORD_OVERFLOW_ATTEMPT"]
+        entries = self.gcloud.json("logging", "read",
+            f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs") AND labels.agcoord-reading="{attempt}" AND jsonPayload.agcoord_memory:*', "--order=asc")
+        if not isinstance(entries, list):
+            raise ExecutorError("invalid Batch memory results")
+        readings = [e["jsonPayload"]["agcoord_memory"] for e in entries
+                    if isinstance(e, dict) and e.get("labels", {}).get("agcoord-reading") == attempt
+                    and isinstance(e.get("jsonPayload"), dict) and "agcoord_memory" in e["jsonPayload"]]
+        if not readings:
+            return False
+        if len(readings) != 1:
+            raise ExecutorError("duplicate Batch memory results")
+        overflow_memory.write(readings[0], limit)
+        return True
 
     def delete_command(self) -> list[str]:
         return self.gcloud.command("batch", "jobs", "delete", self.path)
@@ -331,6 +360,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     started = False
     stops = stop_on_signals()
     try:
+        overflow_memory.clear()
         command = command_line(args.command)
         placed = placement(os.environ)
         root = repository_root(Path.cwd())
@@ -408,6 +438,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
             status = job.exit_status(started=started)
         else:
             raise ExecutorError(f"the Batch job ended as {state} without a verdict")
+        if overflow_memory.enabled() and placed.limits.memory is not None:
+            for read_attempt in range(LOST_CONTACT_CHECKS):
+                if job.memory_reading(placed.limits.memory):
+                    break
+                if read_attempt == LOST_CONTACT_CHECKS - 1:
+                    raise ExecutorLostContact("Batch ended without its final parent memory reading")
+                stops.sleep(options.poll_interval)
     except Stopped:
         ignore_stop_signals()
         # The job is deleted first: that is what stops the machine.

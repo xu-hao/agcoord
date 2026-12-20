@@ -26,9 +26,11 @@ versioning; dates use ISO 8601.
 - Added: memory and tmpfs claims learn from up to 20 recent enforced receipts within
   14 days, using the highest peak plus 25%, rounded up to a GiB and capped by the
   submitted claim. Local admission and enforcement use the learned envelope after three samples.
-  Every overflow pool uses all submitted claims for placement, `max_claim`, limits,
-  budget reservations and waiting demand, regardless of capabilities. Overflow learning
-  is deferred to [#615](https://github.com/xu-hao/agcoord/issues/615). Only verified repository object ids are removed from command identities;
+  SSH and Cloud Batch also learn memory from post-exit parent cgroup counters,
+  separately from command output, with attempt and limit validation and one capped OOM
+  retry. Cloud Run and custom executors retain submitted claims; capability strings do
+  not enable learning. Batch uses a final always-run VM step, without changing machine
+  selection. Only verified repository object ids are removed from command identities;
   unrelated hexadecimal arguments remain distinct. A reduced-limit hit retries once at the submitted ceiling at the
   original queue position. `agc show`, JSON, and the TUI expose the identity,
   submitted and learned claims, sample basis, and retry receipt; `--no-learned-claims`

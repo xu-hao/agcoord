@@ -915,17 +915,57 @@ serving broker, adds the stage columns to a placements table written before they
 
 #### Overflow claims
 
-Every pool uses all submitted claims. This applies to placement, capacity and
-`max_claim` checks, executor limits, budget reservations, and waiting demand,
-regardless of the pool's capabilities. Local admission and enforcement continue
-to use learned claims. A pre-start overflow refusal restores the local claim
-before considering whether the job has another allowed runtime, preserving its
-row and sequence; a row already retried at the ceiling stays at the ceiling.
+The broker selects an envelope by executor implementation. Direct `agc overflow-ssh`
+and `agc overflow-gcp-batch` commands (including their `python -m` entry points) learn
+memory. Shell wrappers, custom executors and Cloud Run use all submitted claims.
+Capability strings do not enable learning. Local enforcement still learns memory and
+tmpfs. On SSH and Batch, all other claims stay submitted; memory is never below
+submitted tmpfs. Admission, pool `max_claim`, budget reservation and waiting demand
+use the same destination envelope. An unsupported or unavailable measurement never
+allows an unmeasured reduced command to pass.
 
-Overflow executors report stages, not enforced usage or limit hits. Their
-receipts therefore do not train history or trigger memory retries. Exit 137
-alone never proves a memory hit. Trusted attested overflow learning is deferred
-to [overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
+The contract protects against accidents, not deliberately hostile jobs, executors or
+submission credentials. Kernel counters are read outside the carried container and
+separately from its output. SSH reads `memory.peak`, `memory.max` and the `oom_kill`
+counter in `memory.events` from an explicitly retained parent after container exit.
+It then removes that parent. An OOM kill and child-cgroup deletion cannot remove the
+parent counters. No observer runs alongside the job, whose stdin remains `/dev/null`.
+
+Batch has three foreground runnables: prepare the parent on the VM, run the container
+with `--cgroup-parent`, and read/remove the parent on the VM. The final runnable uses
+[`alwaysRun`](https://docs.cloud.google.com/batch/docs/reference/rest/v1/projects.locations.jobs#Runnable),
+so a container failure or OOM still reaches it. VM loss and the provider's overall
+timeout can prevent it; these yield no usable reading. The final step emits a
+structured Cloud Logging result labelled with the placement token. The executor
+selects that result by the provider job UID and label. Carried command output stays
+sequence-framed and cannot accidentally become this structured result. No job-output
+text is parsed as a measurement.
+
+The broker creates a fresh placement token and separate result-file path in its spool.
+Executors atomically write exactly `attempt`, `limit`, `peak`, and `oom_kill`. The
+broker requires the current token, an exact applied limit, nonnegative integer counters
+and `peak <= limit`. Missing, malformed, stale and oversized readings fail the verdict
+and never train history. The ordinary stage callback remains separate; there is no
+resource-receipt callback. Each land gate clears its predecessor's result before
+starting, including before an exec failure. These files are accidental-mixup guards,
+not secrets or a security boundary against someone deliberately using executor access.
+
+A nonzero kernel `oom_kill` records a hit sample at the enforced limit and permits one
+retry at the submitted ceiling, retaining row and sequence and preserving both attempts'
+budget charges. Exit 137 alone is insufficient. For example, three 1 GiB SSH peaks with
+an 8 GiB submission and at most 1 GiB tmpfs yield a 2 GiB memory limit. An OOM at 2 GiB
+records a 2 GiB corrective sample and reruns once at 8 GiB; the next recommendation is
+3 GiB. Missing final evidence never supplies that corrective sample.
+
+Batch machine selection is unchanged: `computeResource.cpuMilli` is the CPU claim
+times 1000 and `memoryMib` is memory rounded up to MiB. `--machine-type` fixes the VM
+type; otherwise Batch chooses a type satisfying these requirements. Reduced memory
+can lower the request but does not guarantee a smaller or cheaper machine: CPU and
+available machine shapes may keep it unchanged. With a fixed machine type there is
+no machine-price saving from memory learning alone.
+
+A pre-start overflow refusal restores local learned claims before considering another
+runtime. A row already retried at the submitted ceiling retains that ceiling.
 
 #### Preparing jobs
 

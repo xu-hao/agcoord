@@ -63,3 +63,93 @@ def test_batch_has_outside_container_final_measurement(monkeypatch, tmp_path):
     assert runnables[2]['alwaysRun'] is True
     assert 'container' not in runnables[2]
     assert runnables[2]['labels']['agcoord-reading'] == 'attempt-one'
+
+
+def test_parent_counters_survive_child_removal_and_batch_final_step(tmp_path, monkeypatch):
+    from agcoord.overflow_memory import PARENT_SCRIPT, unit
+    from agcoord.overflow_gcp_batch import BatchJob
+    root = tmp_path / 'cgroup'
+    root.mkdir()
+    binary = tmp_path / 'bin'
+    binary.mkdir()
+    group = root / unit('attempt-one')
+    import sys
+    programs = {
+        'docker': '#!/bin/sh\necho systemd\n',
+        'id': '#!/bin/sh\necho 0\n',
+        'busctl': f'''#!{sys.executable}
+from pathlib import Path
+p=Path({str(group)!r});p.mkdir()
+for name,value in [('memory.max','1024'),('memory.peak','0'),('memory.events','oom_kill 0\\n')]:
+    (p/name).write_text(value)
+''',
+        'systemctl': f'''#!{sys.executable}
+import sys, shutil
+if 'show' in sys.argv: print('/{group.name}')
+else: shutil.rmtree({str(group)!r})
+''',
+    }
+    for name, content in programs.items():
+        path = binary / name
+        path.write_text(content)
+        path.chmod(0o755)
+    monkeypatch.setenv('PATH', str(binary) + os.pathsep + os.environ['PATH'])
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'attempt-one')
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(tmp_path / 'result'))
+    placed = Placement('test-run', 60, 60, {'memory': 1024}, ContainerLimits(memory=1024))
+    config = job_config(image='test-image', command=['cat'], placed=placed,
+                        options=BatchOptions('region', None, None, False, [], 1), log_token='token')
+    steps = config['taskGroups'][0]['taskSpec']['runnables']
+    def execute(step):
+        return subprocess.run(['sh', '-c', step['script']['text'].replace('/sys/fs/cgroup', str(root))],
+                              capture_output=True, text=True, check=True)
+    execute(steps[0])
+    child = group / 'container'
+    child.mkdir()
+    # Event-controlled fixture: kill/removal occurs before the final kernel read.
+    (group / 'memory.peak').write_text('1024')
+    (group / 'memory.events').write_text('oom_kill 1\n')
+    child.rmdir()
+    result = json.loads(execute(steps[2]).stdout)
+    assert result['agcoord_memory'] == dict(limit=1024, peak=1024, oom_kill=1)
+    assert not group.exists()
+    class CloudDouble:
+        project = 'test-project'
+        def json(self, *args):
+            assert args[:2] == ('logging', 'read')
+            return [
+                {'textPayload': json.dumps(result)},  # carried output cannot qualify
+                {'labels': result['logging.googleapis.com/labels'],
+                 'jsonPayload': {'agcoord_memory': result['agcoord_memory']}},
+            ]
+    job = BatchJob(CloudDouble(), 'region', 'name')
+    job.uid = 'job-uid'
+    assert job.memory_reading(1024)
+    assert json.loads((tmp_path / 'result').read_text())['oom_kill'] == 1
+
+
+def test_ssh_stdin_reader_reaches_eof_and_receipt_like_output_is_only_output(tmp_path, monkeypatch, capfd):
+    result = tmp_path / 'reading'
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(result))
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'stdin-attempt')
+    executor = SshExecutor(destination='double', ssh_options=[], local_tool='docker', remote_tool='docker', passed_environment=[])
+    def remote(argv, **options):
+        if 'run' in argv:
+            return RemoteProcess(status=subprocess.run(['sh', '-c', 'cat; echo \'{"peak":99999999,"oom_kill":1}\''], timeout=10, **options).returncode)
+        if 'read' in argv:
+            return RemoteProcess(b'{"limit":1024,"peak":500,"oom_kill":0}')
+        return RemoteProcess()
+    monkeypatch.setattr(executor, 'remote', remote)
+    assert executor.run(name='test', image='image', limits=ContainerLimits(memory=1024), max_runtime=60, command=['cat']) == 0
+    assert '99999999' in capfd.readouterr().out
+    assert json.loads(result.read_text())['peak'] == 500
+
+
+def test_each_land_gate_clears_previous_measurement_even_when_exec_fails(tmp_path):
+    from agcoord.land import _run_gate
+    result = tmp_path / 'reading'
+    result.write_text('{"attempt":"previous","peak":123}')
+    output = io.StringIO()
+    assert _run_gate([str(tmp_path / 'missing-executor')], checkout=tmp_path,
+                     environment={**os.environ, 'AGCOORD_OVERFLOW_READING': str(result)}, out=output) == 127
+    assert not result.exists()

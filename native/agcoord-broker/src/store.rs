@@ -2707,7 +2707,7 @@ pub fn overflow_blockers(
     let excluded = crate::overflow::excluded_pools(connection, &run.run_id)?;
     let mut reasons = Vec::new();
     for pool in pools {
-        let resources = crate::claims::submitted_resources(connection, run)?;
+        let resources = crate::overflow_memory::for_pool(connection, run, pool)?;
         match crate::overflow::pool_offer(
             connection,
             pool,
@@ -4535,7 +4535,14 @@ fn validate_placement_claims(
                 .is_none_or(|allowed| allowed.contains(&pool.name))
             {
                 let runtime = pool.runtime();
-                let pool_resources = submitted.clone();
+                let pool_resources =
+                    crate::overflow_memory::envelope(resources, submitted, pool, |name| {
+                        owner
+                            .resource_bindings
+                            .get(name)
+                            .map_or("generic", |b| b.kind.as_str())
+                            .to_owned()
+                    });
                 match crate::overflow::budget_never_covers(pool, &pool_resources) {
                     Some(refusal) => {
                         if runtime.satisfies(&pool_resources, &required_capabilities) {
