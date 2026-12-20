@@ -18310,3 +18310,183 @@ fn learned_claims_never_restart_a_land_after_publication_is_authoritative() {
     assert_eq!(ended["memory_retry"], false);
     assert_eq!(ended["status"], "failed");
 }
+
+#[test]
+fn learned_claims_never_restart_a_batch_after_a_follower_publishes() {
+    let fixture = LearnedClaimsFixture::new();
+    for index in 0..3 {
+        let id = format!("land-sample-{index}");
+        fixture.submit_kind(&id, "land", fixture.command(), 8 * GIB, &[]);
+        fixture.finish(&id, GIB);
+    }
+    let queue_land = |id: &str, branch: &str, request: &str| {
+        let mut command = Command::new(BROKER);
+        command
+            .args([
+                "submit",
+                "--state-dir",
+                state_argument(&fixture.state),
+                "--run-id",
+                id,
+                "--kind",
+                "land",
+                "--label",
+                "batch publication boundary",
+                "--repository-id",
+                "repo-a",
+                "--repository",
+                "repo-a",
+                "--worktree-id",
+                id,
+                "--checkout",
+                fixture.checkout.to_str().unwrap(),
+                "--branch",
+                branch,
+                "--head",
+                &git_head(&fixture.checkout),
+                "--resource",
+                "jobs=1",
+                "--resource",
+                "cpu=1",
+                "--resource",
+                &format!("memory={}", 8 * GIB),
+                "--resource",
+                &format!("tmpfs={}", 4 * GIB),
+                "--resource",
+                "tmpfs_inodes=128",
+                "--caller-pid",
+                &std::process::id().to_string(),
+                "--publication-adapter",
+                "github",
+                "--publication-request-json",
+                request,
+                "--env",
+                &format!(
+                    "_AGCOORD_LAND_PYTHON={}",
+                    fixture.checkout.join("agcoord-test-land-python").display()
+                ),
+                "--",
+            ])
+            .args(fixture.command());
+        let result = output_within_hang_guard(&mut command);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    queue_land("batch-leader", "leader", "101");
+    wait_for(|| fixture.entered.exists());
+    let leader = wait_status(&fixture.state, "batch-leader", "running");
+    assert_eq!(leader["resources"]["memory"], 2 * GIB);
+    queue_land("batch-follower", "follower", "102");
+    let pid = leader["worker_pid"].as_u64().unwrap();
+    let token = process_start_token(pid);
+    let callback = |operation: &str, options: &[&str]| {
+        let mut command = Command::new(BROKER);
+        command
+            .args([
+                operation,
+                "--state-dir",
+                state_argument(&fixture.state),
+                "--run-id",
+                "batch-leader",
+                "--worker-pid",
+                &pid.to_string(),
+                "--worker-start-token",
+                &token,
+                "--checkout",
+                leader["checkout"].as_str().unwrap(),
+                "--head",
+                leader["head_sha"].as_str().unwrap(),
+            ])
+            .args(options);
+        output_within_hang_guard(&mut command)
+    };
+    let claimed = callback("claim-batch", &["--members-json", r#"["batch-follower"]"#]);
+    assert!(
+        claimed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&claimed.stderr)
+    );
+    let slice = callback(
+        "set-batch-slice",
+        &[
+            "--slice-head",
+            leader["head_sha"].as_str().unwrap(),
+            "--members-json",
+            r#"["batch-follower"]"#,
+        ],
+    );
+    assert!(
+        slice.status.success(),
+        "{}",
+        String::from_utf8_lossy(&slice.stderr)
+    );
+    assert!(
+        callback(
+            "batch-phase",
+            &["--member-run-id", "batch-follower", "--phase", "gating"]
+        )
+        .status
+        .success()
+    );
+    wait_for(|| {
+        let result = callback(
+            "batch-phase",
+            &[
+                "--member-run-id",
+                "batch-follower",
+                "--phase",
+                "publishing",
+                "--gate-exit-status",
+                "0",
+            ],
+        );
+        if result.status.success() {
+            return true;
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stderr).unwrap()["code"],
+            "broker-claim-sample-pending"
+        );
+        false
+    });
+    assert_eq!(
+        status(&fixture.state, "batch-follower")["phase"],
+        "publishing"
+    );
+    assert_ne!(
+        status(&fixture.state, "batch-leader")["phase"],
+        "publishing"
+    );
+    let leaf = only_cgroup_leaf(&fixture.root);
+    write_claim_metric(
+        &leaf.join("memory.events"),
+        "high 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n",
+    );
+    wait_for(|| {
+        status(&fixture.state, "batch-leader")["resource_receipt"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["code"] == "memory-max-hit")
+    });
+    signal_process(pid as u32, "-KILL");
+    wait_for(|| {
+        let row = status(&fixture.state, "batch-leader");
+        row["memory_retry"] == true || row["status"] == "failed"
+    });
+    let ended = status(&fixture.state, "batch-leader");
+    assert_eq!(ended["memory_retry"], false);
+    assert_eq!(ended["status"], "failed");
+    let follower = wait_status(&fixture.state, "batch-follower", "failed");
+    assert_eq!(follower["memory_retry"], false);
+    assert!(
+        !follower["batch"]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|member| member["status"] == "requeued")
+    );
+}
