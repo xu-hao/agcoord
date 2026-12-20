@@ -443,21 +443,22 @@ def test_a_step_that_fails_once_is_tried_again(host: Host, clock: Clock, capfd):
         ("export", "export"),
         ("archive", "unpack"),
         ("tar", "unpack"),
+        ("sync", "unpack"),
     ],
 )
 def test_a_step_that_keeps_failing_ends_in_one_incident_that_names_it(
     host: Host, clock: Clock, capfd, failure: str, step: str
 ):
     image_id = host.image("a")
-    if step == "unpack":
+    if failure in ("archive", "tar"):
         # More than a pipe holds, so the export is still writing if tar gives up.
         garbage = b"not an archive" * 50000
         (host.tool / "images" / image_id[:24] / "rootfs.tar").write_bytes(garbage)
-        if failure == "tar":
-            (host.tool / "tar").write_text("#!/bin/sh\nexit 9\n", encoding="utf-8")
-            (host.tool / "tar").chmod(0o755)
-    else:
-        host.break_steps(*[failure] * 9)
+    if failure in ("tar", "sync"):
+        # Files that could not be flushed to disk must not be published either.
+        (host.tool / failure).write_text("#!/bin/sh\nexit 9\n", encoding="utf-8")
+        (host.tool / failure).chmod(0o755)
+    host.break_steps(*[failure] * 9)
     if failure == "pull":
         host.declaration({"image": "registry.example/toolchain:absent"})
     assert cli.main(host.prepare_arguments()) == 125
