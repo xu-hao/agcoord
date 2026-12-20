@@ -46,6 +46,55 @@ else
     printf 'bubblewrap is not installed; sandbox widening not exercised\n'
 fi
 
+# A job chooses the arguments and environment of the bubblewrap exec, so it could name a library
+# of its own in a loader variable such as LD_PRELOAD. The transition keeps the environment (like
+# the upstream profile), so the policy, not a scrubbed environment, must stop that library from
+# being mapped as code in the privileged agcoord-bwrap profile: agcoord-bwrap allows executable
+# mapping only from the root-owned system trees. This builds a tiny library whose load-time
+# constructor would, in a throwaway child, create a user namespace and leave a marker; with the
+# hardened policy the library is never mapped, so the marker must never appear.
+compiler=$(command -v cc || command -v gcc || true)
+if [[ -x "$bwrap" && -n "$compiler" ]]; then
+    inject=$(mktemp -d)
+    marker="$inject/created-user-namespace"
+    cat >"$inject/preload.c" <<'PRELOAD'
+#define _GNU_SOURCE
+#include <sched.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/wait.h>
+__attribute__((constructor)) static void probe(void) {
+    const char *path = getenv("AGCOORD_BWRAP_INJECT_MARKER");
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (path && unshare(CLONE_NEWUSER) == 0) {
+            int fd = open(path, O_CREAT | O_WRONLY, 0600);
+            if (fd >= 0) close(fd);
+        }
+        _exit(0);
+    }
+    if (pid > 0) { int status; waitpid(pid, &status, 0); }
+}
+PRELOAD
+    if ! "$compiler" -w -shared -fPIC -o "$inject/preload.so" "$inject/preload.c"; then
+        printf 'could not build the bubblewrap preload probe library\n' >&2
+        rm -rf "$inject"
+        exit 1
+    fi
+    AGCOORD_BWRAP_INJECT_MARKER="$marker" LD_PRELOAD="$inject/preload.so" \
+        "$bwrap" --unshare-user --ro-bind / / true >/dev/null 2>&1 || true
+    if [[ -e "$marker" ]]; then
+        printf 'a job-controlled LD_PRELOAD library created a user namespace in the bwrap profile\n' >&2
+        rm -rf "$inject"
+        exit 1
+    fi
+    rm -rf "$inject"
+    printf 'bubblewrap preload injection refused\n'
+elif [[ -x "$bwrap" ]]; then
+    printf 'no C compiler available; bubblewrap preload injection not exercised\n'
+fi
+
 if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) != 1 ]]; then
     printf 'Ubuntu unprivileged-user-namespace restriction is disabled\n' >&2
     exit 1

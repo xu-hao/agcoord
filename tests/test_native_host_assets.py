@@ -344,6 +344,42 @@ def test_native_apparmor_transitions_are_safe_after_no_new_privileges():
     )
 
 
+def test_bwrap_profile_maps_code_only_from_root_owned_system_trees():
+    # agcoord-bwrap is the one label admitted work can reach that permits user-namespace creation and
+    # capabilities. If it could map any file as executable code while the transition keeps the caller's
+    # environment, a job could preload its own library (LD_PRELOAD) and run it with those rights. The
+    # hardened profile maps code only from the root-owned system trees, so no job-writable path is
+    # executable; read, write, lock and link stay broad for the bind mounts bwrap assembles.
+    policy = PROFILE.read_text(encoding="utf-8")
+    bwrap = policy.split("profile agcoord-bwrap ", 1)[1].split("\n}", 1)[0]
+    assert "allow file rwlkm /{,**}," not in bwrap
+    assert "allow file rwlk /{,**}," in bwrap
+    assert "allow file m /usr/{,**}," in bwrap
+    mapped = [
+        match.group(2)
+        for line in bwrap.splitlines()
+        if (match := re.fullmatch(r"\s*allow file ([rwlkma]+) (/\S+),", line))
+        and "m" in match.group(1)
+    ]
+    assert mapped
+    assert all(path.startswith("/usr") or "lib" in path for path in mapped), mapped
+
+
+def test_enforcement_probe_refuses_a_bwrap_preload_injection():
+    # The probe builds a job-controlled LD_PRELOAD library whose constructor would create a user
+    # namespace from inside the bwrap profile and leave a marker; the hardened policy must keep it
+    # from being mapped as code, so the marker never appears and the probe reports a refusal.
+    probe = PROBE.read_text(encoding="utf-8")
+    assert "__attribute__((constructor))" in probe
+    assert "AGCOORD_BWRAP_INJECT_MARKER" in probe
+    assert 'LD_PRELOAD="$inject/preload.so"' in probe
+    assert (
+        "a job-controlled LD_PRELOAD library created a user namespace in the bwrap profile"
+        in probe
+    )
+    assert "printf 'bubblewrap preload injection refused\\n'" in probe
+
+
 def test_host_enforcement_startup_probe_is_bounded_and_retains_diagnostics():
     workflow = CI_WORKFLOW.read_text(encoding="utf-8")
 
@@ -388,9 +424,10 @@ def test_ci_installs_bubblewrap_and_requires_the_exercised_sandbox_widening():
     workflow = CI_WORKFLOW.read_text(encoding="utf-8")
     enforcement = workflow.split("native-host-enforcement:", 1)[1].split("\n  test:", 1)[0]
 
-    assert "apparmor jq bubblewrap" in enforcement
+    assert "apparmor jq bubblewrap gcc" in enforcement
     assert "test -x /usr/bin/bwrap" in enforcement
     assert "grep -qx 'bubblewrap sandbox widening verified'" in enforcement
+    assert "grep -qx 'bubblewrap preload injection refused'" in enforcement
 
 
 def test_native_user_service_protects_broker_from_host_oom():

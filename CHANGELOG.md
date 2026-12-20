@@ -5,6 +5,16 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Security: harden how an admitted job starts Bubblewrap. The `agcoord-bwrap` AppArmor profile,
+  which admitted work enters by exec of `/usr/bin/bwrap` and which may create a user namespace,
+  now maps files as executable code only from the root-owned system trees (`/usr`, `/lib*`).
+  Previously the profile could map any file as code and the transition keeps the caller's
+  environment, so a job could preload a library of its own (`LD_PRELOAD`) and have it run with the
+  sandbox builder's user-namespace and capability rights. The transition still keeps the
+  environment, so a sandbox continues to see `TMPDIR` and the other broker-provided variables, and
+  a job still gets one working level of Bubblewrap. Installing the updated policy on a managed host
+  stays an operator action. (GHSA-2q67-5qq7-735h)
+
 - Commit startup placement-scope backfills atomically in one transaction. Brokers publish
   their own `starting` identity before opening the spool, and clients retry startup without
   mistaking the previous owner for a version mismatch. Host install, upgrade, and recovery

@@ -118,7 +118,17 @@ profile agcoord-bwrap flags=(enforce,attach_disconnected,mediate_deleted) {
   allow network,
   allow signal,
   allow dbus,
-  allow file rwlkm /{,**},
+  # Executable mapping is the only way code a job chose could run with this profile's user-namespace
+  # and capability rights: a loader variable such as LD_PRELOAD or LD_AUDIT on the exec of
+  # /usr/bin/bwrap would otherwise map a job-writable library into the bwrap process, which is where
+  # the sandbox is built. Keep read, write, lock and link broad for the bind mounts bwrap assembles,
+  # but allow mapping a file as executable code only from the root-owned system trees that hold bwrap
+  # and its libraries, never from a path a job can write. A stacked label grants only what every
+  # profile in it grants, so denying m here denies it for the whole agcoord-admitted//&agcoord-bwrap
+  # label (GHSA-2q67-5qq7-735h).
+  allow file rwlk /{,**},
+  allow file m /usr/{,**},
+  allow file m /{,usr/}lib{,32,64}/{,**},
   allow unix,
   allow mqueue,
   allow mount,

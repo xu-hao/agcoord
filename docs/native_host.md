@@ -531,7 +531,13 @@ path is widened: a program of that name reached through another mount namespace 
 distinct disconnected prefix and never matches the rule, and submitted code that is not
 `/usr/bin/bwrap` still cannot create a user namespace at all. The `/usr/bin/bwrap` transition keeps
 the environment (matching the upstream profile), so the sandbox sees the job's variables such as
-`TMPDIR` unless Bubblewrap is told otherwise. All seven profiles use explicit enforce mode and broad
+`TMPDIR` unless Bubblewrap is told otherwise. Keeping the environment is why the policy itself, not
+an environment scrub, closes loader injection: an `LD_PRELOAD` scrub (`Px`) would also drop
+`TMPDIR` and the other variables the sandbox relies on, so instead `agcoord-bwrap` maps files as
+executable code only from the root-owned system trees (`/usr`, `/lib*`) that hold Bubblewrap and
+its libraries. A library a job names in `LD_PRELOAD` or `LD_AUDIT` therefore cannot be mapped into
+the sandbox builder and run with its user-namespace and capability rights, while the broker-provided
+variables and `TMPDIR` still reach the sandbox (GHSA-2q67-5qq7-735h). All seven profiles use explicit enforce mode and broad
 enumerated host permissions; `default_allow` is not accepted because Ubuntu 24.04 implements it as
 an unconfined profile that does not apply these denials. Activation fails closed unless every one of
 the seven domains is loaded in enforce mode.
