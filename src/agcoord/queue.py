@@ -2982,6 +2982,7 @@ class CoordinatorClient:
         worker_pid: int,
         target_branch: str | None = None,
         max_batch_size: int | None = None,
+        screened: Mapping[str, str] | None = None,
     ) -> list[dict[str, object]]:
         arguments = self._admitted_leader_arguments(leader_run_id, worker_pid=worker_pid)
         arguments.extend(("--members-json", json.dumps(list(member_run_ids))))
@@ -2989,6 +2990,8 @@ class CoordinatorClient:
             arguments.extend(("--target-branch", target_branch))
         if max_batch_size is not None:
             arguments.extend(("--max-batch-size", str(int(max_batch_size))))
+        if screened:
+            arguments.extend(("--screened-json", json.dumps(dict(screened))))
         result = self._native_callback_invoke("claim-batch", arguments)
         if (
             not isinstance(result, dict)
@@ -3074,6 +3077,16 @@ class CoordinatorClient:
             not isinstance(result, dict)
             or result.get("leader_run_id") != leader_run_id
             or not isinstance(result.get("members"), list)
+            or not isinstance(result.get("excluded"), list)
+            or any(
+                not isinstance(entry, dict)
+                or set(entry) != {"run_id", "publication_request"}
+                or not isinstance(entry["run_id"], str)
+                or not entry["run_id"]
+                or type(entry["publication_request"]) is not int
+                or entry["publication_request"] <= 0
+                for entry in result["excluded"]
+            )
         ):
             raise CoordinatorError("native broker returned an invalid batch status receipt")
         return result
