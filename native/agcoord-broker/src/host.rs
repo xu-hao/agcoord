@@ -655,6 +655,16 @@ fn maintenance_lock(state_dir: &Path, state: &fs::Metadata) -> Result<File> {
     };
     validate_lock_file(&lock, state)?;
     lock_exclusively(&lock)?;
+    // This holder supervises maintenance, not runs. Do not leave the previous broker's
+    // identity under its lock: readers may still inspect the guarded spool.
+    lock.set_len(0)
+        .and_then(|()| lock.sync_all())
+        .map_err(|error| {
+            refusal(
+                "host-drain-lock-invalid",
+                format!("cannot clear the previous broker identity: {error}"),
+            )
+        })?;
     Ok(lock)
 }
 

@@ -151,7 +151,9 @@ pub fn live_owner_metadata(state_dir: &Path) -> Result<Option<String>> {
             "live broker ownership metadata is oversized",
         ));
     }
-    Ok(Some(metadata))
+    // A maintenance holder deliberately publishes no broker identity. A broker can
+    // also be between clearing and writing its starting/serving record.
+    Ok((!metadata.is_empty()).then_some(metadata))
 }
 
 pub fn prepare_private_directory(path: &Path) -> Result<()> {

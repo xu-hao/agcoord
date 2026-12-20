@@ -422,6 +422,14 @@ fn recovery_preserves_queued_work_and_guards_admission_across_restarts() {
     assert_eq!(fixture.status("retained-running")["status"], "running");
 
     let (mut holder, receipt) = fixture.hold();
+    assert!(
+        fs::read_to_string(fixture.state.join("broker.lock"))
+            .unwrap()
+            .is_empty()
+    );
+    let inspection = parsed(fixture.command("inspect").output().unwrap());
+    assert!(inspection["owner"].is_null());
+    assert_eq!(inspection["maintenance"]["state"], "recovering");
     assert_eq!(receipt["state"], "recovering");
     let recovery_id = receipt["recovery_id"].as_str().unwrap();
     let suffix = recovery_id.strip_prefix("recovery-").unwrap();
