@@ -19189,17 +19189,37 @@ fn overflow_memory_declaration_uses_the_jobs_environment() {
     let mut fixture = LearnedClaimsFixture::new();
     fixture.seed();
     let executor = memory_executor(&fixture, "environment");
-    restart_learned_overflow(&mut fixture, json!([{
-        "name":"environment", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
-        "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
-    }]), GIB);
-    let result = submit_with_resources_and_environment(&fixture.state,
-        &Submission { run_id:"environment-client", kind:"check", repository:"repo-a",
-            checkout:&fixture.checkout, command:fixture.command(), gate_run_id:None },
-        &[("cpu",1),("memory",8*GIB),("tmpfs",GIB),("tmpfs_inodes",128)],
-        &[("_AGCOORD_OVERFLOW","1"),("MEASUREMENT_DISABLED","1")]);
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"environment", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    let result = submit_with_resources_and_environment(
+        &fixture.state,
+        &Submission {
+            run_id: "environment-client",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &fixture.checkout,
+            command: fixture.command(),
+            gate_run_id: None,
+        },
+        &[
+            ("cpu", 1),
+            ("memory", 8 * GIB),
+            ("tmpfs", GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &[("_AGCOORD_OVERFLOW", "1"), ("MEASUREMENT_DISABLED", "1")],
+    );
     assert!(result.status.success());
     let ended = wait_status(&fixture.state, "environment-client", "passed");
     assert_eq!(ended["memory_retry"], false);
-    assert_eq!(fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),format!("{}\n",8*GIB));
+    assert_eq!(
+        fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),
+        format!("{}\n", 8 * GIB)
+    );
 }
