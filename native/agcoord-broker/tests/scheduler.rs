@@ -17566,6 +17566,7 @@ impl LearnedClaimsFixture {
             &state,
             &[
                 ("jobs", 1),
+                ("cpu", 2),
                 ("memory", 16 * GIB),
                 ("tmpfs", 8 * GIB),
                 ("tmpfs_inodes", 128),
@@ -17621,6 +17622,7 @@ impl LearnedClaimsFixture {
                 gate_run_id: None,
             },
             &[
+                ("cpu", 1),
                 ("memory", memory),
                 ("tmpfs", memory / 2),
                 ("tmpfs_inodes", 128),
@@ -17684,6 +17686,8 @@ fn learned_claims_use_three_enforced_samples_and_preserve_other_resources() {
     assert_eq!(row["resources"]["memory"], 2 * GIB);
     assert_eq!(row["resources"]["tmpfs"], GIB);
     assert_eq!(row["resources"]["tmpfs_inodes"], 128);
+    assert_eq!(row["resources"]["cpu"], 1);
+    assert_eq!(row["resources"]["jobs"], 1);
     assert_eq!(row["submitted_resources"]["memory"], 8 * GIB);
     assert_eq!(
         row["claim_basis"]["memory"],
@@ -17845,6 +17849,7 @@ fn learned_claims_seed_the_current_release_receipts_once_and_survive_restart() {
             &fixture.state,
             &[
                 ("jobs", 1),
+                ("cpu", 2),
                 ("memory", 16 * GIB),
                 ("tmpfs", 8 * GIB),
                 ("tmpfs_inodes", 128),
@@ -17862,6 +17867,7 @@ fn learned_claims_seed_the_current_release_receipts_once_and_survive_restart() {
         &fixture.state,
         &[
             ("jobs", 1),
+            ("cpu", 2),
             ("memory", 16 * GIB),
             ("tmpfs", 8 * GIB),
             ("tmpfs_inodes", 128),
@@ -17899,7 +17905,7 @@ fn learned_claims_placement_and_pool_max_claim_use_the_learned_envelope() {
     let config = fixture.state.join("config.json");
     let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     document["overflow_pools"] = json!([{
-        "name":"elsewhere", "capacities":{"jobs":1,"memory":4*GIB,"tmpfs":2*GIB,"tmpfs_inodes":128},
+        "name":"elsewhere", "capacities":{"jobs":1,"cpu":2,"memory":4*GIB,"tmpfs":2*GIB,"tmpfs_inodes":128},
         "max_claim":{"memory":2*GIB,"tmpfs":GIB},
         "executor":[executor],"wait_threshold":0,"max_runtime":60,
         "budget":{"cpu_hours_per_day":1,"rollover_utc":"06:00"},"cpu_hour_price":0.5
@@ -17909,6 +17915,7 @@ fn learned_claims_placement_and_pool_max_claim_use_the_learned_envelope() {
         &fixture.state,
         &[
             ("jobs", 1),
+            ("cpu", 2),
             ("memory", GIB),
             ("tmpfs", GIB),
             ("tmpfs_inodes", 128),
@@ -18121,6 +18128,7 @@ fn learned_claims_a_hit_cannot_leave_an_unplaceable_cap_queued_forever() {
         &fixture.state,
         &[
             ("jobs", 1),
+            ("cpu", 2),
             ("memory", 4 * GIB),
             ("tmpfs", 4 * GIB),
             ("tmpfs_inodes", 128),
