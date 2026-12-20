@@ -928,7 +928,8 @@ The contract protects against accidents, not deliberately hostile jobs, executor
 submission credentials. Kernel counters are read outside the carried container and
 separately from its output. SSH reads `memory.peak`, `memory.max` and the `oom_kill`
 counter in `memory.events` from an explicitly retained parent after container exit.
-It then removes that parent. An OOM kill and child-cgroup deletion cannot remove the
+It then removes that parent. Measurement requires the systemd cgroup v2 driver;
+other drivers are refused before the command. An OOM kill and child-cgroup deletion cannot remove the
 parent counters. No observer runs alongside the job, whose stdin remains `/dev/null`.
 
 Batch has three foreground runnables: prepare the parent on the VM, run the container

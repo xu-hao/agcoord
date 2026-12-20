@@ -253,7 +253,7 @@ class BatchJob(CloudJobOutput):
     def memory_reading(self, limit: int) -> bool:
         attempt = os.environ["AGCOORD_OVERFLOW_ATTEMPT"]
         entries = self.gcloud.json("logging", "read",
-            f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs") AND labels.agcoord-reading="{attempt}" AND jsonPayload.agcoord_memory:*', "--order=asc")
+            f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs") AND labels."agcoord-reading"="{attempt}" AND jsonPayload.agcoord_memory:*', "--order=asc")
         if not isinstance(entries, list):
             raise ExecutorError("invalid Batch memory results")
         readings = [e["jsonPayload"]["agcoord_memory"] for e in entries

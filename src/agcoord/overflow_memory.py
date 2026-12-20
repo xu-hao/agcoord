@@ -45,7 +45,7 @@ def unit(attempt: str) -> str:
 
 
 # Run on the host, not in the measured container. No process is kept in the group:
-# a started slice (systemd) or an explicitly created directory (cgroupfs) holds it.
+# an explicitly started systemd slice holds it until cleanup.
 PARENT_SCRIPT = r'''
 set -eu
 action=$1; unit=$2; limit=$3; tool=$4
@@ -65,15 +65,7 @@ systemd)
     group=/sys/fs/cgroup$(systemctl $user show "$unit" --property=ControlGroup --value)
     test "$group" != /sys/fs/cgroup
     ;;
-cgroupfs)
-    group=/sys/fs/cgroup/docker/$unit
-    if [ "$action" = prepare ]; then
-        mkdir "$group"
-        printf '%s\n' "$limit" > "$group/memory.max"
-        printf '+memory\n' > "$group/cgroup.subtree_control"
-    fi
-    ;;
-*) echo 'unsupported cgroup driver' >&2; exit 125;;
+*) echo 'post-exit memory measurement requires the systemd cgroup v2 driver' >&2; exit 125;;
 esac
 case "$action" in
 prepare)
@@ -88,7 +80,7 @@ read)
     printf '{"limit":%s,"peak":%s,"oom_kill":%s}\n' "$applied" "$peak" "$killed"
     ;;
 remove)
-    if [ "$driver" = systemd ]; then systemctl $user stop "$unit"; else rmdir "$group"; fi
+    systemctl $user stop "$unit"
     ;;
 *) exit 125;;
 esac

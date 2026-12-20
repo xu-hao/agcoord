@@ -20,8 +20,9 @@ Both machines must be able to run the image's architecture.
 SSH learns memory from kernel counters in an attempt-specific parent cgroup,
 read after the container exits. Its stdin stays `/dev/null`; there is no observer
 beside the command. The parent is removed after reading. A systemd slice is held
-active explicitly, or a cgroupfs directory is held until cleanup. The destination
-must expose cgroup v2 `memory.peak`, `memory.max` and `memory.events`.
+active explicitly until cleanup. Measurement requires the systemd cgroup driver;
+cgroupfs is refused before the carried command starts because its relative parent
+path depends on daemon configuration. The destination must expose cgroup v2 `memory.peak`, `memory.max` and `memory.events`.
 
 This uses existing destination authority: root runs the management commands directly;
 rootless runtimes use the login's user manager; rootful Docker uses short-lived

@@ -165,20 +165,24 @@ pub fn collect(connection: &Connection, run: &RunRecord, paths: &Paths) -> Resul
     let hit = v["oom_kill"].as_u64().unwrap() > 0;
     let mut receipt = run.resource_receipt.clone();
     receipt["applied"][name] = json!(limit);
-    receipt["peak"][name] = if hit { json!(limit) } else { v["peak"].clone() };
+    receipt["peak"][name] = json!(receipt["peak"][name].as_u64().unwrap_or(0).max(if hit {
+        limit
+    } else {
+        v["peak"].as_u64().unwrap()
+    }));
     let events = receipt["events"].as_array_mut().unwrap();
-    events.retain(|e| {
-        !(e["resource"] == name
-            && matches!(
-                e["code"].as_str(),
-                Some("overflow-measured" | "memory-max-hit" | "memory-oom")
-            ))
-    });
+    events.retain(|e| !(e["resource"] == name && e["code"] == "overflow-measured"));
     for code in if hit {
         vec!["overflow-measured", "memory-max-hit", "memory-oom"]
     } else {
         vec!["overflow-measured"]
     } {
+        if events
+            .iter()
+            .any(|e| e["resource"] == name && e["code"] == code)
+        {
+            continue;
+        }
         events.push(json!({"at":crate::store::now(connection)?,"backend":run.resource_contract[name]["backend"],
             "resource":name,"stage":"usage","status":"recorded","code":code}));
     }
