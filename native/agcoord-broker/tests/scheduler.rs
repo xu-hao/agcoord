@@ -18078,11 +18078,18 @@ raise SystemExit(result.returncode)
     let config = fixture.state.join("config.json");
     let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     document["native_broker"] = json!({"path":BROKER,"allow_development":true});
+    let rollover = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 60
+        + 720)
+        % 1440;
     document["overflow_pools"] = json!([{
         "name":"measured", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
         "capabilities":["memory-receipts-v1","tmpfs-receipts-v1"],
         "executor":[executor],"wait_threshold":0,"max_start_wait":120,"max_runtime":600,
-        "budget":{"cpu_hours_per_day":100}
+        "budget":{"cpu_hours_per_day":100,"rollover_utc":format!("{:02}:{:02}",rollover/60,rollover%60)}
     }]);
     fs::write(config, serde_json::to_vec(&document).unwrap()).unwrap();
     fixture.broker = RunningBroker::start_with_options(
@@ -18129,10 +18136,18 @@ raise SystemExit(result.returncode)
     set_overflow_clock(&fixture.state, 10);
     fs::remove_file(&fixture.entered).unwrap();
     fs::write(&hit_release, "release").unwrap();
-    wait_for(|| {
-        let row = status(&fixture.state, "attested-hit");
-        row["memory_retry"] == true || row["status"] == "failed"
-    });
+    if retry_overflow {
+        wait_for(|| fixture.entered.exists() || !fixture.broker.is_running());
+        if !fixture.broker.is_running() {
+            let (_, stderr) = fixture.broker.terminate_with_stderr();
+            panic!("the second overflow placement stopped the broker: {stderr}");
+        }
+    } else {
+        wait_for(|| {
+            let row = status(&fixture.state, "attested-hit");
+            row["memory_retry"] == true || row["status"] == "failed"
+        });
+    }
     let decision = status(&fixture.state, "attested-hit");
     assert_eq!(decision["memory_retry"], true, "{decision}");
     wait_for(|| fixture.entered.exists());
@@ -18183,6 +18198,11 @@ raise SystemExit(result.returncode)
 #[test]
 fn learned_claims_attested_overflow_hit_retries_and_corrects_history() {
     assert_attested_overflow_retry(false);
+}
+
+#[test]
+fn learned_claims_second_overflow_placement_keeps_both_attempt_charges() {
+    assert_attested_overflow_retry(true);
 }
 
 #[test]
