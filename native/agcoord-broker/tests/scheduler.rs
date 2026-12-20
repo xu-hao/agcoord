@@ -17480,6 +17480,17 @@ fn a_blocking_wait_given_a_log_offset_also_returns_once_the_log_grows_past_it() 
 // Recorded kernel metrics, never real memory pressure, drive claim learning.
 const GIB: u64 = 1024 * MIB;
 
+// Kernel counters change atomically. Give the file-backed fixture the same
+// property, including when the host pauses a writer after opening its file.
+fn write_claim_metric(path: &Path, contents: impl AsRef<[u8]>) {
+    let replacement = path.with_file_name(format!(
+        ".{}.next",
+        path.file_name().unwrap().to_string_lossy()
+    ));
+    fs::write(&replacement, contents).unwrap();
+    fs::rename(replacement, path).unwrap();
+}
+
 struct LearnedClaimsFixture {
     _directory: TestDirectory,
     broker: RunningBroker,
@@ -17585,7 +17596,7 @@ impl LearnedClaimsFixture {
     fn finish(&self, id: &str, peak: u64) -> Value {
         wait_for(|| self.entered.exists());
         let leaf = only_cgroup_leaf(&self.root);
-        fs::write(leaf.join("memory.peak"), peak.to_string()).unwrap();
+        write_claim_metric(&leaf.join("memory.peak"), peak.to_string());
         fs::write(&self.release, "release").unwrap();
         let expected = if self._directory.path().join("fail-command").exists() {
             "failed"
@@ -17593,6 +17604,16 @@ impl LearnedClaimsFixture {
             "passed"
         };
         let row = wait_status(&self.state, id, expected);
+        assert!(
+            row["resource_receipt"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|event| event["status"] != "failed"),
+            "fixture measurement failed: {}",
+            row["resource_receipt"]
+        );
+
         fs::remove_file(&self.release).unwrap();
         fs::remove_file(&self.entered).unwrap();
         row
@@ -17684,11 +17705,10 @@ fn learned_claims_memory_hit_retries_once_at_cap_at_the_original_sequence() {
     let row = fixture.submit("retry", fixture.command(), 8 * GIB, &[]);
     assert_eq!(row["resources"]["memory"], 2 * GIB);
     let leaf = only_cgroup_leaf(&fixture.root);
-    fs::write(
-        leaf.join("memory.events"),
+    write_claim_metric(
+        &leaf.join("memory.events"),
         "high 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n",
-    )
-    .unwrap();
+    );
     wait_for(|| {
         status(&fixture.state, "retry")["resource_receipt"]["events"]
             .as_array()
@@ -17755,11 +17775,10 @@ fn learned_claims_a_hit_at_the_submitted_cap_fails_without_a_retry() {
     let fixture = LearnedClaimsFixture::new();
     let row = fixture.submit("at-cap", fixture.command(), 8 * GIB, &[]);
     let leaf = only_cgroup_leaf(&fixture.root);
-    fs::write(
-        leaf.join("memory.events"),
+    write_claim_metric(
+        &leaf.join("memory.events"),
         "high 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n",
-    )
-    .unwrap();
+    );
     wait_for(|| {
         status(&fixture.state, "at-cap")["resource_receipt"]["events"]
             .as_array()
@@ -18025,11 +18044,10 @@ fn learned_claims_land_waits_for_a_fresh_measurement_before_publication() {
     };
     assert!(phase("gating").status.success());
     let leaf = only_cgroup_leaf(&fixture.root);
-    fs::write(
-        leaf.join("memory.events"),
+    write_claim_metric(
+        &leaf.join("memory.events"),
         "high 0\nmax 1\noom 0\noom_kill 0\noom_group_kill 0\n",
-    )
-    .unwrap();
+    );
     // The first phase callback requests a new sample, even if the periodic sample
     // has already seen the event. Its acknowledgement is an event, not a timer.
     let pending = phase("publishing");
@@ -18195,11 +18213,10 @@ fn learned_claims_a_hit_cannot_leave_an_unplaceable_cap_queued_forever() {
     let row = fixture.submit("cap-unavailable", fixture.command(), 8 * GIB, &[]);
     assert_eq!(row["resources"]["memory"], 2 * GIB);
     let leaf = only_cgroup_leaf(&fixture.root);
-    fs::write(
-        leaf.join("memory.events"),
+    write_claim_metric(
+        &leaf.join("memory.events"),
         "high 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n",
-    )
-    .unwrap();
+    );
     wait_for(|| {
         status(&fixture.state, "cap-unavailable")["resource_receipt"]["events"]
             .as_array()
@@ -18217,4 +18234,79 @@ fn learned_claims_a_hit_cannot_leave_an_unplaceable_cap_queued_forever() {
     assert_eq!(ended["status"], "failed");
     assert_eq!(ended["failure_reason"], "memory-retry-unavailable");
     assert_eq!(ended["sequence"], row["sequence"]);
+}
+
+#[test]
+fn learned_claims_never_restart_a_land_after_publication_is_authoritative() {
+    let fixture = LearnedClaimsFixture::new();
+    for index in 0..3 {
+        let id = format!("land-sample-{index}");
+        fixture.submit_kind(&id, "land", fixture.command(), 8 * GIB, &[]);
+        fixture.finish(&id, GIB);
+    }
+    let row = fixture.submit_kind("publishing-land", "land", fixture.command(), 8 * GIB, &[]);
+    let pid = row["worker_pid"].as_u64().unwrap().to_string();
+    let token = process_start_token(row["worker_pid"].as_u64().unwrap());
+    let phase = |name: &str| {
+        let mut command = Command::new(BROKER);
+        command.args([
+            "phase",
+            "--state-dir",
+            state_argument(&fixture.state),
+            "--run-id",
+            "publishing-land",
+            "--worker-pid",
+            &pid,
+            "--worker-start-token",
+            &token,
+            "--checkout",
+            row["checkout"].as_str().unwrap(),
+            "--head",
+            row["head_sha"].as_str().unwrap(),
+            "--phase",
+            name,
+        ]);
+        if name == "publishing" {
+            command.args(["--gate-exit-status", "0"]);
+        }
+        output_within_hang_guard(&mut command)
+    };
+    assert!(phase("gating").status.success());
+    wait_for(|| {
+        let result = phase("publishing");
+        if result.status.success() {
+            return true;
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stderr).unwrap()["code"],
+            "broker-claim-sample-pending"
+        );
+        false
+    });
+    assert_eq!(
+        status(&fixture.state, "publishing-land")["phase"],
+        "publishing"
+    );
+    let leaf = only_cgroup_leaf(&fixture.root);
+    write_claim_metric(
+        &leaf.join("memory.events"),
+        "high 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n",
+    );
+    // A later gate in a batch uses the same worker after earlier publications.
+    // Even its checkpoint's hit marker cannot authorize restarting that worker.
+    wait_for(|| {
+        let result = phase("publishing");
+        assert!(!result.status.success());
+        let code = serde_json::from_slice::<Value>(&result.stderr).unwrap()["code"].clone();
+        assert!(code == "broker-claim-sample-pending" || code == "broker-learned-limit-hit");
+        code == "broker-learned-limit-hit"
+    });
+    signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
+    wait_for(|| {
+        let row = status(&fixture.state, "publishing-land");
+        row["status"] == "failed" || row["memory_retry"] == true
+    });
+    let ended = status(&fixture.state, "publishing-land");
+    assert_eq!(ended["memory_retry"], false);
+    assert_eq!(ended["status"], "failed");
 }
