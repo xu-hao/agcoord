@@ -18106,6 +18106,9 @@ def report(complete, hit=False):
     except Exception as error:
         print(str(error), file=sys.stderr, flush=True)
 report(False)
+if {stale_complete}:
+    report(True)
+    report(False)
 client.report_overflow_stage('running')
 if hit:
     Path({entered:?}).touch()
@@ -18118,7 +18121,7 @@ args = sys.argv[sys.argv.index('--')+1:]
 result = subprocess.run(args)
 report(True)
 raise SystemExit(result.returncode)
-"#,cap=8*GIB,gib=GIB,entered=fixture.entered.to_string_lossy(),hit_release=hit_release.to_string_lossy(),complete=if receipt_kind == "missing" {"False"} else {"True"},attest_hit=if receipt_kind == "hit" {"True"} else {"False"})).unwrap();
+"#,cap=8*GIB,gib=GIB,entered=fixture.entered.to_string_lossy(),hit_release=hit_release.to_string_lossy(),complete=if matches!(receipt_kind,"missing"|"stale") {"False"} else {"True"},attest_hit=if receipt_kind == "hit" {"True"} else {"False"},stale_complete=if receipt_kind == "stale" {"True"} else {"False"})).unwrap();
     fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
     let config = fixture.state.join("config.json");
     let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
@@ -18194,7 +18197,11 @@ raise SystemExit(result.returncode)
         assert_eq!(ended["memory_retry"], false);
         assert_eq!(
             ended["exit_status"],
-            if receipt_kind == "missing" { 125 } else { 137 }
+            if matches!(receipt_kind, "missing" | "stale") {
+                125
+            } else {
+                137
+            }
         );
         assert!(
             !ended["resource_receipt"]["events"]
@@ -18207,7 +18214,11 @@ raise SystemExit(result.returncode)
         assert_eq!(next["resources"]["memory"], 2 * GIB);
         assert_eq!(
             next["claim_basis"]["memory"]["samples"],
-            if receipt_kind == "missing" { 3 } else { 4 }
+            if matches!(receipt_kind, "missing" | "stale") {
+                3
+            } else {
+                4
+            }
         );
         fixture.finish("after-unattested-exit", GIB);
         return;
@@ -18298,6 +18309,11 @@ fn learned_claims_attested_exit_137_without_a_hit_does_not_retry() {
 #[test]
 fn learned_claims_missing_final_overflow_receipt_is_not_a_memory_hit_or_sample() {
     assert_attested_overflow_retry(false, "missing");
+}
+
+#[test]
+fn learned_claims_a_new_overflow_gate_requires_its_own_final_receipt() {
+    assert_attested_overflow_retry(false, "stale");
 }
 
 #[test]
