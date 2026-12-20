@@ -125,15 +125,29 @@ below 1 GiB still wins. Tmpfs is learned independently and is capped by the effe
 memory envelope. CPU, jobs, and inode claims stay as submitted.
 
 For example, memory peaks of 1.2, 2.1, and 2.6 GiB produce a 4 GiB claim from an
-8 GiB submission: `ceil(2.6 × 1.25) = 4`. Local admission, overflow placement,
-pool `max_claim` checks, enforcement, and reservations all use that effective claim.
-The original ceiling need not fit the selected destination when the learned claim fits.
+8 GiB submission: `ceil(2.6 × 1.25) = 4`. Local admission uses this recommendation.
+An overflow destination uses it only when its executor attests enforcement, peaks,
+and limit hits for every reduced resource. Otherwise that destination uses the
+submitted envelope. Placement, pool `max_claim`, enforcement, and budget reservations
+all use the envelope selected for that destination. The ceiling need not fit a
+destination that can safely use the learned claim.
+
+Local cgroup memory and tmpfs enforcement support learning. SSH pools can opt into
+memory receipts with `memory-receipts-v1`; they require a destination-side Python 3
+observer and readable, attributable cgroup v2 memory counters. SSH does not attest
+tmpfs peaks or byte-limit hits. Google Cloud Batch, Cloud Run, and custom executors
+without receipt support use submitted claims. An executor's exit 137 is never
+treated as evidence of a memory hit. See [measured overflow claims](coordinator.md#measured-overflow-claims).
 
 The identity contains the stable repository id, row kind, and command arguments.
-It excludes the worktree, branch, head, label, and environment. Every full 40- or
-64-character hexadecimal git object id bounded by characters other than ASCII
-letters, digits, or underscores in an argument
-is replaced with a typed marker. All other text, argument boundaries, whitespace,
+It excludes the worktree, branch, head, label, and environment. A full 40- or
+64-character hexadecimal word in an argument is replaced with a typed marker only
+when Git confirms that object exists in the submitted repository's object store.
+Word boundaries are characters other than ASCII letters, digits, or underscores.
+The rule applies to standalone arguments, flag values, and path segments. Unrelated
+hexadecimal values stay literal. Object resolution is frozen at submission; deleting
+the source worktree or pruning an object later does not change its recorded identity.
+All other text, argument boundaries, whitespace,
 punctuation, and abbreviated ids stay exact. The typed marker is distinct from every
 literal argument. Thus two commits tested by the same command share a history;
 changing the command, repository, or kind gives a different history. `full` and
@@ -150,9 +164,12 @@ A row that hits a reduced memory or tmpfs byte limit is requeued once at its sub
 claims, after its worker and resources have been reclaimed. It keeps its run id and
 sequence, so its caller continues waiting and it keeps its original queue position.
 The hit contributes a sample at least as high as the limit reached. A reduced land
-gate obtains a fresh broker measurement before publication; a limit hit refuses
-publication and returns it for the capped retry. Publication is never repeated to
-retry a limit hit that occurred after publication became authoritative. If no allowed runtime can hold the ceiling, the row fails with
+gate obtains a fresh broker measurement before publication; released 0.17.1 clients
+can finish this checkpoint without handling a new pending refusal. A limit hit refuses
+publication and returns it for the capped retry. Once any member of a land batch gains
+publication authority, no member of that batch restarts, including after that member
+has finished. Both overflow attempts retain their budget charges. If no allowed
+runtime can hold the ceiling, the row fails with
 `memory-retry-unavailable` instead of queuing an impossible retry. A second hit, or a
 hit when already using the submitted claim, follows the ordinary failure behavior.
 Pass `--no-learned-claims` to `agc run`, `agc full`, or `agc land` to use the submitted

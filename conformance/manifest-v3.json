@@ -161,14 +161,25 @@
     {
       "id": "resources.learned-claims",
       "domain": "resources",
-      "description": "Measured enforced peaks reduce memory and tmpfs ceilings after three samples; a reduced-limit hit retries once at the submitted cap without moving its sequence, and gate publication waits for a fresh measurement without authorizing a restart after publication.",
+      "description": "Verified object identities keep commands distinct; enforced peaks reduce byte claims only on measured destinations, with one accounted capped retry before any batch publication authority and callbacks compatible with released clients.",
       "tests": {
         "rust_native": [
           "scheduler::learned_claims_use_three_enforced_samples_and_preserve_other_resources",
           "scheduler::learned_claims_memory_hit_retries_once_at_cap_at_the_original_sequence",
           "scheduler::learned_claims_placement_and_pool_max_claim_use_the_learned_envelope",
           "scheduler::learned_claims_land_waits_for_a_fresh_measurement_before_publication",
-          "scheduler::learned_claims_never_restart_a_land_after_publication_is_authoritative"
+          "scheduler::learned_claims_never_restart_a_land_after_publication_is_authoritative",
+          "scheduler::learned_claims_never_restart_a_batch_after_a_follower_publishes",
+          "scheduler::learned_claims_never_restart_a_batch_after_a_published_follower_finishes",
+          "scheduler::learned_claims_keep_standalone_non_object_hex_literal",
+          "scheduler::learned_claims_keep_flag_non_object_hex_literal",
+          "scheduler::learned_claims_keep_path_non_object_hex_literal",
+          "scheduler::learned_claims_unattested_overflow_uses_the_submitted_envelope",
+          "scheduler::learned_claims_attested_overflow_hit_retries_and_corrects_history",
+          "scheduler::learned_claims_second_overflow_placement_keeps_both_attempt_charges",
+          "scheduler::learned_claims_released_0171_client_can_publish_after_a_reduced_gate",
+          "scheduler::learned_claims_attested_exit_137_without_a_hit_does_not_retry",
+          "scheduler::learned_claims_missing_final_overflow_receipt_is_not_a_memory_hit_or_sample"
         ]
       }
     },

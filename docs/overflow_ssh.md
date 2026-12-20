@@ -15,6 +15,16 @@ SSH. For each attempt it sends source, builds a run image, runs the command, rel
 output, and removes the container and run image. The toolchain stays cached. Both
 machines must be able to run the image's architecture.
 
+Pools use submitted memory and tmpfs claims by default. To enable learned memory,
+advertise `memory-receipts-v1` only after verifying Python 3 and readable cgroup v2
+`memory.max`, `memory.peak`, and `memory.events` for containers on the destination.
+The runtime must expose the live container PID and its OOM-killed state to the SSH
+user. The observer verifies attribution, reports preparation before the carried
+command starts, and reads the final peak before allowing the supervisor to exit.
+It refuses a placement before the command when this proof cannot be established.
+SSH does not attest tmpfs peaks and hits. See [measured overflow claims](coordinator.md#measured-overflow-claims)
+for the complete capability and envelope-selection rules.
+
 ## Step 1: Prepare the remote host
 
 Choose a Linux machine with enough free CPU, memory, and disk for your builds. The

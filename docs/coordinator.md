@@ -643,7 +643,8 @@ environment (after stripping any caller-supplied `AGCOORD_OVERFLOW_*` variables)
 `AGCOORD_OVERFLOW_POOL`, `AGCOORD_OVERFLOW_MAX_RUNTIME` and `AGCOORD_OVERFLOW_MAX_START_WAIT` in
 seconds,
 `AGCOORD_OVERFLOW_RESOURCES` (the claim as a JSON object), `AGCOORD_OVERFLOW_CONTRACT` (the
-row's `resource_contract`, which gives each claim's kind and unit), and
+row's `resource_contract`, which gives each claim's kind and unit),
+`AGCOORD_OVERFLOW_RECEIPTS` (the pool's supported receipt kinds as a JSON list), and
 `AGCOORD_OVERFLOW_PRIVILEGED` (`1` when placed onto a `"privileged": true` pool, `0` on an
 unprivileged pool; unset on `local` runs). Variables a submission reserves for a run on this
 machine, such as the workstation key described under [GCP result cache](#gcp-result-cache), are
@@ -841,7 +842,7 @@ built-in executors report what they observe:
 | --- | --- | --- | --- | --- |
 | `overflow-gcp-batch` | job image pushed | Batch job submitted | job first seen `SCHEDULED` | job first seen `RUNNING` or `SUCCEEDED` |
 | `overflow-gcp-run` | job image pushed | execution started | never | execution first seen with a running task, or succeeded |
-| `overflow-ssh` | job image built on the destination | never | never | just before the remote container is started |
+| `overflow-ssh` | job image built on the destination | never | never | just before the remote command is authorized |
 
 A failed `image-pushed` or `scheduled` report is written to the job's log and not sent again. The
 Batch and Cloud Run executors send a failed or refused `submitted` report again at each later
@@ -849,7 +850,7 @@ state poll, up to 12 reports, so a lost report does not turn a wait for a machin
 failure. A `running` report that fails or is refused is retried: the Batch and Cloud Run executors
 send it again at each later state poll, and after 12 failed reports they end the job without a
 verdict (exit status 125, `failure_reason=overflow-executor-failed`) and delete the remote job.
-The SSH executor sends it up to three times, a second apart, before it starts the container, and
+The SSH executor sends it up to three times, a second apart, before it starts the command, and
 if none is accepted it exits 123 without starting anything, so the job is requeued. An executor
 that never reports `running`, such as one written before this callback existed, is bounded by the
 start wait alone and is stopped when it runs out.
@@ -863,8 +864,9 @@ its placement, and the broker refuses a `running` report once the start wait has
 placement, so the runtime ends less than `max_start_wait` plus `max_runtime` after the task's
 start. The built-in executors therefore set the provider's limit to `max_start_wait` plus
 `max_runtime` plus 60 seconds, for the broker's pass, the stop, and any difference between the
-provider's clock and the broker's. The SSH executor reports `running` before it starts the container, so the destination's
-limit, `max_runtime` from the container's start, ends after the broker's.
+provider's clock and the broker's. The SSH executor reports `running` before it starts the
+command, so the destination's own runtime bound ends after the broker's. In measured mode
+the waiting supervisor may already exist while no carried command has been authorized.
 
 When the start wait runs out before `running` is reported, the broker stops the executor like a
 cancelled job with `failure_reason=overflow-start-wait-exceeded`. An executor that then exits
@@ -897,6 +899,50 @@ used a pool has `"overflow_stages": null`. Stage times are kept with the placeme
 record, for three budget days after it settles. Any command that opens the spool, not only a
 serving broker, adds the stage columns to a placements table written before they existed, so
 `agc show` reads such a spool before its broker is restarted.
+
+#### Measured overflow claims
+
+A pool may advertise `memory-receipts-v1` or `tmpfs-receipts-v1` in `capabilities`
+only when its executor implements that receipt contract. Before considering capacity,
+`max_claim`, and budget, the broker selects the learned envelope if all reduced
+resource kinds have receipt support; otherwise it selects all submitted claims.
+Local scheduling still uses its learned envelope. An unmeasured destination cannot
+gain admission using a smaller recommendation that it cannot safely enforce and observe.
+
+| Destination | Learned claims |
+| --- | --- |
+| Local native cgroup enforcement | Memory and tmpfs |
+| SSH with `memory-receipts-v1` | Memory, when the SSH user can inspect the container's live PID and read its cgroup v2 `memory.max`, `memory.peak`, and `memory.events`; Python 3 is also required on the destination |
+| SSH without that capability | Submitted envelope |
+| Google Cloud Batch and Cloud Run | Submitted envelope; these executors do not provide the required attestation |
+| Custom executor | Only the resource kinds for which it implements and advertises this contract |
+
+SSH does not advertise or implement `tmpfs-receipts-v1`. If tmpfs would also be
+reduced, a memory-only SSH pool uses the submitted envelope. Cloud executors refuse
+receipt capabilities before building or submitting a job. A configured SSH observer
+that cannot establish its kernel attribution refuses before the carried command starts.
+No feature name alone supplies telemetry.
+
+An executor uses `CoordinatorClient.report_overflow_resources(receipt)` (native command
+`overflow-resources --receipt-json JSON`) with this exact shape:
+
+```json
+{"complete":false,"resources":{"memory":{"applied":2147483648,"peak":0,"limit_hit":false,"oom_killed":false}}}
+```
+
+Keys inside `resources` are the row's resource names, including configured aliases.
+`applied` must equal that attempt's effective claim. The broker verifies live executor
+ancestry and the advertised kind. Every reduced resource needs this preparation before
+`running` is accepted, and a final enforced peak with `complete:true` before a gate can
+publish or its command can finish with a verdict. Missing final telemetry is an
+infrastructure failure, excluded from learning. Reports from an ended attempt are refused.
+The SSH observer holds the supervisor after command completion to read the final kernel
+peak before reclamation. The runtime's OOM-killed state also attests a hit at least as
+high as the enforced limit when the cgroup has already disappeared. An ordinary exit 137
+does not attest a hit. Only attested hits feed the capped retry and corrective sample.
+Settled charges are archived before a retry's placement, so both attempts count against
+the pool budget and the second placement has its own reservation.
+
 
 #### Preparing jobs
 

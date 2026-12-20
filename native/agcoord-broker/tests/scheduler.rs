@@ -17716,7 +17716,7 @@ fn learned_claims_are_capped_and_opt_out_uses_the_submission_exactly() {
 
 #[test]
 fn learned_claims_identity_removes_full_git_ids_but_keeps_commands_distinct() {
-    let fixture = LearnedClaimsFixture::new();
+    let mut fixture = LearnedClaimsFixture::new();
     fixture.submit("initialize-repository", fixture.command(), 8 * GIB, &[]);
     let initialized = fixture.finish("initialize-repository", GIB);
     let first_object = initialized["head_sha"].as_str().unwrap();
@@ -17758,6 +17758,28 @@ fn learned_claims_identity_removes_full_git_ids_but_keeps_commands_distinct() {
         assert_ne!(first["claim_identity"], third["claim_identity"]);
         fixture.finish(&third_id, GIB);
     }
+    let identity = status(&fixture.state, "first-0")["claim_identity"].clone();
+    assert!(fixture.broker.terminate().success());
+    fs::rename(
+        fixture.checkout.join(".git"),
+        fixture._directory.path().join("retired-object-store"),
+    )
+    .unwrap();
+    fixture.broker = RunningBroker::start_with_options(
+        &fixture.state,
+        &[
+            ("jobs", 1),
+            ("cpu", 2),
+            ("memory", 16 * GIB),
+            ("tmpfs", 8 * GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &["--cgroup-fixture", fixture.root.to_str().unwrap()],
+    );
+    assert_eq!(
+        status(&fixture.state, "first-0")["claim_identity"],
+        identity
+    );
 }
 
 fn assert_non_object_hex_stays_literal(argument: impl Fn(&str) -> String) {
@@ -18058,7 +18080,7 @@ fn learned_claims_unattested_overflow_uses_the_submitted_envelope() {
     assert_eq!(ended["resource_receipt"]["peak"], json!({}));
 }
 
-fn assert_attested_overflow_retry(retry_overflow: bool) {
+fn assert_attested_overflow_retry(retry_overflow: bool, receipt_kind: &str) {
     let mut fixture = LearnedClaimsFixture::new();
     fixture.seed();
     assert!(fixture.broker.terminate().success());
@@ -18089,13 +18111,14 @@ if hit:
     Path({entered:?}).touch()
     while not Path({hit_release:?}).exists():
         time.sleep(0.01)
-    report(True, True)
+    if {complete}:
+        report(True, {attest_hit})
     raise SystemExit(137)
 args = sys.argv[sys.argv.index('--')+1:]
 result = subprocess.run(args)
 report(True)
 raise SystemExit(result.returncode)
-"#,cap=8*GIB,gib=GIB,entered=fixture.entered.to_string_lossy(),hit_release=hit_release.to_string_lossy())).unwrap();
+"#,cap=8*GIB,gib=GIB,entered=fixture.entered.to_string_lossy(),hit_release=hit_release.to_string_lossy(),complete=if receipt_kind == "missing" {"False"} else {"True"},attest_hit=if receipt_kind == "hit" {"True"} else {"False"})).unwrap();
     fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
     let config = fixture.state.join("config.json");
     let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
@@ -18158,6 +18181,7 @@ raise SystemExit(result.returncode)
     );
     assert_eq!(row["pool"], "measured");
     assert_eq!(row["resources"]["memory"], 2 * GIB);
+    let first_token = process_start_token(row["worker_pid"].as_u64().unwrap());
     if !retry_overflow {
         fs::write(&holder_release, "release").unwrap();
         wait_status(&fixture.state, "local-holder", "passed");
@@ -18165,6 +18189,29 @@ raise SystemExit(result.returncode)
     set_overflow_clock(&fixture.state, 10);
     fs::remove_file(&fixture.entered).unwrap();
     fs::write(&hit_release, "release").unwrap();
+    if receipt_kind != "hit" {
+        let ended = wait_status(&fixture.state, "attested-hit", "failed");
+        assert_eq!(ended["memory_retry"], false);
+        assert_eq!(
+            ended["exit_status"],
+            if receipt_kind == "missing" { 125 } else { 137 }
+        );
+        assert!(
+            !ended["resource_receipt"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["code"] == "memory-max-hit")
+        );
+        let next = fixture.submit("after-unattested-exit", fixture.command(), 8 * GIB, &[]);
+        assert_eq!(next["resources"]["memory"], 2 * GIB);
+        assert_eq!(
+            next["claim_basis"]["memory"]["samples"],
+            if receipt_kind == "missing" { 3 } else { 4 }
+        );
+        fixture.finish("after-unattested-exit", GIB);
+        return;
+    }
     if retry_overflow {
         wait_for(|| fixture.entered.exists() || !fixture.broker.is_running());
         if !fixture.broker.is_running() {
@@ -18183,6 +18230,15 @@ raise SystemExit(result.returncode)
     let retried = wait_status(&fixture.state, "attested-hit", "running");
     assert_eq!(retried["sequence"], row["sequence"]);
     assert_eq!(retried["resources"]["memory"], 8 * GIB);
+    let stale = run(&["overflow-resources","--state-dir",state_argument(&fixture.state),
+        "--run-id","attested-hit","--owner-pid",&row["worker_pid"].as_u64().unwrap().to_string(),
+        "--owner-start-token",&first_token,"--receipt-json",
+        &json!({"complete":false,"resources":{"memory":{"applied":8*GIB,"peak":0,"limit_hit":false,"oom_killed":false}}}).to_string()]);
+    assert!(!stale.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stale.stderr).unwrap()["code"],
+        "broker-overflow-stage-refused"
+    );
     assert_eq!(retried["memory_retry_receipt"]["peak"]["memory"], 2 * GIB);
     assert!(
         retried["memory_retry_receipt"]["events"]
@@ -18226,12 +18282,22 @@ raise SystemExit(result.returncode)
 
 #[test]
 fn learned_claims_attested_overflow_hit_retries_and_corrects_history() {
-    assert_attested_overflow_retry(false);
+    assert_attested_overflow_retry(false, "hit");
 }
 
 #[test]
 fn learned_claims_second_overflow_placement_keeps_both_attempt_charges() {
-    assert_attested_overflow_retry(true);
+    assert_attested_overflow_retry(true, "hit");
+}
+
+#[test]
+fn learned_claims_attested_exit_137_without_a_hit_does_not_retry() {
+    assert_attested_overflow_retry(false, "ordinary");
+}
+
+#[test]
+fn learned_claims_missing_final_overflow_receipt_is_not_a_memory_hit_or_sample() {
+    assert_attested_overflow_retry(false, "missing");
 }
 
 #[test]

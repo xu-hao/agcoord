@@ -7,11 +7,18 @@ versioning; dates use ISO 8601.
 
 - Added: memory and tmpfs claims learn from up to 20 recent enforced receipts within
   14 days, using the highest peak plus 25%, rounded up to a GiB and capped by the
-  submitted claim. Admission and overflow placement use the learned envelope after
-  three samples. A reduced-limit hit retries once at the submitted ceiling at the
+  submitted claim. Admission uses the learned envelope after three samples; overflow
+  uses it only with attested enforcement, peaks and hits, otherwise the submitted
+  envelope. SSH can opt into cgroup v2 memory receipts; Batch and Cloud Run use submitted
+  claims. Only verified repository object ids are removed from command identities;
+  unrelated hexadecimal arguments remain distinct. A reduced-limit hit retries once at the submitted ceiling at the
   original queue position. `agc show`, JSON, and the TUI expose the identity,
   submitted and learned claims, sample basis, and retry receipt; `--no-learned-claims`
-  uses the submitted envelope exactly.
+  uses the submitted envelope exactly. Once any batch member gains publication
+  authority, no member restarts, including after the publishing member finishes.
+  Released 0.17.1 clients complete reduced land callbacks, and repeated overflow
+  placements preserve each attempt's budget charge. Recent receipts seed learning
+  in one atomic startup transaction.
 
 - Commit startup placement-scope backfills atomically in one transaction. Brokers publish
   their own `starting` identity before opening the spool, and clients retry startup without

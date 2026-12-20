@@ -286,6 +286,11 @@ repository, kind, and command, the broker may reserve and enforce less, using th
 can accommodate the command's largest expected use. Use `--no-learned-claims` when a
 submission must use that exact envelope.
 
+An overflow pool without the required enforced-usage telemetry uses the submitted
+envelope. SSH can attest memory on configured cgroup v2 destinations; Batch and Cloud
+Run currently use submitted claims. See [measured overflow claims](coordinator.md#measured-overflow-claims)
+for the supported destinations and pool capabilities.
+
 `agc show` and the TUI display the claim identity, submitted resources, learned
 resources, and basis for each byte resource. For the example with an 8 GiB ceiling
 and a highest peak of 2.6 GiB, the relevant `agc show` lines are:
@@ -300,8 +305,8 @@ Claim learning: enabled · Memory retry: no
 JSON exposes `claim_identity`, `submitted_resources`, `learned_resources`,
 `claim_basis` (`samples` and `highest_peak` per resource), `claim_learning`,
 `memory_retry`, and `memory_retry_receipt`. `resources` and the receipt's `requested`
-are the effective envelope for the current attempt. After a limit-hit retry they
-show the submitted envelope; `learned_resources` retains the first recommendation
+are the effective envelope for the current attempt. They show the submitted envelope
+on an unmeasured destination and after a limit-hit retry; `learned_resources` retains the first recommendation
 and `memory_retry_receipt` retains the hit attempt's receipt. A retry appears in the
 log as:
 

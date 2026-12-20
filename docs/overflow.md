@@ -105,6 +105,11 @@ trusted for that code. A verified custom runtime may instead advertise explicit
 does not support privileged containers. See the
 [capability contract](coordinator.md#overflow-pools).
 
+Memory learning in an SSH pool is a separate capability: `memory-receipts-v1` requires
+the destination observer described under [measured overflow claims](coordinator.md#measured-overflow-claims).
+Batch, Cloud Run, and executors without that support use the submitted envelope. Do
+not advertise receipt capabilities for an executor that does not implement them.
+
 Review `agc repo-config`. Remove `no_overflow = true` from the applicable table when
 portable jobs should overflow by default, or retain it and pass `--overflow` explicitly
 for selected jobs. `--overflow` requires a valid declaration and overrides that TOML
