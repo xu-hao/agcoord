@@ -2382,6 +2382,7 @@ pub fn load_runs(connection: &Connection) -> Result<Vec<RunRecord>> {
     while let Some(row) = rows.next().map_err(map_database_error)? {
         selected.push(run_from_row(row)?);
     }
+    crate::claims::validate_runs(connection, &selected)?;
     Ok(selected)
 }
 
@@ -2447,6 +2448,7 @@ fn load_runs_with_status(connection: &Connection, status: &str) -> Result<Vec<Ru
     while let Some(row) = rows.next().map_err(map_database_error)? {
         selected.push(run_from_row(row)?);
     }
+    crate::claims::validate_runs(connection, &selected)?;
     Ok(selected)
 }
 
@@ -2514,6 +2516,7 @@ pub fn load_live_runs(connection: &Connection) -> Result<Vec<RunRecord>> {
     while let Some(row) = rows.next().map_err(map_database_error)? {
         selected.push(run_from_row(row)?);
     }
+    crate::claims::validate_runs(connection, &selected)?;
     Ok(selected)
 }
 
@@ -2530,7 +2533,9 @@ pub fn load_run(connection: &Connection, run_id: &str) -> Result<RunRecord> {
             format!("unknown coordinator run {run_id}"),
         )
     })?;
-    run_from_row(row)
+    let run = run_from_row(row)?;
+    crate::claims::validate_runs(connection, std::slice::from_ref(&run))?;
+    Ok(run)
 }
 
 pub fn allocations(active: &[RunRecord]) -> BTreeMap<String, u64> {

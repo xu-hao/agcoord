@@ -114,7 +114,7 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
                 .prepare(
                     "SELECT run_id FROM runs WHERE status IN ('passed','failed')
                  AND julianday(COALESCE(finished_at,created_at)) >= julianday('now','-14 days')
-                 ORDER BY sequence",
+                 ORDER BY COALESCE(finished_at,created_at), sequence",
                 )
                 .map_err(map_database_error)?;
             let ids = statement
@@ -176,6 +176,24 @@ fn resource_map(value: &Value) -> Option<BTreeMap<String, u64>> {
             crate::resources::name_valid(name) && *units > 0 && *units <= i64::MAX as u64
         }))
     .then_some(mapping)
+}
+
+/// The preceding release has no claim table. Once it exists, validate decisions
+/// before startup or admission may mutate the rows they describe.
+pub fn validate_runs(connection: &Connection, runs: &[RunRecord]) -> Result<()> {
+    let present: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_claims')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    if present {
+        for run in runs {
+            decision(connection, run)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn decision(connection: &Connection, run: &RunRecord) -> Result<Value> {
