@@ -637,9 +637,32 @@ pub fn overflow_complete(connection: &Connection, run: &RunRecord) -> Result<boo
         return Ok(true);
     }
     let decision = decision(connection, run)?;
-    Ok(reduced_names(run, &decision)
+    Ok(run
+        .resources
         .iter()
-        .all(|name| overflow_event(run, name, "overflow-measured")))
+        .filter(|(name, units)| {
+            decision["submitted"][*name]
+                .as_u64()
+                .is_some_and(|cap| cap > **units)
+                || overflow_event(run, name, "overflow-enforced")
+        })
+        .all(|(name, _)| {
+            run.resource_receipt["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|event| {
+                    event["resource"] == *name
+                        && matches!(
+                            event["code"].as_str(),
+                            Some("overflow-enforced" | "overflow-measured")
+                        )
+                })
+                .is_some_and(|event| {
+                    event["code"] == "overflow-measured" && event["status"] == "recorded"
+                })
+        }))
 }
 
 pub fn record_overflow(
@@ -678,6 +701,7 @@ pub fn record_overflow(
             || !measurement["oom_killed"].is_boolean()
             || (measurement["oom_killed"] == true
                 && (kind != "memory" || measurement["limit_hit"] != true))
+            || (value["complete"] == true && !overflow_event(run, name, "overflow-enforced"))
         {
             return Err(refused());
         }
@@ -692,10 +716,11 @@ pub fn record_overflow(
                 0
             });
         receipt["peak"][name] = json!(peak);
-        let mut codes = vec![("prepare", "overflow-enforced")];
-        if value["complete"] == true {
-            codes.push(("usage", "overflow-measured"));
-        }
+        let mut codes = vec![if value["complete"] == true {
+            ("usage", "overflow-measured")
+        } else {
+            ("prepare", "overflow-enforced")
+        }];
         if measurement["limit_hit"] == true {
             codes.push((
                 "usage",
@@ -711,9 +736,11 @@ pub fn record_overflow(
         }
         for (stage, code) in codes {
             let events = receipt["events"].as_array_mut().unwrap();
-            if !events.iter().any(|event| {
-                event["resource"] == *name && event["stage"] == stage && event["code"] == code
-            }) {
+            if matches!(code, "overflow-enforced" | "overflow-measured")
+                || !events.iter().any(|event| {
+                    event["resource"] == *name && event["stage"] == stage && event["code"] == code
+                })
+            {
                 events.push(json!({"at":now(connection)?,"backend":binding["backend"],"resource":name,"stage":stage,"status":"recorded","code":code}));
             }
         }
@@ -982,19 +1009,19 @@ pub fn recover(connection: &Connection) -> Result<()> {
 /// request before returning their explicit handback.
 pub fn gate_checkpoint(connection: &Connection, run: &RunRecord) -> Result<()> {
     let decision = decision(connection, run)?;
-    if decision["enabled"] != true
-        || decision["retried"] == true
-        || decision["submitted"] == decision["learned"]
-        || run.resources == resource_map(&decision["submitted"]).ok_or_else(invalid)?
-    {
-        return Ok(());
-    }
     let remote = crate::overflow::live_placements(connection)?.contains_key(&run.run_id);
     if remote && !overflow_complete(connection, run)? {
         return Err(AppError::new(
             "resource-enforcement-failed",
             "the overflow gate did not finish its enforced resource measurement",
         ));
+    }
+    if decision["enabled"] != true
+        || decision["retried"] == true
+        || decision["submitted"] == decision["learned"]
+        || run.resources == resource_map(&decision["submitted"]).ok_or_else(invalid)?
+    {
+        return Ok(());
     }
     if !remote && run.resource_state.is_empty() {
         return Ok(());

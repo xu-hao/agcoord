@@ -17,7 +17,8 @@ versioning; dates use ISO 8601.
   uses the submitted envelope exactly. Once any batch member gains publication
   authority, no member restarts, including after the publishing member finishes.
   Released 0.17.1 clients complete reduced land callbacks, and repeated overflow
-  placements preserve each attempt's budget charge. Recent receipts seed learning
+  placements preserve each attempt's budget charge. Each prepared overflow gate needs
+  fresh final usage; unfinished observations never train history. Recent receipts seed learning
   in one atomic startup transaction.
 
 - Commit startup placement-scope backfills atomically in one transaction. Brokers publish

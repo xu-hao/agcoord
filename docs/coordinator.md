@@ -935,7 +935,10 @@ Keys inside `resources` are the row's resource names, including configured alias
 ancestry and the advertised kind. Every reduced resource needs this preparation before
 `running` is accepted, and a final enforced peak with `complete:true` before a gate can
 publish or its command can finish with a verdict. Missing final telemetry is an
-infrastructure failure, excluded from learning. Reports from an ended attempt are refused.
+infrastructure failure, excluded from learning. A new preparation requires its own
+final receipt; completion of an earlier gate cannot satisfy it. This also excludes
+unfinished prepared measurements at the submitted ceiling from history. Ordinary
+unmeasured executors at the ceiling need no receipt. Reports from an ended attempt are refused.
 The SSH observer holds the supervisor after command completion to read the final kernel
 peak before reclamation. The runtime's OOM-killed state also attests a hit at least as
 high as the enforced limit when the cgroup has already disappeared. An ordinary exit 137

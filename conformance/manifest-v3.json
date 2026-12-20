@@ -180,7 +180,9 @@
           "scheduler::learned_claims_released_0171_client_can_publish_after_a_reduced_gate",
           "scheduler::learned_claims_attested_exit_137_without_a_hit_does_not_retry",
           "scheduler::learned_claims_missing_final_overflow_receipt_is_not_a_memory_hit_or_sample",
-          "scheduler::learned_claims_never_requeue_a_publishing_follower_when_its_leader_is_cancelled"
+          "scheduler::learned_claims_never_requeue_a_publishing_follower_when_its_leader_is_cancelled",
+          "scheduler::learned_claims_a_new_overflow_gate_requires_its_own_final_receipt",
+          "scheduler::learned_claims_incomplete_cap_receipts_do_not_train_history"
         ]
       }
     },
