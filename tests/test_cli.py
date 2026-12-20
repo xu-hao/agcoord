@@ -2520,3 +2520,17 @@ def test_show_displays_the_learned_claim_and_its_basis():
     assert "Submitted resources: jobs=1, memory=8589934592" in shown
     assert "Learned resources: jobs=1, memory=4294967296" in shown
     assert "Claim basis: memory: 3 samples, highest peak 2791728742" in shown
+
+
+def test_show_displays_the_prior_memory_limit_hit_receipt():
+    row = _row("retried", "running", "check", "retried memory")
+    row.update(memory_retry=True, memory_retry_receipt={
+        "requested": {"memory": 2147483648}, "applied": {"memory": 2147483648},
+        "peak": {"memory": 2147483648},
+        "events": [{"resource": "memory", "code": "memory-max-hit", "status": "recorded"}],
+    })
+    shown = cli._format_run_show(row)
+    assert "Memory retry: yes" in shown
+    assert "Memory retry receipt:" in shown
+    assert '"code": "memory-max-hit"' in shown
+    assert '"peak": {"memory": 2147483648}' in shown

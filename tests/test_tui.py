@@ -2640,3 +2640,24 @@ async def test_utilization_header_does_not_count_jobs_the_jobs_filter_hides():
         # WAITING covers every queued job, so the header quotes no filtered job count.
         assert "queued" not in _widget_text(app.query_one("#gate-subject", Static))
 
+
+
+@pytest.mark.asyncio
+async def test_job_modal_displays_the_prior_memory_limit_hit_receipt():
+    snapshot = _snapshot()
+    row = snapshot["active"][0]
+    row.update(memory_retry=True, memory_retry_receipt={
+        "requested": {"memory": 2147483648}, "applied": {"memory": 2147483648},
+        "peak": {"memory": 2147483648},
+        "events": [{"resource": "memory", "code": "memory-max-hit", "status": "recorded"}],
+    })
+    app = build_app(lambda: FakeClient(snapshot), refresh_interval=60)
+    async with app.run_test(size=(120, 50)) as pilot:
+        await _settled(pilot)
+        await pilot.press("enter")
+        await _settled(pilot)
+        shown = _screen_text(app)
+        assert "Memory retry: yes" in shown
+        assert "Memory retry receipt:" in shown
+        assert '"code": "memory-max-hit"' in shown
+        assert '"peak": {"memory": 2147483648}' in shown
