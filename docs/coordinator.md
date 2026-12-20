@@ -917,7 +917,8 @@ serving broker, adds the stage columns to a placements table written before they
 
 The broker asks direct `agc overflow-ssh` and `agc overflow-gcp-batch` entry points
 (including their `python -m` forms) for a local `--describe-memory` declaration.
-The declaration receives no destination or job arguments, is bounded by two seconds
+The declaration uses the row’s executor environment so executable and module resolution
+match the job invocation. It receives no destination or job arguments, is bounded by two seconds
 with a one-second kill grace, and must return exactly `{"memory_readings":1}`.
 Names only select the probe grammar; the declaration enables learning. No new option
 is added to the job invocation. Released 0.17.1 clients, wrappers, custom executors

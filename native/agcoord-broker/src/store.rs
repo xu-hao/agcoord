@@ -4535,14 +4535,19 @@ fn validate_placement_claims(
                 .is_none_or(|allowed| allowed.contains(&pool.name))
             {
                 let runtime = pool.runtime();
-                let pool_resources =
-                    crate::overflow_memory::envelope(resources, submitted, pool, |name| {
+                let pool_resources = crate::overflow_memory::envelope(
+                    resources,
+                    submitted,
+                    pool,
+                    environment,
+                    |name| {
                         owner
                             .resource_bindings
                             .get(name)
                             .map_or("generic", |b| b.kind.as_str())
                             .to_owned()
-                    });
+                    },
+                );
                 match crate::overflow::budget_never_covers(pool, &pool_resources) {
                     Some(refusal) => {
                         if runtime.satisfies(&pool_resources, &required_capabilities) {

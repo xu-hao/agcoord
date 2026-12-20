@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub fn measures(pool: &Pool) -> bool {
+pub fn measures(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
     let argv = &pool.executor;
     let binary = argv
         .first()
@@ -43,7 +43,9 @@ pub fn measures(pool: &Pool) -> bool {
     } else {
         2
     };
-    let output = std::process::Command::new("timeout")
+    let output = std::process::Command::new("/usr/bin/timeout")
+        .env_clear()
+        .envs(environment)
         .args(["--kill-after=1", "2"])
         .args(&argv[..prefix])
         .arg("--describe-memory")
@@ -61,10 +63,12 @@ pub fn envelope(
     resources: &BTreeMap<String, u64>,
     submitted: &BTreeMap<String, u64>,
     pool: &Pool,
+    environment: &BTreeMap<String, String>,
     kind: impl Fn(&str) -> String,
 ) -> BTreeMap<String, u64> {
     let mut result = submitted.clone();
-    if measures(pool) && resources.keys().filter(|n| kind(n) == "memory").count() == 1 {
+    if measures(pool, environment) && resources.keys().filter(|n| kind(n) == "memory").count() == 1
+    {
         let scratch = submitted
             .iter()
             .filter(|(n, _)| kind(n) == "tmpfs")
@@ -92,6 +96,7 @@ pub fn for_pool(
         &run.resources,
         &crate::claims::submitted_resources(connection, run)?,
         pool,
+        &run.environment,
         |name| {
             run.resource_contract[name]["kind"]
                 .as_str()
@@ -134,7 +139,7 @@ pub fn begin(connection: &Connection, run: &RunRecord, pool: &Pool, paths: &Path
         )
         .map_err(map_database_error)?;
     let _ = std::fs::remove_file(file(paths, run));
-    if !disabled(connection, pool)? && measures(pool) && memory(run).is_some() {
+    if !disabled(connection, pool)? && measures(pool, &run.environment) && memory(run).is_some() {
         connection.execute("INSERT INTO overflow_memory_attempts(run_id,token) VALUES (?1,lower(hex(randomblob(16))))",params![run.run_id]).map_err(map_database_error)?;
     }
     Ok(())
