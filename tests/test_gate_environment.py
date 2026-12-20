@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,9 +10,10 @@ import subprocess
 
 import pytest
 
+from agcoord import cli
 from agcoord.queue import CoordinatorError
 
-from conftest import ROOT, caller_environment
+from conftest import HANG_GUARD, ROOT, RunningCoordinator, caller_environment, wait_for
 from test_land_batch import (
     _env_with_gh,
     _install_stateful_gh,
@@ -420,3 +422,120 @@ def test_agc_full_applies_the_repository_gate_environment(coordinator, tmp_path:
     assert entry["environment"]["HOME"] == os.environ["HOME"]
     assert "GATE_DROPPED" not in entry["environment"]
     assert "PYTHONPATH" not in entry["environment"]
+
+
+@pytest.mark.parametrize("configured", [None, "/opt/tools/bin:/usr/bin:/bin"])
+def test_host_gate_path_and_settings(tmp_path: Path, configured):
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    if configured:
+        (state / "config.json").write_text(json.dumps({"gate_path": configured}))
+    broker = RunningCoordinator(state, capacities={"jobs": 2})
+    try:
+        client = broker.start()
+        expected = configured or "/usr/bin:/bin"
+        assert json.loads(_agc(state, "list").stdout)["gate_path"] == expected
+        _, checkouts, bin_dir = _pull_requests(tmp_path, {1: "one.txt"})
+        log = tmp_path / "gates.jsonl"
+        gate = _python(RECORDING_GATE, log)
+        environment = _env_with_gh(bin_dir)
+        for declared in (["HOME"], ["HOME", "PATH"], None):
+            full = client.submit(
+                gate, kind="full", checkout=str(checkouts[1]), label="check gate path",
+                resources={"jobs": 1}, environment=environment, gate_environment=declared,
+            )
+            _wait_terminal(client, full, "passed")
+        land = _land(client, 1, checkouts[1], gate, environment, ["HOME"])
+        _wait_terminal(client, land, "passed")
+        assert [entry["environment"]["PATH"] for entry in _gates(log)] == [
+            expected, environment["PATH"], environment["PATH"], expected,
+        ]
+    finally:
+        broker.stop()
+
+
+def _blocking_gate(tmp_path: Path) -> list[str]:
+    return _python(
+        """
+import fcntl, sys
+from pathlib import Path
+with open(sys.argv[1]) as lock:
+    Path(sys.argv[2]).touch()
+    fcntl.flock(lock, fcntl.LOCK_SH)
+""",
+        tmp_path / "lock", tmp_path / "entered",
+    )
+
+
+@pytest.mark.parametrize("declared", [None, ["HOME"]])
+def test_batch_across_worktrees_and_show_why_a_land_waited(coordinator, tmp_path, declared, capsys):
+    _, client = coordinator
+    _, checkouts, bin_dir = _pull_requests(tmp_path, {1: "one.txt", 2: "two.txt"})
+    hold, release = _submit_hold(client, tmp_path, checkouts[1], "shells")
+    ids = []
+    with (tmp_path / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for pr in (1, 2):
+            env = _env_with_gh(bin_dir)
+            env.update(PATH=f"secret-bin-{pr}:" + env["PATH"], PWD=f"secret-tree-{pr}",
+                       VIRTUAL_ENV=f"secret-venv-{pr}")
+            ids.append(_land(client, pr, checkouts[pr], _blocking_gate(tmp_path), env, declared))
+        release.touch()
+        _wait_terminal(client, hold, "passed")
+        wait_for((tmp_path / "entered").exists, "gate did not start", timeout=HANG_GUARD)
+        if declared is None:
+            args = ["--state-dir", str(client.paths.state_dir), "show", ids[1]]
+            assert cli.main(args) == 0
+            shown = capsys.readouterr().out
+            print(shown)
+            result = _agc(client.paths.state_dir, "show", ids[1])
+            assert result.returncode == 0, result.stderr
+            row = json.loads(result.stdout)
+            assert row["status"] == "queued"
+            reason = "gate environment differs (PATH, PWD, VIRTUAL_ENV)"
+            assert row["not_batched"] == reason
+            assert f"Not batched: {reason}" in shown
+            assert "secret-" not in shown + result.stdout
+            assert client.snapshot()["queued"][0]["not_batched"] == reason
+    for run_id in ids:
+        row = _wait_terminal(client, run_id, "passed")
+        assert (row["batch"] is not None) == (declared is not None)
+        assert row.get("not_batched") is None
+
+
+def test_batch_reasons_include_worker_screening_and_respect_the_target(coordinator, tmp_path):
+    _, client = coordinator
+    specs = [
+        {"pr": pr, "branch": f"feat/p{pr}", "base": "other" if pr == 7 else "main",
+         "files": {"shared" if pr in (1, 2) else str(pr): f"{pr}\n"}}
+        for pr in range(1, 8)
+    ]
+    remote, state, checkouts, _ = _setup_remote_and_worktrees(tmp_path, specs)
+    env = _env_with_gh(_install_stateful_gh(tmp_path, remote, state, tmp_path / "gh.jsonl"))
+    hold, release = _submit_hold(client, tmp_path, checkouts[1], "reasons")
+    ids = {}
+    with (tmp_path / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for pr, checkout in checkouts.items():
+            gate = _blocking_gate(tmp_path)
+            if pr in (3, 7):
+                gate.append("different")
+            ids[pr] = client.submit_land(
+                "github", pr, gate, checkout=str(checkout), label="screen batch",
+                resources={"jobs": 2 if pr == 4 else 1}, environment=env, gate_environment=[],
+            )
+        release.touch()
+        _wait_terminal(client, hold, "passed")
+        wait_for((tmp_path / "entered").exists, "batch did not start", timeout=HANG_GUARD)
+        queued = {row["run_id"]: row.get("not_batched") for row in client.snapshot()["queued"]}
+        assert queued == {
+            ids[2]: "merge or readiness screening failed",
+            ids[3]: "gate command differs",
+            ids[4]: "resource envelope differs",
+            ids[6]: "batch size reached",
+            ids[7]: None,
+        }
+        for run_id in queued:
+            client.cancel(run_id)
+    for pr in (1, 5):
+        _wait_terminal(client, ids[pr], "passed")

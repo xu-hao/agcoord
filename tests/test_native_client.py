@@ -140,6 +140,11 @@ def test_native_broker_configuration_is_strict_and_defaults_to_host_package():
         with pytest.raises(BrokerConfigError, match="preempt_after"):
             parse_broker_config(json.dumps({"preempt_after": invalid}))
 
+    assert parse_broker_config("{}").gate_path == "/usr/bin:/bin"
+    for invalid in (None, [], 42, "", "bin", "/bin:", "/bin::/opt", "/bin\0", "/bin\n"):
+        with pytest.raises(BrokerConfigError, match="gate_path"):
+            parse_broker_config(json.dumps({"gate_path": invalid}))
+
     assert parse_broker_config(json.dumps({})).land_max_batch_size is None
     assert parse_broker_config(json.dumps({"land_max_batch_size": 1})).land_max_batch_size == 1
     assert parse_broker_config(json.dumps({"land_max_batch_size": 8})).land_max_batch_size == 8

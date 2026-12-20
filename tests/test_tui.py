@@ -2633,3 +2633,19 @@ async def test_utilization_header_does_not_count_jobs_the_jobs_filter_hides():
         # WAITING covers every queued job, so the header quotes no filtered job count.
         assert "queued" not in _widget_text(app.query_one("#gate-subject", Static))
 
+
+
+@pytest.mark.asyncio
+async def test_waiting_land_shows_why_it_was_not_batched():
+    row = _row("land-waiting", 1, "queued", kind="land", position=1)
+    row["not_batched"] = "gate environment differs (PATH, PWD)"
+    snapshot = dict(_snapshot(), active=[], queued=[row], recent=[])
+    app = build_app(lambda: FakeClient(snapshot), refresh_interval=60)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await _settled(pilot)
+        detail = _widget_text(app.query_one("#gate-detail", Static))
+        assert "not batched: gate environment differs (PATH, PWD)" in detail
+        assert len(detail.splitlines()) <= app.query_one("#gate-detail").size.height
+        await pilot.press("enter")
+        await pilot.pause()
+        assert "Not batched: gate environment differs (PATH, PWD)" in _screen_text(app)

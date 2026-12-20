@@ -3061,6 +3061,12 @@ fn native_owner_refuses_invalid_sections_in_the_shared_broker_config() {
         r#"{"cgroup_io":{"paths":["relative"]}}"#,
         r#"{"preempt_after":-1}"#,
         r#"{"preempt_after":"120"}"#,
+        r#"{"gate_path":null}"#,
+        r#"{"gate_path":[]}"#,
+        r#"{"gate_path":"relative"}"#,
+        r#"{"gate_path":"/bin:"}"#,
+        r#"{"gate_path":"/bin\u0000"}"#,
+        r#"{"gate_path":"/bin\n"}"#,
     ]
     .into_iter()
     .enumerate()
