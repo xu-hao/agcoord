@@ -181,3 +181,52 @@ pub fn parse_screened(raw: &str) -> Result<BTreeMap<String, Option<&'static str>
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_trigger_creation_rolls_back_the_diagnostic_table() {
+        // With no runs table the trigger cannot be installed.
+        let connection = Connection::open_in_memory().unwrap();
+        assert!(ensure_schema(&connection).is_err());
+        assert!(!connection.table_exists(None, "land_batch_wait").unwrap());
+    }
+
+    #[test]
+    fn failed_leader_and_startup_discard_unconfirmed_screens() {
+        for restart in [false, true] {
+            let connection = Connection::open_in_memory().unwrap();
+            connection.execute_batch(
+                "CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT, kind TEXT);
+                 INSERT INTO runs VALUES ('leader', 'running', 'land'), ('peer', 'queued', 'land');"
+            ).unwrap();
+            ensure_schema(&connection).unwrap();
+            let fail = || {
+                connection
+                    .execute(
+                        "UPDATE runs SET status = 'failed' WHERE run_id = 'leader'",
+                        [],
+                    )
+                    .unwrap()
+            };
+            if restart {
+                // Model a stale diagnostic recovered at startup.
+                fail();
+            }
+            stage(&connection, "leader", "peer", Some(RESOURCES)).unwrap();
+            record(&connection, "leader", "peer", None).unwrap();
+            stage(&connection, "leader", "peer", Some(READINESS)).unwrap();
+            if restart {
+                ensure_schema(&connection).unwrap();
+            } else {
+                fail();
+            }
+            let count: i64 = connection
+                .query_row("SELECT count(*) FROM land_batch_wait", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "restart={restart}");
+        }
+    }
+}
