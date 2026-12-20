@@ -1036,6 +1036,47 @@ Remote container process contract:
 - **Checkout:** `/workspace` holds only tracked and untracked working-tree files (for `full` and
   `land`, the exact clean commit); `.git`, ignored untracked files, and submodule contents are absent.
 
+#### Images and build cache on this machine
+
+The built-in executors build in this machine's container tool. Each builds the toolchain and tags
+it `agcoord-toolchain:ID`; the Google Cloud executors also build the job's image and tag it, and
+the toolchain, under the pool's registry (`REGISTRY/run:RUN_ID-TOKEN`,
+`REGISTRY/toolchain:ID`) to push them. Only a toolchain is worth keeping here, so that the next
+job of the same repository finds it instead of building it again. The executors remove the rest
+themselves:
+
+- **Job images.** A Google Cloud executor removes the local copy of the job's image once Batch or
+  Cloud Run has accepted the job, because the job's machine pulls the image from the registry, and
+  at the latest when the job ends, whether the pool refused it, it failed, or it was stopped.
+  The SSH executor builds the job's image on the destination, never here.
+- **Superseded toolchains.** Once the destination holds a toolchain, pushed to the registry or sent
+  to the SSH destination, its local tags become the current toolchain of that pool and repository,
+  and the tags of the toolchain it replaces are removed. Every worktree of a repository counts as
+  that repository, and each repository that shares a pool keeps its own current toolchain there.
+  A repository whose clone was deleted or moved has no current toolchain any more. Images left
+  under these names by earlier versions go the same way: anything under them that is current for
+  no pool and repository, so after an upgrade each pool and repository builds its toolchain once
+  more.
+- **Build cache.** After each build, Docker's build cache is trimmed, oldest entries first, to at
+  most `--build-cache-limit BYTES` (default `21474836480`, 20 GiB, the
+  [default Docker Desktop gives its builder](https://docs.docker.com/build/cache/garbage-collection/)). Every built-in executor takes the option; add it to the pool's `executor`
+  to change the cap. The trim is `docker builder prune --max-used-space`, which Docker 28 and later
+  accept. It applies to the daemon's whole build cache, so builds of your own share the cap.
+  Podman keeps no build cache apart from its images, so nothing is trimmed there.
+
+Every executor tidies, removing and trimming as above, once the destination holds what the job
+needs and again whenever the job ends. A stopped executor tidies from a process of its own, which
+outlives the broker's kill of the executor and reports in the job's log. Removal is never forced,
+so an image that a container uses stays. A removal or trim that fails, for that or any other
+reason, is reported in the job's log and never fails the job; it is tried again at the next tidy.
+
+While a job still needs its local images, from its toolchain build until the destination holds
+them, it holds a shared lock in the `overflow-images` directory of the broker's state directory.
+Removal and trimming happen only while no job holds it: a job that finishes with another job still
+holding it leaves the removal to that job, which removes what both left once it is done. The same
+directory records the current toolchain of each pool and repository, and the names the executors
+tag images under, so whichever executor tidies removes what any other left.
+
 #### SSH executor
 
 For host preparation, SSH keys, pool registration, and a placement smoke test, follow
@@ -1083,7 +1124,8 @@ and runs the command in a container named `agcoord-RUN_ID-TOKEN` with the limits
 `RUN_ID-TOKEN` names this [attempt](#overflow-pools) at the job. The destination itself stops
 the container after the pool's `max_runtime`, so a lost connection or broker cannot leave it
 running. When the job ends or is stopped, the container and the job's image are removed; the
-toolchain image stays on both machines as a cache. The executor exits with the command's
+toolchain image stays on the destination as a cache, and on this machine as the pool's
+[current toolchain](#images-and-build-cache-on-this-machine). The executor exits with the command's
 status, 123 when SSH, a destination file check, or image preparation failed or was stopped
 before the remote container started, or 125 when the connection was lost after the container started or a static claim was
 refused.
@@ -1244,8 +1286,9 @@ toward the pool's pre-start circuit breaker. After the job starts running, a tas
 Batch at the runtime limit exits 124, and any other failure that is Batch's rather than the
 command's, such as a preempted Spot machine or lost contact, exits 125 so the run ends without
 a verdict. When the job ends or is stopped, the Batch job and the attempt's tag of the job
-image, in the registry and on this machine, are deleted; deleting the Batch job is what stops
-its machine. Identical sources build identical images, so another attempt, or another job of the
+image in the registry are deleted; deleting the Batch job is what stops its machine. The local
+copy of the job's image is removed as soon as Batch has accepted the job, as
+[Images and build cache on this machine](#images-and-build-cache-on-this-machine) describes. Identical sources build identical images, so another attempt, or another job of the
 same source, can hold the very same image under its own tag. The image is therefore deleted with
 the attempt's tag only when no other tag holds it, which Artifact Registry checks itself;
 otherwise only the tag is removed, and the image goes with the last tag that holds it.
@@ -1309,9 +1352,10 @@ toward the pool's pre-start circuit breaker. Once the execution has started, whe
 the job without an exit status from the command, for example at a memory limit, the executor
 exits 125 and the run ends without a verdict. As with Batch, the Cloud Run job is named
 `agcoord-RUN_ID-TOKEN` and the job's image `run:RUN_ID-TOKEN` after the
-[attempt](#overflow-pools). When the job ends, the Cloud Run job and the attempt's tag of both
-copies of the job's image are deleted, the image itself only when no other tag holds it; when it
-is stopped, its execution is cancelled first.
+[attempt](#overflow-pools). When the job ends, the Cloud Run job and the attempt's tag of the
+job's image in the registry are deleted, the image itself only when no other tag holds it; when it
+is stopped, its execution is cancelled first. The local copy goes as soon as Cloud Run has
+accepted the job, as for Batch.
 
 ### Delegated cgroup v2 lifecycle
 

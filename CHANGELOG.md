@@ -5,6 +5,17 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: the overflow executors no longer fill the broker's machine with images and build cache.
+  A Google Cloud executor removes its local copy of a job's image once Batch or Cloud Run has
+  accepted the job, and at the latest when the job ends however it ends; every executor keeps only
+  the current toolchain of each pool and repository and removes the ones it superseded; and
+  Docker's build cache is trimmed after each build to the new `--build-cache-limit BYTES`
+  executor option (default 20 GiB). Removal is never forced, so an image a container uses stays,
+  and a failed removal is reported in the job's log, never fails the job, and is tried again after
+  the next build. The first jobs after the upgrade also remove every toolchain image the executors
+  tagged earlier, because none is recorded as current yet, so each pool and repository builds its
+  toolchain once more. See
+  [Images and build cache on this machine](docs/coordinator.md#images-and-build-cache-on-this-machine).
 - Hosts can set `gate_path` in the broker-only `gate.json` for local gates that declare
   their environment and omit `PATH`. See the effective path in `agc list --json`.
   `agc full` and `agc land` warn when the declaration is missing. Waiting lands show

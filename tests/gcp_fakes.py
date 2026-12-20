@@ -330,7 +330,7 @@ elif argv[:5] == ["run", "jobs", "executions", "tasks", "list"]:
 
 FAKE_DOCKER = """\
 #!{python}
-import json, os, sys
+import fcntl, json, os, re, sys, time
 from pathlib import Path
 
 state = Path(os.environ["FAKE_STATE"])
@@ -343,6 +343,46 @@ if argv[0] == "login":
     )
 with open(state / "docker.log", "a", encoding="utf-8") as log:
     log.write(json.dumps(record) + "\\n")
+
+
+# The daemon's image store: each tag and the ID of the image it names.  Its build cache:
+# entries oldest first, each with its size.  Several executors call the tool at once, so a
+# change to either holds the daemon's lock.
+class Daemon:
+    def __enter__(self):
+        self.lock = open(state / "daemon.lock", "a")
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        self.lock.close()
+
+    def load(self, name, default):
+        path = state / name
+        return json.loads(path.read_text()) if path.exists() else default
+
+    def store(self, name, value):
+        (state / (name + ".tmp")).write_text(json.dumps(value))
+        (state / (name + ".tmp")).replace(state / name)
+
+
+def built(tag, image):
+    with Daemon() as daemon:
+        images = daemon.load("images.json", {{}})
+        if tag is not None:
+            images[tag] = image
+        daemon.store("images.json", images)
+        cache = daemon.load("build-cache.json", [])
+        size = int((state / "cache-entry-size").read_text()) if (state / "cache-entry-size").exists() else 1
+        cache.append({{"id": image + "-" + str(len(cache)), "size": size}})
+        daemon.store("build-cache.json", cache)
+
+
+def fail(message):
+    sys.stderr.write("Error response from daemon: " + message + "\\n")
+    raise SystemExit(1)
+
+
 if argv[0] == "login":
     # Docker answers every login into a plain configuration file with this warning.
     sys.stderr.write(
@@ -355,13 +395,79 @@ if argv[0] == "login":
         raise SystemExit(1)
 if argv[0] == "build" and argv[-1] == "-":
     (state / "context.tar").write_bytes(sys.stdin.buffer.read())
+    built(argv[argv.index("-t") + 1], "cd" * 32)
     print("sha256:" + "cd" * 32)
 elif argv[0] == "build":
-    print("sha256:" + "ab" * 32)
+    # The toolchain's ID follows its Dockerfile's content, which a test changes by naming it.
+    toolchain = state / "toolchain-id"
+    image = toolchain.read_text() if toolchain.exists() else "ab" * 32
+    built(None, image)
+    print("sha256:" + image)
+elif argv[0] == "tag":
+    with Daemon() as daemon:
+        images = daemon.load("images.json", {{}})
+        source = images.get(argv[1], argv[1] if re.fullmatch("[0-9a-f]{{64}}", argv[1]) else None)
+        if source is None:
+            fail("No such image: " + argv[1])
+        images[argv[2]] = source
+        daemon.store("images.json", images)
+elif argv[:2] == ["image", "ls"]:
+    with Daemon() as daemon:
+        for tag in sorted(daemon.load("images.json", {{}})):
+            print(tag)
+elif argv[0] == "rmi":
+    force = "-f" in argv[1:]
+    failed = False
+    with Daemon() as daemon:
+        images = daemon.load("images.json", {{}})
+        refused = daemon.load("rmi-fails.json", [])
+        # The images that containers use, by ID.
+        used = daemon.load("containers.json", [])
+        for tag in [word for word in argv[1:] if not word.startswith("-")]:
+            if any(tag.startswith(prefix) for prefix in refused):
+                sys.stderr.write("Error response from daemon: cannot remove " + tag + "\\n")
+                failed = True
+            elif tag not in images:
+                sys.stderr.write("Error response from daemon: No such image: " + tag + "\\n")
+                failed = True
+            elif (
+                not force
+                and images[tag] in used
+                and [other for other, image in images.items() if image == images[tag]] == [tag]
+            ):
+                sys.stderr.write(
+                    "Error response from daemon: conflict: unable to remove repository "
+                    "reference \\"" + tag + "\\" (must force) - container 0123456789ab is "
+                    "using its referenced image " + images[tag][:12] + "\\n"
+                )
+                failed = True
+            else:
+                del images[tag]
+        daemon.store("images.json", images)
+    raise SystemExit(1 if failed else 0)
+elif argv[:2] == ["builder", "prune"]:
+    if (state / "prune-fails").exists():
+        fail("build cache prune failed")
+    (limit,) = [int(word.split("=", 1)[1]) for word in argv if word.startswith("--max-used-space=")]
+    with Daemon() as daemon:
+        cache = daemon.load("build-cache.json", [])
+        while cache and sum(entry["size"] for entry in cache) > limit:
+            cache.pop(0)
+        daemon.store("build-cache.json", cache)
 elif argv[:2] == ["image", "inspect"]:
     repository = argv[-1].rsplit(":", 1)[0]
     print(json.dumps([repository + "@sha256:" + "12" * 32]))
 elif argv[0] == "push":
+    # A test holds this executor's push of its job image while the file it names exists.
+    held = os.environ.get("FAKE_HOLD_JOB_PUSH")
+    if held and "/run:" in argv[-1]:
+        (state / "job-push-held").touch()
+        deadline = time.monotonic() + 20
+        while os.path.exists(held) and time.monotonic() < deadline:
+            time.sleep(0.01)
+    with Daemon() as daemon:
+        if argv[-1] not in daemon.load("images.json", {{}}):
+            fail("An image does not exist locally with the tag: " + argv[-1])
     # Identical sources build identical images, so every push is the image above, whatever
     # its tag, as one image held under several tags in the registry.
     registry = state / "registry.json"
@@ -440,6 +546,9 @@ class Cloud:
         self.state.mkdir()
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
+        # The state directory the broker gives its executors, owned by the test.
+        self.broker_state = tmp_path / "broker-state"
+        self.broker_state.mkdir(mode=0o700)
         for name, body in (("gcloud", FAKE_GCLOUD), ("docker", FAKE_DOCKER)):
             path = self.bin / name
             path.write_text(
@@ -542,14 +651,57 @@ class Cloud:
     def wait_for_cleanup(self, image: str) -> None:
         """Return once the cleanup of the attempt that pushed ``image`` has finished.
 
-        Removing the local copy of the attempt's image is its last step.
+        Taking the attempt's tag out of the registry is its last step.
         """
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            if any(record["argv"] == ["rmi", "-f", image] for record in self.docker()):
+            deleted = self.called("artifacts", "docker", "images", "delete", image)
+            if deleted and image not in self.job_tags():
                 return
             time.sleep(0.02)
         pytest.fail(f"the cleanup of {image} never finished")
+
+    def local_images(self) -> set[str]:
+        """Return the tags of the images this machine's container tool holds."""
+        images = self.state / "images.json"
+        return set(json.loads(images.read_text())) if images.exists() else set()
+
+    def build_cache(self) -> list[dict[str, object]]:
+        """Return the entries of this machine's build cache, oldest first."""
+        cache = self.state / "build-cache.json"
+        return json.loads(cache.read_text()) if cache.exists() else []
+
+    def fill_build_cache(self, sizes: list[int]) -> None:
+        """Put entries of these sizes in the build cache, oldest first."""
+        self.state.joinpath("build-cache.json").write_text(
+            json.dumps([{"id": f"earlier-{index}", "size": size} for index, size in enumerate(sizes)])
+        )
+
+    def fail_build_cache_trims(self) -> None:
+        """Make every later trim of the build cache fail."""
+        self.state.joinpath("prune-fails").touch()
+
+    def change_toolchain(self, image_id: str) -> None:
+        """Make the next toolchain builds produce the image with this 64-digit ID."""
+        self.state.joinpath("toolchain-id").write_text(image_id)
+
+    def refuse_removal(self, *prefixes: str) -> None:
+        """Make the container tool fail to remove tags that start with one of ``prefixes``.
+
+        The failures go on until :meth:`allow_removal`.
+        """
+        self.state.joinpath("rmi-fails.json").write_text(json.dumps(list(prefixes)))
+
+    def allow_removal(self) -> None:
+        self.state.joinpath("rmi-fails.json").unlink(missing_ok=True)
+
+    def run_container_from(self, tag: str) -> None:
+        """Start a container from the image ``tag`` names, which it keeps in use."""
+        images = json.loads(self.state.joinpath("images.json").read_text())
+        self.state.joinpath("containers.json").write_text(json.dumps([images[tag]]))
+
+    def remove_containers(self) -> None:
+        self.state.joinpath("containers.json").unlink(missing_ok=True)
 
     def provider_answers_state_checks_after(self, seconds: float) -> None:
         """Make every later check of the job's state take this long to be answered."""
@@ -601,6 +753,7 @@ class Cloud:
                 ]
             ),
             "FAKE_STATE": str(self.state),
+            "AGCOORD_STATE_DIR": str(self.broker_state),
             "AGCOORD_RUN_ID": RUN_ID,
             "AGCOORD_OVERFLOW_POOL": "cloud",
             "AGCOORD_OVERFLOW_MAX_RUNTIME": "900",

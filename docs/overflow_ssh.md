@@ -12,8 +12,10 @@ needs SSH that allows remote port forwarding, Docker or Podman, and the standard
 Git/forge credentials. The executor builds the toolchain locally and
 [sends the layers the destination lacks](#how-the-toolchain-reaches-the-destination) over
 SSH. For each attempt it sends source, builds a run image, runs the command, relays
-output, and removes the container and run image. The toolchain stays cached. Both
-machines must be able to run the image's architecture.
+output, and removes the container and run image. The toolchain stays cached on the
+destination; this machine keeps only the pool's current one and caps its build cache (see
+[Images and build cache on this machine](coordinator.md#images-and-build-cache-on-this-machine)).
+Both machines must be able to run the image's architecture.
 
 SSH pools use all submitted claims, as do every other overflow destination.
 Learning remains local; the executor has no usage-receipt observer or telemetry

@@ -32,6 +32,12 @@ present, otherwise Podman. Its `--runtime podman` option selects the local Podma
 client. On a submission, `agc run --runtime POOL_NAME` selects a pool. See
 [Podman's client connection settings](https://docs.podman.io/en/latest/markdown/podman.1.html#container-host).
 
+The images the executors build here take disk space on the broker's machine. They keep only
+each pool's current toolchain for each repository, remove the rest, and trim Docker's build cache
+to 20 GiB after each build; a pool's `--build-cache-limit BYTES` executor option changes that cap.
+[Images and build cache on this machine](coordinator.md#images-and-build-cache-on-this-machine)
+describes when each image goes.
+
 ## 1. Declare the toolchain
 
 This version opts a repository in with **`.agcoord/overflow.json`**, not an `[overflow]`
