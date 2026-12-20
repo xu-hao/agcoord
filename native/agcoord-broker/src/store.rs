@@ -7381,8 +7381,9 @@ pub fn reconcile_batch_on_leader_exit(
             params![leader.run_id],
         )
         .map_err(map_database_error)?;
-    let leader_requeue = leader.cancel_requested
-        || matches!(leader_status, "cancelled" | "interrupted" | "requeued");
+    let leader_requeue = (leader.cancel_requested
+        || matches!(leader_status, "cancelled" | "interrupted" | "requeued"))
+        && !crate::claims::publication_authority(connection, leader)?;
     for (member_id, orig_checkout, orig_env) in entries {
         if member_id == leader.run_id {
             continue;

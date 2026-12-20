@@ -856,17 +856,7 @@ pub fn retry(
     paths: &crate::store::Paths,
 ) -> Result<Retry> {
     let mut decision = decision(connection, run)?;
-    let publication_authority: bool = connection
-        .query_row(
-            "SELECT publication_authority FROM run_claims WHERE run_id=?1",
-            params![run.run_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(map_database_error)?
-        .unwrap_or(false);
-    if publication_authority
-        || (run.kind == "land" && run.phase == "publishing")
+    if publication_authority(connection, run)?
         || run.cancel_requested
         || !matches!(status, "passed" | "failed")
         || !matches!(reason, None | Some("gate-failed" | "memory-oom"))
@@ -937,15 +927,40 @@ pub fn retry(
 
 /// Publication is sticky for the worker's whole batch, including members that
 /// already finished or left the active slice before a later gate hits its limit.
+pub fn publication_authority(connection: &Connection, run: &RunRecord) -> Result<bool> {
+    let recorded: bool = connection
+        .query_row(
+            "SELECT publication_authority FROM run_claims WHERE run_id=?1",
+            params![run.run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_database_error)?
+        .unwrap_or(false);
+    Ok(recorded || (run.kind == "land" && run.phase == "publishing"))
+}
+
 pub fn mark_publication(connection: &Connection, run: &RunRecord) -> Result<()> {
     let owners = crate::store::active_batch_owners(connection)?;
     let leader = owners.get(&run.run_id).unwrap_or(&run.run_id);
-    connection
+    let changed = connection
         .execute(
             "UPDATE run_claims SET publication_authority=1 WHERE run_id=?1",
             params![leader],
         )
         .map_err(map_database_error)?;
+    if changed == 0 {
+        // A queued row retained across the current-release upgrade may predate
+        // learning metadata. Freeze its existing decision when it first publishes.
+        let old = crate::store::load_run(connection, leader)?;
+        insert(connection, leader, &decision(connection, &old)?)?;
+        connection
+            .execute(
+                "UPDATE run_claims SET publication_authority=1 WHERE run_id=?1",
+                params![leader],
+            )
+            .map_err(map_database_error)?;
+    }
     Ok(())
 }
 

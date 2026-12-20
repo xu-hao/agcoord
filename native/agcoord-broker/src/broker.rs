@@ -1472,6 +1472,12 @@ impl Broker {
             ));
         }
         let stop = preempt::pending_stop(connection, &current)?;
+        if status == "not-started" && crate::claims::publication_authority(connection, &current)? {
+            // A later batch gate may fail before starting after an earlier member
+            // published. Its ordinary overflow return must not restart that batch.
+            status = "failed";
+            failure_reason = Some(overflow::EXECUTOR_NOT_STARTED);
+        }
         if matches!(status, "passed" | "failed")
             && !crate::claims::overflow_complete(connection, &current)?
         {
