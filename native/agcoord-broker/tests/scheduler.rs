@@ -3061,12 +3061,7 @@ fn native_owner_refuses_invalid_sections_in_the_shared_broker_config() {
         r#"{"cgroup_io":{"paths":["relative"]}}"#,
         r#"{"preempt_after":-1}"#,
         r#"{"preempt_after":"120"}"#,
-        r#"{"gate_path":null}"#,
-        r#"{"gate_path":[]}"#,
-        r#"{"gate_path":"relative"}"#,
-        r#"{"gate_path":"/bin:"}"#,
-        r#"{"gate_path":"/bin\u0000"}"#,
-        r#"{"gate_path":"/bin\n"}"#,
+        r#"{"gate_path":"/bin"}"#,
     ]
     .into_iter()
     .enumerate()
@@ -14714,7 +14709,7 @@ fn a_declared_gate_in_a_pool_names_its_variables_to_the_executor_and_batches_on_
     fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
     write_broker_config(
         &state,
-        json!({"gate_path": "/host-only/bin", "overflow_pools": [{
+        json!({"overflow_pools": [{
             "name": "elsewhere",
             "capacities": {"jobs": 1},
             "executor": [executor.to_str().unwrap()],
@@ -14722,6 +14717,7 @@ fn a_declared_gate_in_a_pool_names_its_variables_to_the_executor_and_batches_on_
             "max_runtime": 60,
         }]}),
     );
+    fs::write(state.join("gate.json"), r#"{"gate_path":"/host-only/bin"}"#).unwrap();
     let _broker = RunningBroker::start(&state, &[("jobs", 4)]);
     let entered_hold = temporary.path().join("hold-entered");
     let release_hold = temporary.path().join("hold-release");

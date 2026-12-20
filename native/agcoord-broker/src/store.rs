@@ -294,7 +294,7 @@ impl Paths {
     }
 
     pub fn configured(mut self) -> Result<Self> {
-        (self.database_timeout, self.gate_path) = broker_settings(&self)?;
+        self.database_timeout = database_timeout(&self)?;
         Ok(self)
     }
 
@@ -851,13 +851,11 @@ pub fn connect(paths: &Paths) -> Result<Connection> {
     Ok(connection)
 }
 
-fn broker_settings(paths: &Paths) -> Result<(Duration, String)> {
+fn database_timeout(paths: &Paths) -> Result<Duration> {
     let path = paths.state_dir.join("config.json");
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((DATABASE_TIMEOUT, DEFAULT_GATE_PATH.to_owned()));
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(DATABASE_TIMEOUT),
         Err(error) => {
             return Err(AppError::new(
                 "broker-config-invalid",
@@ -886,7 +884,6 @@ fn broker_settings(paths: &Paths) -> Result<(Duration, String)> {
         "database_timeout",
         "land_gate_reuse_max_age",
         "land_max_batch_size",
-        "gate_path",
         "stop_grace",
         "preempt_after",
         "native_broker",
@@ -1057,7 +1054,55 @@ fn broker_settings(paths: &Paths) -> Result<(Duration, String)> {
         ));
     }
     crate::overflow::parse_capabilities_field(object.get("capabilities"), "broker configuration")?;
-    let gate_path = match object.get("gate_path") {
+    let Some(value) = object.get("database_timeout") else {
+        return Ok(DATABASE_TIMEOUT);
+    };
+    let seconds = value
+        .as_f64()
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0 && *seconds <= 2_147_483.647)
+        .ok_or_else(|| {
+            AppError::new(
+                "broker-config-invalid",
+                "database_timeout must be a positive finite number no greater than 2147483.647",
+            )
+        })?;
+    Ok(Duration::from_secs_f64(seconds))
+}
+
+/// Read only on broker startup. Released clients strictly validate config.json.
+pub fn configured_gate_path(paths: &Paths) -> Result<String> {
+    let path = paths.state_dir.join("gate.json");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DEFAULT_GATE_PATH.to_owned());
+        }
+        Err(error) => {
+            return Err(AppError::new(
+                "broker-config-invalid",
+                format!("cannot read gate configuration: {error}"),
+            ));
+        }
+    };
+    let document: Value = serde_json::from_str(&text).map_err(|_| {
+        AppError::new(
+            "broker-config-invalid",
+            "gate configuration is not valid JSON",
+        )
+    })?;
+    let object = document.as_object().ok_or_else(|| {
+        AppError::new(
+            "broker-config-invalid",
+            "gate configuration must be one JSON object",
+        )
+    })?;
+    if object.keys().any(|key| key != "gate_path") {
+        return Err(AppError::new(
+            "broker-config-invalid",
+            "gate.json accepts only gate_path",
+        ));
+    }
+    Ok(match object.get("gate_path") {
         None => DEFAULT_GATE_PATH,
         Some(value) => value
             .as_str()
@@ -1072,20 +1117,7 @@ fn broker_settings(paths: &Paths) -> Result<(Duration, String)> {
                 )
             })?,
     }
-    .to_owned();
-    let Some(value) = object.get("database_timeout") else {
-        return Ok((DATABASE_TIMEOUT, gate_path));
-    };
-    let seconds = value
-        .as_f64()
-        .filter(|seconds| seconds.is_finite() && *seconds > 0.0 && *seconds <= 2_147_483.647)
-        .ok_or_else(|| {
-            AppError::new(
-                "broker-config-invalid",
-                "database_timeout must be a positive finite number no greater than 2147483.647",
-            )
-        })?;
-    Ok((Duration::from_secs_f64(seconds), gate_path))
+    .to_owned())
 }
 
 /// How long a gracefully stopping broker lets running jobs finish; zero interrupts them at once.

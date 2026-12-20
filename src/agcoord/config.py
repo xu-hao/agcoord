@@ -19,7 +19,6 @@ from typing import Any, Mapping
 
 
 CONFIG_FILENAME = "config.json"
-DEFAULT_GATE_PATH = "/usr/bin:/bin"
 MAX_DATABASE_TIMEOUT = 2_147_483.647
 DEFAULT_NATIVE_BROKER_PATH = "/usr/libexec/agcoord/agcoord-broker"
 _CAPABILITY_NAME = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}$")
@@ -33,7 +32,6 @@ _CONFIG_KEYS = frozenset(
         "database_timeout",
         "land_gate_reuse_max_age",
         "land_max_batch_size",
-        "gate_path",
         "stop_grace",
         "preempt_after",
         "native_broker",
@@ -71,7 +69,6 @@ class BrokerConfig:
     capabilities: tuple[str, ...] = ()
     land_max_batch_size: int | None = None
     preempt_after: float | None = None
-    gate_path: str = DEFAULT_GATE_PATH
 
 
 def config_path(state_dir: str | os.PathLike[str]) -> Path:
@@ -132,16 +129,6 @@ def parse_broker_config(
     database_timeout = _database_timeout(document, source=source)
     land_gate_reuse_max_age = _land_gate_reuse_max_age(document, source=source)
     land_max_batch_size = _land_max_batch_size(document, source=source)
-    gate_path = document.get("gate_path", DEFAULT_GATE_PATH)
-    if (
-        not isinstance(gate_path, str)
-        or any(not part.startswith("/") for part in gate_path.split(":"))
-        or re.search(r"[\x00-\x1f\x7f]", gate_path)
-    ):
-        raise BrokerConfigError(
-            f"broker configuration {source} gate_path must be colon-separated absolute "
-            "paths without control characters"
-        )
     stop_grace = _stop_grace(document, source=source)
     preempt_after = _preempt_after(document, source=source)
     native_broker = _native_broker_section(document, source=source)
@@ -165,7 +152,6 @@ def parse_broker_config(
         overflow_pools=overflow_pools,
         capabilities=capabilities,
         land_max_batch_size=land_max_batch_size,
-        gate_path=gate_path,
         preempt_after=preempt_after,
     )
 

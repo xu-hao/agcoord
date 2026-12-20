@@ -279,7 +279,8 @@ impl Broker {
         }
         let paths = Paths::new(&options.state_dir);
         paths.prepare()?;
-        let paths = paths.configured()?;
+        let mut paths = paths.configured()?;
+        paths.gate_path = crate::store::configured_gate_path(&paths)?;
         let resource_configuration = resources::load_configuration(&options.state_dir)?;
         let mut local_capabilities = overflow::load_local_capabilities(&options.state_dir)?;
         let overflow_pools = overflow::load_pools(&options.state_dir)?;

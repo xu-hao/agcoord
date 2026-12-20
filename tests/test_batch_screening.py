@@ -4,7 +4,6 @@ from contextlib import closing, contextmanager
 import fcntl
 import json
 import os
-from pathlib import Path
 import select
 import sqlite3
 import subprocess
@@ -18,7 +17,7 @@ from test_land_batch import _env_with_gh, _install_stateful_gh, _python, _setup_
 
 
 def set_gate_path(state, path):
-    (state / "config.json").write_text(json.dumps({**json.loads((state / "config.json").read_text()), "gate_path": path}))
+    (state / "gate.json").write_text(json.dumps({"gate_path": path}))
 
 
 @contextmanager
@@ -63,11 +62,11 @@ with open({str(lock)!r}) as lock:
 
 
 @contextmanager
-def holding_lane(client, tmp_path, checkout):
+def holding_lane(client, tmp_path, checkout, *, jobs=1):
     with pause(tmp_path, "hold") as (code, entered):
         hold = client.submit(
             _python(code), kind="check", checkout=str(checkout), label="hold for screening",
-            resources={"jobs": 1}, environment=caller_environment(),
+            resources={"jobs": jobs}, environment=caller_environment(),
         )
         entered()
         yield
@@ -95,7 +94,7 @@ def test_released_0171_client_with_host_gate_path(tmp_path):
             assert result.returncode == 0, result.stderr
             return result.stdout
 
-        with holding_lane(client, tmp_path, checkouts[1]):
+        with holding_lane(client, tmp_path, checkouts[1], jobs=2):
             released("list")
             assert json.loads(released("list", "--json"))["gate_path"] == "/opt/tools:/usr/bin:/bin"
             for pr in (1, 2):
@@ -127,6 +126,25 @@ def submit(client, checkouts, env, pr, gate, *, jobs=1, declared=("HOME",)):
         "github", pr, gate, checkout=str(checkouts[pr]), label="screen batch",
         resources={"jobs": jobs}, environment=env, gate_environment=declared,
     )
+
+
+def test_queued_land_uses_the_path_at_start_after_restart(tmp_path):
+    checkouts, env = requests(tmp_path, 2)
+    observed = tmp_path / "observed"
+    gate = _python("import os, sys; open(sys.argv[1], 'w').write(os.environ['PATH'])", observed)
+    with running(tmp_path) as (broker, client):
+        with pause(tmp_path, "running") as (code, entered):
+            first = submit(client, checkouts, env, 1, _python(code))
+            entered()
+            land = submit(client, checkouts, env, 2, gate)
+            assert client.status(land)["status"] == "queued"
+            broker.kill()
+            set_gate_path(broker.paths.state_dir, "/opt/changed:/usr/bin:/bin")
+            client = broker.start()
+            assert client.status(land)["status"] == "queued"
+        assert wait(client, first)["status"] == "passed"
+        assert wait(client, land)["status"] == "passed"
+        assert observed.read_text() == "/opt/changed:/usr/bin:/bin"
 
 
 def test_surviving_leader_claims_under_its_original_gate_path(tmp_path):
