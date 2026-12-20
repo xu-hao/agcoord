@@ -641,11 +641,14 @@ def container_tool(preferred: str | None = None) -> str:
     )
 
 
-def build_toolchain(tool: str, root: Path, config: RepositoryOverflow) -> str:
+def build_toolchain(
+    tool: str, root: Path, config: RepositoryOverflow, *, timeout: float | None = None
+) -> str:
     """Return a local reference to the repository's toolchain image, building it if needed.
 
     A Dockerfile is built with the tool's own layer cache and tagged by its image ID, so
-    an unchanged toolchain is found again without rebuilding or re-sending it.
+    an unchanged toolchain is found again without rebuilding or re-sending it.  A build that
+    takes longer than ``timeout`` seconds is stopped with :class:`subprocess.TimeoutExpired`.
     """
     if config.image is not None:
         return config.image
@@ -655,6 +658,7 @@ def build_toolchain(tool: str, root: Path, config: RepositoryOverflow) -> str:
         [tool, "build", "-q", "-f", str(config.dockerfile), str(context)],
         stdout=subprocess.PIPE,
         text=True,
+        timeout=timeout,
     )
     image_id = completed.stdout.strip().removeprefix("sha256:")
     if completed.returncode != 0 or not image_id:

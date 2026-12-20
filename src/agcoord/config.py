@@ -36,6 +36,7 @@ _CONFIG_KEYS = frozenset(
         "preempt_after",
         "native_broker",
         "overflow_pools",
+        "image_store_limit",
     }
 )
 
@@ -69,6 +70,7 @@ class BrokerConfig:
     capabilities: tuple[str, ...] = ()
     land_max_batch_size: int | None = None
     preempt_after: float | None = None
+    image_store_limit: int | None = None
 
 
 def config_path(state_dir: str | os.PathLike[str]) -> Path:
@@ -131,6 +133,7 @@ def parse_broker_config(
     land_max_batch_size = _land_max_batch_size(document, source=source)
     stop_grace = _stop_grace(document, source=source)
     preempt_after = _preempt_after(document, source=source)
+    image_store_limit = _image_store_limit(document, source=source)
     native_broker = _native_broker_section(document, source=source)
     overflow_pools = _overflow_pools_section(document, source=source)
     cgroup_root = document.get("cgroup_root")
@@ -153,6 +156,7 @@ def parse_broker_config(
         capabilities=capabilities,
         land_max_batch_size=land_max_batch_size,
         preempt_after=preempt_after,
+        image_store_limit=image_store_limit,
     )
 
 
@@ -357,6 +361,23 @@ def _preempt_after(
 ) -> float | None:
     """How long the oldest starving row waits, since it last entered the queue, to preempt."""
     return _nonnegative_seconds(document, "preempt_after", source=source)
+
+
+def _image_store_limit(
+    document: Mapping[str, Any],
+    *,
+    source: str | os.PathLike[str],
+) -> int | None:
+    """The most bytes of disk the unpacked repository images may use together."""
+    value = document.get("image_store_limit")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value < 2**63:
+        raise BrokerConfigError(
+            f"broker configuration {source} image_store_limit must be "
+            "a positive whole number of bytes"
+        )
+    return value
 
 
 def _nonnegative_seconds(

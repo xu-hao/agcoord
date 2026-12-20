@@ -590,6 +590,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     land_command.required = False
 
+    image = commands.add_parser(
+        "image", help="manage this machine's unpacked copies of repository images"
+    )
+    image_commands = image.add_subparsers(dest="image_command", required=True)
+    image_prepare = state(
+        image_commands.add_parser(
+            "prepare",
+            help="build or fetch the repository's overflow image and unpack it once",
+        )
+    )
+    image_prepare.add_argument(
+        "--checkout",
+        default=".",
+        help="working tree whose .agcoord/overflow.json declares the image",
+    )
+    state(
+        image_commands.add_parser(
+            "list", help="show each unpacked image, its size, last use, and whether it is in use"
+        )
+    )
+    image_remove = state(
+        image_commands.add_parser("remove", help="delete one unpacked image that nothing uses")
+    )
+    image_remove.add_argument("image", help="content ID from agc image list, or its start")
+
     repo_config = state(
         commands.add_parser(
             "repo-config",
@@ -693,6 +718,69 @@ def _avoid(
         for entry in entries:
             reason = f"  {entry['reason']}" if entry["reason"] else ""
             print(f"{entry['sha']}  {entry['added_at']}{reason}", file=out)
+    return 0
+
+
+def _image(
+    args: argparse.Namespace,
+    *,
+    checkout: Path,
+    emit: Callable[[object], None] | None,
+    out: TextIO,
+) -> int:
+    from .image_store import ImageStore, ImageUnavailable, size_text
+    from .overflow_image import (
+        EXIT_NO_VERDICT,
+        PlacementRefused,
+        load_repository_config,
+        repository_root,
+    )
+
+    state_dir = queue_paths(state_dir=args.state_dir).state_dir
+    store = ImageStore(
+        state_dir,
+        limit=broker_config(state_dir).image_store_limit,
+        say=lambda line: print(f"AGCoord: {line}", file=sys.stderr, flush=True),
+    )
+    if args.image_command == "prepare":
+        try:
+            root = repository_root(checkout)
+            declaration = load_repository_config(root)
+        except PlacementRefused as exc:
+            raise CoordinatorError(str(exc), code="image-declaration-invalid") from exc
+        try:
+            prepared = store.prepare(root, declaration)
+        except ImageUnavailable as exc:
+            print(f"AGCoord: incident: {exc}", file=sys.stderr, flush=True)
+            return EXIT_NO_VERDICT
+        except KeyboardInterrupt:
+            return EXIT_INTERRUPTED
+        if emit:
+            emit(prepared)
+        else:
+            done = "unpacked" if prepared["unpacked"] else "was already unpacked"
+            print(f"AGCoord: image {prepared['image']} {done} at {prepared['path']}", file=out)
+        return 0
+    if args.image_command == "remove":
+        removed = store.remove(args.image)
+        if emit:
+            emit({"image": removed, "removed": True})
+        else:
+            print(f"AGCoord: removed image {removed}", file=out)
+        return 0
+    copies = store.published()
+    if emit:
+        emit({"images": [copy.as_dict() for copy in copies]})
+    elif not copies:
+        print("AGCoord: no unpacked images", file=out)
+    else:
+        print(f"{'IMAGE':<12}  {'SIZE':>10}  {'LAST USED':<25}  IN USE", file=out)
+        for copy in copies:
+            print(
+                f"{copy.image_id[:12]}  {size_text(copy.bytes):>10}  "
+                f"{copy.as_dict()['last_used']}  {'yes' if copy.processes else 'no'}",
+                file=out,
+            )
     return 0
 
 
@@ -897,6 +985,9 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
 
     if args.command == "avoid":
         return _avoid(args, emit=emit, out=out)
+
+    if args.command == "image":
+        return _image(args, checkout=checkout, emit=emit, out=out)
 
     if args.command == "repo-config":
         config = load_repo_config(checkout)

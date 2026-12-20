@@ -883,6 +883,7 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
         "preempt_after",
         "native_broker",
         "overflow_pools",
+        "image_store_limit",
     ];
     if let Some(unknown) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
         return Err(AppError::new(
@@ -1046,6 +1047,18 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
         return Err(AppError::new(
             "broker-config-invalid",
             "preempt_after must be a finite number of seconds from 0 to 2147483.647",
+        ));
+    }
+    // Only the client uses this key, which bounds the unpacked repository images.
+    if let Some(value) = object.get("image_store_limit")
+        && value
+            .as_u64()
+            .filter(|limit| (1..=i64::MAX as u64).contains(limit))
+            .is_none()
+    {
+        return Err(AppError::new(
+            "broker-config-invalid",
+            "image_store_limit must be a positive whole number of bytes",
         ));
     }
     crate::overflow::parse_capabilities_field(object.get("capabilities"), "broker configuration")?;
