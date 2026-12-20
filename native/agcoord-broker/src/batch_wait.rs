@@ -38,10 +38,17 @@ const SCHEMA: &str = "
         DELETE FROM land_batch_wait WHERE leader_run_id = OLD.run_id AND NEW.status != 'running';
     END;";
 
+/// Protocol 5 records this schema revision by writing gate_path (even the default)
+/// in the same transaction as both tables. Offline readers must not infer the
+/// revision from table presence: a missing table on a current spool is corruption.
+pub fn has_diagnostics(connection: &Connection) -> Result<bool> {
+    Ok(crate::store::metadata(connection, "gate_path")?.is_some())
+}
+
 pub fn ensure_schema(transaction: &rusqlite::Transaction<'_>, gate_path: &str) -> Result<()> {
     // Rollback can restore earlier metadata while retaining the current tables.
     // Only install on a fresh or upgraded spool. Validate existing objects as-is.
-    if crate::store::metadata(transaction, "gate_path")?.is_none()
+    if !has_diagnostics(transaction)?
         && !transaction
             .table_exists(None, "land_batch_wait")
             .map_err(map_database_error)?
@@ -145,7 +152,7 @@ pub fn record(
 }
 
 pub fn reason(connection: &Connection, run: &RunRecord) -> Result<Value> {
-    if run.kind != "land" || run.status != "queued" {
+    if run.kind != "land" || run.status != "queued" || !has_diagnostics(connection)? {
         return Ok(Value::Null);
     }
     let reason: Option<String> = connection

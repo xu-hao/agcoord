@@ -295,6 +295,7 @@ print(client.submit_land("github", 1, ["true"], **options))
                 DROP TABLE land_gate_paths;
                 DELETE FROM coordinator_meta WHERE key = 'gate_path';
             """)
+
         def schema():
             return db.execute("""
                 SELECT key FROM coordinator_meta WHERE key = 'gate_path'

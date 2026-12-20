@@ -2036,7 +2036,7 @@ pub fn open_protocol5(paths: &Paths) -> Result<Connection> {
         ));
     }
     validate_schema(&connection)?;
-    if metadata(&connection, "gate_path")?.is_some() {
+    if batch_wait::has_diagnostics(&connection)? {
         batch_wait::validate_schema(&connection)?;
     }
     ensure_land_batch_schema(&connection)?;

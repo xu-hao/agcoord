@@ -9,7 +9,8 @@ versioning; dates use ISO 8601.
   their environment and omit `PATH`. See the effective path in `agc list --json`.
   `agc full` and `agc land` warn when the declaration is missing. Waiting lands show
   the latest reason they missed a batch in `agc show`, JSON (`not_batched`) and TUI
-  detail, with variable names only.
+  detail, with variable names only. Offline native `status` on a pre-upgrade spool
+  reports no reason until the upgraded broker starts screening lands.
 
 - Commit startup placement-scope backfills atomically in one transaction. Brokers publish
   their own `starting` identity before opening the spool, and clients retry startup without
