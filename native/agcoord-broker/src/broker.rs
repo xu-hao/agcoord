@@ -1095,7 +1095,7 @@ impl Broker {
             let waited = overflow::waited(connection, &run.created_at)?;
             let excluded = exclusions.get(&run.run_id).unwrap_or(&none_excluded);
             for pool in &self.overflow_pools {
-                let resources = crate::claims::for_pool(connection, run, pool)?;
+                let resources = crate::claims::submitted_resources(connection, run)?;
                 let (offer, retry_in) = overflow::pool_offer_wait(
                     connection,
                     pool,
@@ -1477,20 +1477,6 @@ impl Broker {
             // published. Its ordinary overflow return must not restart that batch.
             status = "failed";
             failure_reason = Some(overflow::EXECUTOR_NOT_STARTED);
-        }
-        if matches!(status, "passed" | "failed")
-            && !crate::claims::overflow_complete(connection, &current)?
-        {
-            status = "failed";
-            exit_status = 125;
-            failure_reason = Some(overflow::EXECUTOR_FAILED);
-            self.log_finish(
-                &run.run_id,
-                &[
-                    "AGCoord: overflow executor ended without its required enforced usage receipt"
-                        .to_owned(),
-                ],
-            );
         }
         let retry = if stop.is_none() {
             crate::claims::retry(connection, &current, status, failure_reason, &self.paths)?
@@ -2889,7 +2875,7 @@ impl Broker {
             return Ok(());
         }
         if let Some(pool) = pool {
-            current.resources = crate::claims::for_pool(&connection, &current, pool)?;
+            current.resources = crate::claims::submitted_resources(&connection, &current)?;
             current.resource_receipt = resources::initial_receipt(&current.resources);
             connection
                 .execute(
@@ -3086,14 +3072,6 @@ impl Broker {
             );
             if let Some(pool) = pool {
                 environment.insert("AGCOORD_OVERFLOW_POOL".to_owned(), pool.name.clone());
-                let receipts = ["memory", "tmpfs"]
-                    .into_iter()
-                    .filter(|kind| pool.capabilities.contains(&format!("{kind}-receipts-v1")))
-                    .collect::<Vec<_>>();
-                environment.insert(
-                    "AGCOORD_OVERFLOW_RECEIPTS".to_owned(),
-                    serde_json::to_string(&receipts).unwrap(),
-                );
                 environment.insert(
                     "AGCOORD_OVERFLOW_MAX_RUNTIME".to_owned(),
                     pool.max_runtime.to_string(),

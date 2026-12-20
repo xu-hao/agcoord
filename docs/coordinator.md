@@ -643,8 +643,7 @@ environment (after stripping any caller-supplied `AGCOORD_OVERFLOW_*` variables)
 `AGCOORD_OVERFLOW_POOL`, `AGCOORD_OVERFLOW_MAX_RUNTIME` and `AGCOORD_OVERFLOW_MAX_START_WAIT` in
 seconds,
 `AGCOORD_OVERFLOW_RESOURCES` (the claim as a JSON object), `AGCOORD_OVERFLOW_CONTRACT` (the
-row's `resource_contract`, which gives each claim's kind and unit),
-`AGCOORD_OVERFLOW_RECEIPTS` (the pool's supported receipt kinds as a JSON list), and
+row's `resource_contract`, which gives each claim's kind and unit), and
 `AGCOORD_OVERFLOW_PRIVILEGED` (`1` when placed onto a `"privileged": true` pool, `0` on an
 unprivileged pool; unset on `local` runs). Variables a submission reserves for a run on this
 machine, such as the workstation key described under [GCP result cache](#gcp-result-cache), are

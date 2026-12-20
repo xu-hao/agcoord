@@ -562,199 +562,24 @@ pub fn insert(connection: &Connection, run_id: &str, decision: &Value) -> Result
     Ok(())
 }
 
-pub fn pool_claims(
-    resources: &BTreeMap<String, u64>,
-    submitted: &BTreeMap<String, u64>,
-    pool: &crate::overflow::Pool,
-    kind: impl Fn(&str) -> String,
-) -> BTreeMap<String, u64> {
-    let unmeasured = resources.iter().any(|(name, units)| {
-        submitted[name] > *units
-            && !pool
-                .capabilities
-                .contains(&format!("{}-receipts-v1", kind(name)))
-    });
-    if unmeasured {
-        submitted.clone()
-    } else {
-        resources.clone()
-    }
-}
-
-pub fn for_pool(
+/// Overflow always reserves and enforces the submitted envelope.
+pub fn submitted_resources(
     connection: &Connection,
     run: &RunRecord,
-    pool: &crate::overflow::Pool,
 ) -> Result<BTreeMap<String, u64>> {
+    resource_map(&decision(connection, run)?["submitted"]).ok_or_else(invalid)
+}
+
+/// Restore local admission after a pool refused before starting. A capped retry
+/// must retain its ceiling, while an ordinary attempt retains its recommendation.
+pub fn local_resources(connection: &Connection, run: &RunRecord) -> Result<BTreeMap<String, u64>> {
     let decision = decision(connection, run)?;
-    let submitted = resource_map(&decision["submitted"]).ok_or_else(invalid)?;
-    Ok(pool_claims(&run.resources, &submitted, pool, |name| {
-        run.resource_contract[name]["kind"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    }))
-}
-
-fn reduced_names<'a>(run: &'a RunRecord, decision: &Value) -> Vec<&'a str> {
-    run.resources
-        .iter()
-        .filter(|(name, units)| {
-            decision["submitted"][*name]
-                .as_u64()
-                .is_some_and(|cap| cap > **units)
-        })
-        .map(|(name, _)| name.as_str())
-        .collect()
-}
-
-fn overflow_event(run: &RunRecord, resource: &str, code: &str) -> bool {
-    run.resource_receipt["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|event| {
-            event["resource"] == resource && event["code"] == code && event["status"] == "recorded"
-        })
-}
-
-pub fn require_overflow_ready(connection: &Connection, run: &RunRecord) -> Result<()> {
-    let decision = decision(connection, run)?;
-    if reduced_names(run, &decision)
-        .iter()
-        .any(|name| !overflow_event(run, name, "overflow-enforced"))
-    {
-        return Err(AppError::new(
-            "broker-overflow-telemetry-required",
-            "a reduced overflow gate needs enforcement and measurement before its command starts",
-        ));
-    }
-    Ok(())
-}
-
-pub fn overflow_complete(connection: &Connection, run: &RunRecord) -> Result<bool> {
-    if !crate::overflow::live_placements(connection)?.contains_key(&run.run_id) {
-        return Ok(true);
-    }
-    let decision = decision(connection, run)?;
-    Ok(run
-        .resources
-        .iter()
-        .filter(|(name, units)| {
-            decision["submitted"][*name]
-                .as_u64()
-                .is_some_and(|cap| cap > **units)
-                || overflow_event(run, name, "overflow-enforced")
-        })
-        .all(|(name, _)| {
-            run.resource_receipt["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .rev()
-                .find(|event| {
-                    event["resource"] == *name
-                        && matches!(
-                            event["code"].as_str(),
-                            Some("overflow-enforced" | "overflow-measured")
-                        )
-                })
-                .is_some_and(|event| {
-                    event["code"] == "overflow-measured" && event["status"] == "recorded"
-                })
-        }))
-}
-
-pub fn record_overflow(
-    connection: &Connection,
-    run: &RunRecord,
-    pool: &crate::overflow::Pool,
-    value: &Value,
-) -> Result<()> {
-    let refused = || {
-        AppError::new(
-            "broker-overflow-resources-invalid",
-            "overflow telemetry does not match this attempt's enforced resource contract",
-        )
+    let key = if decision["retried"] == true {
+        "submitted"
+    } else {
+        "learned"
     };
-    if !keys(value, &["complete", "resources"]) || !value["complete"].is_boolean() {
-        return Err(refused());
-    }
-    let measurements = value["resources"]
-        .as_object()
-        .filter(|map| !map.is_empty())
-        .ok_or_else(refused)?;
-    let mut receipt = run.resource_receipt.clone();
-    for (name, measurement) in measurements {
-        let binding = &run.resource_contract[name];
-        let kind = binding["kind"].as_str().ok_or_else(refused)?;
-        if !keys(measurement, &["applied", "peak", "limit_hit", "oom_killed"])
-            || !matches!(kind, "memory" | "tmpfs")
-            || binding["unit"] != "bytes"
-            || binding["backend"].as_str().is_none()
-            || !pool.capabilities.contains(&format!("{kind}-receipts-v1"))
-            || measurement["applied"].as_u64() != run.resources.get(name).copied()
-            || measurement["peak"]
-                .as_u64()
-                .is_none_or(|peak| peak > i64::MAX as u64)
-            || !measurement["limit_hit"].is_boolean()
-            || !measurement["oom_killed"].is_boolean()
-            || (measurement["oom_killed"] == true
-                && (kind != "memory" || measurement["limit_hit"] != true))
-            || (value["complete"] == true && !overflow_event(run, name, "overflow-enforced"))
-        {
-            return Err(refused());
-        }
-        receipt["applied"][name] = measurement["applied"].clone();
-        let peak = measurement["peak"]
-            .as_u64()
-            .unwrap()
-            .max(receipt["peak"][name].as_u64().unwrap_or(0))
-            .max(if measurement["limit_hit"] == true {
-                run.resources[name]
-            } else {
-                0
-            });
-        receipt["peak"][name] = json!(peak);
-        let mut codes = vec![if value["complete"] == true {
-            ("usage", "overflow-measured")
-        } else {
-            ("prepare", "overflow-enforced")
-        }];
-        if measurement["limit_hit"] == true {
-            codes.push((
-                "usage",
-                if kind == "memory" {
-                    "memory-max-hit"
-                } else {
-                    "tmpfs-byte-limit-hit"
-                },
-            ));
-        }
-        if measurement["oom_killed"] == true {
-            codes.push(("usage", "memory-oom"));
-        }
-        for (stage, code) in codes {
-            let events = receipt["events"].as_array_mut().unwrap();
-            if matches!(code, "overflow-enforced" | "overflow-measured")
-                || !events.iter().any(|event| {
-                    event["resource"] == *name && event["stage"] == stage && event["code"] == code
-                })
-            {
-                events.push(json!({"at":now(connection)?,"backend":binding["backend"],"resource":name,"stage":stage,"status":"recorded","code":code}));
-            }
-        }
-    }
-    if !receipt_valid(&receipt, &run.resources) {
-        return Err(refused());
-    }
-    connection
-        .execute(
-            "UPDATE runs SET resource_receipt_json=?1 WHERE run_id=?2",
-            params![receipt.to_string(), run.run_id],
-        )
-        .map_err(map_database_error)?;
-    Ok(())
+    resource_map(&decision[key]).ok_or_else(invalid)
 }
 
 fn parse_peaks(raw: &str) -> Result<Value> {
@@ -1010,11 +835,8 @@ pub fn recover(connection: &Connection) -> Result<()> {
 pub fn gate_checkpoint(connection: &Connection, run: &RunRecord) -> Result<()> {
     let decision = decision(connection, run)?;
     let remote = crate::overflow::live_placements(connection)?.contains_key(&run.run_id);
-    if remote && !overflow_complete(connection, run)? {
-        return Err(AppError::new(
-            "resource-enforcement-failed",
-            "the overflow gate did not finish its enforced resource measurement",
-        ));
+    if remote {
+        return Ok(());
     }
     if decision["enabled"] != true
         || decision["retried"] == true
@@ -1023,7 +845,7 @@ pub fn gate_checkpoint(connection: &Connection, run: &RunRecord) -> Result<()> {
     {
         return Ok(());
     }
-    if !remote && run.resource_state.is_empty() {
+    if run.resource_state.is_empty() {
         return Ok(());
     }
     let state: i64 = connection
@@ -1033,7 +855,7 @@ pub fn gate_checkpoint(connection: &Connection, run: &RunRecord) -> Result<()> {
             |row| row.get(0),
         )
         .map_err(map_database_error)?;
-    if !remote && state != 2 {
+    if state != 2 {
         connection
             .execute(
                 "UPDATE run_claims SET sample_state=1 WHERE run_id=?1",

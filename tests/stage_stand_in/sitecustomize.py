@@ -14,7 +14,6 @@ signals first receives another SIGTERM; see :func:`_repeat_the_stop_before_it_is
 """
 
 import os
-import json
 import signal
 import threading
 
@@ -52,14 +51,6 @@ def _accept(stage, say):
 
 
 agcoord.overflow_image.report_stage = _accept
-
-
-def _accept_resources(receipt, say):
-    with open(os.path.join(os.environ["FAKE_STATE"], "resources.log"), "a", encoding="utf-8") as log:
-        log.write(json.dumps(receipt) + "\n")
-
-
-agcoord.overflow_image.report_resources = _accept_resources
 
 
 def _repeat_the_stop_before_it_is_ignored():

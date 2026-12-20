@@ -50,14 +50,6 @@ def cloud(tmp_path: Path) -> Cloud:
     return Cloud(tmp_path, "overflow-gcp-run")
 
 
-def test_cloud_run_refuses_advertised_receipts_before_anything_is_built(cloud: Cloud):
-    result = cloud.run("true", AGCOORD_OVERFLOW_RECEIPTS='["memory"]')
-    assert result.returncode == 125
-    assert "does not attest" in result.stderr
-    assert cloud.docker() == []
-    assert cloud.gcloud() == []
-
-
 def _task(cloud: Cloud) -> dict[str, object]:
     return cloud.job()["spec"]["template"]["spec"]["template"]["spec"]
 

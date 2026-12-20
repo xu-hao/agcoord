@@ -2751,25 +2751,6 @@ class CoordinatorClient:
             raise CoordinatorError("native broker returned an invalid child lease list")
         return result
 
-    def report_overflow_resources(self, receipt: Mapping[str, Any]) -> None:
-        """Report this attempt's enforced peaks and runtime-attested limit hits.
-
-        The broker verifies the executor's live process ancestry, resource contract,
-        and pool capabilities before accepting either preparation or final usage.
-        """
-        run_id = self._admitted_callback_run_id()
-        self._ensure_broker(allow_autostart=False)
-        owner_pid = os.getpid()
-        token = _process_start_token(owner_pid)
-        if token is None:
-            raise CoordinatorError("cannot identify overflow executor process")
-        result = self._native_invoke("overflow-resources", (
-            "--run-id", run_id, "--owner-pid", str(owner_pid),
-            "--owner-start-token", token, "--receipt-json", json.dumps(receipt),
-        ))
-        if result != {"run_id": run_id, "accepted": True}:
-            raise CoordinatorError("native broker returned an invalid overflow resource receipt")
-
     def report_overflow_stage(self, stage: str) -> str | None:
         """Report that the placed job this overflow executor carries reached ``stage``.
 

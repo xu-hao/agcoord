@@ -330,8 +330,6 @@ def main(arguments: Sequence[str] | None = None) -> int:
     try:
         command = command_line(args.command)
         placed = placement(os.environ)
-        if placed.receipts:
-            raise PlacementRefused("Batch does not attest enforced peaks and limit hits; do not advertise receipt capabilities")
         root = repository_root(Path.cwd())
         config = load_repository_config(root)
         tool = container_tool(args.runtime)

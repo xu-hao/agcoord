@@ -60,7 +60,6 @@ fn print_help() {
             "  {NAME} lease-request|lease-status|lease-list --state-dir PATH [OPTIONS]\n",
             "  {NAME} lease-release|lease-cancel --state-dir PATH [OPTIONS]\n",
             "  {NAME} overflow-stage --state-dir PATH [OPTIONS]\n",
-            "  {NAME} overflow-resources --state-dir PATH [OPTIONS]\n",
             "  {NAME} migrate|rollback --state-dir PATH\n\n",
             "Commands:\n",
             "  identity --json  Report the exact build and durable protocol identity\n",
@@ -88,7 +87,6 @@ fn print_help() {
             "  report           Durably report a land publication result\n",
             "  lease-*          Manage authenticated child CPU leases\n",
             "  overflow-stage   Record an overflow executor's stage report\n",
-            "  overflow-resources Record an overflow executor's enforced usage\n",
             "  migrate          Explicitly migrate an idle protocol-4 spool\n",
             "  rollback         Explicitly return an idle migrated spool to protocol 4"
         ),
@@ -1819,15 +1817,6 @@ pub(crate) fn dispatch_command(
         "overflow-stage" => {
             let (paths, request) = parse_overflow_stage(rest)?;
             store::report_overflow_stage(&paths, &request)
-        }
-        "overflow-resources" => {
-            let (rest, raw) = take_option(rest, "--receipt-json")?;
-            let receipt = serde_json::from_str(&raw)
-                .map_err(|_| AppError::usage("--receipt-json must be JSON"))?;
-            let mut options = rest;
-            options.extend(["--stage".to_owned(), "resources".to_owned()]);
-            let (paths, request) = parse_overflow_stage(&options)?;
-            store::report_overflow_resources(&paths, &request, &receipt)
         }
         "migrate" => store::migrate(&parse_state_only(rest)?),
         "rollback" => store::rollback(&parse_state_only(rest)?),

@@ -161,12 +161,11 @@
     {
       "id": "resources.learned-claims",
       "domain": "resources",
-      "description": "Verified object identities keep commands distinct; enforced peaks reduce byte claims only on measured destinations, with one accounted capped retry before any batch publication authority and callbacks compatible with released clients.",
+      "description": "Verified object identities keep commands distinct; enforced local peaks reduce byte claims while every pool uses submitted claims, with one capped retry before any batch publication authority and callbacks compatible with released clients.",
       "tests": {
         "rust_native": [
           "scheduler::learned_claims_use_three_enforced_samples_and_preserve_other_resources",
           "scheduler::learned_claims_memory_hit_retries_once_at_cap_at_the_original_sequence",
-          "scheduler::learned_claims_placement_and_pool_max_claim_use_the_learned_envelope",
           "scheduler::learned_claims_land_waits_for_a_fresh_measurement_before_publication",
           "scheduler::learned_claims_never_restart_a_land_after_publication_is_authoritative",
           "scheduler::learned_claims_never_restart_a_batch_after_a_follower_publishes",
@@ -175,14 +174,12 @@
           "scheduler::learned_claims_keep_flag_non_object_hex_literal",
           "scheduler::learned_claims_keep_path_non_object_hex_literal",
           "scheduler::learned_claims_unattested_overflow_uses_the_submitted_envelope",
-          "scheduler::learned_claims_attested_overflow_hit_retries_and_corrects_history",
-          "scheduler::learned_claims_second_overflow_placement_keeps_both_attempt_charges",
           "scheduler::learned_claims_released_0171_client_can_publish_after_a_reduced_gate",
-          "scheduler::learned_claims_attested_exit_137_without_a_hit_does_not_retry",
-          "scheduler::learned_claims_missing_final_overflow_receipt_is_not_a_memory_hit_or_sample",
           "scheduler::learned_claims_never_requeue_a_publishing_follower_when_its_leader_is_cancelled",
-          "scheduler::learned_claims_a_new_overflow_gate_requires_its_own_final_receipt",
-          "scheduler::learned_claims_incomplete_cap_receipts_do_not_train_history"
+          "scheduler::learned_claims_every_overflow_pool_uses_submitted_claims",
+          "scheduler::learned_claims_pool_max_claim_refuses_the_submitted_ceiling",
+          "scheduler::learned_claims_pool_waiting_demand_uses_submitted_claims_and_max_claim",
+          "scheduler::learned_claims_prestart_overflow_refusal_restores_local_learned_claim"
         ]
       }
     },

@@ -2644,7 +2644,7 @@ pub fn overflow_blockers(
     let excluded = crate::overflow::excluded_pools(connection, &run.run_id)?;
     let mut reasons = Vec::new();
     for pool in pools {
-        let resources = crate::claims::for_pool(connection, run, pool)?;
+        let resources = crate::claims::submitted_resources(connection, run)?;
         match crate::overflow::pool_offer(
             connection,
             pool,
@@ -3829,34 +3829,12 @@ pub fn report_overflow_stage(paths: &Paths, request: &OverflowStageRequest) -> R
         .map_err(map_database_error)?;
     let run = load_run(&connection, &request.run_id)?;
     let pool = verified_overflow_executor(&connection, &owner, &run, request)?;
-    if request.stage == "running" {
-        crate::claims::require_overflow_ready(&connection, &run)?;
-    }
     let now = crate::overflow::clock(&connection, &paths.state_dir)?;
     let at = crate::overflow::record_stage(&connection, &run, &pool, &request.stage, &now)?;
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
     Ok(json!({"run_id": run.run_id, "stage": request.stage, "at": at}))
-}
-
-pub fn report_overflow_resources(
-    paths: &Paths,
-    request: &OverflowStageRequest,
-    receipt: &Value,
-) -> Result<Value> {
-    let owner = owner_info(paths)?;
-    let connection = open_protocol5(paths)?;
-    connection
-        .execute_batch("BEGIN IMMEDIATE")
-        .map_err(map_database_error)?;
-    let run = load_run(&connection, &request.run_id)?;
-    let pool = verified_overflow_executor(&connection, &owner, &run, request)?;
-    crate::claims::record_overflow(&connection, &run, &pool, receipt)?;
-    connection
-        .execute_batch("COMMIT")
-        .map_err(map_database_error)?;
-    Ok(json!({"run_id":run.run_id,"accepted":true}))
 }
 
 fn verified_overflow_executor(
@@ -4490,13 +4468,7 @@ fn validate_placement_claims(
                 .is_none_or(|allowed| allowed.contains(&pool.name))
             {
                 let runtime = pool.runtime();
-                let pool_resources =
-                    crate::claims::pool_claims(resources, submitted, pool, |name| {
-                        owner
-                            .resource_bindings
-                            .get(name)
-                            .map_or_else(|| "generic".to_owned(), |binding| binding.kind.clone())
-                    });
+                let pool_resources = submitted.clone();
                 match crate::overflow::budget_never_covers(pool, &pool_resources) {
                     Some(refusal) => {
                         if runtime.satisfies(&pool_resources, &required_capabilities) {
