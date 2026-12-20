@@ -2732,11 +2732,12 @@ mod tests {
                 (&commits as *const AtomicUsize).cast_mut().cast(),
             );
         }
-        record_missing_placement_scopes(&connection).unwrap();
+        let backfilled = record_missing_placement_scopes(&connection);
         // SAFETY: removing the hook ends SQLite's access to the borrowed counter.
         unsafe {
             rusqlite::ffi::sqlite3_commit_hook(connection.handle(), None, std::ptr::null_mut());
         }
+        backfilled.unwrap();
         assert_eq!(
             connection
                 .query_row("SELECT COUNT(*) FROM run_placement_scopes", [], |r| r
