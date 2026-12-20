@@ -17698,6 +17698,39 @@ fn learned_claims_identity_removes_full_git_ids_but_keeps_commands_distinct() {
     fixture.finish("third", GIB);
 }
 
+fn assert_non_object_hex_stays_literal(argument: impl Fn(&str) -> String) {
+    let fixture = LearnedClaimsFixture::new();
+    let mut command = fixture.command();
+    command.push(argument(&"a".repeat(40)));
+    for index in 0..3 {
+        let id = format!("hex-sample-{index}");
+        fixture.submit(&id, command.clone(), 8 * GIB, &[]);
+        fixture.finish(&id, GIB);
+    }
+    let original = status(&fixture.state, "hex-sample-2");
+    *command.last_mut().unwrap() = argument(&"b".repeat(40));
+    let changed = fixture.submit("another-dataset", command, 8 * GIB, &[]);
+    assert_ne!(changed["claim_identity"], original["claim_identity"]);
+    assert_eq!(changed["claim_basis"]["memory"]["samples"], 0);
+    assert_eq!(changed["resources"]["memory"], 8 * GIB);
+    fixture.finish("another-dataset", GIB);
+}
+
+#[test]
+fn learned_claims_keep_standalone_non_object_hex_literal() {
+    assert_non_object_hex_stays_literal(str::to_owned);
+}
+
+#[test]
+fn learned_claims_keep_flag_non_object_hex_literal() {
+    assert_non_object_hex_stays_literal(|id| format!("--dataset={id}"));
+}
+
+#[test]
+fn learned_claims_keep_path_non_object_hex_literal() {
+    assert_non_object_hex_stays_literal(|id| format!("--dataset=/data/{id}/input"));
+}
+
 #[test]
 fn learned_claims_memory_hit_retries_once_at_cap_at_the_original_sequence() {
     let fixture = LearnedClaimsFixture::new();
