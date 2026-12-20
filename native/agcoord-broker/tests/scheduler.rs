@@ -18709,7 +18709,7 @@ fn learned_claims_never_restart_a_land_after_publication_is_authoritative() {
     assert_eq!(ended["status"], "failed");
 }
 
-fn assert_batch_publication_prevents_claim_retry(finish_follower: bool) {
+fn assert_batch_publication_prevents_claim_retry(finish_follower: bool, cancel_leader: bool) {
     let fixture = LearnedClaimsFixture::new();
     for index in 0..3 {
         let id = format!("land-sample-{index}");
@@ -18861,6 +18861,34 @@ fn assert_batch_publication_prevents_claim_retry(finish_follower: bool) {
         status(&fixture.state, "batch-leader")["phase"],
         "publishing"
     );
+    if cancel_leader {
+        let cancelled = run(&[
+            "cancel",
+            "--state-dir",
+            state_argument(&fixture.state),
+            "--run-id",
+            "batch-leader",
+        ]);
+        assert!(
+            cancelled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cancelled.stderr)
+        );
+        wait_status(&fixture.state, "batch-leader", "cancelled");
+        let follower = status(&fixture.state, "batch-follower");
+        assert_eq!(
+            follower["status"], "failed",
+            "a published batch member restarted after cancellation: {follower}"
+        );
+        assert!(
+            !follower["batch"]["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|member| member["status"] == "requeued")
+        );
+        return;
+    }
     if finish_follower {
         let result = callback(
             "batch-finish",
@@ -18917,12 +18945,17 @@ fn assert_batch_publication_prevents_claim_retry(finish_follower: bool) {
 
 #[test]
 fn learned_claims_never_restart_a_batch_after_a_follower_publishes() {
-    assert_batch_publication_prevents_claim_retry(false);
+    assert_batch_publication_prevents_claim_retry(false, false);
 }
 
 #[test]
 fn learned_claims_never_restart_a_batch_after_a_published_follower_finishes() {
-    assert_batch_publication_prevents_claim_retry(true);
+    assert_batch_publication_prevents_claim_retry(true, false);
+}
+
+#[test]
+fn learned_claims_never_requeue_a_publishing_follower_when_its_leader_is_cancelled() {
+    assert_batch_publication_prevents_claim_retry(false, true);
 }
 
 #[test]
