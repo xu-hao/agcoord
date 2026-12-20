@@ -1678,6 +1678,7 @@ def test_clients_retry_expected_starting_owner_until_serving(tmp_path, monkeypat
     checkout = tmp_path / "checkout"
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
     transitions = []
+    clock = [0.0]
     with (state / "broker.lock").open("w+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         def publish():
@@ -1687,9 +1688,11 @@ def test_clients_retry_expected_starting_owner_until_serving(tmp_path, monkeypat
             lock.flush()
         publish()
         def serve(_interval):
+            clock[0] += 1.0
             transitions.append("serving")
             record["phase"] = "serving"
             publish()
+        monkeypatch.setattr(queue.time, "monotonic", lambda: clock[0])
         monkeypatch.setattr(queue.time, "sleep", serve)
         client = CoordinatorClient(state_dir=state, autostart=False)
         if command == "snapshot":
