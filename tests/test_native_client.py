@@ -1576,14 +1576,22 @@ def test_client_reads_inspect_once_per_operation_and_once_across_multipage_read_
 
 
 @pytest.mark.parametrize("different_identity", [False, True])
+@pytest.mark.parametrize("spool_exists", [False, True])
 def test_locked_starting_owner_is_identified_before_the_spool_exists(
-    tmp_path, different_identity,
+    tmp_path, different_identity, spool_exists,
 ):
     import fcntl
+    from conftest import RunningCoordinator
 
     state = tmp_path / "starting"
     executable = native_broker_executable()
     write_broker_config(state, native_broker={"path": str(executable), "allow_development": True})
+    if spool_exists:
+        broker = RunningCoordinator(state, idle_timeout=None)
+        try:
+            broker.start()
+        finally:
+            broker.stop()
     identity = NativeBrokerCommand.select(NativeBrokerConfig(path=str(executable), allow_development=True)).identity
     token = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19]
     with (state / "broker.lock").open("w+") as lock:
@@ -1612,6 +1620,12 @@ def test_lock_with_a_dead_owners_record_is_transient_not_a_mismatch(tmp_path):
     state = tmp_path / "stale"
     executable = native_broker_executable()
     write_broker_config(state, native_broker={"path": str(executable), "allow_development": True})
+    from conftest import RunningCoordinator
+    broker = RunningCoordinator(state, idle_timeout=None)
+    try:
+        broker.start()
+    finally:
+        broker.stop()
     with (state / "broker.lock").open("w+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         lock.write(
