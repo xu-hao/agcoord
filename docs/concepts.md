@@ -67,8 +67,10 @@ Exact rules: [repository lanes and resources](coordinator.md#repository-lanes-an
 A job *claims* resources with `--resource name=units`, and every job implicitly claims one
 `jobs` slot. The broker's `config.json` declares *capacities*, the total units of each name
 the machine hands out. Admission is arithmetic: a job starts when, for every name it claims,
-the units already held plus its own fit under the capacity. A name with no capacity is refused
-at submission, and so is a claim larger than the capacity, because neither could ever run.
+the units already held plus its own fit under the capacity. Submitted memory and tmpfs values
+are ceilings: the broker can learn smaller effective claims from receipts, using the
+[learned claim rule](#learned-memory-and-tmpfs-claims). A name with no capacity, or an effective
+claim that no allowed runtime can hold, is refused at submission.
 
 Jobs are admitted *first fit* in submission order: whatever fits starts, and nothing is held
 back for a job that does not fit yet. A large job can therefore keep waiting while later,
