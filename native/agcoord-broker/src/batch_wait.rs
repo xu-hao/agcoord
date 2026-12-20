@@ -39,9 +39,13 @@ const SCHEMA: &str = "
     END;";
 
 pub fn ensure_schema(transaction: &rusqlite::Transaction<'_>, gate_path: &str) -> Result<()> {
-    // The first owner after a release upgrade installs both tables and the trigger
-    // together with the setting. A current spool must already have all three.
-    if crate::store::metadata(transaction, "gate_path")?.is_none() {
+    // Rollback can restore earlier metadata while retaining the current tables.
+    // Only install on a fresh or upgraded spool. Validate existing objects as-is.
+    if crate::store::metadata(transaction, "gate_path")?.is_none()
+        && !transaction
+            .table_exists(None, "land_batch_wait")
+            .map_err(map_database_error)?
+    {
         transaction
             .execute_batch(SCHEMA)
             .map_err(map_database_error)?;
