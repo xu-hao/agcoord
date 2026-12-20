@@ -18118,19 +18118,32 @@ fn learned_claims_tmpfs_limit_retries_once_and_raises_the_next_tmpfs_claim() {
     let fixture = LearnedClaimsFixture::new();
     fixture.seed();
     let row = fixture.submit("tmpfs-hit", fixture.command(), 8 * GIB, &[]);
-    let mut receipt = row["resource_receipt"].clone();
-    receipt["peak"]["tmpfs"] = json!(GIB);
-    receipt["events"].as_array_mut().unwrap().push(json!({
-        "at":row["started_at"],"backend":"cgroup-v2","resource":"tmpfs",
-        "stage":"usage","status":"recorded","code":"tmpfs-byte-limit-hit"
-    }));
-    let database = Connection::open(fixture.state.join("queue.sqlite3")).unwrap();
-    database
-        .execute(
-            "UPDATE runs SET resource_receipt_json=?1 WHERE run_id='tmpfs-hit'",
-            params![receipt.to_string()],
-        )
+    let scratch = fs::read_dir(fixture.state.join("cgroup-v2"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("scratch-")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(scratch.len(), 1);
+    // The existing fixture counts logical file lengths. A sparse file reaches its
+    // fake limit without allocating or writing a GiB, and the broker owns the receipt.
+    File::create(scratch[0].join("sparse-limit"))
+        .unwrap()
+        .set_len(GIB)
         .unwrap();
+    wait_for(|| {
+        status(&fixture.state, "tmpfs-hit")["resource_receipt"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["code"] == "tmpfs-byte-limit-hit")
+    });
     fs::remove_file(&fixture.entered).unwrap();
     signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
     wait_for(|| status(&fixture.state, "tmpfs-hit")["memory_retry"] == true);
