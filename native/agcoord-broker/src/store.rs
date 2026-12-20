@@ -3865,7 +3865,7 @@ fn verified_overflow_executor(
     run: &RunRecord,
     request: &OverflowStageRequest,
 ) -> Result<Pool> {
-    let pool = crate::overflow::live_placements(&connection)?
+    let pool = crate::overflow::live_placements(connection)?
         .get(&run.run_id)
         .and_then(|name| owner.overflow_pools.iter().find(|pool| pool.name == *name))
         .cloned();

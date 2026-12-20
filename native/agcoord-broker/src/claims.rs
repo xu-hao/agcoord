@@ -671,9 +671,9 @@ pub fn record_overflow(
             || binding["backend"].as_str().is_none()
             || !pool.capabilities.contains(&format!("{kind}-receipts-v1"))
             || measurement["applied"].as_u64() != run.resources.get(name).copied()
-            || !measurement["peak"]
+            || measurement["peak"]
                 .as_u64()
-                .is_some_and(|peak| peak <= i64::MAX as u64)
+                .is_none_or(|peak| peak > i64::MAX as u64)
             || !measurement["limit_hit"].is_boolean()
             || !measurement["oom_killed"].is_boolean()
             || (measurement["oom_killed"] == true
