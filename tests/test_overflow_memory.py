@@ -79,13 +79,16 @@ def test_parent_counters_survive_child_removal_and_batch_final_step(tmp_path, mo
         'id': '#!/bin/sh\necho 0\n',
         'busctl': f'''#!{sys.executable}
 from pathlib import Path
-p=Path({str(group)!r});p.mkdir()
-for name,value in [('memory.max','1024'),('memory.peak','0'),('memory.events','oom_kill 0\\n')]:
-    (p/name).write_text(value)
+Path({str(group.with_suffix('.pending'))!r}).touch()
 ''',
         'systemctl': f'''#!{sys.executable}
 import sys, shutil
+from pathlib import Path
 if 'show' in sys.argv: print('/{group.name}')
+elif 'start' in sys.argv:
+    p=Path({str(group)!r});p.mkdir()
+    for name,value in [('memory.max','1024'),('memory.peak','0'),('memory.events','oom_kill 0\\n')]:
+        (p/name).write_text(value)
 else: shutil.rmtree({str(group)!r})
 ''',
     }

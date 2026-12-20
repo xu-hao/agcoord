@@ -60,7 +60,9 @@ fi
 case "$driver" in
 systemd)
     if [ "$action" = prepare ]; then
-        busctl $user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' "$unit" fail 2 MemoryAccounting b true MemoryMax t "$limit" 0 >/dev/null
+        busctl $user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' "$unit" fail 3 MemoryAccounting b true MemoryMax t "$limit" StopWhenUnneeded b false 0 >/dev/null
+        # StartTransientUnit returns a queued job, not an activation barrier.
+        systemctl $user start "$unit"
     fi
     group=/sys/fs/cgroup$(systemctl $user show "$unit" --property=ControlGroup --value)
     test "$group" != /sys/fs/cgroup
@@ -99,7 +101,7 @@ action=$1; unit=$2; limit=$3; tool=$4; image=$5; program=$6
 if [ "$(id -u)" = 0 ] || [ "${tool##*/}" = podman ] || "$tool" info --format '{{json .SecurityOptions}}' | grep -q rootless; then
     exec sh -c "$program" agcoord-memory "$action" "$unit" "$limit" "$tool"
 fi
-exec "$tool" run --rm --privileged --user=0 --entrypoint=chroot \
+exec "$tool" run --rm --privileged --cgroupns=private --user=0 --entrypoint=chroot \
     --mount=type=bind,source=/,target=/agcoord-host \
     "$image" /agcoord-host /bin/sh -c "$program" agcoord-memory "$action" "$unit" "$limit" "$tool"
 '''
