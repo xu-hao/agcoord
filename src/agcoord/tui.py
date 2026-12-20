@@ -230,9 +230,7 @@ def _overflow_pools_summary(snapshot: dict) -> str:
         if pool.get("available") is False:
             since = pool.get("unavailable_since")
             items.insert(0, f"unavailable since {since}" if since else "unavailable")
-        if _memory_learning_text(pool):
-        text += " · " + _memory_learning_text(pool)
-    backoff = pool.get("capacity_backoff")
+        backoff = pool.get("capacity_backoff")
         if isinstance(backoff, dict) and backoff.get("until"):
             items.insert(0, f"backing off until {backoff['until']}")
         if _memory_learning_text(pool):
@@ -461,9 +459,7 @@ def _runtimes(snapshot: dict) -> list[dict]:
     for pool in snapshot.get("overflow_pools") or ():
         if not isinstance(pool, dict) or not pool.get("name"):
             continue
-        if _memory_learning_text(pool):
-        text += " · " + _memory_learning_text(pool)
-    backoff = pool.get("capacity_backoff")
+        backoff = pool.get("capacity_backoff")
         if draining:
             status = draining
         elif pool.get("available") is False:
