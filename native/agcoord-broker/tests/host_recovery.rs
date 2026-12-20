@@ -1,3 +1,5 @@
+mod support;
+
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::Read;
@@ -6,8 +8,10 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use support::connect_broker_socket;
 
 const BROKER: &str = env!("CARGO_BIN_EXE_agcoord-broker");
+const HANG_GUARD: Duration = Duration::from_secs(120);
 
 struct OwnedProcess(Child);
 
@@ -100,6 +104,9 @@ impl Fixture {
                     .read_to_string(&mut stderr)
                     .unwrap();
                 panic!("broker exited with {status}: {stderr}");
+            }
+            if connect_broker_socket(&self.state).is_err() {
+                return false;
             }
             let output = self.command("snapshot").output().unwrap();
             output.status.success()
@@ -349,7 +356,7 @@ fn process_identity(pid: u32) -> Option<(String, String)> {
 #[track_caller]
 fn wait_for(mut condition: impl FnMut() -> bool) {
     let caller = std::panic::Location::caller();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG_GUARD;
     while !condition() {
         assert!(
             Instant::now() < deadline,

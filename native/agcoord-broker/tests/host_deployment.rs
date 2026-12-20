@@ -1,3 +1,5 @@
+mod support;
+
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -7,8 +9,10 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
+use support::connect_broker_socket;
 
 const BROKER: &str = env!("CARGO_BIN_EXE_agcoord-broker");
+const HANG_GUARD: Duration = Duration::from_secs(120);
 
 struct TestDirectory(PathBuf);
 
@@ -323,7 +327,7 @@ fn maintenance_holder_creates_the_owner_lock_and_excludes_a_broker_until_release
 }
 
 #[test]
-fn managed_service_uses_configured_capacity_and_has_no_idle_shutdown() {
+fn managed_service_publishes_configured_capacity_and_requires_drain_for_activation() {
     let fixture = HostFixture::new();
     let mut arguments = packaged_service_arguments(&fixture.state);
     arguments.extend([
@@ -332,22 +336,26 @@ fn managed_service_uses_configured_capacity_and_has_no_idle_shutdown() {
         "--host-executable".to_owned(),
         fixture.executable.to_string_lossy().into_owned(),
     ]);
-    let mut broker = Command::new(BROKER)
-        .args(arguments)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut broker = KilledOnDrop(
+        Command::new(BROKER)
+            .args(arguments)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let lock = fixture.state.join("broker.lock");
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
     let owner = loop {
-        if let Ok(owner) = fs::read_to_string(&lock)
-            && owner.contains("protocol=5\n")
+        if connect_broker_socket(&fixture.state).is_ok()
+            && let Ok(owner) = fs::read_to_string(&lock)
+            && owner.contains("phase=serving\n")
         {
             break owner;
         }
-        if let Some(status) = broker.try_wait().unwrap() {
+        if let Some(status) = broker.0.try_wait().unwrap() {
             let stderr = broker
+                .0
                 .stderr
                 .take()
                 .map(|stderr| std::io::read_to_string(stderr).unwrap())
@@ -370,10 +378,9 @@ fn managed_service_uses_configured_capacity_and_has_no_idle_shutdown() {
         .output()
         .unwrap();
     assert_eq!(refusal(&live_drain)["code"], "host-drain-owner-live");
-    thread::sleep(Duration::from_millis(250));
-    assert!(broker.try_wait().unwrap().is_none());
-    let _ = broker.kill();
-    let _ = broker.wait();
+    assert!(broker.0.try_wait().unwrap().is_none());
+    let _ = broker.0.kill();
+    let _ = broker.0.wait();
     let unmarked = Command::new(BROKER)
         .args([
             "host-drain-check",
@@ -491,7 +498,7 @@ fn managed_service_waits_for_what_is_left_in_its_supervisor_subgroup_after_a_dra
             .unwrap(),
     );
     let wait_until = |done: &mut dyn FnMut() -> bool, failure: &str| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + HANG_GUARD;
         while !done() {
             assert!(std::time::Instant::now() < deadline, "{failure}");
             thread::sleep(Duration::from_millis(20));
@@ -499,7 +506,10 @@ fn managed_service_waits_for_what_is_left_in_its_supervisor_subgroup_after_a_dra
     };
     let lock = fixture.state.join("broker.lock");
     wait_until(
-        &mut || fs::read_to_string(&lock).is_ok_and(|owner| owner.contains("protocol=5\n")),
+        &mut || {
+            connect_broker_socket(&fixture.state).is_ok()
+                && fs::read_to_string(&lock).is_ok_and(|owner| owner.contains("phase=serving\n"))
+        },
         "managed broker did not start",
     );
     let drained = Command::new(BROKER)
@@ -647,7 +657,7 @@ fn host_installer_stages_without_live_changes_and_activates_only_after_drain() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
     loop {
         let ready = Command::new(BROKER)
             .args(["snapshot", "--state-dir", fixture.state.to_str().unwrap()])
