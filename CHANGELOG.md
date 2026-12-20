@@ -5,6 +5,13 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Hosts can set `gate_path` in the broker-only `gate.json` for local gates that declare
+  their environment and omit `PATH`. See the effective path in `agc list --json`.
+  `agc full` and `agc land` warn when the declaration is missing. Waiting lands show
+  the latest reason they missed a batch in `agc show`, JSON (`not_batched`) and TUI
+  detail, with variable names only. Offline native `status` on a pre-upgrade spool
+  reports no reason until the upgraded broker starts screening lands.
+
 - Added: memory and tmpfs claims learn from up to 20 recent enforced receipts within
   14 days, using the highest peak plus 25%, rounded up to a GiB and capped by the
   submitted claim. Local admission and enforcement use the learned envelope after three samples.
