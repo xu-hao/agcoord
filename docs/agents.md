@@ -286,10 +286,11 @@ repository, kind, and command, the broker may reserve and enforce less, using th
 can accommodate the command's largest expected use. Use `--no-learned-claims` when a
 submission must use that exact envelope.
 
-An overflow pool without the required enforced-usage telemetry uses the submitted
-envelope. SSH can attest memory on configured cgroup v2 destinations; Batch and Cloud
-Run currently use submitted claims. See [measured overflow claims](coordinator.md#measured-overflow-claims)
-for the supported destinations and pool capabilities.
+Every overflow pool runs at all submitted claims, including SSH, Batch, Cloud Run
+and custom executors, regardless of capabilities. Pool capacity, `max_claim`, budget
+reservations and waiting demand use that envelope. Learning applies to local
+admission and enforcement. Attested overflow learning is deferred to
+[overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
 
 `agc show` and the TUI display the claim identity, submitted resources, learned
 resources, and basis for each byte resource. For the example with an 8 GiB ceiling
@@ -306,8 +307,12 @@ JSON exposes `claim_identity`, `submitted_resources`, `learned_resources`,
 `claim_basis` (`samples` and `highest_peak` per resource), `claim_learning`,
 `memory_retry`, and `memory_retry_receipt`. `resources` and the receipt's `requested`
 are the effective envelope for the current attempt. They show the submitted envelope
-on an unmeasured destination and after a limit-hit retry; `learned_resources` retains the first recommendation
-and `memory_retry_receipt` retains the hit attempt's receipt. A retry appears in the
+on every overflow destination and after a limit-hit retry; `learned_resources` retains the first recommendation
+and `memory_retry_receipt` retains the hit attempt's receipt. Readable show and the
+TUI modal print this prior receipt under `Memory retry receipt`, including its
+applied limit, peak and hit events. A pre-start overflow refusal returns the row
+to local admission at its learned claim, unless it already used its capped retry.
+A retry appears in the
 log as:
 
 ```text

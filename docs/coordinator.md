@@ -900,52 +900,19 @@ record, for three budget days after it settles. Any command that opens the spool
 serving broker, adds the stage columns to a placements table written before they existed, so
 `agc show` reads such a spool before its broker is restarted.
 
-#### Measured overflow claims
+#### Overflow claims
 
-A pool may advertise `memory-receipts-v1` or `tmpfs-receipts-v1` in `capabilities`
-only when its executor implements that receipt contract. Before considering capacity,
-`max_claim`, and budget, the broker selects the learned envelope if all reduced
-resource kinds have receipt support; otherwise it selects all submitted claims.
-Local scheduling still uses its learned envelope. An unmeasured destination cannot
-gain admission using a smaller recommendation that it cannot safely enforce and observe.
+Every pool uses all submitted claims. This applies to placement, capacity and
+`max_claim` checks, executor limits, budget reservations, and waiting demand,
+regardless of the pool's capabilities. Local admission and enforcement continue
+to use learned claims. A pre-start overflow refusal restores the local claim
+before considering whether the job has another allowed runtime, preserving its
+row and sequence; a row already retried at the ceiling stays at the ceiling.
 
-| Destination | Learned claims |
-| --- | --- |
-| Local native cgroup enforcement | Memory and tmpfs |
-| SSH with `memory-receipts-v1` | Memory, when the SSH user can inspect the container's live PID and read its cgroup v2 `memory.max`, `memory.peak`, and `memory.events`; Python 3 is also required on the destination |
-| SSH without that capability | Submitted envelope |
-| Google Cloud Batch and Cloud Run | Submitted envelope; these executors do not provide the required attestation |
-| Custom executor | Only the resource kinds for which it implements and advertises this contract |
-
-SSH does not advertise or implement `tmpfs-receipts-v1`. If tmpfs would also be
-reduced, a memory-only SSH pool uses the submitted envelope. Cloud executors refuse
-receipt capabilities before building or submitting a job. A configured SSH observer
-that cannot establish its kernel attribution refuses before the carried command starts.
-No feature name alone supplies telemetry.
-
-An executor uses `CoordinatorClient.report_overflow_resources(receipt)` (native command
-`overflow-resources --receipt-json JSON`) with this exact shape:
-
-```json
-{"complete":false,"resources":{"memory":{"applied":2147483648,"peak":0,"limit_hit":false,"oom_killed":false}}}
-```
-
-Keys inside `resources` are the row's resource names, including configured aliases.
-`applied` must equal that attempt's effective claim. The broker verifies live executor
-ancestry and the advertised kind. Every reduced resource needs this preparation before
-`running` is accepted, and a final enforced peak with `complete:true` before a gate can
-publish or its command can finish with a verdict. Missing final telemetry is an
-infrastructure failure, excluded from learning. A new preparation requires its own
-final receipt; completion of an earlier gate cannot satisfy it. This also excludes
-unfinished prepared measurements at the submitted ceiling from history. Ordinary
-unmeasured executors at the ceiling need no receipt. Reports from an ended attempt are refused.
-The SSH observer holds the supervisor after command completion to read the final kernel
-peak before reclamation. The runtime's OOM-killed state also attests a hit at least as
-high as the enforced limit when the cgroup has already disappeared. An ordinary exit 137
-does not attest a hit. Only attested hits feed the capped retry and corrective sample.
-Settled charges are archived before a retry's placement, so both attempts count against
-the pool budget and the second placement has its own reservation.
-
+Overflow executors report stages, not enforced usage or limit hits. Their
+receipts therefore do not train history or trigger memory retries. Exit 137
+alone never proves a memory hit. Trusted attested overflow learning is deferred
+to [overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
 
 #### Preparing jobs
 

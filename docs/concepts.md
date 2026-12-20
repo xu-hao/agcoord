@@ -126,18 +126,14 @@ memory envelope. CPU, jobs, and inode claims stay as submitted.
 
 For example, memory peaks of 1.2, 2.1, and 2.6 GiB produce a 4 GiB claim from an
 8 GiB submission: `ceil(2.6 × 1.25) = 4`. Local admission uses this recommendation.
-An overflow destination uses it only when its executor attests enforcement, peaks,
-and limit hits for every reduced resource. Otherwise that destination uses the
-submitted envelope. Placement, pool `max_claim`, enforcement, and budget reservations
-all use the envelope selected for that destination. The ceiling need not fit a
-destination that can safely use the learned claim.
-
-Local cgroup memory and tmpfs enforcement support learning. SSH pools can opt into
-memory receipts with `memory-receipts-v1`; they require a destination-side Python 3
-observer and readable, attributable cgroup v2 memory counters. SSH does not attest
-tmpfs peaks or byte-limit hits. Google Cloud Batch, Cloud Run, and custom executors
-without receipt support use submitted claims. An executor's exit 137 is never
-treated as evidence of a memory hit. See [measured overflow claims](coordinator.md#measured-overflow-claims).
+Every overflow pool uses all submitted claims, regardless of its executor or
+capabilities. Placement, pool `max_claim` checks, enforcement, budget reservations,
+and pool waiting demand use that submitted envelope. A pool whose `max_claim` is
+below the submitted claim cannot take the row, even when it could hold the local
+recommendation. Local cgroup memory and tmpfs admission and enforcement keep learning.
+Overflow attempts supply no learning samples or memory-hit retries; exit 137 alone
+is never evidence of a memory hit. Attested overflow learning is tracked in
+[overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
 
 The identity contains the stable repository id, row kind, and command arguments.
 It excludes the worktree, branch, head, label, and environment. A full 40- or
@@ -168,7 +164,9 @@ gate obtains a fresh broker measurement before publication; released 0.17.1 clie
 can finish this checkpoint without handling a new pending refusal. A limit hit refuses
 publication and returns it for the capped retry. Once any member of a land batch gains
 publication authority, no member of that batch restarts, including after that member
-has finished. Both overflow attempts retain their budget charges. If no allowed
+has finished. A pre-start overflow refusal restores the local learned claim before
+checking whether the row can return to its original queue position. A row already
+retried at the ceiling stays at the ceiling. If no allowed
 runtime can hold the ceiling, the row fails with
 `memory-retry-unavailable` instead of queuing an impossible retry. A second hit, or a
 hit when already using the submitted claim, follows the ordinary failure behavior.
