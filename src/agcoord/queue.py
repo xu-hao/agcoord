@@ -1512,18 +1512,14 @@ class CoordinatorClient:
         command: str,
         arguments: Sequence[str] = (),
     ) -> Any:
-        while True:
-            try:
-                return self._native_callback_command().invoke(
-                    command,
-                    state_dir=self.paths.state_dir,
-                    arguments=arguments,
-                )
-            except NativeClientError as exc:
-                if exc.code == "broker-claim-sample-pending":
-                    time.sleep(0.01)
-                    continue
-                raise CoordinatorError(str(exc), code=exc.code) from exc
+        try:
+            return self._native_callback_command().invoke(
+                command,
+                state_dir=self.paths.state_dir,
+                arguments=arguments,
+            )
+        except NativeClientError as exc:
+            raise CoordinatorError(str(exc), code=exc.code) from exc
 
     def _admitted_callback_run_id(self) -> str:
         run_id = os.environ.get(RUN_ID_ENV)

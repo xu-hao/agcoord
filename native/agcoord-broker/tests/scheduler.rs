@@ -18081,12 +18081,12 @@ fn learned_claims_land_waits_for_a_fresh_measurement_before_publication() {
         &leaf.join("memory.events"),
         "high 0\nmax 1\noom 0\noom_kill 0\noom_group_kill 0\n",
     );
-    // The first phase callback requests a new sample, even if the periodic sample
-    // has already seen the event. Its acknowledgement is an event, not a timer.
-    let pending = phase("publishing");
+    // The callback waits for a fresh sample inside the broker's subprocess
+    // transport, so released clients never receive the private pending response.
+    let refused = phase("publishing");
     assert_eq!(
-        serde_json::from_slice::<Value>(&pending.stderr).unwrap()["code"],
-        "broker-claim-sample-pending"
+        serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
+        "broker-learned-limit-hit"
     );
     assert_eq!(status(&fixture.state, "guarded-land")["phase"], "gating");
     wait_for(|| {
