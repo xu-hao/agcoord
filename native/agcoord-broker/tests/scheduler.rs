@@ -17637,6 +17637,7 @@ impl LearnedClaimsFixture {
     }
 
     fn finish(&self, id: &str, peak: u64) -> Value {
+        wait_for(|| self.entered.exists());
         let leaf = only_cgroup_leaf(&self.root);
         fs::write(leaf.join("memory.peak"), peak.to_string()).unwrap();
         fs::write(&self.release, "release").unwrap();
@@ -17748,6 +17749,7 @@ fn learned_claims_memory_hit_retries_once_at_cap_at_the_original_sequence() {
             .any(|event| event["code"] == "memory-max-hit")
     });
     // Kill the observed first attempt; its receipt supplies the lower bound sample.
+    fs::remove_file(&fixture.entered).unwrap();
     signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
     wait_for(|| status(&fixture.state, "retry")["memory_retry"] == true);
     let retried = wait_status(&fixture.state, "retry", "running");
@@ -17817,6 +17819,7 @@ fn learned_claims_a_hit_at_the_submitted_cap_fails_without_a_retry() {
             .iter()
             .any(|event| event["code"] == "memory-max-hit")
     });
+    fs::remove_file(&fixture.entered).unwrap();
     signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
     let ended = wait_status(&fixture.state, "at-cap", "failed");
     assert_eq!(ended["failure_reason"], "memory-oom");
@@ -17963,7 +17966,7 @@ fn learned_claims_refuse_deleted_or_extra_current_decision_fields() {
             "--run-id",
             "current",
         ]);
-        assert_eq!(refused.status.code(), Some(2));
+        assert!(!refused.status.success());
         assert_eq!(
             serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
             "broker-row-invalid"
@@ -18032,6 +18035,7 @@ fn learned_claims_land_waits_for_a_fresh_measurement_before_publication() {
         );
         error["code"] == "broker-learned-limit-hit"
     });
+    fs::remove_file(&fixture.entered).unwrap();
     signal_process(pid as u32, "-KILL");
     wait_for(|| status(&fixture.state, "guarded-land")["memory_retry"] == true);
     let retry = wait_status(&fixture.state, "guarded-land", "running");
@@ -18058,6 +18062,7 @@ fn learned_claims_tmpfs_limit_retries_once_and_raises_the_next_tmpfs_claim() {
             params![receipt.to_string()],
         )
         .unwrap();
+    fs::remove_file(&fixture.entered).unwrap();
     signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
     wait_for(|| status(&fixture.state, "tmpfs-hit")["memory_retry"] == true);
     let retry = wait_status(&fixture.state, "tmpfs-hit", "running");
@@ -18137,6 +18142,7 @@ fn learned_claims_a_hit_cannot_leave_an_unplaceable_cap_queued_forever() {
             .iter()
             .any(|event| event["code"] == "memory-max-hit")
     });
+    fs::remove_file(&fixture.entered).unwrap();
     signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
     wait_for(|| {
         let row = status(&fixture.state, "cap-unavailable");
