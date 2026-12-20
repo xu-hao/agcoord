@@ -655,6 +655,21 @@ fn maintenance_lock(state_dir: &Path, state: &fs::Metadata) -> Result<File> {
     };
     validate_lock_file(&lock, state)?;
     lock_exclusively(&lock)?;
+    // Publish this holder, rather than attributing the dead broker's record to it.
+    let pid = std::process::id();
+    let token = crate::platform::process_start_token(pid).ok_or_else(|| {
+        refusal(
+            "host-drain-lock-invalid",
+            "cannot identify the maintenance holder",
+        )
+    })?;
+    crate::platform::publish_owner_record(
+        state_dir,
+        &format!(
+            "pid={pid}\nprocess_start_token={token}\nimplementation={}\nphase=maintenance\n",
+            crate::platform::MAINTENANCE_IMPLEMENTATION,
+        ),
+    )?;
     Ok(lock)
 }
 

@@ -1667,8 +1667,16 @@ pub(crate) fn dispatch_command(
             store::snapshot(&paths, &filter)
         }
         "inspect" => {
-            let paths = Paths::new(&parse_state_only(rest)?).configured()?;
-            store::inspect(&paths)
+            let include_starting = rest
+                .last()
+                .is_some_and(|value| value == "--include-starting");
+            let state_arguments = if include_starting {
+                &rest[..rest.len() - 1]
+            } else {
+                rest
+            };
+            let paths = Paths::new(&parse_state_only(state_arguments)?).configured()?;
+            store::inspect(&paths, include_starting)
         }
         "status" => {
             let (paths, run_id, _, _) = parse_run_selector(rest, false)?;

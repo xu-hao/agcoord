@@ -372,8 +372,50 @@ impl Broker {
             capability_map.insert(backend.clone(), capability.to_value());
         }
         let resource_capabilities = Value::Object(capability_map);
-        let mut owner =
-            OwnerLock::acquire_with_retry(&options.state_dir, OWNER_LOCK_STARTUP_RETRY)?;
+        let capacities_json = serde_json::to_string(&capacities).map_err(|error| {
+            AppError::new(
+                "broker-config-invalid",
+                format!("cannot encode capacities: {error}"),
+            )
+        })?;
+        let bindings_json =
+            serde_json::to_string(&resources::bindings_value(&resource_configuration.bindings))
+                .map_err(|error| {
+                    AppError::new(
+                        "broker-config-invalid",
+                        format!("cannot encode resource bindings: {error}"),
+                    )
+                })?;
+        let capabilities_json = serde_json::to_string(&resource_capabilities).map_err(|error| {
+            AppError::new(
+                "broker-config-invalid",
+                format!("cannot encode resource capabilities: {error}"),
+            )
+        })?;
+        let process_start_token = crate::platform::process_start_token(std::process::id())
+            .ok_or_else(|| {
+                AppError::new(
+                    "broker-owner-metadata-failed",
+                    "cannot identify broker process",
+                )
+            })?;
+        let owner_metadata = format!(
+            "pid={}\nprocess_start_token={}\nprotocol=5\nimplementation=rust-native\nversion={}\nbuild={}\ncapacities={}\nresource_bindings={}\nresource_capabilities={}\nlocal_runtime={}\noverflow_pools={}\n",
+            std::process::id(),
+            process_start_token,
+            env!("CARGO_PKG_VERSION"),
+            env!("AGCOORD_BUILD_ID"),
+            capacities_json,
+            bindings_json,
+            capabilities_json,
+            overflow::local_runtime_json(&local_runtime),
+            overflow::pools_json(&overflow_pools),
+        );
+        let mut owner = OwnerLock::acquire_with_retry(
+            &options.state_dir,
+            OWNER_LOCK_STARTUP_RETRY,
+            Some(&format!("{owner_metadata}phase=starting\n")),
+        )?;
         if options.crash_after.as_deref() == Some("owner-lock") {
             std::process::exit(86);
         }
@@ -509,26 +551,6 @@ impl Broker {
             }
         }
         let started_at = now(&connection)?;
-        let capacities_json = serde_json::to_string(&capacities).map_err(|error| {
-            AppError::new(
-                "broker-config-invalid",
-                format!("cannot encode capacities: {error}"),
-            )
-        })?;
-        let bindings_json =
-            serde_json::to_string(&resources::bindings_value(&resource_configuration.bindings))
-                .map_err(|error| {
-                    AppError::new(
-                        "broker-config-invalid",
-                        format!("cannot encode resource bindings: {error}"),
-                    )
-                })?;
-        let capabilities_json = serde_json::to_string(&resource_capabilities).map_err(|error| {
-            AppError::new(
-                "broker-config-invalid",
-                format!("cannot encode resource capabilities: {error}"),
-            )
-        })?;
         let stopped = Arc::new(AtomicBool::new(false));
         signal_hook::flag::register(SIGTERM, Arc::clone(&stopped)).map_err(|error| {
             AppError::new(
@@ -542,21 +564,12 @@ impl Broker {
                 format!("cannot install SIGINT handler: {error}"),
             )
         })?;
-        let socket = socket::SocketListener::bind(&paths.state_dir)?;
-        owner.publish(&format!(
-            "pid={}\nprotocol=5\nimplementation=rust-native\nversion={}\nbuild={}\ncapacities={}\nresource_bindings={}\nresource_capabilities={}\nlocal_runtime={}\noverflow_pools={}\nstarted_at={}\n",
-            std::process::id(),
-            env!("CARGO_PKG_VERSION"),
-            env!("AGCOORD_BUILD_ID"),
-            capacities_json,
-            bindings_json,
-            capabilities_json,
-            overflow::local_runtime_json(&local_runtime),
-            overflow::pools_json(&overflow_pools),
-            started_at,
-        ))?;
         let stop_grace = configured_stop_grace(&paths)?;
         let preempt_after = configured_preempt_after(&paths)?;
+        let socket = socket::SocketListener::bind(&paths.state_dir)?;
+        owner.publish(&format!(
+            "{owner_metadata}phase=serving\nstarted_at={started_at}\n"
+        ))?;
         Ok(Self {
             paths,
             capacities,

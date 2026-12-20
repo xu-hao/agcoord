@@ -284,7 +284,7 @@ def _client_started(state_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Coordin
 def _stop_client_started(state_dir: Path) -> None:
     """Stop the broker a client started for ``state_dir`` if it is still running."""
     try:
-        owner = (state_dir / "broker.lock").read_text(encoding="utf-8")
+        owner = (state_dir / "broker.owner").read_text(encoding="utf-8")
     except FileNotFoundError:
         return
     for line in owner.splitlines():

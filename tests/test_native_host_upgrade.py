@@ -244,6 +244,7 @@ def _install_fakes(
     drain_id: str = "drain-0123456789ab",
     installed_broker: Path | None = None,
     ownership_after: int = 0,
+    starting: bool = False,
     active_version: str | None = None,
     unsupported_cancel_queued: bool = False,
     outgoing_drain: str | None = None,
@@ -424,10 +425,12 @@ def _install_fakes(
         def _owned(self) -> bool:
             return probes["count"] >= ownership_after
 
-        def ping(self):
+        def ping(self, *, timeout=None):
             probes["count"] += 1
             timeline.append(("ping", probes["count"]))
             if not self._owned():
+                if starting:
+                    raise CoordinatorError("native broker expected (expected-build) is starting; phase=starting", code="broker-starting")
                 raise CoordinatorError(f"no gate broker owns {self.state_dir}")
             return {"protocol": 5}
 
@@ -1639,3 +1642,78 @@ def test_upgrade_cli_older_client_exits_nonzero_with_client_banner_and_rollback(
     assert err_payload["code"] == "native-host-upgrade-downgrade-refused"
     assert "99.0.0" in err_payload["message"]
     assert __version__ in err_payload["message"]
+
+
+def test_upgrade_waits_past_ownership_timeout_for_expected_starting_broker(monkeypatch, tmp_path):
+    native_host, timeline, _ = _install_fakes(monkeypatch, ownership_after=3, starting=True)
+    package = _release_bundle(tmp_path)
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=True)
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+    clock = [0.0]
+    def poll(_interval):
+        clock[0] += native_host.OWNERSHIP_TIMEOUT + 1
+    from types import SimpleNamespace
+    monkeypatch.setattr(native_host, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=poll))
+    result = native_host.upgrade_native_host(package, state_dir=state_dir, checkout=tmp_path)
+    assert result["state"] == "complete"
+    assert result["proof_run_id"] == "check-native-host-proof"
+    assert ("ping", 3) in timeline
+    assert timeline.index(("ping", 3)) < next(i for i, e in enumerate(timeline) if e[0] == "proof-submit")
+
+
+def test_starting_host_has_a_bounded_phase_named_incident(monkeypatch, tmp_path):
+    native_host, timeline, clients = _install_fakes(monkeypatch, ownership_after=100, starting=True)
+    clock = [0.0]
+    def poll(_interval):
+        clock[0] += 601.0
+    from types import SimpleNamespace
+    monkeypatch.setattr(native_host, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=poll))
+    client = native_host.CoordinatorClient(state_dir=tmp_path)
+    with pytest.raises(CoordinatorError) as refused:
+        native_host._await_spool_ownership(client, operation="upgrade", state_dir=tmp_path)
+    assert refused.value.code == "native-host-upgrade-verification-failed"
+    assert "phase=starting" in str(refused.value)
+    assert "600s" in str(refused.value)
+
+
+@pytest.mark.parametrize("starting", [False, True])
+@pytest.mark.parametrize("slow_success", [False, True])
+def test_ownership_deadline_rejects_late_success_on_every_path(monkeypatch, tmp_path, starting, slow_success):
+    from types import SimpleNamespace
+    from agcoord import native_host
+    clock = [0.0]
+    probes = []
+    bound = native_host.STARTUP_TIMEOUT if starting else native_host.OWNERSHIP_TIMEOUT
+    def ping(**_options):
+        probes.append(clock[0])
+        if len(probes) == 1 and (starting or not slow_success):
+            raise CoordinatorError("not ready", code="broker-starting" if starting else None)
+        clock[0] = bound + 1
+        return {"protocol": 5}
+    def poll(_interval):
+        if not slow_success:
+            clock[0] = bound + 1
+    monkeypatch.setattr(native_host, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=poll))
+    with pytest.raises(CoordinatorError, match=f"within {bound:.0f}s"):
+        native_host._await_spool_ownership(SimpleNamespace(ping=ping), operation="upgrade", state_dir=tmp_path)
+    if not slow_success:
+        assert len(probes) == 1
+
+
+def test_ownership_probe_receives_remaining_transport_budget(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from agcoord import native_host
+    clock = [0.0]
+    budgets = []
+    def ping(**options):
+        budgets.append(options.get("timeout"))
+        if len(budgets) == 1:
+            clock[0] = 29.0
+            raise CoordinatorError("not ready")
+        return {"protocol": 5}
+    monkeypatch.setattr(native_host, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda interval: clock.__setitem__(0, clock[0] + interval),
+    ))
+    native_host._await_spool_ownership(SimpleNamespace(ping=ping), operation="upgrade", state_dir=tmp_path)
+    assert budgets == pytest.approx([30.0, 0.9])

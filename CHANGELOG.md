@@ -13,6 +13,17 @@ versioning; dates use ISO 8601.
   submitted and learned claims, sample basis, and retry receipt; `--no-learned-claims`
   uses the submitted envelope exactly.
 
+- Commit startup placement-scope backfills atomically in one transaction. Brokers publish
+  their own `starting` identity before opening the spool, and clients retry startup without
+  mistaking the previous owner for a version mismatch. Host install, upgrade, and recovery
+  allow up to ten minutes for the expected starting broker to serve before running the proof.
+  Owner records publish atomically beside the stable ownership lock and require a process
+  start token and phase. Released 0.17.1 clients receive a starting refusal until readiness;
+  new clients accept legacy inspection only for outgoing host maintenance. Ownership waits
+  budget every probe and reject readiness arriving after their deadline.
+  When upgrading from 0.17.1 or earlier, drain with the outgoing client before replacing it,
+  including for a patch release; the host upgrade retains that completed drain.
+
 ## 0.17.1 — 2026-12-19
 
 0.17.1 is a patch release on the 0.17 line. A 0.17.1 client works with a 0.17.0 broker, and a

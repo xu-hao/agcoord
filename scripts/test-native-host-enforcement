@@ -76,8 +76,9 @@ jq -e '
     and .native_broker.allow_development == false
     and .native_broker.managed_service == true
 ' "$AGCOORD_STATE_DIR/config.json" >/dev/null
-if ! grep -Eq '^implementation=rust-native$' "$AGCOORD_STATE_DIR/broker.lock" \
-    || ! grep -Eq '^build=sha256:[0-9a-f]{64}$' "$AGCOORD_STATE_DIR/broker.lock"; then
+if ! grep -Eq '^implementation=rust-native$' "$AGCOORD_STATE_DIR/broker.owner" \
+    || ! grep -Eq '^build=sha256:[0-9a-f]{64}$' "$AGCOORD_STATE_DIR/broker.owner" \
+    || ! grep -Eq '^phase=serving$' "$AGCOORD_STATE_DIR/broker.owner"; then
     printf 'live broker ownership does not identify the audited native release\n' >&2
     exit 1
 fi

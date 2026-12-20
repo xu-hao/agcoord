@@ -204,7 +204,7 @@ fn parse_json_output(result: &Output) -> serde_json::Value {
 }
 
 fn owner_guard(state: &Path) -> Option<(BrokerGuard, String)> {
-    let raw = fs::read_to_string(state.join("broker.lock")).ok()?;
+    let raw = fs::read_to_string(state.join("broker.owner")).ok()?;
     let pid = raw
         .lines()
         .find_map(|line| line.strip_prefix("pid="))?
@@ -1178,7 +1178,7 @@ fn draining_native_spool_recovers_after_broker_crash() {
         .as_str()
         .unwrap()
         .to_owned();
-    let owner = fs::read_to_string(state.join("broker.lock")).unwrap();
+    let owner = fs::read_to_string(state.join("broker.owner")).unwrap();
     let crashed_pid = owner
         .lines()
         .find_map(|line| line.strip_prefix("pid="))
@@ -1308,7 +1308,7 @@ fn a_stale_selected_binary_cannot_replace_or_command_the_live_owner() {
     );
     assert!(error.contains("build"), "{error}");
     assert_eq!(
-        fs::read_to_string(state.join("broker.lock")).unwrap(),
+        fs::read_to_string(state.join("broker.owner")).unwrap(),
         original_owner
     );
     drop(guard);

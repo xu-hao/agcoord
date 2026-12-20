@@ -33,7 +33,7 @@ from agcoord.queue import (
     CoordinatorError,
 )
 
-from conftest import native_broker_executable, write_broker_config
+from conftest import HANG_GUARD, native_broker_executable, write_broker_config
 
 
 
@@ -579,6 +579,7 @@ def managed_host_callback_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         sqlite="3.53.2",
     )
     owner = {
+        "phase": "serving",
         "protocol": NATIVE_PROTOCOL,
         "pid": 4100,
         "capacities": {"jobs": 1},
@@ -756,6 +757,7 @@ def test_client_routes_only_exact_admitted_status_through_the_callback_selector(
 
     state_dir_path = state_dir.resolve()
     owner = {
+        "phase": "serving",
         "protocol": NATIVE_PROTOCOL,
         "pid": 4100,
         "capacities": {"jobs": 1},
@@ -863,6 +865,7 @@ def test_admitted_callback_inspects_spool_through_callback_selection(
     )
     state_dir_path = state_dir.resolve()
     owner = {
+        "phase": "serving",
         "protocol": NATIVE_PROTOCOL,
         "pid": 4200,
         "capacities": {"jobs": 1},
@@ -906,7 +909,7 @@ def test_admitted_callback_inspects_spool_through_callback_selection(
     client = CoordinatorClient(state_dir=state_dir_path, autostart=False)
 
     assert client.admitted_run_status(run_id) == {"run_id": run_id, "status": "running"}
-    assert callback_calls == [("inspect", ()), ("status", ("--run-id", run_id))]
+    assert callback_calls == [("inspect", ("--include-starting",)), ("status", ("--run-id", run_id))]
     with pytest.raises(CoordinatorError, match="must be owned by root"):
         client.status(run_id)
 
@@ -1471,6 +1474,7 @@ def test_client_reads_inspect_once_per_operation_and_once_across_multipage_read_
     server.settimeout(5.0)
 
     owner = {
+        "phase": "serving",
         "pid": 4321,
         "protocol": NATIVE_PROTOCOL,
         "implementation": NATIVE_IMPLEMENTATION,
@@ -1573,3 +1577,200 @@ def test_client_reads_inspect_once_per_operation_and_once_across_multipage_read_
         stop.set()
         server.close()
         thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("different_identity", [False, True])
+@pytest.mark.parametrize("spool_exists", [False, True])
+@pytest.mark.parametrize("host_maintenance", [False, True])
+def test_locked_starting_owner_is_identified_before_the_spool_exists(
+    tmp_path, different_identity, spool_exists, host_maintenance,
+):
+    import fcntl
+    from conftest import RunningCoordinator
+
+    state = tmp_path / "starting"
+    executable = native_broker_executable()
+    write_broker_config(state, native_broker={"path": str(executable), "allow_development": True})
+    if spool_exists:
+        broker = RunningCoordinator(state, idle_timeout=None)
+        try:
+            broker.start()
+        finally:
+            broker.stop()
+    identity = NativeBrokerCommand.select(NativeBrokerConfig(path=str(executable), allow_development=True)).identity
+    token = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    with (state / "broker.lock").open("w+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        (state / "broker.owner").write_text(
+            f"pid={os.getpid()}\nprocess_start_token={token}\nphase=starting\n"
+            f"protocol=5\nimplementation=rust-native\nversion={identity.version}\n"
+            f"build={'another-build' if different_identity else identity.build}\n"
+            'capacities={"jobs":1}\nresource_bindings={}\nresource_capabilities={}\n'
+        )
+        lock.flush()
+        client = CoordinatorClient(state_dir=state, autostart=False, host_maintenance=host_maintenance)
+        with pytest.raises(CoordinatorError) as refused:
+            client.ping()
+        if different_identity:
+            assert "does not match the selected executable: build" in str(refused.value)
+        else:
+            assert refused.value.code == "broker-starting"
+            assert f"native broker {identity.version} ({identity.build}) is starting" in str(refused.value)
+            assert "does not match" not in str(refused.value)
+
+
+def test_lock_with_a_dead_owners_record_is_transient_not_a_mismatch(tmp_path):
+    import fcntl
+
+    state = tmp_path / "stale"
+    executable = native_broker_executable()
+    write_broker_config(state, native_broker={"path": str(executable), "allow_development": True})
+    from conftest import RunningCoordinator
+    broker = RunningCoordinator(state, idle_timeout=None)
+    try:
+        broker.start()
+    finally:
+        broker.stop()
+    with (state / "broker.lock").open("w+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        (state / "broker.owner").write_text(
+            'pid=2147483647\nprotocol=5\nimplementation=rust-native\nversion=old\nbuild=old\n'
+            'capacities={"jobs":1}\nresource_bindings={}\nresource_capabilities={}\n'
+        )
+        lock.flush()
+        with pytest.raises(CoordinatorError) as refused:
+            CoordinatorClient(state_dir=state, autostart=False).ping()
+        assert refused.value.code == "broker-owner-metadata-invalid"
+        assert "does not match" not in str(refused.value)
+
+
+def test_owner_lock_publishes_starting_identity_before_opening_spool(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "broker.owner").write_text("pid=2147483647\nversion=old\nbuild=old\n")
+    result = subprocess.run(
+        [str(native_broker_executable()), "serve", "--state-dir", str(state),
+         "--capacity", "jobs=1", "--crash-after", "owner-lock"],
+        capture_output=True, timeout=HANG_GUARD,
+    )
+    assert result.returncode == 86, result.stderr
+    record = dict(line.split("=", 1) for line in (state / "broker.owner").read_text().splitlines())
+    assert record["phase"] == "starting"
+    assert record["version"] == __version__
+    assert record["build"] != "old"
+    assert record["process_start_token"]
+    assert not (state / "queue.sqlite3").exists()
+
+
+@pytest.mark.parametrize("command", ["snapshot", "submit"])
+def test_clients_retry_expected_starting_owner_until_serving(tmp_path, monkeypatch, command):
+    import fcntl
+    from agcoord import queue
+    from conftest import RunningCoordinator
+
+    state = tmp_path / "state"
+    broker = RunningCoordinator(state, idle_timeout=None)
+    try:
+        broker.start()
+    finally:
+        broker.stop()
+    record = dict(line.split("=", 1) for line in (state / "broker.owner").read_text().splitlines())
+    assert record["phase"] == "serving"
+    record.update(
+        pid=str(os.getpid()), phase="starting",
+        process_start_token=Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19],
+    )
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    transitions = []
+    clock = [0.0]
+    with (state / "broker.lock").open("w+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        def publish():
+            temporary = state / "owner.tmp"
+            temporary.write_text("".join(f"{key}={value}\n" for key, value in record.items()))
+            temporary.replace(state / "broker.owner")
+        publish()
+        def serve(_interval):
+            clock[0] += 1.0
+            transitions.append("serving")
+            record["phase"] = "serving"
+            publish()
+        from types import SimpleNamespace
+        monkeypatch.setattr(queue, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=serve))
+        # An unrelated standard-library wait must not publish readiness for this test.
+        import time as standard_time
+        standard_time.sleep(0)
+        assert transitions == []
+        client = CoordinatorClient(state_dir=state, autostart=False)
+        if command == "snapshot":
+            assert client.snapshot()["broker_pid"] == os.getpid()
+        else:
+            assert client.submit(["/bin/true"], checkout=str(checkout), label="after startup").startswith("check-")
+        assert transitions == ["serving"]
+
+
+@pytest.mark.parametrize("new_record", [True, False])
+def test_only_current_owner_records_are_accepted(
+    tmp_path, new_record,
+):
+    import fcntl
+    from conftest import RunningCoordinator
+
+    state = tmp_path / "state"
+    broker = RunningCoordinator(state, idle_timeout=None)
+    try:
+        broker.start()
+    finally:
+        broker.stop()
+    record = dict(line.split("=", 1) for line in (state / "broker.owner").read_text().splitlines())
+    record["pid"] = str(os.getpid())
+    record.pop("phase")
+    if new_record:
+        record["process_start_token"] = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    else:
+        record.pop("process_start_token")
+    with (state / "broker.lock").open("w+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        (state / "broker.owner").write_text("".join(f"{key}={value}\n" for key, value in record.items()))
+        client = CoordinatorClient(state_dir=state, autostart=False)
+        with pytest.raises(CoordinatorError) as refused:
+            client.ping()
+        assert refused.value.code == "broker-owner-metadata-invalid"
+
+
+def test_ping_budgets_identity_socket_fallback_and_subprocess(monkeypatch, tmp_path):
+    from agcoord import native_client, queue
+    executable = _identity_executable(tmp_path / "broker")
+    state = tmp_path / "state"
+    write_broker_config(state, native_broker={"path": str(executable), "allow_development": True})
+    identity = NativeBrokerCommand.select(NativeBrokerConfig(path=str(executable), allow_development=True)).identity
+    clock = [0.0]
+    timeouts = []
+    deadlines = []
+    def run(arguments, **options):
+        timeouts.append(options["timeout"])
+        if arguments[1] == "identity":
+            from dataclasses import asdict
+            clock[0] += 0.4
+            result = asdict(identity)
+        else:
+            assert arguments[1] == "inspect"
+            result = {"protocol": 5, "owner": {
+                "pid": os.getpid(), "protocol": 5, "implementation": NATIVE_IMPLEMENTATION,
+                "version": identity.version, "build": identity.build, "phase": "serving",
+                "capacities": {"jobs": 1}, "resource_bindings": {}, "resource_capabilities": {},
+            }, "maintenance": None}
+        return subprocess.CompletedProcess(arguments, 0, json.dumps(result).encode(), b"")
+    def fallback(_self, _command, **options):
+        deadlines.append(options["deadline"])
+        clock[0] += 0.6
+        return native_client._SOCKET_FALLBACK
+    isolated = SimpleNamespace(monotonic=lambda: clock[0])
+    monkeypatch.setattr(queue, "time", isolated)
+    monkeypatch.setattr(native_client, "time", isolated)
+    monkeypatch.setattr(native_client.subprocess, "run", run)
+    monkeypatch.setattr(NativeBrokerCommand, "_socket_invoke", fallback)
+    assert CoordinatorClient(state_dir=state, autostart=False).ping(timeout=2)["broker_pid"] == os.getpid()
+    assert timeouts == pytest.approx([2.0, 1.0])
+    assert deadlines == pytest.approx([2.0])

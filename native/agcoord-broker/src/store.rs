@@ -342,6 +342,7 @@ pub struct OwnerInfo {
     pub implementation: String,
     pub version: String,
     pub build: String,
+    pub phase: String,
     pub capacities: BTreeMap<String, u64>,
     pub resource_bindings: BTreeMap<String, Binding>,
     pub resource_capabilities: Value,
@@ -1587,8 +1588,7 @@ fn maintenance_owner_pid(state_dir: &Path) -> Result<Option<u32>> {
     let Some(raw) = live_owner_metadata(state_dir)? else {
         return Ok(None);
     };
-    raw.lines()
-        .find_map(|line| line.strip_prefix("pid="))
+    raw.get("pid")
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|pid| *pid > 0)
         .map(Some)
@@ -2006,26 +2006,30 @@ fn parse_capacities(value: &str) -> Result<BTreeMap<String, u64>> {
 }
 
 pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
-    let raw = live_owner_metadata(&paths.state_dir)?.ok_or_else(|| {
+    let fields = live_owner_metadata(&paths.state_dir)?.ok_or_else(|| {
         AppError::new(
             "broker-not-running",
             "no native broker owns this state directory",
         )
     })?;
-    let mut fields = BTreeMap::new();
-    for line in raw.lines() {
-        let (key, value) = line.split_once('=').ok_or_else(|| {
-            AppError::new(
-                "broker-owner-metadata-invalid",
-                "live owner metadata contains an invalid line",
-            )
+    let pid = fields
+        .get("pid")
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| {
+            AppError::new("broker-owner-metadata-invalid", "live owner PID is invalid")
         })?;
-        if fields.insert(key, value).is_some() {
-            return Err(AppError::new(
-                "broker-owner-metadata-invalid",
-                "live owner metadata contains a duplicate key",
-            ));
-        }
+    let phase = fields.get("phase").map(String::as_str).ok_or_else(|| {
+        AppError::new(
+            "broker-owner-metadata-invalid",
+            "live owner phase is missing",
+        )
+    })?;
+    if !matches!(phase, "starting" | "serving") {
+        return Err(AppError::new(
+            "broker-owner-metadata-invalid",
+            "live owner phase is invalid",
+        ));
     }
     let protocol = fields.get("protocol").ok_or_else(|| {
         AppError::new(
@@ -2045,13 +2049,6 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
             "live owner is not the protocol-5 native broker",
         ));
     }
-    let pid = fields
-        .get("pid")
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|pid| *pid > 0)
-        .ok_or_else(|| {
-            AppError::new("broker-owner-metadata-invalid", "live owner PID is invalid")
-        })?;
     let capacities = parse_capacities(fields.get("capacities").ok_or_else(|| {
         AppError::new(
             "broker-owner-metadata-invalid",
@@ -2099,6 +2096,7 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
         implementation: identity("implementation")?,
         version: identity("version")?,
         build: identity("build")?,
+        phase: phase.to_owned(),
         capacities,
         resource_bindings,
         resource_capabilities,
@@ -2112,14 +2110,52 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
 /// Unlike `snapshot`, this succeeds when nothing owns the state directory, because "no owner"
 /// is one of the answers a client asks for. The generation is reported by refusing a spool
 /// this broker does not own, with the same codes every other command uses.
-pub fn inspect(paths: &Paths) -> Result<Value> {
+pub fn inspect(paths: &Paths, include_starting: bool) -> Result<Value> {
+    // Inspect the owner first: startup may be migrating a large spool, or may not
+    // even have created it yet. Its identity and phase do not require opening SQLite.
+    let owner = match owner_info(paths) {
+        Ok(owner) => Some(owner),
+        Err(error) if error.code == "broker-not-running" => None,
+        Err(error) => return Err(error),
+    };
+    let owner_value = owner.as_ref().map(|owner| {
+        json!({
+            "pid": owner.pid,
+            "protocol": PROTOCOL,
+            "implementation": owner.implementation,
+            "version": owner.version,
+            "build": owner.build,
+            "phase": owner.phase,
+            "capacities": owner.capacities,
+            "resource_bindings": crate::resources::bindings_value(&owner.resource_bindings),
+            "resource_capabilities": owner.resource_capabilities,
+            "local_runtime": {
+                "privileged": owner.local_runtime.privileged,
+                "capabilities": owner.local_runtime.capabilities,
+            },
+            "overflow_pools": owner.overflow_pools.iter().map(Pool::to_value).collect::<Vec<_>>(),
+        })
+    });
+    if owner
+        .as_ref()
+        .is_some_and(|owner| owner.phase == "starting")
+    {
+        if !include_starting {
+            let owner = owner.as_ref().expect("starting owner");
+            return Err(AppError::new(
+                "broker-starting",
+                format!(
+                    "native broker {} ({}) is starting; phase=starting; retry shortly",
+                    owner.version, owner.build
+                ),
+            ));
+        }
+        return Ok(
+            json!({"protocol": PROTOCOL, "owner": owner_value, "maintenance": null, "live": null}),
+        );
+    }
     let connection = open_protocol5(paths)?;
     let maintenance = maintenance_record(&connection)?;
-    let owner = if live_owner_metadata(&paths.state_dir)?.is_some() {
-        Some(owner_info(paths)?)
-    } else {
-        None
-    };
     let live: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM runs WHERE status IN ('queued', 'running')",
@@ -2129,21 +2165,7 @@ pub fn inspect(paths: &Paths) -> Result<Value> {
         .map_err(map_database_error)?;
     Ok(json!({
         "protocol": PROTOCOL,
-        "owner": owner.as_ref().map(|owner| json!({
-            "pid": owner.pid,
-            "protocol": PROTOCOL,
-            "implementation": owner.implementation,
-            "version": owner.version,
-            "build": owner.build,
-            "capacities": owner.capacities,
-            "resource_bindings": crate::resources::bindings_value(&owner.resource_bindings),
-            "resource_capabilities": owner.resource_capabilities,
-            "local_runtime": {
-                "privileged": owner.local_runtime.privileged,
-                "capabilities": owner.local_runtime.capabilities,
-            },
-            "overflow_pools": owner.overflow_pools.iter().map(Pool::to_value).collect::<Vec<_>>(),
-        })),
+        "owner": owner_value,
         "maintenance": maintenance.as_ref().map(|record| maintenance_value(
             record,
             PROTOCOL,

@@ -288,6 +288,8 @@ directory; when invoked outside a Git repository, the enforcement proof runs in 
 temporary repository (`agcoord-native-host-proof`) that is removed once the proof finishes. An
 existing safe configuration without a
 queue is preserved. Use `agc host upgrade`, not install, when a queue already exists.
+Installation uses the same [startup ownership wait](#startup-ownership-wait) as upgrade
+and recovery, including the longer bound while the expected broker is starting.
 If activation succeeds but service verification or the enforcement proof fails, the command
 disables and stops the unproved fresh service before reporting recovery instructions.
 
@@ -555,10 +557,22 @@ How a managed host upgrades depends on whether it crosses a release line. A clie
 a broker of its own release line, the same major and minor version, and the overflow executors a
 broker starts run the installed client. A broker accepts executors of its own line, so within one
 line the single `agc host upgrade` command drains and switches the broker after the client
-changed. Across release lines the outgoing broker must drain before the client changes; see
+changed, except for the legacy ownership transition described below. Across release lines the outgoing broker must drain before the client changes; see
 [Upgrading across release lines](#upgrading-across-release-lines).
 
 ### Upgrading within a release line
+
+When upgrading from a broker on **0.17.1 or earlier**, first drain with the client that is
+installed now and wait for `drained`, before upgrading the Python client, even for a patch
+release:
+
+```bash
+agc drain --reason "upgrading startup ownership"
+```
+
+This finishes accepted work while its matching client is still installed. The new client's
+ordinary commands require startup-aware ownership inspection. Its host maintenance path can
+reuse the completed outgoing drain during the broker upgrade.
 
 For an upgrade within one release line, such as a patch release, upgrade the Python client with
 the **same installer** you used to install it (`pipx upgrade agcoord`, `uv tool upgrade agcoord`,
@@ -616,6 +630,49 @@ publication, finish normally. The cancellation reason records the active and tar
 and the JSON result's `drain` receipt reports the cancelled IDs and count. If the outgoing broker
 predates this option, the upgrade refuses before service stop or activation. Rerun without
 `--cancel-queued` to let accepted work finish under the normal drain.
+
+### Startup ownership wait
+
+A broker publishes its version, build, process identity, and `phase=starting` as soon as it
+acquires `broker.lock`, before it creates, migrates, or reconciles the spool. The lock file's
+inode stays fixed; the complete `broker.owner` record is written to a private sibling file,
+synced, and atomically renamed into place. Readers see the previous complete record or the
+new complete record, never a truncated or partial publication. It publishes
+`phase=serving` when its client socket is ready. Host maintenance holders publish their own
+maintenance identity when they take the lock, so guarded snapshots show no serving broker.
+Startup backfills commit all their rows in one transaction; a failed placement-scope backfill leaves the recorded scopes unchanged.
+
+While the selected executable is still starting, client commands retry for their connection
+bound and then report `native broker <version> (<build>) is starting; phase=starting; retry
+shortly`. This message describes the new broker, even when the previous owner was another
+release. A version or build mismatch is reported only against a live owner with that different
+identity. Clients do not treat a dead previous owner's lock record as the current identity.
+
+Ordinary `inspect` refuses a starting broker with `broker-starting`, including for a released
+0.17.1 client, so that client cannot mistake startup for readiness or submit the host proof
+early. A client that understands startup explicitly requests the starting identity, then
+checks its version and build before retrying. Current records require both the process start
+token and phase; a reused PID cannot make an old record current.
+
+The new client's ordinary commands refuse a running 0.17.1 broker that lacks this inspection
+capability (`broker-owner-record-unsupported`). The host maintenance path alone retains the
+outgoing broker's inspection format so it can drain that broker during upgrade. It first
+requests current startup inspection and falls back only when the outgoing executable
+explicitly rejects that option. Drain with the outgoing client before replacing it when crossing
+release lines or moving from 0.17.1 or earlier, including a patch upgrade. The new client's
+`host upgrade` reuses that completed drain before replacing the broker. Ordinary commands
+become available when the new broker serves.
+
+`agc host upgrade`, `agc host install`, and `agc host recover` poll until the expected broker
+serves before submitting the enforcement proof. With no expected owner they wait up to 30
+seconds. Once they observe the expected identity in `starting`, they allow up to 600 seconds
+(10 minutes), measured from the beginning of the ownership wait, including time already spent
+waiting for an owner. This deadline never resets at each poll. A confirmed executable mismatch
+fails immediately. Every probe receives only the remaining deadline budget, including identity
+selection and socket or subprocess transport; readiness arriving at or after the deadline is
+refused. If the bound expires, the incident names the operation, elapsed bound, and
+last observed phase (for example, `phase=starting`); preserve it and inspect the broker's
+startup log before retrying.
 
 ### Upgrading across release lines
 
@@ -727,8 +784,10 @@ that recovery is verifying; it does not submit a duplicate or spend another proo
 The native hold, status, proof, completion, and park operations retain the exact recovery ID,
 replacement identity, helper path and digest, proof job ID, attempt count, phase, incident,
 and any original drain metadata. The completed recovery audit retains that original drain.
-Each host phase and enforcement proof is bounded to 120 seconds; owner acquisition and dead-row
-settlement waits are each bounded to 30 seconds. At most three proof attempts are allowed
+Each host command phase and enforcement proof is bounded to 120 seconds. The
+[startup ownership wait](#startup-ownership-wait) allows 30 seconds without an expected owner
+or up to 600 seconds while the expected broker is starting; dead-row settlement remains
+bounded to 30 seconds. At most three proof attempts are allowed
 across retries. Retrying must use the same exact verified replacement package and helper path;
 it continues the same recovery identity and never resets the attempt budget. Exhausted proof
 attempts require operator repair, with no reset bypass.

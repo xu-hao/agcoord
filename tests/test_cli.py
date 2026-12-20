@@ -386,7 +386,7 @@ def _run_cli_subprocess(state_dir: Path, *arguments: str) -> subprocess.Complete
 
 
 def _stop_any_detached_broker(state_dir: Path) -> None:
-    lock = state_dir / "broker.lock"
+    lock = state_dir / "broker.owner"
     if not lock.is_file():
         return
     for line in lock.read_text(encoding="utf-8", errors="replace").splitlines():
