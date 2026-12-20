@@ -439,6 +439,12 @@ pub fn placement_scopes<'a>(
 /// its scope is resolved as a new submission's would be.  A row that already started has
 /// dropped its environment; what remains known is the runtime it ran on, so that is its scope.
 pub fn record_missing_placement_scopes(connection: &Connection) -> Result<()> {
+    // One migration, one durable commit. Dropping the transaction on any refusal also
+    // undoes earlier rows, so a retry starts from the same spool.
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(map_database_error)?;
+    let connection = &*transaction;
     let missing: Vec<(String, String, String, String)> = {
         let mut statement = connection
             .prepare(
@@ -493,7 +499,7 @@ pub fn record_missing_placement_scopes(connection: &Connection) -> Result<()> {
         };
         scope.record(connection, &run_id)?;
     }
-    Ok(())
+    transaction.commit().map_err(map_database_error)
 }
 
 /// Read the variables a submission gives only to a run admitted on this machine.
@@ -2667,6 +2673,87 @@ pub fn public_pools(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scope_less_runs() -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(SCHEMA).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE runs (run_id TEXT PRIMARY KEY, sequence INTEGER, status TEXT,
+                                kind TEXT, environment_json TEXT);
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<128)
+             INSERT INTO runs SELECT printf('check-%03d', x), x, 'queued', 'check', '{}' FROM n;
+             INSERT INTO run_placement_scopes VALUES ('kept', '[\"local\"]', '[]');",
+            )
+            .unwrap();
+        connection
+    }
+
+    #[test]
+    fn placement_scope_backfill_failure_rolls_back_every_row() {
+        let connection = scope_less_runs();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_scope BEFORE INSERT ON run_placement_scopes
+             WHEN NEW.run_id = 'check-064'
+             BEGIN SELECT RAISE(ABORT, 'injected backfill failure'); END;",
+            )
+            .unwrap();
+        let error = record_missing_placement_scopes(&connection).unwrap_err();
+        assert!(error.message.contains("injected backfill failure"));
+        let ids: Vec<String> = connection
+            .prepare("SELECT run_id FROM run_placement_scopes ORDER BY run_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(ids, vec!["kept"]);
+        assert!(connection.is_autocommit());
+        connection.execute_batch("DROP TRIGGER fail_scope").unwrap();
+        record_missing_placement_scopes(&connection).unwrap();
+        assert_eq!(
+            placement_scopes(&connection, ["check-064"]).unwrap()["check-064"].allowed_runtimes,
+            Some(vec!["local".to_owned()])
+        );
+    }
+
+    #[test]
+    fn placement_scope_backfill_commits_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        unsafe extern "C" fn committed(context: *mut std::ffi::c_void) -> std::ffi::c_int {
+            // SAFETY: the hook is removed before the counter leaves scope; SQLite calls it
+            // synchronously on this thread, and the context points to that counter.
+            unsafe { &*context.cast::<AtomicUsize>() }.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        let connection = scope_less_runs();
+        let commits = AtomicUsize::new(0);
+        // SAFETY: the connection stays live, the context stays at this address, and no
+        // other hook uses it until it is removed below.
+        unsafe {
+            rusqlite::ffi::sqlite3_commit_hook(
+                connection.handle(),
+                Some(committed),
+                (&commits as *const AtomicUsize).cast_mut().cast(),
+            );
+        }
+        let backfilled = record_missing_placement_scopes(&connection);
+        // SAFETY: removing the hook ends SQLite's access to the borrowed counter.
+        unsafe {
+            rusqlite::ffi::sqlite3_commit_hook(connection.handle(), None, std::ptr::null_mut());
+        }
+        backfilled.unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM run_placement_scopes", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            129
+        );
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+        assert!(connection.is_autocommit());
+    }
 
     #[test]
     fn rollover_accepts_only_utc_clock_times() {

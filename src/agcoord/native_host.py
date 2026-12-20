@@ -59,6 +59,8 @@ SYSTEMCTL = Path("/usr/bin/systemctl")
 INSTALLED_BROKER = Path(DEFAULT_NATIVE_BROKER_PATH)
 SERVICE = "agcoord-broker.service"
 OWNERSHIP_TIMEOUT = 30.0
+# A known replacement can be migrating a large spool; keep a separate, finite bound.
+STARTUP_TIMEOUT = 600.0
 OWNERSHIP_POLL_INTERVAL = 0.1
 PACKAGE_NAME = "agcoord-native-host-x86_64-linux.tar.gz"
 PROOF_REPOSITORY = "agcoord-native-host-proof"
@@ -1139,24 +1141,43 @@ def _await_spool_ownership(
     operation: str,
     state_dir: Path,
 ) -> None:
-    """Wait for the restarted broker to own the spool before submitting the proof.
-
-    Starting the service and owning the state directory are separate events, so a
-    single probe can land in the gap and report a completed upgrade as a failure.
-    """
-    deadline = time.monotonic() + OWNERSHIP_TIMEOUT
+    """Wait for the expected executable to serve, with a bound on each startup phase."""
+    started = time.monotonic()
+    expected_starting = False
+    phase = "awaiting-owner"
+    last_error: CoordinatorError | None = None
+    def expired(bound: float) -> CoordinatorError:
+        return CoordinatorError(
+            f"native-host {operation} started the service but the expected broker "
+            f"did not serve {state_dir} within {bound:.0f}s; phase={phase}"
+            + (f": {last_error}" if last_error else ""),
+            code=f"native-host-{operation}-verification-failed",
+        )
     while True:
+        bound = STARTUP_TIMEOUT if expected_starting else OWNERSHIP_TIMEOUT
+        remaining = started + bound - time.monotonic()
+        if remaining <= 0:
+            raise expired(bound) from last_error
         try:
-            client.ping()
+            client.ping(timeout=remaining)
+            if time.monotonic() >= started + bound:
+                raise expired(bound)
             return
         except CoordinatorError as exc:
-            if time.monotonic() >= deadline:
+            # A response arriving after this probe's deadline cannot extend the wait.
+            if time.monotonic() >= started + bound:
+                raise expired(bound) from exc
+            last_error = exc
+            if exc.code == "broker-owner-mismatch":
                 raise CoordinatorError(
-                    f"native-host {operation} started the service but no broker owned "
-                    f"{state_dir} within {OWNERSHIP_TIMEOUT:.0f}s: {exc}",
+                    f"native-host {operation} found an unexpected executable owning "
+                    f"{state_dir}; phase=identity-mismatch: {exc}",
                     code=f"native-host-{operation}-verification-failed",
                 ) from exc
-        time.sleep(OWNERSHIP_POLL_INTERVAL)
+            expected_starting |= exc.code == "broker-starting"
+            phase = "starting" if exc.code == "broker-starting" else "awaiting-owner"
+        bound = STARTUP_TIMEOUT if expected_starting else OWNERSHIP_TIMEOUT
+        time.sleep(min(OWNERSHIP_POLL_INTERVAL, max(0.0, started + bound - time.monotonic())))
 
 
 def _verify_running_host(
