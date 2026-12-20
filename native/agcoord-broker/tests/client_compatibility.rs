@@ -1,11 +1,16 @@
+mod support;
+
 use serde_json::json;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use support::connect_broker_socket;
+
+const HANG_GUARD: Duration = Duration::from_secs(120);
 const BROKER: &str = env!("CARGO_BIN_EXE_agcoord-broker");
 
 struct TestDirectory(PathBuf);
@@ -92,6 +97,7 @@ fn repository_root() -> PathBuf {
 
 fn git(checkout: &Path, arguments: &[&str]) {
     let result = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(arguments)
         .current_dir(checkout)
         .output()
@@ -142,6 +148,7 @@ fn python_cli_with_env(arguments: &[String], environment: &[(&str, &str)]) -> Ou
         .args(["-m", "agcoord"])
         .args(arguments)
         .env("PYTHONPATH", repository_root().join("src"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env_remove("AGCOORD_RUN_ID")
         .env_remove("AGCOORD_RUN_KIND")
         .env_remove("AGCOORD_STATE_DIR");
@@ -167,6 +174,58 @@ fn installed_broker(temporary: &TestDirectory) -> PathBuf {
     fs::copy(BROKER, &selected).unwrap();
     fs::set_permissions(&selected, fs::Permissions::from_mode(0o755)).unwrap();
     selected
+}
+
+struct RunningBroker(Child);
+
+impl RunningBroker {
+    fn start(state: &Path, executable: &Path) -> Self {
+        let mut broker = Self(
+            Command::new(executable)
+                .args(["serve", "--state-dir"])
+                .arg(state)
+                .args(["--capacity", "jobs=1"])
+                .spawn()
+                .expect("start native broker"),
+        );
+        let deadline = Instant::now() + HANG_GUARD;
+        loop {
+            if let Some(status) = broker.0.try_wait().unwrap() {
+                panic!("native broker exited before serving: {status}");
+            }
+            // Wait for the socket before reading the spool, then require this broker's
+            // serving owner and snapshot.
+            if connect_broker_socket(state).is_ok()
+                && fs::read_to_string(state.join("broker.owner"))
+                    .is_ok_and(|record| record.lines().any(|line| line == "phase=serving"))
+            {
+                let snapshot = Command::new(executable)
+                    .args(["snapshot", "--state-dir"])
+                    .arg(state)
+                    .output()
+                    .unwrap();
+                if snapshot.status.success()
+                    && parse_json_output(&snapshot)["broker_pid"] == json!(broker.0.id())
+                {
+                    return broker;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "native broker did not expose a snapshot"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for RunningBroker {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
 }
 
 fn write_config(state: &Path, broker: &Path, capacities: serde_json::Value) {
@@ -1244,24 +1303,10 @@ fn draining_native_spool_recovers_after_broker_crash() {
 fn a_stale_selected_binary_cannot_replace_or_command_the_live_owner() {
     let temporary = TestDirectory::new("stale-binary");
     let state = temporary.path().join("state");
-    let checkout = temporary.path().join("checkout");
     let selected_broker = installed_broker(&temporary);
-    initialize_checkout(&checkout);
     write_config(&state, &selected_broker, json!({"jobs": 1}));
-    let started = python_cli(&[
-        "--json".to_owned(),
-        "--state-dir".to_owned(),
-        state.to_string_lossy().into_owned(),
-        "run".to_owned(),
-        "--label".to_owned(),
-        "owner bootstrap".to_owned(),
-        "--checkout".to_owned(),
-        checkout.to_string_lossy().into_owned(),
-        "--".to_owned(),
-        "/bin/true".to_owned(),
-    ]);
-    assert_success(&started, "owner bootstrap");
-    let (guard, original_owner) = owner_guard(&state).expect("native owner disappeared");
+    let _broker = RunningBroker::start(&state, &selected_broker);
+    let original_owner = fs::read_to_string(state.join("broker.owner")).unwrap();
 
     let stale = temporary.path().join("stale-broker");
     let stale_identity = format!(
@@ -1311,7 +1356,6 @@ fn a_stale_selected_binary_cannot_replace_or_command_the_live_owner() {
         fs::read_to_string(state.join("broker.owner")).unwrap(),
         original_owner
     );
-    drop(guard);
 }
 
 #[test]
@@ -1678,6 +1722,7 @@ fn an_admitted_worker_cannot_nest_another_coordinated_submission() {
     initialize_checkout(&checkout);
     write_config(&state, &selected_broker, json!({"jobs": 1}));
     write_config(&other_state, &selected_broker, json!({"jobs": 1}));
+    let _broker = RunningBroker::start(&state, &selected_broker);
     let source = repository_root().join("src");
 
     let submitted = python_cli(&[
@@ -1703,7 +1748,6 @@ fn an_admitted_worker_cannot_nest_another_coordinated_submission() {
         checkout.to_string_lossy().into_owned(),
         report.to_string_lossy().into_owned(),
     ]);
-    let (_guard, _owner) = owner_guard(&state).expect("run did not start a broker");
     assert_success(&submitted, "admitted worker run");
 
     let nested = fs::read_to_string(&report).unwrap();
