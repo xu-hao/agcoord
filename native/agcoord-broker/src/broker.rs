@@ -2874,7 +2874,7 @@ impl Broker {
                 .map_err(map_database_error)?;
             return Ok(());
         }
-        if let Some(pool) = pool {
+        if pool.is_some() {
             current.resources = crate::claims::submitted_resources(&connection, &current)?;
             current.resource_receipt = resources::initial_receipt(&current.resources);
             connection
