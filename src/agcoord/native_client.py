@@ -155,6 +155,7 @@ class NativeBrokerCommand:
         host_maintenance: bool = False,
         timeout: float = 5.0,
     ) -> "NativeBrokerCommand":
+        deadline = time.monotonic() + timeout
         path = Path(configured.path)
         _validate_host_platform()
         if not path.is_absolute():
@@ -208,7 +209,7 @@ class NativeBrokerCommand:
             raise NativeClientError(f"native broker executable is not executable: {path}")
         if callback_owner:
             _attest_admitted_callback(path)
-        identity = _read_identity(path, host_maintenance=host_maintenance, timeout=min(5.0, timeout))
+        identity = _read_identity(path, host_maintenance=host_maintenance, timeout=min(5.0, _remaining(deadline)))
         if identity.build == "development":
             if not configured.allow_development:
                 raise NativeClientError(
