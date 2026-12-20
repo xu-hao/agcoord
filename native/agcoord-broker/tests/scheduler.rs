@@ -1838,6 +1838,7 @@ fn scheduling_ticks_and_status_polls_do_not_pay_for_terminal_history() {
             params![HISTORY],
         )
         .unwrap();
+    copy_claim_decisions(&writer, "history-", HISTORY, "history-template");
     // Each copied row carries the template's record of where it may run, as a submission's does.
     writer
         .execute(
@@ -1878,6 +1879,19 @@ fn scheduling_ticks_and_status_polls_do_not_pay_for_terminal_history() {
     assert!(broker.terminate().success());
 }
 
+// Synthetic current rows carry the same decision as the unchanged template.
+fn copy_claim_decisions(connection: &Connection, prefix: &str, copies: i64, template: &str) {
+    connection
+        .execute(
+            "WITH RECURSIVE copy(number) AS (
+        SELECT 1 UNION ALL SELECT number+1 FROM copy WHERE number<?2)
+        INSERT INTO run_claims(run_id,decision_json)
+        SELECT ?1||number,decision_json FROM run_claims,copy WHERE run_id=?3",
+            params![prefix, copies, template],
+        )
+        .unwrap();
+}
+
 /// Queue `copies` more rows exactly like `template`, behind it, in one external commit.
 fn queue_copies(state: &Path, template: &str, prefix: &str, copies: i64) {
     let writer = lock_queue_writes(state);
@@ -1904,6 +1918,7 @@ fn queue_copies(state: &Path, template: &str, prefix: &str, copies: i64) {
             params![prefix, copies, template],
         )
         .unwrap();
+    copy_claim_decisions(&writer, prefix, copies, template);
     writer.execute_batch("COMMIT").unwrap();
 }
 
@@ -2164,6 +2179,7 @@ fn snapshots_and_log_reads_do_not_pay_for_terminal_history() {
             params![HISTORY],
         )
         .unwrap();
+    copy_claim_decisions(&writer, "history-", HISTORY, "history-template");
     // Each copied row carries the template's record of where it may run, as a submission's does.
     writer
         .execute(
@@ -7305,6 +7321,8 @@ fn migration_refuses_live_and_preserves_terminal_project_quota_identity() {
     );
     let database = state.join("queue.sqlite3");
     let db = Connection::open(&database).unwrap();
+    db.execute_batch("DROP TABLE claim_samples; DROP TABLE run_claims;")
+        .unwrap();
     db.execute("DELETE FROM coordinator_meta WHERE key != 'protocol'", [])
         .unwrap();
     db.execute(
@@ -8720,6 +8738,8 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
     let database = state.join("queue.sqlite3");
     let db = Connection::open(&database).unwrap();
     db.execute_batch("ALTER TABLE runs DROP COLUMN cancellation_reason")
+        .unwrap();
+    db.execute_batch("DROP TABLE claim_samples; DROP TABLE run_claims;")
         .unwrap();
     db.execute("DELETE FROM coordinator_meta WHERE key != 'protocol'", [])
         .unwrap();
@@ -16354,11 +16374,15 @@ fn land_batch_retains_history_across_bisect_follower_views_and_requeue() {
     // Before releasing land-4's subsequent run, swap land-4's command file wait to release_4
     // and queue land-5 so requeued land-4 can lead a brand-new batch without PK collisions!
     let next_cmd = blocking_command(&entered_4, &release_4, None);
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
     db.execute(
         "UPDATE runs SET command_json = ?1 WHERE run_id = 'land-4'",
         rusqlite::params![serde_json::to_string(&next_cmd).unwrap()],
     )
     .unwrap();
+    db.execute("UPDATE run_claims SET decision_json=json_set(decision_json,'$.identity.command',json(?1)) WHERE run_id='land-4'",
+        params![serde_json::to_string(&next_cmd).unwrap()]).unwrap();
+    db.execute_batch("COMMIT").unwrap();
     drop(db);
     submit_custom_land("land-5", &wt5, "feat/five", "205", next_cmd);
 
