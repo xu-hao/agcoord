@@ -18009,15 +18009,51 @@ fn learned_claims_refuse_deleted_or_extra_current_decision_fields() {
 #[test]
 fn learned_claims_land_waits_for_a_fresh_measurement_before_publication() {
     let fixture = LearnedClaimsFixture::new();
+    let gate_environment = [("_AGCOORD_GATE_ENVIRONMENT", "[]")];
+    fixture.submit_kind(
+        "reusable-full",
+        "full",
+        fixture.command(),
+        8 * GIB,
+        &gate_environment,
+    );
+    fixture.finish("reusable-full", GIB);
     for index in 0..3 {
         let id = format!("land-sample-{index}");
-        fixture.submit_kind(&id, "land", fixture.command(), 8 * GIB, &[]);
+        fixture.submit_kind(&id, "land", fixture.command(), 8 * GIB, &gate_environment);
         fixture.finish(&id, GIB);
     }
-    let row = fixture.submit_kind("guarded-land", "land", fixture.command(), 8 * GIB, &[]);
+    let row = fixture.submit_kind(
+        "guarded-land",
+        "land",
+        fixture.command(),
+        8 * GIB,
+        &[
+            ("_AGCOORD_GATE_ENVIRONMENT", "[]"),
+            ("_AGCOORD_LAND_REUSE_FULL", "1"),
+        ],
+    );
     assert_eq!(row["resources"]["memory"], 2 * GIB);
     let pid = row["worker_pid"].as_u64().unwrap();
     let token = process_start_token(pid);
+    let reused = json_output(&[
+        "reuse-gate",
+        "--state-dir",
+        state_argument(&fixture.state),
+        "--run-id",
+        "guarded-land",
+        "--worker-pid",
+        &pid.to_string(),
+        "--worker-start-token",
+        &token,
+        "--checkout",
+        row["checkout"].as_str().unwrap(),
+        "--head",
+        row["head_sha"].as_str().unwrap(),
+    ]);
+    assert_eq!(reused["reused"], true);
+    assert_eq!(reused["run_id"], "reusable-full");
+
     let phase = |name: &str| {
         let mut args = vec![
             "phase",
@@ -18072,6 +18108,7 @@ fn learned_claims_land_waits_for_a_fresh_measurement_before_publication() {
     wait_for(|| status(&fixture.state, "guarded-land")["memory_retry"] == true);
     let retry = wait_status(&fixture.state, "guarded-land", "running");
     assert_eq!(retry["resources"]["memory"], 8 * GIB);
+    assert!(retry["gate_run_id"].is_null());
     assert_eq!(retry["sequence"], row["sequence"]);
     fixture.finish("guarded-land", GIB);
 }
