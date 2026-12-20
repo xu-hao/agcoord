@@ -1,10 +1,11 @@
 use crate::error::{AppError, Result};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ pub const MAINTENANCE_IMPLEMENTATION: &str = "rust-native-maintenance";
 
 pub struct OwnerLock {
     file: File,
+    state_dir: PathBuf,
 }
 
 impl OwnerLock {
@@ -71,7 +73,10 @@ impl OwnerLock {
                 format!("cannot lock broker ownership file: {error}"),
             ));
         }
-        let mut owner = Self { file };
+        let mut owner = Self {
+            file,
+            state_dir: state_dir.to_owned(),
+        };
         if let Some(metadata) = starting_metadata {
             owner.publish(metadata)?;
         }
@@ -79,35 +84,48 @@ impl OwnerLock {
     }
 
     pub fn publish(&mut self, metadata: &str) -> Result<()> {
-        Self::publish_file(&mut self.file, metadata)
+        publish_owner_record(&self.state_dir, metadata)
     }
+}
 
-    pub fn publish_file(file: &mut File, metadata: &str) -> Result<()> {
-        file.set_len(0).map_err(|error| {
-            AppError::new(
-                "broker-owner-metadata-failed",
-                format!("cannot clear broker ownership metadata: {error}"),
-            )
-        })?;
-        file.seek(SeekFrom::Start(0)).map_err(|error| {
-            AppError::new(
-                "broker-owner-metadata-failed",
-                format!("cannot seek broker ownership metadata: {error}"),
-            )
-        })?;
-        file.write_all(metadata.as_bytes()).map_err(|error| {
-            AppError::new(
-                "broker-owner-metadata-failed",
-                format!("cannot write broker ownership metadata: {error}"),
-            )
-        })?;
-        file.sync_all().map_err(|error| {
-            AppError::new(
-                "broker-owner-metadata-failed",
-                format!("cannot sync broker ownership metadata: {error}"),
-            )
-        })
+/// Keep the exclusion inode stable. Readers open only a complete, atomically replaced record.
+pub fn publish_owner_record(state_dir: &Path, metadata: &str) -> Result<()> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let temporary = state_dir.join(format!(
+        ".broker.owner-{}-{}-{}.tmp",
+        std::process::id(),
+        process_start_token(std::process::id()).unwrap_or_default(),
+        SERIAL.fetch_add(1, Ordering::Relaxed),
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        let owner = fs::metadata(state_dir)?;
+        let created = file.metadata()?;
+        if created.uid() != owner.uid() || created.gid() != owner.gid() {
+            // SAFETY: this is the newly created private temporary record. A root
+            // maintenance holder publishes it for the unprivileged spool owner.
+            if unsafe { libc::fchown(file.as_raw_fd(), owner.uid(), owner.gid()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        file.write_all(metadata.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, state_dir.join("broker.owner"))?;
+        File::open(state_dir)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
+    result.map_err(|error| {
+        AppError::new(
+            "broker-owner-metadata-failed",
+            format!("cannot publish broker ownership metadata: {error}"),
+        )
+    })
 }
 
 impl Drop for OwnerLock {
@@ -120,7 +138,7 @@ impl Drop for OwnerLock {
 
 pub fn live_owner_metadata(state_dir: &Path) -> Result<Option<BTreeMap<String, String>>> {
     let path = state_dir.join("broker.lock");
-    let mut file = match OpenOptions::new().read(true).write(true).open(&path) {
+    let file = match OpenOptions::new().read(true).write(true).open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -145,8 +163,14 @@ pub fn live_owner_metadata(state_dir: &Path) -> Result<Option<BTreeMap<String, S
             format!("cannot probe broker ownership file: {error}"),
         ));
     }
+    let mut record = File::open(state_dir.join("broker.owner")).map_err(|error| {
+        AppError::new(
+            "broker-owner-metadata-invalid",
+            format!("live owner has no readable current-format record: {error}; drain legacy brokers with their matching client before upgrading"),
+        )
+    })?;
     let mut metadata = String::new();
-    file.read_to_string(&mut metadata).map_err(|error| {
+    record.read_to_string(&mut metadata).map_err(|error| {
         AppError::new(
             "broker-owner-metadata-invalid",
             format!("cannot read live broker ownership metadata: {error}"),
@@ -180,30 +204,32 @@ pub fn live_owner_metadata(state_dir: &Path) -> Result<Option<BTreeMap<String, S
         .ok_or_else(|| {
             AppError::new("broker-owner-metadata-invalid", "live owner PID is invalid")
         })?;
-    // A new lock holder may be between flock and publication, or replacing its
-    // starting record. Never attribute a dead previous owner's bytes to that holder.
+    let expected_token = fields
+        .get("process_start_token")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            AppError::new(
+                "broker-owner-metadata-invalid",
+                "live owner process token is missing",
+            )
+        })?;
+    if !fields.contains_key("phase") {
+        return Err(AppError::new(
+            "broker-owner-metadata-invalid",
+            "live owner phase is missing",
+        ));
+    }
+    // Never attribute an earlier process's complete record to a new lock holder.
     let token = process_start_token(pid).ok_or_else(|| {
         AppError::new(
             "broker-owner-metadata-invalid",
             "owner lock record has no live process; retry ownership inspection",
         )
     })?;
-    if !same_process(pid, &token)
-        || fields
-            .get("process_start_token")
-            .is_some_and(|expected| expected != &token)
-    {
+    if !same_process(pid, &token) || expected_token != &token {
         return Err(AppError::new(
             "broker-owner-metadata-invalid",
             "owner lock record belongs to an earlier process; retry ownership inspection",
-        ));
-    }
-    // New records publish their phase after their identity. Until it is present, a
-    // partial publication must not look like a legacy owner, which had no token or phase.
-    if fields.contains_key("process_start_token") && !fields.contains_key("phase") {
-        return Err(AppError::new(
-            "broker-owner-metadata-invalid",
-            "live owner phase is missing; retry ownership inspection",
         ));
     }
     if fields.get("implementation").map(String::as_str) == Some(MAINTENANCE_IMPLEMENTATION) {

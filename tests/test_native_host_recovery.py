@@ -169,7 +169,7 @@ def recovery(monkeypatch, tmp_path):
             assert state_dir == state and checkout == observed.checkout
             assert autostart is False
 
-        def ping(self):
+        def ping(self, *, timeout=None):
             observed.events.append(("ping", None))
             assert observed.guarded
             if observed.owner_unavailable:

@@ -4314,7 +4314,7 @@ def test_queue_cli_submit_requires_explicit_label_before_starting_broker(tmp_pat
         assert not (state_dir / "broker.lock").exists()
         assert not (state_dir / "queue.sqlite3").exists()
     finally:
-        lock = state_dir / "broker.lock"
+        lock = state_dir / "broker.owner"
         if lock.is_file():
             for line in lock.read_text(encoding="utf-8", errors="replace").splitlines():
                 if line.startswith("pid="):

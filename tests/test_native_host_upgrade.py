@@ -425,7 +425,7 @@ def _install_fakes(
         def _owned(self) -> bool:
             return probes["count"] >= ownership_after
 
-        def ping(self):
+        def ping(self, *, timeout=None):
             probes["count"] += 1
             timeline.append(("ping", probes["count"]))
             if not self._owned():
@@ -1649,10 +1649,10 @@ def test_upgrade_waits_past_ownership_timeout_for_expected_starting_broker(monke
     _managed_state(state_dir, existing_spool=True)
     monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
     clock = [0.0]
-    monkeypatch.setattr(native_host.time, "monotonic", lambda: clock[0])
     def poll(_interval):
         clock[0] += native_host.OWNERSHIP_TIMEOUT + 1
-    monkeypatch.setattr(native_host.time, "sleep", poll)
+    from types import SimpleNamespace
+    monkeypatch.setattr(native_host, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=poll))
     result = native_host.upgrade_native_host(package, state_dir=state_dir, checkout=tmp_path)
     assert result["state"] == "complete"
     assert result["proof_run_id"] == "check-native-host-proof"
@@ -1663,10 +1663,10 @@ def test_upgrade_waits_past_ownership_timeout_for_expected_starting_broker(monke
 def test_starting_host_has_a_bounded_phase_named_incident(monkeypatch, tmp_path):
     native_host, timeline, clients = _install_fakes(monkeypatch, ownership_after=100, starting=True)
     clock = [0.0]
-    monkeypatch.setattr(native_host.time, "monotonic", lambda: clock[0])
     def poll(_interval):
         clock[0] += 601.0
-    monkeypatch.setattr(native_host.time, "sleep", poll)
+    from types import SimpleNamespace
+    monkeypatch.setattr(native_host, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=poll))
     client = native_host.CoordinatorClient(state_dir=tmp_path)
     with pytest.raises(CoordinatorError) as refused:
         native_host._await_spool_ownership(client, operation="upgrade", state_dir=tmp_path)

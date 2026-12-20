@@ -185,7 +185,7 @@ def _install_fakes(monkeypatch, tmp_path: Path) -> tuple[object, list, Path]:
         def __init__(self, *, state_dir=None, checkout=None, **options):
             self.state_dir = state_dir
 
-        def ping(self):
+        def ping(self, *, timeout=None):
             return {"protocol": 5}
 
         def submit(self, command, **metadata):

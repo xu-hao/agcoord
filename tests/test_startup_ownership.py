@@ -10,7 +10,7 @@ import subprocess
 import pytest
 
 from agcoord.queue import CoordinatorClient, CoordinatorError
-from conftest import HANG_GUARD, RunningCoordinator, native_broker_executable, write_broker_config
+from conftest import HANG_GUARD, RunningCoordinator, native_broker_executable, write_broker_config, wait_for
 
 
 @pytest.fixture
@@ -80,6 +80,11 @@ def test_owner_publication_keeps_complete_record_and_stable_exclusion(tmp_path, 
         advance()
         event(b"P")
         assert owner_record(state).read_text() == record
+        inspected = subprocess.run([
+            str(native_broker_executable()), "inspect", "--state-dir", str(state),
+        ], capture_output=True, text=True, timeout=HANG_GUARD)
+        assert inspected.returncode == 1
+        assert json.loads(inspected.stderr)["code"] == "broker-starting"
         advance()
         event(b"S")
         assert "phase=serving\n" in owner_record(state).read_text()
@@ -131,3 +136,26 @@ def test_legacy_reused_pid_cannot_become_the_current_owner(tmp_path):
             CoordinatorClient(state_dir=state, autostart=False).ping()
         assert refused.value.code == "broker-owner-metadata-invalid"
         assert "does not match" not in str(refused.value)
+
+
+def test_new_client_limits_legacy_inspection_to_host_maintenance(tmp_path):
+    executable = os.environ.get("AGCOORD_TEST_LEGACY_BROKER")
+    if executable is None:
+        pytest.skip("set AGCOORD_TEST_LEGACY_BROKER to a test-owned 0.17.1 broker")
+    state = tmp_path / "state"
+    write_broker_config(state, native_broker={"path": executable, "allow_development": True})
+    process = subprocess.Popen([
+        executable, "serve", "--state-dir", str(state), "--capacity", "jobs=1",
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        maintenance = CoordinatorClient(state_dir=state, autostart=False, host_maintenance=True)
+        wait_for(maintenance.ping, "legacy broker did not serve", timeout=HANG_GUARD)
+        with pytest.raises(CoordinatorError) as refused:
+            CoordinatorClient(state_dir=state, autostart=False).ping()
+        assert refused.value.code == "broker-owner-record-unsupported"
+        assert "drain it with its matching client" in str(refused.value)
+        drain = maintenance.drain(reason="legacy upgrade")
+        assert drain["state"] == "drained"
+    finally:
+        process.terminate()
+        process.communicate(timeout=HANG_GUARD)

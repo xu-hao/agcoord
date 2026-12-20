@@ -54,6 +54,11 @@ only process that opens the spool: clients submit, observe, and inspect by runni
 commands against the private state directory, never by reading or writing `queue.sqlite3` or
 `broker.lock` themselves. There is no network listener.
 
+The exclusion file stays at the same inode. The broker publishes a complete `broker.owner`
+record by atomic rename, with a process start token and a `starting` or `serving` phase.
+Ordinary inspection refuses startup; clients that understand it explicitly request the
+starting identity and validate it before retrying. See the [host startup ownership wait](native_host.md#startup-ownership-wait).
+
 Native startup retries acquisition for at most 250 milliseconds so a short ownership probe
 cannot make the selected broker abandon startup. A lock held through that bounded interval is
 still a live-owner conflict and returns `broker-already-owned`; the retry never permits two

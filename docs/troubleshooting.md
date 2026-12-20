@@ -125,7 +125,7 @@ These arrive as a failed row. `failure_reason` is stable; the log has the detail
 | Code | Meaning | Next action |
 | --- | --- | --- |
 | `broker-protocol-mismatch`, or a refusal naming AGCoord 0.5.2 | The spool is below protocol 5, left by a release before 0.6.0. | Follow [migrating a pre-native spool](native_migration.md). |
-| `broker-already-owned` | Another broker holds the lock; concurrent first clients race for it and the loser joins the winner. | Nothing, normally. If it persists with no live broker, inspect `broker.lock` and `broker.log` in the state directory. |
+| `broker-already-owned` | Another broker holds the lock; concurrent first clients race for it and the loser joins the winner. | Nothing, normally. If it persists with no live broker, inspect `broker.owner` and `broker.log` in the state directory. |
 | `broker-not-running` | A command needed a live owner and found none. | Unmanaged: any `agc list` starts one. Managed: `systemctl --user status agcoord-broker.service`. |
 | `broker-database-busy` | SQLite stayed locked longer than `database_timeout` (10 s by default). | Look for a stuck writer; raise `database_timeout` in `config.json` if the disk is slow. |
 | `broker-config-invalid` | `config.json` has an unknown key, a non-object section, an invalid binding, or an empty `cgroup_root`. | Fix the file against the [configuration contract](coordinator.md#repository-lanes-and-resources). |

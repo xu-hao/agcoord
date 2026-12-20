@@ -18,6 +18,7 @@ import socket
 import stat
 import struct
 import subprocess
+import time
 from typing import Any, Mapping, Sequence
 
 from .config import DEFAULT_NATIVE_BROKER_PATH, NativeBrokerConfig
@@ -118,13 +119,15 @@ class NativeBrokerCommand:
     identity: NativeBrokerIdentity
 
     @classmethod
-    def select(cls, configured: NativeBrokerConfig) -> "NativeBrokerCommand":
-        return cls._select(configured, admitted_callback=False)
+    def select(cls, configured: NativeBrokerConfig, *, timeout: float = 5.0) -> "NativeBrokerCommand":
+        return cls._select(configured, admitted_callback=False, timeout=timeout)
 
     @classmethod
     def select_for_host_maintenance(
         cls,
         configured: NativeBrokerConfig,
+        *,
+        timeout: float = 5.0,
     ) -> "NativeBrokerCommand":
         """Select the installed outgoing broker so one host upgrade can drain it.
 
@@ -133,7 +136,7 @@ class NativeBrokerCommand:
         other selection boundary still applies; only the client's own release-line
         pin is widened, and the durable protocol must still match exactly.
         """
-        return cls._select(configured, admitted_callback=False, host_maintenance=True)
+        return cls._select(configured, admitted_callback=False, host_maintenance=True, timeout=timeout)
 
     @classmethod
     def select_for_admitted_callback(
@@ -150,6 +153,7 @@ class NativeBrokerCommand:
         *,
         admitted_callback: bool,
         host_maintenance: bool = False,
+        timeout: float = 5.0,
     ) -> "NativeBrokerCommand":
         path = Path(configured.path)
         _validate_host_platform()
@@ -204,7 +208,7 @@ class NativeBrokerCommand:
             raise NativeClientError(f"native broker executable is not executable: {path}")
         if callback_owner:
             _attest_admitted_callback(path)
-        identity = _read_identity(path, host_maintenance=host_maintenance)
+        identity = _read_identity(path, host_maintenance=host_maintenance, timeout=min(5.0, timeout))
         if identity.build == "development":
             if not configured.allow_development:
                 raise NativeClientError(
@@ -231,7 +235,9 @@ class NativeBrokerCommand:
         *,
         state_dir: str | os.PathLike[str],
         arguments: Sequence[str] = (),
+        timeout: float | None = None,
     ) -> Any:
+        deadline = None if timeout is None else time.monotonic() + timeout
         # A queue-cancelling drain returns one ID per cancelled row. Use the
         # subprocess transport so a deep queue cannot overflow the socket frame.
         # Before this flag, each drain option consumes one value.
@@ -242,11 +248,13 @@ class NativeBrokerCommand:
             )
         if command not in _NON_SOCKET_COMMANDS:
             socket_result = self._socket_invoke(
-                command, state_dir=state_dir, arguments=arguments
+                command, state_dir=state_dir, arguments=arguments,
+                **({"deadline": deadline} if deadline is not None else {}),
             )
             if socket_result is not _SOCKET_FALLBACK:
                 return socket_result
-        return self._subprocess_invoke(command, state_dir=state_dir, arguments=arguments)
+        remaining = _remaining(deadline) if deadline is not None else 30.0
+        return self._subprocess_invoke(command, state_dir=state_dir, arguments=arguments, timeout=min(30.0, remaining))
 
     def _socket_invoke(
         self,
@@ -254,6 +262,7 @@ class NativeBrokerCommand:
         *,
         state_dir: str | os.PathLike[str],
         arguments: Sequence[str],
+        deadline: float | None = None,
     ) -> Any:
         sock_path = Path(state_dir) / BROKER_SOCKET_NAME
         try:
@@ -301,13 +310,13 @@ class NativeBrokerCommand:
                 os.close(dir_fd)
             return _SOCKET_FALLBACK
         try:
-            sock.settimeout(30.0)
+            sock.settimeout(min(30.0, _remaining(deadline)) if deadline is not None else 30.0)
             try:
                 sock.connect(connect_target)
             except OSError:
                 return _SOCKET_FALLBACK
             try:
-                _send_socket_frame(sock, request_payload)
+                _send_socket_frame(sock, request_payload, **({"deadline": deadline} if deadline is not None else {}))
             except _PreSendDisconnect:
                 return _SOCKET_FALLBACK
             except NativeClientError as exc:
@@ -315,7 +324,7 @@ class NativeBrokerCommand:
                     return _SOCKET_FALLBACK
                 raise
             try:
-                raw_response = _recv_socket_frame(sock)
+                raw_response = _recv_socket_frame(sock, **({"deadline": deadline} if deadline is not None else {}))
             except NativeClientError as exc:
                 if exc.code == "broker-socket-failed" and command in _SOCKET_READONLY_COMMANDS:
                     return _SOCKET_FALLBACK
@@ -604,7 +613,7 @@ def _attest_admitted_callback(path: Path) -> None:
         )
 
 
-def _read_identity(path: Path, *, host_maintenance: bool = False) -> NativeBrokerIdentity:
+def _read_identity(path: Path, *, host_maintenance: bool = False, timeout: float = 5.0) -> NativeBrokerIdentity:
     try:
         completed = subprocess.run(
             [str(path), "identity", "--json"],
@@ -612,7 +621,7 @@ def _read_identity(path: Path, *, host_maintenance: bool = False) -> NativeBroke
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
-            timeout=5,
+            timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise NativeClientError(f"cannot identify native broker executable {path}: {exc}") from exc
@@ -656,10 +665,19 @@ class _PreSendDisconnect(Exception):
     """Peer reset the socket before any request byte was transmitted."""
 
 
-def _send_socket_frame(sock: socket.socket, payload: bytes) -> None:
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise NativeClientError("native broker probe deadline expired", code="broker-probe-timeout")
+    return remaining
+
+
+def _send_socket_frame(sock: socket.socket, payload: bytes, *, deadline: float | None = None) -> None:
     framed = struct.pack(">I", len(payload)) + payload
     try:
         for offset in range(0, len(framed), _SOCKET_CHUNK_BYTES):
+            if deadline is not None:
+                sock.settimeout(min(30.0, _remaining(deadline)))
             chunk = framed[offset : offset + _SOCKET_CHUNK_BYTES]
             sent = sock.send(chunk)
             if sent != len(chunk):
@@ -680,7 +698,7 @@ def _send_socket_frame(sock: socket.socket, payload: bytes) -> None:
         ) from exc
 
 
-def _recv_socket_frame(sock: socket.socket) -> bytes:
+def _recv_socket_frame(sock: socket.socket, *, deadline: float | None = None) -> bytes:
     buffer = bytearray()
     expected_len: int | None = None
     try:
@@ -692,6 +710,8 @@ def _recv_socket_frame(sock: socket.socket) -> bytes:
                         code="broker-socket-failed",
                     )
                 return bytes(buffer[4:])
+            if deadline is not None:
+                sock.settimeout(min(30.0, _remaining(deadline)))
             chunk = sock.recv(_SOCKET_RECV_BYTES)
             if not chunk:
                 raise NativeClientError(

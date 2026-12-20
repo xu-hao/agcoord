@@ -2017,7 +2017,12 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
         .ok_or_else(|| {
             AppError::new("broker-owner-metadata-invalid", "live owner PID is invalid")
         })?;
-    let phase = fields.get("phase").map(String::as_str).unwrap_or("serving");
+    let phase = fields.get("phase").map(String::as_str).ok_or_else(|| {
+        AppError::new(
+            "broker-owner-metadata-invalid",
+            "live owner phase is missing",
+        )
+    })?;
     if !matches!(phase, "starting" | "serving") {
         return Err(AppError::new(
             "broker-owner-metadata-invalid",
@@ -2103,7 +2108,7 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
 /// Unlike `snapshot`, this succeeds when nothing owns the state directory, because "no owner"
 /// is one of the answers a client asks for. The generation is reported by refusing a spool
 /// this broker does not own, with the same codes every other command uses.
-pub fn inspect(paths: &Paths) -> Result<Value> {
+pub fn inspect(paths: &Paths, include_starting: bool) -> Result<Value> {
     // Inspect the owner first: startup may be migrating a large spool, or may not
     // even have created it yet. Its identity and phase do not require opening SQLite.
     let owner = match owner_info(paths) {
@@ -2133,6 +2138,16 @@ pub fn inspect(paths: &Paths) -> Result<Value> {
         .as_ref()
         .is_some_and(|owner| owner.phase == "starting")
     {
+        if !include_starting {
+            let owner = owner.as_ref().expect("starting owner");
+            return Err(AppError::new(
+                "broker-starting",
+                format!(
+                    "native broker {} ({}) is starting; phase=starting; retry shortly",
+                    owner.version, owner.build
+                ),
+            ));
+        }
         return Ok(
             json!({"protocol": PROTOCOL, "owner": owner_value, "maintenance": null, "live": null}),
         );

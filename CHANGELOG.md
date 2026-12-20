@@ -9,6 +9,10 @@ versioning; dates use ISO 8601.
   their own `starting` identity before opening the spool, and clients retry startup without
   mistaking the previous owner for a version mismatch. Host install, upgrade, and recovery
   allow up to ten minutes for the expected starting broker to serve before running the proof.
+  Owner records publish atomically beside the stable ownership lock and require a process
+  start token and phase. Released 0.17.1 clients receive a starting refusal until readiness;
+  new clients accept legacy inspection only for outgoing host maintenance. Ownership waits
+  budget every probe and reject readiness arriving after their deadline.
 
 ## 0.17.1 — 2026-12-19
 

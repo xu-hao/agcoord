@@ -598,7 +598,7 @@ fn existing_maintenance_lock(state_dir: &Path, state: &fs::Metadata) -> Result<O
 
 fn maintenance_lock(state_dir: &Path, state: &fs::Metadata) -> Result<File> {
     let lock_path = state_dir.join("broker.lock");
-    let mut lock = match OpenOptions::new()
+    let lock = match OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
@@ -663,8 +663,8 @@ fn maintenance_lock(state_dir: &Path, state: &fs::Metadata) -> Result<File> {
             "cannot identify the maintenance holder",
         )
     })?;
-    crate::platform::OwnerLock::publish_file(
-        &mut lock,
+    crate::platform::publish_owner_record(
+        state_dir,
         &format!(
             "pid={pid}\nprocess_start_token={token}\nimplementation={}\nphase=maintenance\n",
             crate::platform::MAINTENANCE_IMPLEMENTATION,

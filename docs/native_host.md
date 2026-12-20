@@ -622,7 +622,10 @@ predates this option, the upgrade refuses before service stop or activation. Rer
 ### Startup ownership wait
 
 A broker publishes its version, build, process identity, and `phase=starting` as soon as it
-acquires `broker.lock`, before it creates, migrates, or reconciles the spool. It publishes
+acquires `broker.lock`, before it creates, migrates, or reconciles the spool. The lock file's
+inode stays fixed; the complete `broker.owner` record is written to a private sibling file,
+synced, and atomically renamed into place. Readers see the previous complete record or the
+new complete record, never a truncated or partial publication. It publishes
 `phase=serving` when its client socket is ready. Host maintenance holders publish their own
 maintenance identity when they take the lock, so guarded snapshots show no serving broker.
 Startup backfills commit all their rows in one transaction; a failed placement-scope backfill leaves the recorded scopes unchanged.
@@ -633,12 +636,27 @@ shortly`. This message describes the new broker, even when the previous owner wa
 release. A version or build mismatch is reported only against a live owner with that different
 identity. Clients do not treat a dead previous owner's lock record as the current identity.
 
+Ordinary `inspect` refuses a starting broker with `broker-starting`, including for a released
+0.17.1 client, so that client cannot mistake startup for readiness or submit the host proof
+early. A client that understands startup explicitly requests the starting identity, then
+checks its version and build before retrying. Current records require both the process start
+token and phase; a reused PID cannot make an old record current.
+
+The new client's ordinary commands refuse a running 0.17.1 broker that lacks this inspection
+capability (`broker-owner-record-unsupported`). The host maintenance path alone retains the
+outgoing broker's inspection format so it can drain that broker during upgrade. Drain with the
+outgoing client before replacing it when crossing release lines; within one line, the new
+client's `host upgrade` performs that outgoing drain before replacing the broker. Ordinary
+commands become available when the new broker serves.
+
 `agc host upgrade`, `agc host install`, and `agc host recover` poll until the expected broker
 serves before submitting the enforcement proof. With no expected owner they wait up to 30
 seconds. Once they observe the expected identity in `starting`, they allow up to 600 seconds
 (10 minutes), measured from the beginning of the ownership wait, including time already spent
 waiting for an owner. This deadline never resets at each poll. A confirmed executable mismatch
-fails immediately. If the bound expires, the incident names the operation, elapsed bound, and
+fails immediately. Every probe receives only the remaining deadline budget, including identity
+selection and socket or subprocess transport; readiness arriving at or after the deadline is
+refused. If the bound expires, the incident names the operation, elapsed bound, and
 last observed phase (for example, `phase=starting`); preserve it and inspect the broker's
 startup log before retrying.
 

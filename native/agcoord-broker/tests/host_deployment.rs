@@ -303,6 +303,9 @@ fn maintenance_holder_creates_the_owner_lock_and_excludes_a_broker_until_release
     let lock = fs::metadata(state.join("broker.lock")).unwrap();
     assert_eq!(lock.permissions().mode() & 0o777, 0o600);
     assert_eq!(lock.uid(), fs::metadata(&state).unwrap().uid());
+    let record = fs::metadata(state.join("broker.owner")).unwrap();
+    assert_eq!(record.permissions().mode() & 0o777, 0o600);
+    assert_eq!(record.uid(), fs::metadata(&state).unwrap().uid());
 
     let refused = Command::new(BROKER)
         .args([
