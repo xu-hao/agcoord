@@ -18110,7 +18110,7 @@ if {stale_complete}:
     report(True)
     report(False)
 client.report_overflow_stage('running')
-if hit:
+if hit or {missing_cap}:
     Path({entered:?}).touch()
     while not Path({hit_release:?}).exists():
         time.sleep(0.01)
@@ -18121,7 +18121,7 @@ args = sys.argv[sys.argv.index('--')+1:]
 result = subprocess.run(args)
 report(True)
 raise SystemExit(result.returncode)
-"#,cap=8*GIB,gib=GIB,entered=fixture.entered.to_string_lossy(),hit_release=hit_release.to_string_lossy(),complete=if matches!(receipt_kind,"missing"|"stale") {"False"} else {"True"},attest_hit=if receipt_kind == "hit" {"True"} else {"False"},stale_complete=if receipt_kind == "stale" {"True"} else {"False"})).unwrap();
+"#,cap=8*GIB,gib=GIB,entered=fixture.entered.to_string_lossy(),hit_release=hit_release.to_string_lossy(),complete=if matches!(receipt_kind,"missing"|"stale"|"missing-cap") {"False"} else {"True"},attest_hit=if receipt_kind == "hit" {"True"} else {"False"},stale_complete=if receipt_kind == "stale" {"True"} else {"False"},missing_cap=if receipt_kind == "missing-cap" {"True"} else {"False"})).unwrap();
     fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
     let config = fixture.state.join("config.json");
     let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
@@ -18171,19 +18171,30 @@ raise SystemExit(result.returncode)
         .join("client-home")
         .to_string_lossy()
         .into_owned();
+    let mut selected_environment = vec![
+        ("_AGCOORD_OVERFLOW", "1"),
+        ("PATH", &path),
+        ("PYTHONPATH", &pythonpath),
+        ("HOME", &client_home),
+    ];
+    if receipt_kind == "missing-cap" {
+        selected_environment.push(("_AGCOORD_NO_LEARNED_CLAIMS", "1"));
+    }
     let row = fixture.submit(
         "attested-hit",
         fixture.command(),
         8 * GIB,
-        &[
-            ("_AGCOORD_OVERFLOW", "1"),
-            ("PATH", &path),
-            ("PYTHONPATH", &pythonpath),
-            ("HOME", &client_home),
-        ],
+        &selected_environment,
     );
     assert_eq!(row["pool"], "measured");
-    assert_eq!(row["resources"]["memory"], 2 * GIB);
+    assert_eq!(
+        row["resources"]["memory"],
+        if receipt_kind == "missing-cap" {
+            8 * GIB
+        } else {
+            2 * GIB
+        }
+    );
     let first_token = process_start_token(row["worker_pid"].as_u64().unwrap());
     if !retry_overflow {
         fs::write(&holder_release, "release").unwrap();
@@ -18197,7 +18208,7 @@ raise SystemExit(result.returncode)
         assert_eq!(ended["memory_retry"], false);
         assert_eq!(
             ended["exit_status"],
-            if matches!(receipt_kind, "missing" | "stale") {
+            if matches!(receipt_kind, "missing" | "stale" | "missing-cap") {
                 125
             } else {
                 137
@@ -18214,7 +18225,7 @@ raise SystemExit(result.returncode)
         assert_eq!(next["resources"]["memory"], 2 * GIB);
         assert_eq!(
             next["claim_basis"]["memory"]["samples"],
-            if matches!(receipt_kind, "missing" | "stale") {
+            if matches!(receipt_kind, "missing" | "stale" | "missing-cap") {
                 3
             } else {
                 4
@@ -18314,6 +18325,11 @@ fn learned_claims_missing_final_overflow_receipt_is_not_a_memory_hit_or_sample()
 #[test]
 fn learned_claims_a_new_overflow_gate_requires_its_own_final_receipt() {
     assert_attested_overflow_retry(false, "stale");
+}
+
+#[test]
+fn learned_claims_incomplete_cap_receipts_do_not_train_history() {
+    assert_attested_overflow_retry(false, "missing-cap");
 }
 
 #[test]
