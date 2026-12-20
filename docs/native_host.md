@@ -624,8 +624,8 @@ predates this option, the upgrade refuses before service stop or activation. Rer
 A broker publishes its version, build, process identity, and `phase=starting` as soon as it
 acquires `broker.lock`, before it creates, migrates, or reconciles the spool. It publishes
 `phase=serving` when its client socket is ready. Host maintenance holders publish their own
-maintenance identity when they take the lock, so guarded snapshots show no serving broker. Startup backfills commit all their rows in
-one transaction; a failed placement-scope backfill leaves the recorded scopes unchanged.
+maintenance identity when they take the lock, so guarded snapshots show no serving broker.
+Startup backfills commit all their rows in one transaction; a failed placement-scope backfill leaves the recorded scopes unchanged.
 
 While the selected executable is still starting, client commands retry for their connection
 bound and then report `native broker <version> (<build>) is starting; phase=starting; retry

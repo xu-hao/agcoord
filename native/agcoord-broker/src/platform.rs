@@ -198,8 +198,8 @@ pub fn live_owner_metadata(state_dir: &Path) -> Result<Option<BTreeMap<String, S
             "owner lock record belongs to an earlier process; retry ownership inspection",
         ));
     }
-    // New records publish their phase after their identity. Until it is present, a partial publication
-    // must not be mistaken for a legacy owner, whose records had no token or phase.
+    // New records publish their phase after their identity. Until it is present, a
+    // partial publication must not look like a legacy owner, which had no token or phase.
     if fields.contains_key("process_start_token") && !fields.contains_key("phase") {
         return Err(AppError::new(
             "broker-owner-metadata-invalid",
