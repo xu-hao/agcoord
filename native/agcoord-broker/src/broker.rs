@@ -3064,7 +3064,12 @@ impl Broker {
             .map(|names| narrow_gate_environment(&current.environment, names, local_gate_path));
         let mut memory_environment = BTreeMap::new();
         if pool.is_some() {
-            crate::overflow_memory::environment(&connection, &current, &self.paths, &mut memory_environment)?;
+            crate::overflow_memory::environment(
+                &connection,
+                &current,
+                &self.paths,
+                &mut memory_environment,
+            )?;
         }
         let coordinator_environment = |mut environment: BTreeMap<String, String>| {
             environment.retain(|name, _value| {
