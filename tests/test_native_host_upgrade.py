@@ -244,6 +244,7 @@ def _install_fakes(
     drain_id: str = "drain-0123456789ab",
     installed_broker: Path | None = None,
     ownership_after: int = 0,
+    starting: bool = False,
     active_version: str | None = None,
     unsupported_cancel_queued: bool = False,
     outgoing_drain: str | None = None,
@@ -428,6 +429,8 @@ def _install_fakes(
             probes["count"] += 1
             timeline.append(("ping", probes["count"]))
             if not self._owned():
+                if starting:
+                    raise CoordinatorError("native broker expected (expected-build) is starting; phase=starting", code="broker-starting")
                 raise CoordinatorError(f"no gate broker owns {self.state_dir}")
             return {"protocol": 5}
 
@@ -1637,3 +1640,36 @@ def test_upgrade_cli_older_client_exits_nonzero_with_client_banner_and_rollback(
     assert err_payload["code"] == "native-host-upgrade-downgrade-refused"
     assert "99.0.0" in err_payload["message"]
     assert __version__ in err_payload["message"]
+
+
+def test_upgrade_waits_past_ownership_timeout_for_expected_starting_broker(monkeypatch, tmp_path):
+    native_host, timeline, _ = _install_fakes(monkeypatch, ownership_after=3, starting=True)
+    package = _release_bundle(tmp_path)
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=True)
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+    clock = [0.0]
+    monkeypatch.setattr(native_host.time, "monotonic", lambda: clock[0])
+    def poll(_interval):
+        clock[0] += native_host.OWNERSHIP_TIMEOUT + 1
+    monkeypatch.setattr(native_host.time, "sleep", poll)
+    result = native_host.upgrade_native_host(package, state_dir=state_dir, checkout=tmp_path)
+    assert result["state"] == "complete"
+    assert result["proof_run_id"] == "check-native-host-proof"
+    assert ("ping", 3) in timeline
+    assert timeline.index(("ping", 3)) < next(i for i, e in enumerate(timeline) if e[0] == "proof-submit")
+
+
+def test_starting_host_has_a_bounded_phase_named_incident(monkeypatch, tmp_path):
+    native_host, timeline, clients = _install_fakes(monkeypatch, ownership_after=100, starting=True)
+    clock = [0.0]
+    monkeypatch.setattr(native_host.time, "monotonic", lambda: clock[0])
+    def poll(_interval):
+        clock[0] += 601.0
+    monkeypatch.setattr(native_host.time, "sleep", poll)
+    client = native_host.CoordinatorClient(state_dir=tmp_path)
+    with pytest.raises(CoordinatorError) as refused:
+        native_host._await_spool_ownership(client, operation="upgrade", state_dir=tmp_path)
+    assert refused.value.code == "native-host-upgrade-verification-failed"
+    assert "phase=starting" in str(refused.value)
+    assert "600s" in str(refused.value)

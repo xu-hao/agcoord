@@ -2668,6 +2668,63 @@ pub fn public_pools(
 mod tests {
     use super::*;
 
+    fn scope_less_runs() -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(SCHEMA).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE runs (run_id TEXT PRIMARY KEY, sequence INTEGER, status TEXT,
+                                kind TEXT, environment_json TEXT);
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<128)
+             INSERT INTO runs SELECT printf('check-%03d', x), x, 'queued', 'check', '{}' FROM n;
+             INSERT INTO run_placement_scopes VALUES ('kept', '[\"local\"]', '[]');"
+        ).unwrap();
+        connection
+    }
+
+    #[test]
+    fn placement_scope_backfill_failure_rolls_back_every_row() {
+        let connection = scope_less_runs();
+        connection.execute_batch(
+            "CREATE TRIGGER fail_scope BEFORE INSERT ON run_placement_scopes
+             WHEN NEW.run_id = 'check-064'
+             BEGIN SELECT RAISE(ABORT, 'injected backfill failure'); END;"
+        ).unwrap();
+        let error = record_missing_placement_scopes(&connection).unwrap_err();
+        assert!(error.message.contains("injected backfill failure"));
+        let ids: Vec<String> = connection.prepare("SELECT run_id FROM run_placement_scopes ORDER BY run_id")
+            .unwrap().query_map([], |row| row.get(0)).unwrap()
+            .collect::<std::result::Result<_, _>>().unwrap();
+        assert_eq!(ids, vec!["kept"]);
+        assert!(connection.is_autocommit());
+        connection.execute_batch("DROP TRIGGER fail_scope").unwrap();
+        record_missing_placement_scopes(&connection).unwrap();
+        assert_eq!(placement_scopes(&connection, ["check-064"]).unwrap()["check-064"].allowed_runtimes,
+                   Some(vec!["local".to_owned()]));
+    }
+
+    #[test]
+    fn placement_scope_backfill_commits_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        unsafe extern "C" fn committed(context: *mut std::ffi::c_void) -> std::ffi::c_int {
+            // SAFETY: the hook is removed before the counter leaves scope; SQLite calls it
+            // synchronously on this thread, and the context points to that counter.
+            unsafe { &*context.cast::<AtomicUsize>() }.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        let connection = scope_less_runs();
+        let commits = AtomicUsize::new(0);
+        // SAFETY: the connection stays live, the context stays at this address, and no
+        // other hook uses it until it is removed below.
+        unsafe { rusqlite::ffi::sqlite3_commit_hook(connection.handle(), Some(committed),
+            (&commits as *const AtomicUsize).cast_mut().cast()); }
+        record_missing_placement_scopes(&connection).unwrap();
+        // SAFETY: removing the hook ends SQLite's access to the borrowed counter.
+        unsafe { rusqlite::ffi::sqlite3_commit_hook(connection.handle(), None, std::ptr::null_mut()); }
+        assert_eq!(connection.query_row("SELECT COUNT(*) FROM run_placement_scopes", [], |r| r.get::<_, i64>(0)).unwrap(), 129);
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+        assert!(connection.is_autocommit());
+    }
+
     #[test]
     fn rollover_accepts_only_utc_clock_times() {
         assert_eq!(parse_rollover("00:00"), Some(0));

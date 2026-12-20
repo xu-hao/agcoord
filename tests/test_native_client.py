@@ -1573,3 +1573,71 @@ def test_client_reads_inspect_once_per_operation_and_once_across_multipage_read_
         stop.set()
         server.close()
         thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("different_identity", [False, True])
+def test_locked_starting_owner_is_identified_before_the_spool_exists(
+    tmp_path, different_identity,
+):
+    import fcntl
+
+    state = tmp_path / "starting"
+    executable = native_broker_executable()
+    write_broker_config(state, native_broker={"path": str(executable), "allow_development": True})
+    identity = NativeBrokerCommand.select(NativeBrokerConfig(path=str(executable), allow_development=True)).identity
+    token = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    with (state / "broker.lock").open("w+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock.write(
+            f"pid={os.getpid()}\nprocess_start_token={token}\nphase=starting\n"
+            f"protocol=5\nimplementation=rust-native\nversion={identity.version}\n"
+            f"build={'another-build' if different_identity else identity.build}\n"
+            'capacities={"jobs":1}\nresource_bindings={}\nresource_capabilities={}\n'
+        )
+        lock.flush()
+        client = CoordinatorClient(state_dir=state, autostart=False)
+        with pytest.raises(CoordinatorError) as refused:
+            client.ping()
+        if different_identity:
+            assert "does not match the selected executable: build" in str(refused.value)
+        else:
+            assert refused.value.code == "broker-starting"
+            assert f"native broker {identity.version} ({identity.build}) is starting" in str(refused.value)
+            assert "does not match" not in str(refused.value)
+
+
+def test_lock_with_a_dead_owners_record_is_transient_not_a_mismatch(tmp_path):
+    import fcntl
+
+    state = tmp_path / "stale"
+    executable = native_broker_executable()
+    write_broker_config(state, native_broker={"path": str(executable), "allow_development": True})
+    with (state / "broker.lock").open("w+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock.write(
+            'pid=2147483647\nprotocol=5\nimplementation=rust-native\nversion=old\nbuild=old\n'
+            'capacities={"jobs":1}\nresource_bindings={}\nresource_capabilities={}\n'
+        )
+        lock.flush()
+        with pytest.raises(CoordinatorError) as refused:
+            CoordinatorClient(state_dir=state, autostart=False).ping()
+        assert refused.value.code == "broker-owner-metadata-invalid"
+        assert "does not match" not in str(refused.value)
+
+
+def test_owner_lock_publishes_starting_identity_before_opening_spool(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "broker.lock").write_text("pid=2147483647\nversion=old\nbuild=old\n")
+    result = subprocess.run(
+        [str(native_broker_executable()), "serve", "--state-dir", str(state),
+         "--capacity", "jobs=1", "--crash-after", "owner-lock"],
+        capture_output=True, timeout=120,
+    )
+    assert result.returncode == 86, result.stderr
+    record = dict(line.split("=", 1) for line in (state / "broker.lock").read_text().splitlines())
+    assert record["phase"] == "starting"
+    assert record["version"] == __version__
+    assert record["build"] != "old"
+    assert record["process_start_token"]
+    assert not (state / "queue.sqlite3").exists()
