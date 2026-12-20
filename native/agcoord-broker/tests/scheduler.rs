@@ -18088,7 +18088,7 @@ fn learned_claims_tmpfs_limit_retries_once_and_raises_the_next_tmpfs_claim() {
 
 #[test]
 fn learned_claims_history_keeps_only_the_twenty_most_recent_receipts() {
-    let fixture = LearnedClaimsFixture::new();
+    let mut fixture = LearnedClaimsFixture::new();
     for index in 0..22 {
         let id = format!("bounded-{index}");
         fixture.submit(&id, fixture.command(), 8 * GIB, &[]);
@@ -18117,6 +18117,44 @@ fn learned_claims_history_keeps_only_the_twenty_most_recent_receipts() {
     assert_eq!(row["resources"]["memory"], 8 * GIB);
     assert_eq!(row["claim_basis"]["memory"]["samples"], 0);
     fixture.finish("other-history", GIB);
+
+    assert!(fixture.broker.terminate().success());
+    // A row submitted early can finish most recently. Upgrade seeding must use
+    // completion order, just as live recording does, rather than submission order.
+    database
+        .execute(
+            "UPDATE runs SET finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour')",
+            [],
+        )
+        .unwrap();
+    database.execute("UPDATE runs SET finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE run_id='bounded-0'",[]).unwrap();
+    database
+        .execute_batch(
+            "DROP TABLE claim_samples; DROP TABLE run_claims;
+        DELETE FROM coordinator_meta WHERE key='claim_learning_floor';",
+        )
+        .unwrap();
+    drop(database);
+    fixture.broker = RunningBroker::start_with_options(
+        &fixture.state,
+        &[
+            ("jobs", 1),
+            ("cpu", 2),
+            ("memory", 16 * GIB),
+            ("tmpfs", 8 * GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &["--cgroup-fixture", fixture.root.to_str().unwrap()],
+    );
+    let row = fixture.submit(
+        "after-completion-order-upgrade",
+        fixture.command(),
+        8 * GIB,
+        &[],
+    );
+    assert_eq!(row["claim_basis"]["memory"]["highest_peak"], 5 * GIB);
+    assert_eq!(row["resources"]["memory"], 7 * GIB);
+    fixture.finish("after-completion-order-upgrade", GIB);
 }
 
 #[test]
