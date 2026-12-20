@@ -644,7 +644,9 @@ token and phase; a reused PID cannot make an old record current.
 
 The new client's ordinary commands refuse a running 0.17.1 broker that lacks this inspection
 capability (`broker-owner-record-unsupported`). The host maintenance path alone retains the
-outgoing broker's inspection format so it can drain that broker during upgrade. Drain with the
+outgoing broker's inspection format so it can drain that broker during upgrade. It first
+requests current startup inspection and falls back only when the outgoing executable
+explicitly rejects that option. Drain with the
 outgoing client before replacing it when crossing release lines; within one line, the new
 client's `host upgrade` performs that outgoing drain before replacing the broker. Ordinary
 commands become available when the new broker serves.

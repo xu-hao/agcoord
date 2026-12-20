@@ -1530,13 +1530,24 @@ class CoordinatorClient:
         implementation of what its bytes mean, and could only invent refusals of its own for
         contention or a generation this release does not own.
         """
-        try:
-            arguments = () if self.host_maintenance else ("--include-starting",)
-            result = (
-                self._native_callback_invoke("inspect", arguments)
-                if admitted_callback
-                else self._native_invoke("inspect", arguments, **({"timeout": timeout} if timeout is not None else {}))
+        deadline = None if timeout is None else time.monotonic() + timeout
+        def inspect_with(arguments: tuple[str, ...]) -> Any:
+            if admitted_callback:
+                return self._native_callback_invoke("inspect", arguments)
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise CoordinatorError("native broker probe deadline expired", code="broker-probe-timeout")
+            return self._native_invoke(
+                "inspect", arguments, **({"timeout": remaining} if remaining is not None else {}),
             )
+        try:
+            try:
+                result = inspect_with(("--include-starting",))
+            except CoordinatorError as exc:
+                if exc.code != "broker-command-invalid" or not self.host_maintenance:
+                    raise
+                # Only the outgoing host-maintenance boundary may inspect a legacy owner.
+                result = inspect_with(())
         except CoordinatorError as exc:
             if exc.code == "broker-protocol-unsupported":
                 raise _pre_native_spool_refusal(exc) from exc
