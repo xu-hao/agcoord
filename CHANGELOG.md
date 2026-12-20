@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: the overflow executors no longer fill the broker's machine with images and build cache.
+  A Google Cloud executor removes its local copy of a job's image once Batch or Cloud Run has
+  accepted the job, every executor keeps only the current toolchain of each pool and repository
+  and removes the ones it superseded, and Docker's build cache is trimmed after each build to the
+  new `--build-cache-limit BYTES` executor option (default 20 GiB). Removal is never forced, so an
+  image a container uses stays, and a failed removal is reported in the job's log, never fails the
+  job, and is tried again after the next build. See
+  [Images and build cache on this machine](docs/coordinator.md#images-and-build-cache-on-this-machine).
 - Commit startup placement-scope backfills atomically in one transaction. Brokers publish
   their own `starting` identity before opening the spool, and clients retry startup without
   mistaking the previous owner for a version mismatch. Host install, upgrade, and recovery

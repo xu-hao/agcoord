@@ -28,6 +28,7 @@ from agcoord.overflow_image import (
     build_job_image,
     hand_off,
 )
+from agcoord.overflow_local_images import LocalImages
 
 
 #: The package names under which images are pushed.  The cleanup policies of the
@@ -490,6 +491,10 @@ class Registry:
         self.tool = tool
         self.gcloud = gcloud
 
+    def local_repositories(self) -> list[str]:
+        """Return the names under which images for this registry are tagged on this machine."""
+        return [f"{self.prefix}/{TOOLCHAIN_PACKAGE}", f"{self.prefix}/{JOB_PACKAGE}"]
+
     def toolchain_image(self, local_reference: str) -> str:
         tag = local_reference.rsplit(":", 1)[-1]
         return f"{self.prefix}/{TOOLCHAIN_PACKAGE}:{tag}"
@@ -577,9 +582,6 @@ class Registry:
         delete_tag = self.gcloud.command("artifacts", "docker", "tags", "delete", image)
         return ["sh", "-c", f"{shlex.join(delete_image)} || {shlex.join(delete_tag)}"]
 
-    def local_delete_command(self, images: Sequence[str]) -> list[str]:
-        return [self.tool, "rmi", "-f", *images]
-
 
 def publish_job_image(
     registry: Registry,
@@ -588,23 +590,27 @@ def publish_job_image(
     toolchain: str,
     attempt: str,
     cleanup: list[list[str]],
+    images: LocalImages,
 ) -> tuple[str, int]:
     """Build an attempt's job image, push it, and return its reference and source file count.
 
-    ``cleanup`` receives the commands that remove each copy of the job's image, as soon
-    as that copy can exist, so that a failure or a stop part-way leaves nothing behind.
-    Each copy is the attempt's own tag, so its removal never reaches another attempt.
+    ``cleanup`` receives the command that removes the job's image from the registry, as
+    soon as it can be there, so that a failure or a stop part-way leaves nothing behind.  It is
+    the attempt's own tag, so its removal never reaches another attempt.  The local copies go
+    at ``images``' next tidy, which keeps the toolchain pushed here as the pool's current one.
     """
     image = registry.job_image(attempt)
     count = build_job_image(registry.tool, root, toolchain, image)
-    cleanup.append(registry.local_delete_command([image]))
     with registry.login() as environment:
-        if config.dockerfile is not None:
+        if config.dockerfile is None:
+            images.keep(root, [])
+        else:
             # Keeping the toolchain in the registry under its own name means later jobs
             # upload only their source layer.
             published = registry.toolchain_image(toolchain)
             registry.tag(toolchain, published)
             registry.push(published, environment)
+            images.keep(root, [toolchain, published])
         cleanup.append(registry.remote_delete_command(image))
         reference = registry.push(image, environment)
     return reference, count

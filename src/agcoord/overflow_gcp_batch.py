@@ -80,6 +80,7 @@ from agcoord.overflow_image import (
     run_detached,
     stop_on_signals,
 )
+from agcoord.overflow_local_images import LocalImages, add_build_cache_option
 
 
 MIB = 1024 * 1024
@@ -311,6 +312,7 @@ def _parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="seconds between checks of the job's state and output (default: 5)",
     )
+    add_build_cache_option(parser)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     return parser
 
@@ -323,6 +325,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         return create_executor_key_main("overflow-gcp-batch", selected[1:])
     args = _parser().parse_args(selected)
     cleanup: list[list[str]] = []
+    images: LocalImages | None = None
     job: BatchJob | None = None
     submitted = False
     started = False
@@ -346,10 +349,18 @@ def main(arguments: Sequence[str] | None = None) -> int:
         )
 
         attempt = attempt_name(placed.run_id)
-        toolchain = build_toolchain(tool, root, config)
-        reference, count = publish_job_image(
-            registry, root, config, toolchain, attempt, cleanup
+        images = LocalImages.for_placement(
+            tool,
+            os.environ,
+            repositories=registry.local_repositories(),
+            build_cache_limit=args.build_cache_limit,
+            say=_say,
         )
+        with images.in_use():
+            toolchain = build_toolchain(tool, root, config)
+            reference, count = publish_job_image(
+                registry, root, config, toolchain, attempt, cleanup, images
+            )
         _say(f"pushed the job image, built from {count} source files")
         stages = StageReports(report_stage, _say, LOST_CONTACT_CHECKS)
         stages.once("image-pushed")
@@ -368,6 +379,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
         submitted = True
         _say(f"submitted Batch job {job.name}; waiting for a machine")
         stages.submitted()
+        # Batch pulls the job's image from the registry, so its local copy can go.
+        images.tidy()
 
         def note_state(observed: str) -> None:
             nonlocal started
@@ -417,10 +430,14 @@ def main(arguments: Sequence[str] | None = None) -> int:
     except (PlacementRefused, ExecutorLostContact) as error:
         _say(str(error))
         run_detached(list(reversed(cleanup)))
+        if images is not None:
+            images.tidy()
         return EXIT_NO_VERDICT
     except ExecutorError as error:
         _say(str(error))
         run_detached(list(reversed(cleanup)))
+        if images is not None:
+            images.tidy()
         return EXIT_NO_VERDICT if started else EXIT_NOT_STARTED
     run_detached(list(reversed(cleanup)))
     return status
