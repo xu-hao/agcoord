@@ -20,6 +20,7 @@ from .queue import (
     format_batch_history,
     preparation_stage,
 )
+from .claims import format_claims
 from .resources import placement_summary, resource_enforcement_summary
 from . import frame
 
@@ -928,6 +929,7 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
         f"Agent: {row['agent']}\n"
         f"Barrier: {'yes' if row['barrier'] else 'no'}\n"
         f"Resources: {json.dumps(row['resources'], sort_keys=True)}\n"
+        f"{format_claims(row)}\n"
         f"Resource contract: {json.dumps(row['resource_contract'], sort_keys=True)}\n"
         f"Resource receipt: {json.dumps(row['resource_receipt'], sort_keys=True)}\n"
         f"Blocked by: {', '.join(row['blocked_by']) or '—'}\n"

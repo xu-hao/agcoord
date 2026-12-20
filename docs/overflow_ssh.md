@@ -17,6 +17,11 @@ destination; this machine keeps only the pool's current one and caps its build c
 [Images and build cache on this machine](coordinator.md#images-and-build-cache-on-this-machine)).
 Both machines must be able to run the image's architecture.
 
+SSH pools use all submitted claims, as do every other overflow destination.
+Learning remains local; the executor has no usage-receipt observer or telemetry
+capability. Attested overflow learning is deferred to
+[overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
+
 ## Step 1: Prepare the remote host
 
 Choose a Linux machine with enough free CPU, memory, and disk for your builds. The

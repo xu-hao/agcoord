@@ -28,7 +28,9 @@ import pytest
 
 from agcoord.queue import CoordinatorClient
 from conftest import (
+    HANG_GUARD,
     RunningCoordinator,
+    broker_listening,
     caller_environment,
     native_broker_executable,
     wait_for,
@@ -278,7 +280,21 @@ def _client_started(state_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Coordin
     """A client that starts the state directory's broker the way ``agc`` does."""
     for variable in ("AGCOORD_RUN_ID", "AGCOORD_RUN_KIND", "AGCOORD_STATE_DIR"):
         monkeypatch.delenv(variable, raising=False)
-    return CoordinatorClient(state_dir=state_dir, autostart=True)
+    client = CoordinatorClient(state_dir=state_dir, autostart=True)
+    wait_for_start = client._wait_for_broker_start
+
+    def inspect_after_socket() -> None:
+        # The client has spawned its broker. Wait for the socket and the published serving
+        # owner before entering the client's timed startup inspection.
+        wait_for(
+            lambda: broker_listening(state_dir) and client.ping(),
+            "the client-started broker never exposed its serving socket",
+            timeout=HANG_GUARD,
+        )
+        wait_for_start()
+
+    monkeypatch.setattr(client, "_wait_for_broker_start", inspect_after_socket)
+    return client
 
 
 def _stop_client_started(state_dir: Path) -> None:
@@ -432,8 +448,8 @@ def test_a_drained_broker_a_client_started_releases_its_state_directory_at_once(
         )
         drained = client.drain(reason="host install")
         assert drained["state"] == "drained"
-        # The install's check runs once the drained broker has had a moment to exit.
-        deadline = time.monotonic() + 10
+        # Wait for the drained broker to release ownership while cleanup is still blocked.
+        deadline = time.monotonic() + HANG_GUARD
         while True:
             check = subprocess.run(
                 [
