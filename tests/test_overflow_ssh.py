@@ -1090,3 +1090,8 @@ def test_a_destination_on_the_containerd_image_store_pulls_the_toolchain(
     assert pauses == []
     assert [entry["bytes"] for entry in destination.pulled()] == [4000, 3000]
     assert toolchain in destination.state.joinpath("images.json").read_text()
+
+
+def test_broker_memory_protocol_option_is_parsed_before_the_destination(destination: Destination):
+    completed = destination.run("true", options=("--memory-readings-v1",))
+    assert completed.returncode == 0, completed.stderr

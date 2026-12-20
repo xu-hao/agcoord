@@ -197,7 +197,16 @@ impl Broker {
                 // A current-release executor must refuse before launching reduced work,
                 // rather than silently ignoring a newer broker's reading environment.
                 if crate::overflow_memory::measures(pool) {
-                    command.push("--memory-readings-v1".to_owned());
+                    let position = if command.get(1).is_some_and(|s| s == "-m") {
+                        if command.get(2).is_some_and(|s| s == "agcoord") {
+                            4
+                        } else {
+                            3
+                        }
+                    } else {
+                        2
+                    };
+                    command.insert(position, "--memory-readings-v1".to_owned());
                 }
                 command.push("--".to_owned());
                 command.extend(run.command.clone());
