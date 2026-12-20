@@ -102,6 +102,26 @@ These arrive as a failed row. `failure_reason` is stable; the log has the detail
 | status `interrupted`, reason `worker-result-lost` | The worker vanished before it could report; no verdict is claimed. | Read the log; unless it ends with `LANDED`, submit again. |
 | status `cancelled` | `agc cancel` asked for it. | Resubmit when appropriate. Publication is never cancelled. |
 
+## Repository images on this machine
+
+These come from [`agc image`](coordinator.md#unpacked-repository-images). Its messages go to standard
+error.
+
+| What appears | Meaning | Next action |
+| --- | --- | --- |
+| `AGCoord: incident: cannot prepare the repository's image: step <step> failed on attempt <n> of 3: …`, exit 125 | That step failed in the last attempt, after three attempts or 15 minutes. There is no copy of the image to use. | Read the reason after the step's name and the earlier `attempt … failed` lines, then run `agc image prepare` again. The container tool keeps the build steps it finished. |
+| Step `build` or `fetch` | The container tool is missing or not running, the Dockerfile does not build, or the named image cannot be pulled. | Run `docker info`, then build the Dockerfile or pull the image by hand. |
+| Step `wait`, `another process still holds <path>.lock` | Another process was unpacking an image the whole time. A killed `prepare` can leave its `tar` running, which keeps the lock until it ends. | Find the process with `fuser <path>.lock`. Do not delete the lock file. |
+| Step `room`, `… does not fit in the … the store may hold (image_store_limit)` | The image is larger than the limit, or images in use take the space. Nothing was deleted. | See `agc image list`. Wait for the processes that use images, or raise `image_store_limit` in `config.json`. |
+| Step `room` or `unpack`, with `the disk` more than 89% full | The unpack would fill, or was filling, the disk that holds the state directory. The new files were removed. | Free space on that disk. |
+| Step `export` or `unpack` with another reason | The container tool could not write out the image's files, or `tar` could not write them to disk. | Check the container tool's daemon and the disk. |
+| `the copy of image <id> is damaged and will be unpacked again` | Files of the copy changed after it was unpacked. | Nothing. If it happens again, find out what writes below `<state-dir>/images/`. |
+| `image-declaration-invalid` | The checkout is not in a Git working tree, or its `.agcoord/overflow.json` is missing or invalid. | Correct the [declaration](coordinator.md#repository-opt-in-and-the-job-image). |
+| `image-in-use` | `agc image remove` was asked for an image that a live process uses, checks or unpacks. | Wait for the processes the message names. |
+| `image-unknown`, `image-ambiguous` | No image, or more than one, starts with the given text. | Copy more of the content ID from `agc --json image list`. |
+| `image-store-unreadable` | `<state-dir>/images/` or something in it cannot be read. | Check the owner and the mode of the path in the message. |
+| `image-remove-failed` | The store's lock was held for 15 minutes, or the files could not be deleted. | Follow the reason in the message, then repeat the command. |
+
 ## Maintenance
 
 | Command and code | Meaning | Next action |

@@ -231,8 +231,8 @@ its ordinary admitted profile.
 One JSON file, `config.json` in the state directory, configures the broker that owns that
 directory. It holds at most `capacities`, `bindings`, `cgroup_root`, `cgroup_io`,
 `database_timeout`, `land_gate_reuse_max_age`, `land_max_batch_size`, `stop_grace`,
-`preempt_after`, `native_broker`, and `overflow_pools`; invalid JSON, a top-level
-value that is not an object,
+`preempt_after`, `native_broker`, `overflow_pools`, and `image_store_limit`; invalid JSON, a
+top-level value that is not an object,
 an unknown key, a section that is not an object, or an empty `cgroup_root` is refused when the
 client or broker loads its configuration. When present, `cgroup_io` contains exactly one
 nonempty `paths` list of unique absolute strings. `database_timeout` is a positive finite number
@@ -247,7 +247,11 @@ broker lets running jobs finish before it interrupts them; `0` interrupts them a
 `preempt_after` is a finite number of seconds from `0` to `2147483.647` and is how long the
 oldest queued job that lacks only local capacity waits, counted from when it last entered the
 queue, before it may [preempt later checks](#first-fit-admission-and-preemption); it defaults
-to `300` seconds, independent of any overflow pool's `wait_threshold`. A `land` does not wait for it. An
+to `300` seconds, independent of any overflow pool's `wait_threshold`. A `land` does not wait for it.
+`image_store_limit` is a positive whole number of bytes, defaults to `21474836480` (20 GiB), and
+bounds the disk that [unpacked repository images](#unpacked-repository-images) use together. Only
+the client uses it, but a client or broker from before this key refuses a file that contains it,
+so upgrade every client and the broker that share the state directory before you set it. An
 absent file uses `/usr/libexec/agcoord/agcoord-broker`, requires its release trust policy, and
 defaults capacity to `jobs=2`.
 
@@ -1283,6 +1287,80 @@ exits 125 and the run ends without a verdict. As with Batch, the Cloud Run job i
 [attempt](#overflow-pools). When the job ends, the Cloud Run job and the attempt's tag of both
 copies of the job's image are deleted, the image itself only when no other tag holds it; when it
 is stopped, its execution is cancelled first.
+
+### Unpacked repository images
+
+`agc image` keeps unpacked copies of repository images on this machine. A copy holds the files of
+the image that the repository [declares for overflow](#repository-opt-in-and-the-job-image), so
+they can be used without a container. No job runs in a copy yet: jobs on this machine still use the
+host's tools.
+
+```bash
+agc image prepare [--checkout PATH] [--state-dir PATH] [--json]
+agc image list [--state-dir PATH] [--json]
+agc image remove IMAGE [--state-dir PATH] [--json]
+```
+
+**`prepare`** gets the image that `.agcoord/overflow.json` declares in the checkout, unpacks it if
+there is no copy of it yet, and prints where the files are. It needs no broker. It needs Docker or,
+without Docker, Podman. The steps have these names in messages:
+
+| Step | What happens |
+| --- | --- |
+| `build` or `fetch` | The container tool builds the Dockerfile as the overflow executors do, or pulls the named image if it does not have it. The result is the image's content ID. |
+| `wait` | Another process holds the lock for this image or for the store. |
+| `check` | The files of an existing copy are compared with the record made when it was unpacked. |
+| `room` | Older images are deleted if the new one would not fit otherwise. |
+| `export` | The container tool writes out the image's files. It creates a container for this, never starts it, and removes it afterwards. |
+| `unpack` | The files are written to a new directory, flushed to disk, and published by a rename. |
+
+The copies are in `<state-dir>/images/`, one directory per content ID:
+
+- `rootfs/` holds the image's files. All of them belong to the user who ran `prepare`, and the
+  image's own device files in `/dev` are left out.
+- `image.json` holds what an image keeps outside its files (`environment`, `user` and
+  `working_directory`), the number of entries, the disk they use, and a digest for the check.
+- `use.json` holds the time of the last use and the processes that use the copy.
+
+**One unpack for all callers.** Callers that need the same image at the same time unpack it once;
+the others wait and use that copy. The store unpacks one image at a time.
+
+**Never half a copy.** A directory named after an image is complete, also after a crash, a
+`SIGKILL` or a power loss. What a killed `prepare` leaves has another name, is never used, and is
+removed by the next `prepare` of any image.
+
+**Checked before every use.** The check covers the path, type, mode, size, link target and change
+time of every entry. It finds a file that was removed, added, shortened or rewritten, even if its
+size and modification time were put back, because a process cannot set the change time. It does
+not read file contents, so it does not find damage on the disk itself. A damaged copy is removed and
+the image is unpacked again. If a live process still uses the damaged copy, that process keeps its
+files, and they are deleted by the first `prepare` after it ends.
+
+**When a step fails**, the whole preparation is tried again, at most three times and within 15
+minutes in total, waiting for other processes included. Then `prepare` prints one
+`AGCoord: incident:` line that names the step, and exits with status 125. It offers nothing in place
+of the image. A missing or invalid declaration is refused at once with exit status 2.
+
+**The limit.** All copies together stay within `image_store_limit` bytes (20 GiB by default) of the
+[configuration file](#coordinator-owned-gate-trees). When a new image does not fit, the images used
+least recently are deleted first. An image that a live process uses is never deleted. An unpack also
+has to leave the disk at most 89% full, so that `df` shows less than 90%. Both bounds are checked
+before anything is written, with the size that the container tool reports. The unpacked files can
+take more space than that, so the disk is watched during the unpack and both bounds are checked
+again before the copy is published.
+
+A process uses a copy from the moment it has prepared it until it ends. For `agc image prepare` at
+a shell that is the command itself, so nothing protects a copy that you go on to use by hand, except
+that it is the most recently used one.
+
+**`list`** shows each image with its size on disk, its last use, and whether a process uses it.
+With `--json` it prints `images`, a list of objects with `image` (the content ID), `bytes`,
+`last_used` and `processes` (the PIDs of the live processes that use it).
+
+**`remove`** deletes one image, given its content ID or the start of it. It refuses an image in use.
+
+The images that the container tool itself keeps are separate, and none of these commands removes
+them.
 
 ### Delegated cgroup v2 lifecycle
 

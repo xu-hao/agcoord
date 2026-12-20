@@ -75,6 +75,17 @@ the remote host receives it over SSH without logging into a registry.
 The [repository opt-in and image contract](coordinator.md#repository-opt-in-and-the-job-image)
 defines valid paths, context, source selection, and image behavior.
 
+To build the declared image and look at its files before you register a pool, unpack it on this
+machine:
+
+```bash
+agc image prepare
+agc image list
+```
+
+The first command prints the directory that holds the files. See
+[unpacked repository images](coordinator.md#unpacked-repository-images).
+
 ## 2. Make the command portable
 
 The remote command starts in `/workspace`. The source layer includes tracked files and
