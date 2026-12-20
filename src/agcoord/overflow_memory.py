@@ -101,30 +101,36 @@ esac
 '''
 
 
-def parent_command(action: str, attempt: str, limit: int, tool: str, image: str, lifetime: int = 600) -> list[str]:
-    """Only destination-owned binaries may execute with destination host access.
+# Official BusyBox 1.37.0-musl multi-platform index, verified from the registry.
+# Only this independent image's static chroot runs with destination root access.
+MANAGEMENT_IMAGE = "docker.io/library/busybox@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d"
 
-    Existing noninteractive sudo is optional: absent authority refuses measurement,
-    allowing the broker to retry this destination at submitted claims.
-    """
+
+def parent_command(action: str, attempt: str, limit: int, tool: str, image: str, lifetime: int = 600) -> list[str]:
+    """Use docker-group authority without sudo or code from the carried image."""
     script = r'''
 set -eu
-action=$1; unit=$2; limit=$3; tool=$4; program=$5; lifetime=$6
-if [ "$(id -u)" = 0 ] || [ "${tool##*/}" = podman ] || "$tool" info --format '{{json .SecurityOptions}}' | grep -q rootless; then
+action=$1; unit=$2; limit=$3; tool=$4; program=$5; lifetime=$6; helper=$7
+if [ "${tool##*/}" = podman ] || "$tool" info --format '{{json .SecurityOptions}}' | grep -q rootless; then
     exec /bin/sh -c "$program" agcoord-memory "$action" "$unit" "$limit" "$tool" "$lifetime"
 fi
-exec sudo -n /bin/sh -c "$program" agcoord-memory "$action" "$unit" "$limit" "$tool" "$lifetime"
+exec "$tool" run --rm --network=none --cgroupns=private --read-only \
+    --cap-drop=ALL --cap-add=SYS_CHROOT --security-opt=no-new-privileges \
+    --user=0:0 --pids-limit=32 --memory=67108864 --memory-swap=67108864 \
+    --mount=type=bind,source=/,target=/agcoord-host,readonly \
+    --entrypoint=/bin/busybox "$helper" chroot /agcoord-host /bin/sh -c "$program" \
+    agcoord-memory "$action" "$unit" "$limit" "$tool" "$lifetime"
 '''
-    return ['sh', '-c', script, 'agcoord-parent', action, unit(attempt), str(limit), tool, PARENT_SCRIPT, str(lifetime)]
+    return ['sh', '-c', script, 'agcoord-parent', action, unit(attempt), str(limit), tool, PARENT_SCRIPT, str(lifetime), MANAGEMENT_IMAGE]
 
 
 def batch_script(action: str, attempt: str, limit: int) -> str:
     return shlex.join(['sh', '-c', PARENT_SCRIPT, 'agcoord-parent', action, unit(attempt), str(limit), 'docker'])
 
 
-def unavailable() -> None:
+def unavailable(reason: str) -> None:
     target = Path(os.environ['AGCOORD_OVERFLOW_READING'])
-    target.write_text(json.dumps({'attempt': os.environ['AGCOORD_OVERFLOW_ATTEMPT'], 'unavailable': True}))
+    target.write_text(json.dumps({'attempt': os.environ['AGCOORD_OVERFLOW_ATTEMPT'], 'unavailable': True, 'reason': reason}))
 
 
 def add_declaration(parser) -> None:

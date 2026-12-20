@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub fn measures(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
+fn probe(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
     let argv = &pool.executor;
     let binary = argv
         .first()
@@ -47,7 +47,8 @@ pub fn measures(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
         .env_clear()
         .envs(environment)
         .args(["--kill-after=1", "2"])
-        .args(&argv[..prefix])
+        .arg(resolve(pool, environment).unwrap_or_else(|| PathBuf::from(&argv[0])))
+        .args(&argv[1..prefix])
         .arg("--describe-memory")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -57,6 +58,72 @@ pub fn measures(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
             && serde_json::from_slice::<Value>(&out.stdout).ok()
                 == Some(json!({"memory_readings":1}))
     })
+}
+
+fn resolve(pool: &Pool, environment: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let executable = Path::new(pool.executor.first()?);
+    if executable.is_absolute() {
+        return std::fs::canonicalize(executable).ok();
+    }
+    if executable.components().count() != 1 {
+        return None;
+    }
+    let search = environment
+        .get("PATH")
+        .map(String::as_str)
+        .unwrap_or("/usr/local/bin:/usr/bin:/bin");
+    let paths = std::env::split_paths(search).collect::<Vec<_>>();
+    if paths.iter().any(|p| !p.is_absolute()) {
+        return None;
+    }
+    paths
+        .into_iter()
+        .map(|p| p.join(executable))
+        .find(|p| p.is_file())
+        .and_then(|p| std::fs::canonicalize(p).ok())
+}
+fn identity(pool: &Pool, environment: &BTreeMap<String, String>) -> String {
+    use std::hash::{Hash, Hasher};
+    use std::os::unix::fs::MetadataExt;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    pool.executor.hash(&mut hash);
+    environment.hash(&mut hash);
+    if let Some(path) = resolve(pool, environment) {
+        path.hash(&mut hash);
+        if let Ok(m) = path.metadata() {
+            (
+                m.dev(),
+                m.ino(),
+                m.size(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+                .hash(&mut hash);
+        }
+    }
+    format!("{:016x}", hash.finish())
+}
+pub fn measures(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<BTreeMap<String, (String, bool)>>> = OnceLock::new();
+    let key = identity(pool, environment);
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap();
+    if let Some((old, value)) = cache.get(&format!("{}:{key}", pool.name))
+        && old == &key
+    {
+        return *value;
+    }
+    let value = resolve(pool, environment).is_some() && probe(pool, environment);
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache.insert(format!("{}:{key}", pool.name), (key, value));
+    value
 }
 
 pub fn envelope(
@@ -89,7 +156,7 @@ pub fn for_pool(
     run: &RunRecord,
     pool: &Pool,
 ) -> Result<BTreeMap<String, u64>> {
-    if disabled(connection, pool)? {
+    if disabled(connection, pool, run)? {
         return crate::claims::submitted_resources(connection, run);
     }
     Ok(envelope(
@@ -139,8 +206,14 @@ pub fn begin(connection: &Connection, run: &RunRecord, pool: &Pool, paths: &Path
         )
         .map_err(map_database_error)?;
     let _ = std::fs::remove_file(file(paths, run));
-    if !disabled(connection, pool)? && measures(pool, &run.environment) && memory(run).is_some() {
-        connection.execute("INSERT INTO overflow_memory_attempts(run_id,token) VALUES (?1,lower(hex(randomblob(16))))",params![run.run_id]).map_err(map_database_error)?;
+    if !disabled(connection, pool, run)?
+        && measures(pool, &run.environment)
+        && memory(run).is_some()
+    {
+        connection.execute("UPDATE overflow_memory_backoff SET probe_run_id=?2, identity=?3, failures=CASE WHEN identity=?3 THEN failures ELSE 0 END WHERE destination=?1",
+            params![destination_key(pool),run.run_id,identity(pool,&run.environment)]).map_err(map_database_error)?;
+
+        connection.execute("INSERT INTO overflow_memory_attempts(run_id,token,destination,identity) VALUES (?1,lower(hex(randomblob(16))),?2,?3)",params![run.run_id,destination_key(pool),identity(pool,&run.environment)]).map_err(map_database_error)?;
     }
     Ok(())
 }
@@ -196,6 +269,7 @@ pub fn collect(connection: &Connection, run: &RunRecord, paths: &Paths) -> Resul
     {
         return Ok(false);
     }
+    connection.execute("UPDATE overflow_memory_backoff SET failures=0,reason='',retry_at=NULL,probe_run_id=NULL WHERE destination=(SELECT destination FROM overflow_memory_attempts WHERE run_id=?1)",params![run.run_id]).map_err(map_database_error)?;
     let hit = v["oom_kill"].as_u64().unwrap() > 0;
     let mut receipt = run.resource_receipt.clone();
     receipt["applied"][name] = json!(limit);
@@ -230,6 +304,8 @@ pub fn collect(connection: &Connection, run: &RunRecord, paths: &Paths) -> Resul
 }
 
 pub fn forget(connection: &Connection, run: &RunRecord) -> Result<()> {
+    connection.execute("UPDATE overflow_memory_backoff SET failures=min(failures+1,2),reason='measurement retry ended without a valid reading',probe_run_id=NULL,retry_at=strftime('%Y-%m-%dT%H:%M:%fZ',?2,CASE WHEN failures=0 THEN '+300 seconds' ELSE '+1800 seconds' END) WHERE probe_run_id=?1",params![run.run_id,at(connection)?]).map_err(map_database_error)?;
+
     connection
         .execute(
             "DELETE FROM overflow_memory_attempts WHERE run_id=?1",
@@ -245,24 +321,37 @@ pub fn remove_file(paths: &Paths, run: &RunRecord) {
 fn destination_key(pool: &Pool) -> String {
     json!([pool.name, pool.executor]).to_string()
 }
-fn disabled(connection: &Connection, pool: &Pool) -> Result<bool> {
-    let exists: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='overflow_memory_disabled')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(map_database_error)?;
-    if !exists {
+
+fn at(connection: &Connection) -> Result<String> {
+    crate::overflow::clock(
+        connection,
+        Path::new(connection.path().unwrap()).parent().unwrap(),
+    )
+}
+fn disabled(connection: &Connection, pool: &Pool, run: &RunRecord) -> Result<bool> {
+    if !crate::overflow::table_present(connection, "overflow_memory_backoff")? {
         return Ok(false);
     }
-    connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM overflow_memory_disabled WHERE destination=?1)",
-            params![destination_key(pool)],
-            |r| r.get(0),
-        )
-        .map_err(map_database_error)
+    connection.query_row("SELECT EXISTS(SELECT 1 FROM overflow_memory_backoff WHERE destination=?1 AND identity=?2 AND failures>0 AND (julianday(retry_at)>julianday(?3) OR (probe_run_id IN (SELECT run_id FROM runs WHERE status='running') AND probe_run_id<>?4)))",
+        params![destination_key(pool),identity(pool,&run.environment),at(connection)?,run.run_id],|r|r.get(0)).map_err(map_database_error)
+}
+pub fn state(connection: &Connection, pool: &Pool) -> Result<Value> {
+    if !crate::overflow::table_present(connection, "overflow_memory_backoff")? {
+        return Ok(json!({"state":"available","reason":null,"retry_at":null,"failures":0}));
+    }
+    let row = connection.query_row("SELECT failures,reason,retry_at,probe_run_id FROM overflow_memory_backoff WHERE destination=?1",params![destination_key(pool)],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?))).optional().map_err(map_database_error)?;
+    Ok(match row {
+        Some((failures, reason, retry, probe)) if failures > 0 => {
+            json!({"state":if failures>=2 {"incident"} else {"cooldown"},"reason":reason,"retry_at":retry,"failures":failures,"probe_run_id":probe})
+        }
+        _ => json!({"state":"available","reason":null,"retry_at":null,"failures":0}),
+    })
+}
+pub fn row_state(connection: &Connection, row: &Value, pools: &[Pool]) -> Result<Value> {
+    match pools.iter().find(|p| row["pool"].as_str() == Some(&p.name)) {
+        Some(pool) => state(connection, pool),
+        None => Ok(Value::Null),
+    }
 }
 pub fn refusal(connection: &Connection, run: &RunRecord, pool: &Pool, logs: &Path) -> Result<bool> {
     let Some(token) = token(connection, run)? else {
@@ -273,14 +362,29 @@ pub fn refusal(connection: &Connection, run: &RunRecord, pool: &Pool, logs: &Pat
         .ok()
         .filter(|v| v.len() < 4096)
         .and_then(|v| serde_json::from_slice::<Value>(&v).ok());
-    if value != Some(json!({"attempt":token,"unavailable":true})) {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    if value.as_object().is_none_or(|v| v.len() != 3)
+        || value["attempt"] != token
+        || value["unavailable"] != true
+        || value["reason"]
+            .as_str()
+            .is_none_or(|v| v.is_empty() || v.len() > 2048)
+    {
         return Ok(false);
     }
-    connection
-        .execute(
-            "INSERT OR IGNORE INTO overflow_memory_disabled(destination) VALUES (?1)",
-            params![destination_key(pool)],
+    let reason = value["reason"].as_str().unwrap();
+    let key: String = connection
+        .query_row(
+            "SELECT identity FROM overflow_memory_attempts WHERE run_id=?1",
+            params![run.run_id],
+            |r| r.get(0),
         )
         .map_err(map_database_error)?;
+    connection.execute("INSERT INTO overflow_memory_backoff(destination,pool,identity,failures,reason,retry_at,probe_run_id) VALUES (?1,?2,?3,1,?4,strftime('%Y-%m-%dT%H:%M:%fZ',?5,'+300 seconds'),NULL)
+        ON CONFLICT(destination) DO UPDATE SET failures=CASE WHEN identity=excluded.identity THEN min(failures+1,2) ELSE 1 END,identity=excluded.identity,reason=excluded.reason,probe_run_id=NULL,
+        retry_at=strftime('%Y-%m-%dT%H:%M:%fZ',?5,CASE WHEN identity=excluded.identity AND failures>=1 THEN '+1800 seconds' ELSE '+300 seconds' END)",
+        params![destination_key(pool),pool.name,key,reason,at(connection)?]).map_err(map_database_error)?;
     Ok(true)
 }

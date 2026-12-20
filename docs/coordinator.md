@@ -923,15 +923,25 @@ with a one-second kill grace, and must return exactly `{"memory_readings":1}`.
 Names only select the probe grammar; the declaration enables learning. No new option
 is added to the job invocation. Released 0.17.1 clients, wrappers, custom executors
 and Cloud Run retain submitted claims and run normally. Capability strings alone
-cannot enable learning. The broker probes afresh rather than retaining positive
-support across a client replacement.
+cannot enable learning. The broker caches declarations for its lifetime by pool, executor command, row
+environment and resolved executable identity (canonical path, device, inode, size and
+modification/change timestamps). Replacing the executable rechecks support; destination
+arguments and environment changes also invalidate the decision. Relative executable
+paths and relative PATH entries conservatively retain submitted claims.
 
 Local enforcement still learns memory and tmpfs. SSH and Batch learn memory only;
 all other claims stay submitted, and memory is never below submitted tmpfs. Placement,
 pool `max_claim`, budget reservation and waiting demand use the destination envelope.
 An SSH preparation refusal is returned before `running`, remembers the pool and
-executor/destination as unmeasurable across broker restarts, and requeues without
-penalizing ordinary rows. Later placements there use submitted claims.
+executor/destination across broker restarts, and requeues without penalizing ordinary
+rows. Placements there use submitted claims during a five-minute cooldown. The next
+eligible row retries measurement; another refusal creates a visible incident with
+thirty-minute retries. Only one retry is outstanding per destination. A changed executor
+identity or destination permits an immediate retry, and a valid reading clears the
+incident. `agc show --json` and pool status expose `memory_learning` with `state`,
+`reason`, `retry_at`, `failures` and, during a retry, `probe_run_id`; plain `show` and
+the TUI display the reason and next retry time. The incident does not disable ordinary
+work or open the pool circuit breaker.
 
 The contract protects against accidents, not deliberately hostile jobs, executors or
 submission credentials. Kernel counters are read outside the carried container and
@@ -940,7 +950,10 @@ counter in `memory.events` from an explicitly retained parent after container ex
 It then attempts to remove that parent. A later connection also removes expired,
 executor-tagged slices after their start-wait, runtime and grace bounds. Measurement requires the systemd cgroup v2 driver;
 other drivers are refused before the command. An OOM kill and child-cgroup deletion cannot remove the
-parent counters. No observer runs alongside the job, whose stdin remains `/dev/null`.
+parent counters. SSH also checks the retained container’s `State.OOMKilled` against
+the kernel hit; disagreement yields no sample. Rootful Docker uses the pinned,
+short-lived [management helper](overflow_ssh.md) through existing docker-group access,
+without sudo or job-image code. No observer runs alongside the job, whose stdin remains `/dev/null`.
 
 Batch has three foreground runnables: prepare the parent on the VM, run the container
 with `--cgroup-parent`, and read/remove the parent on the VM. The final runnable uses
@@ -959,7 +972,8 @@ Executors atomically write exactly `attempt`, `limit`, `peak`, and `oom_kill`. T
 broker requires the current token, an exact applied limit, nonnegative integer counters
 and `peak <= limit`. Missing, malformed, stale and oversized readings never train history and do not
 change the carried command’s verdict. A pre-start refusal instead has exactly
-`attempt` and `unavailable: true`; only a matching live attempt can disable measurement. The ordinary stage callback remains separate; there is no
+`attempt`, `unavailable: true` and a nonempty `reason`; only a matching live attempt
+can start the measurement cooldown. The ordinary stage callback remains separate; there is no
 resource-receipt callback. Each land gate clears its predecessor's result before
 starting, including before an exec failure. These files are accidental-mixup guards,
 not secrets or a security boundary against someone deliberately using executor access.

@@ -360,9 +360,11 @@ class SshExecutor:
     def prepare_memory(self, name: str, image: str, limits: ContainerLimits, lifetime: int = 600) -> None:
         if overflow_memory.enabled() and limits.memory is not None:
             overflow_memory.clear()
-            prepared = self.remote(overflow_memory.parent_command("prepare", name, limits.memory, self.remote_tool, image, lifetime), stdin=subprocess.DEVNULL)
-            if prepared.wait() != 0:
-                overflow_memory.unavailable()
+            prepared = self.remote(overflow_memory.parent_command("prepare", name, limits.memory, self.remote_tool, image, lifetime), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            _, error = prepared.communicate()
+            if prepared.returncode != 0:
+                reason = _last_line(error.decode(errors="replace"))[:512] or "destination could not prepare memory measurement"
+                overflow_memory.unavailable(reason)
                 raise ExecutorError("destination cannot measure memory; retry with submitted claims")
 
     def run(
@@ -387,7 +389,7 @@ class SshExecutor:
                 str(max_runtime),
                 self.remote_tool,
                 "run",
-                "--rm",
+                *([] if measured else ["--rm"]),
                 f"--name={name}",
                 *(["--privileged"] if self.privileged else []),
                 *container_security_options(),
@@ -416,7 +418,13 @@ class SshExecutor:
                 if measurement.returncode != 0:
                     raise ExecutorError("cannot read the destination parent memory cgroup")
                 try:
-                    overflow_memory.write(json.loads(output), limits.memory)
+                    value = overflow_memory.reading(json.loads(output), limits.memory)
+                    inspection = self.remote([self.remote_tool, "inspect", "--format", "{{json .State.OOMKilled}}", name], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+                    inspected, _ = inspection.communicate()
+                    killed = json.loads(inspected)
+                    if inspection.returncode != 0 or type(killed) is not bool or killed != (value["oom_kill"] > 0):
+                        raise ExecutorError("container OOM state disagrees with parent counters")
+                    overflow_memory.write(value, limits.memory)
                 except ValueError as error:
                     raise ExecutorError("invalid destination memory reading") from error
             except (ExecutorError, ValueError, OSError) as error:

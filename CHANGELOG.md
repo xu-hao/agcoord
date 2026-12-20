@@ -31,8 +31,12 @@ versioning; dates use ISO 8601.
   retry. Cloud Run and custom executors retain submitted claims; capability strings do
   not enable learning. Executors declare support locally before any reduced placement;
   released clients keep submitted claims. SSH prepares before reporting running and
-  remembers unmeasurable destinations without disabling ordinary work. Management uses
-  destination-owned binaries with existing authority, never job-image code. Failed
+  retries unmeasurable destinations after five minutes, then reports an incident with
+  thirty-minute retries without disabling ordinary work. Show, pool JSON and TUI expose
+  the reason and next retry; repair, executor replacement or destination changes allow
+  recovery. Declarations are cached by resolved executable identity and environment.
+  Rootful Docker uses a pinned independent helper and destination-owned management
+  binaries through docker-group access, without sudo or job-image code. Failed
   post-exit reads supply no sample without changing successful command status; later
   SSH connections reap expired slices. Batch always attempts final cleanup.
   Batch uses a final always-run VM step, without changing machine

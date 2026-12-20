@@ -73,6 +73,7 @@ ROW_KEYS = {
     "batch_slice",
     "not_batched",
     "overflow_stages",
+    "memory_learning",
     "failure_reason",
     "phase",
     "gate_exit_status",

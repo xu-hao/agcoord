@@ -39,6 +39,8 @@ def test_ssh_reads_after_container_disappears_and_keeps_stdin(tmp_path, monkeypa
             # This is precisely the child-reclamation boundary; no PID/cgroup survives.
             child_exists = False
             return RemoteProcess(status=status)
+        if 'inspect' in argv:
+            return RemoteProcess(json.dumps(status == 137).encode())
         if 'read' in argv:
             assert not child_exists
             return RemoteProcess(json.dumps(dict(limit=1024, peak=1024 if status else 500, oom_kill=int(status == 137))).encode())
@@ -139,6 +141,8 @@ def test_ssh_stdin_reader_reaches_eof_and_receipt_like_output_is_only_output(tmp
     def remote(argv, **options):
         if 'run' in argv:
             return RemoteProcess(status=subprocess.run(['sh', '-c', 'cat; echo \'{"peak":99999999,"oom_kill":1}\''], timeout=10, **options).returncode)
+        if 'inspect' in argv:
+            return RemoteProcess(b'false')
         if 'read' in argv:
             return RemoteProcess(b'{"limit":1024,"peak":500,"oom_kill":0}')
         return RemoteProcess()
@@ -157,7 +161,7 @@ def test_each_land_gate_clears_previous_measurement_even_when_exec_fails(tmp_pat
                      environment={**os.environ, 'AGCOORD_OVERFLOW_READING': str(result)}, out=output) == 127
     assert not result.exists()
 
-@pytest.mark.parametrize('failure', ['read', 'remove'])
+@pytest.mark.parametrize('failure', ['read', 'remove', 'malformed', 'oom-disagreement'])
 def test_success_survives_missing_reading_or_failed_removal(tmp_path, monkeypatch, failure):
     result = tmp_path / 'result'
     monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(result))
@@ -168,6 +172,10 @@ def test_success_survives_missing_reading_or_failed_removal(tmp_path, monkeypatc
         calls.append(argv)
         if failure in argv:
             return RemoteProcess(status=1)
+        if 'inspect' in argv:
+            return RemoteProcess(b'true' if failure == 'oom-disagreement' else b'false')
+        if failure == 'malformed':
+            return RemoteProcess(b'[]')
         return RemoteProcess(b'{"limit":1024,"peak":500,"oom_kill":0}')
     monkeypatch.setattr(executor, 'remote', remote)
     assert executor.run(name='test', image='untrusted-image', limits=ContainerLimits(memory=1024), max_runtime=60, command=['true']) == 0
@@ -175,25 +183,13 @@ def test_success_survives_missing_reading_or_failed_removal(tmp_path, monkeypatc
     assert not result.exists()
 
 
-def test_rootful_management_uses_only_destination_binaries(tmp_path, monkeypatch):
-    from agcoord.overflow_memory import parent_command
-    binary = tmp_path / 'bin'
-    binary.mkdir()
-    seen = tmp_path / 'seen'
-    for name, body in {
-        'id': 'echo 1000',
-        'docker': 'if [ "$1" = info ]; then echo "[]"; else echo image-code-executed; exit 99; fi',
-        'sudo': 'printf "%s\\n" "$@" > "$SEEN"',
-    }.items():
-        p = binary / name
-        p.write_text('#!/bin/sh\n' + body + '\n')
-        p.chmod(0o755)
-    monkeypatch.setenv('PATH', str(binary) + os.pathsep + os.environ['PATH'])
-    monkeypatch.setenv('SEEN', str(seen))
-    completed = subprocess.run(parent_command('prepare', 'attempt', 1024, 'docker', 'image-with-broken-chroot'), capture_output=True, text=True)
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert seen.read_text().startswith('-n\n/bin/sh\n')
-    assert 'image-with-broken-chroot' not in seen.read_text()
+def test_rootful_management_never_uses_the_job_image():
+    from agcoord.overflow_memory import parent_command, MANAGEMENT_IMAGE
+    command = parent_command('prepare', 'attempt', 1024, 'docker', 'image-with-broken-chroot')
+    assert MANAGEMENT_IMAGE in command
+    assert 'image-with-broken-chroot' not in ' '.join(command)
+    assert 'sudo' not in ' '.join(command)
+    assert '--privileged' not in ' '.join(command)
 
 
 def test_batch_removes_slice_even_when_counter_read_fails(tmp_path, monkeypatch):
@@ -240,9 +236,10 @@ esac''',
     assert removed.read_text().splitlines() == ['agcoordold.slice']
 
 
-def test_pool_learning_incident_is_visible_in_tui():
+@pytest.mark.parametrize('available', [True, False])
+def test_pool_learning_incident_is_visible_in_tui(available):
     from agcoord.tui import _overflow_pools_summary, _breaker_text
-    pool = {'name':'builder','available':True,'capacities':{'jobs':1},
+    pool = {'name':'builder','available':available,'capacities':{'jobs':1},
             'memory_learning':{'state':'incident','reason':'memory.peak unavailable',
                                'retry_at':'2030-01-01T00:30:00Z','failures':2}}
     for text in (_overflow_pools_summary({'overflow_pools':[pool]}),

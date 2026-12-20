@@ -24,19 +24,37 @@ active explicitly until cleanup. Measurement requires the systemd cgroup driver;
 cgroupfs is refused before the carried command starts because its relative parent
 path depends on daemon configuration. The destination must expose cgroup v2 `memory.peak`, `memory.max` and `memory.events`.
 
-Management uses only destination-owned binaries. Root runs them directly; rootless
-runtimes use the login's user manager. Rootful Docker management uses existing
-non-interactive `sudo -n /bin/sh` authority. It never starts a management container
-or executes anything from the job image with host access. No credentials, sudo rules,
-images or destination services are provisioned or changed.
+Rootful Docker management needs only the login's existing docker-group access; it
+never invokes sudo. Before and after the command, a short-lived helper invokes
+`chroot` from AGCoord's pinned official BusyBox 1.37.0-musl image:
+`docker.io/library/busybox@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d`.
+This is the multi-platform index digest. The helper mounts the destination root
+read-only, drops all capabilities except `SYS_CHROOT`, has no network or host
+namespaces, and is not privileged. Its static BusyBox enters the destination root;
+all subsequent shell, systemd and Docker commands are destination-owned binaries.
+No management step executes code from the job image. The helper's own memory is
+bounded at 64 MiB and runs outside the measured parent, whose `MemoryMax` remains
+exactly the attempt limit. Rootless Docker and Podman use the login's existing user
+manager directly. No credentials, sudo rules or destination services change.
+
+An explicit transient slice retains the counters with `StopWhenUnneeded=false`.
+This avoids charging a sentinel container's memory to the job, and cleanup explicitly
+stops the slice: systemd does not generally drop an unused slice automatically.
+The executor retains the exited job container until it has cross-checked
+`State.OOMKilled` with `memory.events`; disagreement yields no sample. Ordinary
+cleanup then removes the job container and image.
 
 Preparation finishes before the executor reports `running`. If counters, the driver,
-or existing authority are unavailable, the executor returns 123 with an attempt-bound
-measurement refusal. The broker remembers that pool and executor/destination command
-in its spool, including across restarts, and uses submitted claims there. It requeues
-the row without excluding the pool, charging it, or tripping its circuit breaker.
-Changing the configured destination command creates a new measurement decision.
-A pool that cannot fit the submitted ceiling leaves the row queued for another runtime.
+helper image or existing authority are unavailable, the executor returns 123 with an
+attempt-bound refusal and reason. The broker remembers the pool and executor/destination
+in its spool, including across restarts, and uses submitted claims for five minutes.
+The next eligible row retries; another refusal becomes a visible incident with
+thirty-minute retries. A changed executor identity or configured destination permits
+an immediate retry. A valid reading clears the incident. JSON pool status and
+`agc show` expose `memory_learning`; the TUI displays the reason and retry time.
+The row requeues without excluding the pool, charging it, or tripping its circuit
+breaker. A pool that cannot fit the submitted ceiling leaves the row queued for
+another runtime.
 
 A failed post-exit read yields no sample; it does not change the command's verdict.
 Removal is always attempted. Each slice records a monotonic expiry covering the

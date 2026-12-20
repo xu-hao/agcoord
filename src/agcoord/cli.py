@@ -218,6 +218,9 @@ def _format_run_show(row: dict) -> str:
         f"Blocked by: {blockers}",
         f"May run on: {placement_summary(row)}",
     ]
+    learning = row.get("memory_learning") or {}
+    if learning.get("state") in {"cooldown", "incident"}:
+        lines.append(f"Memory learning: unavailable, because {learning['reason']} · {learning['state']} · retry at {learning['retry_at']}")
     if row.get("not_batched"):
         lines.append(f"Not batched: {row['not_batched']}")
     if row.get("position") is not None:

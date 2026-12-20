@@ -108,11 +108,13 @@ CREATE TABLE IF NOT EXISTS overflow_charge_history (
 );
 CREATE INDEX IF NOT EXISTS overflow_charge_history_budget
     ON overflow_charge_history(pool,budget_day);
-CREATE TABLE IF NOT EXISTS overflow_memory_disabled (
-    destination TEXT PRIMARY KEY
+CREATE TABLE IF NOT EXISTS overflow_memory_backoff (
+    destination TEXT PRIMARY KEY, pool TEXT NOT NULL, identity TEXT NOT NULL,
+    failures INTEGER NOT NULL CHECK(failures BETWEEN 0 AND 2), reason TEXT NOT NULL,
+    retry_at TEXT, probe_run_id TEXT
 );
 CREATE TABLE IF NOT EXISTS overflow_memory_attempts (
-    run_id TEXT PRIMARY KEY, token TEXT NOT NULL
+    run_id TEXT PRIMARY KEY, token TEXT NOT NULL, destination TEXT NOT NULL, identity TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS overflow_attempts (
     run_id TEXT PRIMARY KEY,
@@ -1160,13 +1162,24 @@ pub fn requested(environment: &BTreeMap<String, String>) -> bool {
 /// before they existed.  Its placements keep a null time for every stage.
 pub fn ensure_schema(connection: &Connection) -> Result<()> {
     let columns = connection
-        .prepare("PRAGMA table_info(overflow_memory_disabled)")
+        .prepare("PRAGMA table_info(overflow_memory_backoff)")
         .map_err(map_database_error)?
         .query_map([], |row| row.get::<_, String>(1))
         .map_err(map_database_error)?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(map_database_error)?;
-    if !columns.is_empty() && columns != ["destination"] {
+    if !columns.is_empty()
+        && columns
+            != [
+                "destination",
+                "pool",
+                "identity",
+                "failures",
+                "reason",
+                "retry_at",
+                "probe_run_id",
+            ]
+    {
         return Err(AppError::new(
             "broker-schema-invalid",
             "overflow memory destination cache has an unsupported shape",
@@ -1180,7 +1193,7 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         .map_err(map_database_error)?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(map_database_error)?;
-    if !columns.is_empty() && columns != ["run_id", "token"] {
+    if !columns.is_empty() && columns != ["run_id", "token", "destination", "identity"] {
         return Err(AppError::new(
             "broker-schema-invalid",
             "overflow memory attempts have an unsupported shape",
@@ -1294,7 +1307,7 @@ pub fn clock(connection: &Connection, state_dir: &Path) -> Result<String> {
         .map_err(map_database_error)
 }
 
-fn table_present(connection: &Connection, table: &str) -> Result<bool> {
+pub(crate) fn table_present(connection: &Connection, table: &str) -> Result<bool> {
     connection
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -2018,6 +2031,9 @@ pub fn handle_unstarted_exit(
     let local_resources = crate::claims::local_resources(connection, run)?;
     let mut local_run = run.clone();
     local_run.resources = local_resources.clone();
+    if let Some(raw) = &environment_json {
+        local_run.environment = serde_json::from_str(raw).unwrap_or_default();
+    }
     let pool_envelopes = pools
         .iter()
         .map(|pool| {
@@ -2720,6 +2736,7 @@ pub fn public_pools(
             (0, None)
         };
         let mut value = pool.to_value();
+        value["memory_learning"] = crate::overflow_memory::state(connection, pool)?;
         let object = value.as_object_mut().unwrap();
         object.insert(
             "capacity_backoff".to_owned(),

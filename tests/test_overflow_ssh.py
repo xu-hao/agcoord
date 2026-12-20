@@ -67,6 +67,10 @@ from pathlib import Path
 state = Path(os.environ["FAKE_STATE"])
 argv = sys.argv[1:]
 remote = os.environ.get("FAKE_REMOTE") == "1"
+# Management is unavailable in this general-purpose double; dedicated helper tests
+# execute the complete protocol against fake host counters and systemd commands.
+if remote and '--entrypoint=/bin/busybox' in argv:
+    raise SystemExit(1)
 with open(state / "docker.log", "a", encoding="utf-8") as log:
     log.write(json.dumps({"remote": remote, "argv": argv}) + "\\n")
 
@@ -1109,7 +1113,8 @@ def test_measurement_preparation_refuses_before_running(destination: Destination
     assert completed.returncode == 123, completed.stderr
     assert not any(call[0] == 'run' for call in destination.calls(remote=True))
     reading = json.loads((destination.state / 'reading').read_text())
-    assert reading == {'attempt':'attempt', 'unavailable':True}
+    assert reading['attempt']=='attempt' and reading['unavailable'] is True
+    assert reading['reason']
 
 
 def test_released_client_executor_runs_submitted_claim(destination: Destination, tmp_path):

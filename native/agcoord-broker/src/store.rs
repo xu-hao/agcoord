@@ -3282,6 +3282,8 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &scopes[&run.run_id],
             crate::claims::decision(&connection, run)?,
         );
+        row["memory_learning"] =
+            crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
         active_public.push(row);
     }
@@ -3311,6 +3313,8 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &scopes[&run.run_id],
             crate::claims::decision(&connection, run)?,
         );
+        row["memory_learning"] =
+            crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
         row["not_batched"] = batch_wait::reason(&connection, run)?;
         queued_public.push(row);
@@ -3329,6 +3333,8 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &scopes[&run.run_id],
             crate::claims::decision(&connection, run)?,
         );
+        row["memory_learning"] =
+            crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
         recent.push(row);
     }
@@ -3455,6 +3461,8 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
         &crate::overflow::placement_scopes(connection, [run.run_id.as_str()])?[&run.run_id],
         crate::claims::decision(connection, &run)?,
     );
+    result["memory_learning"] =
+        crate::overflow_memory::row_state(connection, &result, &overflow_pools)?;
     result["not_batched"] = batch_wait::reason(connection, &run)?;
     result["batch_slice"] = batch_slice(connection, &run.run_id)?;
     result["overflow_stages"] = crate::overflow::stages_of(connection, &run)?;

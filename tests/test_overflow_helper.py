@@ -1,0 +1,85 @@
+"""Pinned management helper lifecycle with a Docker-group destination double."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from agcoord.overflow_ssh import SshExecutor
+from agcoord.overflow_image import ContainerLimits
+
+
+@pytest.mark.parametrize('status', [0, 137])
+def test_docker_group_helper_retains_bounded_peak_without_sudo(tmp_path, monkeypatch, status):
+    binary=tmp_path/'bin'; binary.mkdir()
+    root=tmp_path/'cgroups'; root.mkdir()
+    events=tmp_path/'events'
+    program='''
+import json, os, subprocess, sys
+from pathlib import Path
+args=sys.argv[1:]; root=Path(os.environ['DOUBLE_CGROUP'])
+if args[0]=='info': print('[]' if 'SecurityOptions' in args[-1] else 'systemd')
+elif args[0]=='run' and any('@sha256:' in a for a in args):
+ assert '--privileged' not in args and '--network=none' in args and '--cgroupns=private' in args
+ assert '--cap-drop=ALL' in args and '--cap-add=SYS_CHROOT' in args
+ assert '--mount=type=bind,source=/,target=/agcoord-host,readonly' in args
+ assert 'job-image' not in args
+ i=args.index('chroot'); assert args[i+1:i+5]==['/agcoord-host','/bin/sh','-c',args[i+4]]
+ script=args[i+4].replace('/sys/fs/cgroup',str(root))
+ action=args[i+6]
+ with open(os.environ['DOUBLE_EVENTS'],'a') as f:f.write(action+'\\n')
+ os.environ['DOUBLE_HELPER']='1'
+ os.execvp('sh',['sh','-c',script,*args[i+5:]])
+elif args[0]=='run':
+ assert '--rm' not in args
+ parent=next(a.split('=',1)[1] for a in args if a.startswith('--cgroup-parent='))
+ limit=int(next(a.split('=',1)[1] for a in args if a.startswith('--memory=')))
+ group=root/parent; assert (group/'memory.max').read_text()==str(limit)
+ # The child is removed at exit; the parent remains for the following read.
+ child=group/'child';child.mkdir();child.rmdir()
+ (group/'memory.peak').write_text(str(limit-100))
+ (group/'memory.events').write_text('oom_kill '+str(int(os.environ['DOUBLE_STATUS']=='137'))+'\\n')
+ with open(os.environ['DOUBLE_EVENTS'],'a') as f:f.write('job-exit\\n')
+ raise SystemExit(int(os.environ['DOUBLE_STATUS']))
+elif args[0]=='inspect': print('true' if os.environ['DOUBLE_STATUS']=='137' else 'false')
+else:raise SystemExit(1)
+'''
+    (binary/'docker').write_text(f'#!{sys.executable}\n'+program)
+    (binary/'docker').chmod(0o755)
+    programs={
+        'id':'#!/bin/sh\nif [ "$DOUBLE_HELPER" = 1 ]; then echo 0; else echo 1000; fi\n',
+        'sudo':'#!/bin/sh\necho forbidden-sudo >&2\nexit 99\n',
+        'busctl':f'''#!{sys.executable}
+import os,sys
+from pathlib import Path
+args=sys.argv;unit=next(a for a in args if a.startswith('agcoord') and a.endswith('.slice'))
+limit=args[args.index('MemoryMax')+2]
+p=Path(os.environ['DOUBLE_CGROUP'])/unit;p.mkdir()
+for name,value in [('memory.max',limit),('memory.peak','0'),('memory.events','oom_kill 0\\n')]: (p/name).write_text(value)
+''',
+        'systemctl':f'''#!{sys.executable}
+import os,sys,shutil
+from pathlib import Path
+args=sys.argv[1:]
+if args[0]=='show':print('/'+args[1])
+elif args[0]=='stop':shutil.rmtree(Path(os.environ['DOUBLE_CGROUP'])/args[1])
+''',
+    }
+    for name,body in programs.items():
+        (binary/name).write_text(body);(binary/name).chmod(0o755)
+    monkeypatch.setenv('PATH',str(binary)+os.pathsep+os.environ['PATH'])
+    monkeypatch.setenv('DOUBLE_CGROUP',str(root))
+    monkeypatch.setenv('DOUBLE_STATUS',str(status))
+    monkeypatch.setenv('DOUBLE_EVENTS',str(events))
+    result=tmp_path/'reading'
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING',str(result))
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT','attempt')
+    executor=SshExecutor(destination='double',ssh_options=[],local_tool='docker',remote_tool='docker',passed_environment=[])
+    monkeypatch.setattr(executor,'remote',lambda argv,**kwargs:subprocess.Popen(argv,**kwargs))
+    executor.prepare_memory('agcoord-test','job-image',ContainerLimits(memory=1024))
+    assert executor.run(name='agcoord-test',image='job-image',limits=ContainerLimits(memory=1024),max_runtime=60,command=['cat'])==status
+    assert json.loads(result.read_text())==dict(attempt='attempt',limit=1024,peak=924,oom_kill=int(status==137))
+    assert events.read_text().splitlines()==['prepare','job-exit','read','remove']
+    assert not list(root.iterdir())
