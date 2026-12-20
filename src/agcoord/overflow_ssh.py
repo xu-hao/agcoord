@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path, PurePosixPath
 import random
@@ -53,6 +54,7 @@ from agcoord.overflow_image import (
     load_repository_config,
     placement,
     report_stage,
+    report_resources,
     repository_root,
     stop_on_signals,
     write_build_context,
@@ -397,6 +399,50 @@ class SshExecutor:
         )
         return process.wait()
 
+    def run_attested(self, *, name: str, image: str, limits: ContainerLimits,
+                     max_runtime: int, max_start_wait: int, command: Sequence[str],
+                     resource: str, authorize: Callable[[dict], None]) -> int:
+        from agcoord.overflow_observer import observer_program
+        environment = container_environment(os.environ, self.passed_environment, limits)
+        options = [*(["--privileged"] if self.privileged else []), *container_security_options(),
+                   *limits.run_options(), *(f"--env={key}={value}" for key, value in environment.items()),
+                   *(option for variable, path in self.destination_files for option in (
+                       f"--mount=type=bind,source={path},target={DESTINATION_FILES}/{variable},readonly",
+                       f"--env={variable}={DESTINATION_FILES}/{variable}"))]
+        config = dict(runtime=self.remote_tool, name=name, image=image, options=options,
+                      memory=limits.memory, resource=resource, max_runtime=max_runtime,
+                      max_start_wait=max_start_wait, command=container_command(command))
+        process = self.remote(["python3", "-c", observer_program(), json.dumps(config)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stdout)
+
+        def frame():
+            try:
+                value = json.loads(process.stdout.readline(65537))
+            except (ValueError, OSError) as error:
+                raise ExecutorError("the destination did not provide its memory attestation") from error
+            if not isinstance(value, dict) or set(value) != {"receipt", "exit_status"}:
+                raise ExecutorError(f"the destination memory observer refused: {value}")
+            return value
+        try:
+            prepared = frame()
+            if prepared["exit_status"] is not None or prepared["receipt"].get("complete") is not False:
+                raise ExecutorError("the destination did not prepare its memory observer")
+            authorize(prepared["receipt"])
+            process.stdin.write(b"start\n")
+            process.stdin.flush()
+            finished = frame()
+            status = finished["exit_status"]
+            if (type(status) is not int or not 0 <= status <= 255
+                    or finished["receipt"].get("complete") is not True):
+                raise ExecutorError("the destination did not finish its memory attestation")
+            if process.wait() != 0:
+                raise ExecutorError("the SSH memory observer did not finish successfully")
+            report_resources(finished["receipt"], _say)
+            return status
+        finally:
+            process.stdin.close()
+            process.stdout.close()
+
     def cleanup_command(self, name: str, image: str) -> list[str]:
         script = (
             f"{shlex.quote(self.remote_tool)} rm -f {shlex.quote(name)} >/dev/null 2>&1; "
@@ -542,23 +588,28 @@ def main(arguments: Sequence[str] | None = None) -> int:
         # The broker counts the runtime from this report and the destination's own limit
         # from the container's start, which follows it, so the broker ends the job first.
         # Nothing has run yet, so a report the broker never accepts ends as not started.
-        for report_attempt in range(1, RUNNING_REPORT_ATTEMPTS + 1):
-            if report_stage("running", _say):
-                break
-            if report_attempt == RUNNING_REPORT_ATTEMPTS:
-                raise ExecutorError(
-                    f"the broker did not accept that the job is running after "
-                    f"{report_attempt} reports"
-                )
-            stops.sleep(RUNNING_REPORT_PAUSE_SECONDS)
-        started = True
-        status = executor.run(
-            name=name,
-            image=image,
-            limits=placed.limits,
-            max_runtime=placed.max_runtime,
-            command=command,
-        )
+        def authorize(receipt=None):
+            nonlocal started
+            if receipt is not None:
+                report_resources(receipt, _say)
+            for report_attempt in range(1, RUNNING_REPORT_ATTEMPTS + 1):
+                if report_stage("running", _say):
+                    started = True
+                    return
+                if report_attempt == RUNNING_REPORT_ATTEMPTS:
+                    raise ExecutorError(f"the broker did not accept that the job is running after {report_attempt} reports")
+                stops.sleep(RUNNING_REPORT_PAUSE_SECONDS)
+
+        run_options = dict(name=name, image=image, limits=placed.limits,
+                           max_runtime=placed.max_runtime, command=command)
+        if placed.receipts:
+            if set(placed.receipts.values()) != {"memory"} or len(placed.receipts) != 1:
+                raise PlacementRefused("the SSH executor attests memory only; do not advertise tmpfs receipts")
+            status = executor.run_attested(**run_options, max_start_wait=placed.max_start_wait,
+                                           resource=next(iter(placed.receipts)), authorize=authorize)
+        else:
+            authorize()
+            status = executor.run(**run_options)
     except Stopped:
         ignore_stop_signals()
         if executor is not None and name is not None and image is not None:

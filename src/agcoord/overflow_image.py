@@ -8,7 +8,7 @@ environment the broker gives an executor, without knowing how the target is reac
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 import json
 import os
@@ -57,6 +57,15 @@ def report_stage(stage: str, say: Callable[[str], None]) -> bool:
         say(f"cannot report stage {stage} to the broker: {error}")
         return False
     return True
+
+
+def report_resources(receipt: Mapping, say: Callable[[str], None]) -> None:
+    """Send the executor's attested enforcement/usage to its admitting broker."""
+    from agcoord.queue import STATE_DIR_ENV, CoordinatorClient, CoordinatorError
+    try:
+        CoordinatorClient(state_dir=os.environ[STATE_DIR_ENV], autostart=False).report_overflow_resources(receipt)
+    except (KeyError, CoordinatorError, OSError) as error:
+        raise ExecutorError(f"cannot report enforced overflow resources: {error}") from error
 
 
 class ExecutorError(RuntimeError):
@@ -568,6 +577,7 @@ class Placement:
     resources: Mapping[str, int]
     limits: ContainerLimits
     privileged: bool = False
+    receipts: Mapping[str, str] = field(default_factory=dict)
 
     def machine_cpus(self) -> int | None:
         """CPUs a machine created for this job needs.
@@ -594,6 +604,7 @@ def placement(
         max_start_wait = int(environment["AGCOORD_OVERFLOW_MAX_START_WAIT"])
         resources = json.loads(environment["AGCOORD_OVERFLOW_RESOURCES"])
         contract = json.loads(environment["AGCOORD_OVERFLOW_CONTRACT"])
+        receipt_kinds = json.loads(environment.get("AGCOORD_OVERFLOW_RECEIPTS", "[]"))
     except (KeyError, ValueError) as exc:
         raise PlacementRefused(
             "this command is an overflow executor and must be started by the broker "
@@ -606,6 +617,9 @@ def placement(
         or not isinstance(resources, dict)
         or not isinstance(contract, dict)
         or raw_privileged not in {"", "0", "1"}
+        or not isinstance(receipt_kinds, list)
+        or any(kind not in ("memory", "tmpfs") for kind in receipt_kinds)
+        or len(set(receipt_kinds)) != len(receipt_kinds)
     ):
         raise PlacementRefused("the broker's overflow placement is invalid")
     return Placement(
@@ -615,6 +629,8 @@ def placement(
         resources=resources,
         limits=container_limits(resources, contract, target),
         privileged=raw_privileged == "1",
+        receipts={name: binding["kind"] for name, binding in contract.items()
+                  if binding.get("kind") in receipt_kinds and binding.get("mode") != "admission-only"},
     )
 
 
