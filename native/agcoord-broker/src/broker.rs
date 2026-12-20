@@ -632,6 +632,7 @@ impl Broker {
             .execute_batch("COMMIT")
             .map_err(map_database_error)?;
         preempt::recover(&connection)?;
+        crate::claims::recover(&connection)?;
         crate::store::recover_land_batch_environments(&connection)?;
         overflow::recover(&connection)?;
         validate_child_cpu_leases(&connection)?;
@@ -1457,6 +1458,27 @@ impl Broker {
             ));
         }
         let stop = preempt::pending_stop(connection, &current)?;
+        if stop.is_none() && crate::claims::retry(connection, &current, status, failure_reason)? {
+            let settled_at = overflow::clock(connection, &self.paths.state_dir)?;
+            overflow::settle(connection, &current, true, &settled_at)?;
+            preempt::release(connection, &run.run_id)?;
+            if current.kind == "land" {
+                reconcile_batch_on_leader_exit(
+                    &self.paths,
+                    connection,
+                    &current,
+                    "requeued",
+                    137,
+                    None,
+                )?;
+            }
+            self.log_finish(&run.run_id, &["AGCoord: learned memory or tmpfs limit hit; requeued once at the submitted claim at its original position".to_owned()]);
+            connection
+                .execute_batch("COMMIT")
+                .map_err(map_database_error)?;
+            self.stop_at("finish-commit");
+            return Ok(());
+        }
         // A victim returns to the queue only when the attempt that was stopped left nothing
         // behind.  One whose cgroup or quota could not be reclaimed ends here instead, and
         // keeps the receipt that says so.
@@ -1668,6 +1690,8 @@ impl Broker {
                 ],
             )
             .map_err(map_database_error)?;
+        crate::claims::record(connection, &current, status, failure_reason, false)?;
+        crate::claims::release(connection, &run.run_id)?;
         preempt::release(connection, &run.run_id)?;
         let settled_at = overflow::clock(connection, &self.paths.state_dir)?;
         overflow::settle(connection, &current, started_remotely, &settled_at)?;
@@ -2614,7 +2638,7 @@ impl Broker {
         if changed {
             Self::save_resource_records(connection, run, &receipt, &state)?;
         }
-        Ok(())
+        crate::claims::sampled(connection, &run.run_id)
     }
 
     fn attach_resources(
@@ -2830,6 +2854,7 @@ impl Broker {
                 params![phase, now(&connection)?, current.run_id],
             )
             .map_err(map_database_error)?;
+        crate::claims::retain(&connection, &current)?;
         if let Some(pool) = pool {
             // The placement and its budget reservation commit with the admission.
             let log_offset =

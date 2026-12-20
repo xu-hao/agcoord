@@ -194,3 +194,44 @@ trusted only when its digest equals the one the client was released with, which
 says so with `allow_development`.
 
 Exact rules: [native broker trust model](native_broker.md#trust-model).
+
+### Learned memory and tmpfs claims
+
+A submitted memory or tmpfs claim is a ceiling. The broker learns from the last 20
+eligible receipts for the same claim identity within 14 days. With at least three
+samples, it uses the highest measured peak times 1.25, rounded up to a whole GiB,
+with a 1 GiB minimum and the submitted claim as the maximum. A submitted ceiling
+below 1 GiB still wins. Tmpfs is learned independently and is capped by the effective
+memory envelope. CPU, jobs, and inode claims stay as submitted.
+
+For example, memory peaks of 1.2, 2.1, and 2.6 GiB produce a 4 GiB claim from an
+8 GiB submission: `ceil(2.6 × 1.25) = 4`. Local admission, overflow placement,
+pool `max_claim` checks, enforcement, and reservations all use that effective claim.
+The original ceiling need not fit the selected destination when the learned claim fits.
+
+The identity contains the stable repository id, row kind, and command arguments.
+It excludes the worktree, branch, head, label, and environment. Every full 40- or
+64-character hexadecimal git object id bounded by non-word characters in an argument
+is replaced with a typed marker. All other text, argument boundaries, whitespace,
+punctuation, and abbreviated ids stay exact. The typed marker is distinct from every
+literal argument. Thus two commits tested by the same command share a history;
+changing the command, repository, or kind gives a different history. `full` and
+`land` use their submitted gate command, and have separate histories by kind.
+
+Only passed rows and failures of the command itself contribute. Their receipts must
+contain an enforced memory peak; admission-only measurements, cancellations,
+interruptions, and infrastructure failures are excluded. Tmpfs samples must also carry
+an enforced tmpfs peak. Samples and decisions live in the broker's SQLite spool, so
+restarts retain them. The recent window is pruned on submissions and recorded samples;
+clearing terminal history also clears its samples.
+
+A row that hits a reduced memory or tmpfs byte limit is requeued once at its submitted
+claims, after its worker and resources have been reclaimed. It keeps its run id and
+sequence, so its caller continues waiting and it keeps its original queue position.
+The hit contributes a sample at least as high as the limit reached. A reduced land
+gate obtains a fresh broker measurement before publication; a limit hit refuses
+publication and returns it for the capped retry. Publication is never repeated to
+retry a limit hit that occurred after publication became authoritative. A second hit, or a
+hit when already using the submitted claim, follows the ordinary failure behavior.
+Pass `--no-learned-claims` to `agc run`, `agc full`, or `agc land` to use the submitted
+claim exactly. The native-host enforcement proof uses this opt-out.

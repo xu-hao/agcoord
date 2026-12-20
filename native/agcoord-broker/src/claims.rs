@@ -1,0 +1,661 @@
+//! Broker-owned recommendations. Submitted resources remain ceilings; `runs.resources_json`
+//! is the single effective claim used by admission, placement, and enforcement.
+use crate::error::{AppError, Result};
+use crate::resources::{Binding, initial_receipt, receipt_valid};
+use crate::store::{RunRecord, SubmitRequest, map_database_error, now};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const OPT_OUT: &str = "_AGCOORD_NO_LEARNED_CLAIMS";
+const GIB: u64 = 1024 * 1024 * 1024;
+const WINDOW: i64 = 20;
+const SCHEMA: &str = "
+CREATE TABLE run_claims (
+ run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+ decision_json TEXT NOT NULL,
+ environment_json TEXT,
+ sample_state INTEGER NOT NULL DEFAULT 0 CHECK(sample_state IN (0,1,2))
+);
+CREATE TABLE claim_samples (
+ sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+ identity_json TEXT NOT NULL,
+ run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+ attempt INTEGER NOT NULL CHECK(attempt IN (1,2)),
+ observed_at TEXT NOT NULL,
+ peaks_json TEXT NOT NULL,
+ UNIQUE(run_id, attempt)
+);
+CREATE INDEX claim_samples_identity ON claim_samples(identity_json, sequence DESC);
+CREATE INDEX claim_samples_age ON claim_samples(observed_at);
+";
+
+fn invalid() -> AppError {
+    AppError::new(
+        "broker-row-invalid",
+        "stored claim learning record is invalid",
+    )
+}
+
+fn keys(value: &Value, expected: &[&str]) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.keys().map(String::as_str).collect::<BTreeSet<_>>()
+            == expected.iter().copied().collect()
+    })
+}
+
+// Full SHA-1/SHA-256 object ids bounded by non-word characters. Keep argv boundaries,
+// punctuation, whitespace, and every other byte, including abbreviated ids, exactly.
+fn normalize(argument: &str) -> Value {
+    let mut segments = Vec::new();
+    let mut word_start = 0;
+    let mut literal_start = 0;
+    for (index, character) in argument.char_indices().chain([(argument.len(), ' ')]) {
+        if character.is_ascii_alphanumeric() || character == '_' {
+            continue;
+        }
+        let word = &argument[word_start..index];
+        if matches!(word.len(), 40 | 64) && word.bytes().all(|b| b.is_ascii_hexdigit()) {
+            segments.push(json!(&argument[literal_start..word_start]));
+            // A typed marker cannot collide with any literal command argument.
+            segments.push(Value::Null);
+            literal_start = index;
+        }
+        word_start = index + character.len_utf8();
+    }
+    if segments.is_empty() {
+        json!(argument)
+    } else {
+        segments.push(json!(&argument[literal_start..]));
+        json!(segments)
+    }
+}
+
+pub fn identity(repository: &str, kind: &str, command: &[String]) -> Value {
+    json!({"repository":repository, "kind":kind,
+        "command":command.iter().map(|argument| normalize(argument)).collect::<Vec<_>>()})
+}
+
+fn default_decision(identity: Value, resources: &BTreeMap<String, u64>) -> Value {
+    json!({"identity":identity,"submitted":resources,"learned":resources,
+        "basis":{},"enabled":true,"retried":false,"retry_receipt":null})
+}
+
+pub fn ensure_schema(connection: &Connection) -> Result<()> {
+    let columns = |table: &str| -> Result<Vec<String>> {
+        connection
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(map_database_error)?
+            .query_map([], |row| row.get(1))
+            .map_err(map_database_error)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_database_error)
+    };
+    let runs = columns("run_claims")?;
+    let samples = columns("claim_samples")?;
+    if runs.is_empty() && samples.is_empty() {
+        // The current release has no learning tables. Create both and seed its recent
+        // receipts atomically; no per-row autocommit startup work.
+        connection
+            .execute_batch("SAVEPOINT claim_upgrade")
+            .map_err(map_database_error)?;
+        let upgrade = (|| {
+            connection
+                .execute_batch(SCHEMA)
+                .map_err(map_database_error)?;
+            connection
+                .execute(
+                    "INSERT INTO coordinator_meta(key,value)
+                SELECT 'claim_learning_floor',CAST(COALESCE(MAX(sequence),0)+1 AS TEXT) FROM runs",
+                    [],
+                )
+                .map_err(map_database_error)?;
+            let mut statement = connection
+                .prepare(
+                    "SELECT run_id FROM runs WHERE status IN ('passed','failed')
+                 AND julianday(COALESCE(finished_at,created_at)) >= julianday('now','-14 days')
+                 ORDER BY sequence",
+                )
+                .map_err(map_database_error)?;
+            let ids = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(map_database_error)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(map_database_error)?;
+            for id in ids {
+                let run = crate::store::load_run(connection, &id)?;
+                record(
+                    connection,
+                    &run,
+                    &run.status,
+                    run.failure_reason.as_deref(),
+                    false,
+                )?;
+            }
+            Ok(())
+        })();
+        match upgrade {
+            Ok(()) => connection
+                .execute_batch("RELEASE claim_upgrade")
+                .map_err(map_database_error)?,
+            Err(error) => {
+                let _ =
+                    connection.execute_batch("ROLLBACK TO claim_upgrade; RELEASE claim_upgrade");
+                return Err(error);
+            }
+        }
+    } else if runs
+        != [
+            "run_id",
+            "decision_json",
+            "environment_json",
+            "sample_state",
+        ]
+        || samples
+            != [
+                "sequence",
+                "identity_json",
+                "run_id",
+                "attempt",
+                "observed_at",
+                "peaks_json",
+            ]
+    {
+        return Err(AppError::new(
+            "broker-schema-invalid",
+            "claim learning tables have an unsupported shape",
+        ));
+    }
+    Ok(())
+}
+
+fn resource_map(value: &Value) -> Option<BTreeMap<String, u64>> {
+    let mapping: BTreeMap<String, u64> = serde_json::from_value(value.clone()).ok()?;
+    (!mapping.is_empty()
+        && mapping.iter().all(|(name, units)| {
+            crate::resources::name_valid(name) && *units > 0 && *units <= i64::MAX as u64
+        }))
+    .then_some(mapping)
+}
+
+pub fn decision(connection: &Connection, run: &RunRecord) -> Result<Value> {
+    let stored: Option<String> = connection
+        .query_row(
+            "SELECT decision_json FROM run_claims WHERE run_id=?1",
+            params![run.run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_database_error)?;
+    let expected_identity = identity(&run.repository_id, &run.kind, &run.command);
+    // Only rows predating the atomic upgrade may lack a decision. Deleting a
+    // current row's metadata is corruption, not a reason to reinterpret its ceiling.
+    let floor: String = connection
+        .query_row(
+            "SELECT value FROM coordinator_meta WHERE key='claim_learning_floor'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    let floor: i64 = floor
+        .parse()
+        .ok()
+        .filter(|floor| *floor > 0)
+        .ok_or_else(invalid)?;
+    let Some(stored) = stored else {
+        if run.sequence >= floor {
+            return Err(invalid());
+        }
+        return Ok(default_decision(expected_identity, &run.resources));
+    };
+    let value: Value = serde_json::from_str(&stored).map_err(|_| invalid())?;
+    if !keys(
+        &value,
+        &[
+            "identity",
+            "submitted",
+            "learned",
+            "basis",
+            "enabled",
+            "retried",
+            "retry_receipt",
+        ],
+    ) || value["identity"] != expected_identity
+        || !value["enabled"].is_boolean()
+        || !value["retried"].is_boolean()
+    {
+        return Err(invalid());
+    }
+    let submitted = resource_map(&value["submitted"]).ok_or_else(invalid)?;
+    let learned = resource_map(&value["learned"]).ok_or_else(invalid)?;
+    if submitted.keys().ne(learned.keys())
+        || learned.iter().any(|(name, units)| *units > submitted[name])
+        || run.resources
+            != if value["retried"] == true {
+                submitted.clone()
+            } else {
+                learned.clone()
+            }
+        || (value["enabled"] == false && submitted != learned)
+        || !value["basis"].as_object().is_some_and(|basis| {
+            basis.iter().all(|(name, basis)| {
+                submitted.contains_key(name)
+                    && keys(basis, &["samples", "highest_peak"])
+                    && basis["samples"]
+                        .as_u64()
+                        .is_some_and(|n| n <= WINDOW as u64)
+                    && basis["highest_peak"].as_u64().is_some()
+            })
+        })
+        || (value["retried"] == true && !receipt_valid(&value["retry_receipt"], &learned))
+        || (value["retried"] == false && !value["retry_receipt"].is_null())
+    {
+        return Err(invalid());
+    }
+    if value["basis"].as_object().unwrap().keys().any(|name| {
+        !matches!(
+            run.resource_contract[name]["kind"].as_str(),
+            Some("memory" | "tmpfs")
+        )
+    }) || submitted.iter().any(|(name, ceiling)| {
+        learned[name] != *ceiling
+            && !matches!(
+                run.resource_contract[name]["kind"].as_str(),
+                Some("memory" | "tmpfs")
+            )
+    }) || (value["enabled"] == false && value["retried"] == true)
+    {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+fn prune(connection: &Connection, identity: &str) -> Result<()> {
+    connection
+        .execute(
+            "DELETE FROM claim_samples WHERE observed_at<strftime('%Y-%m-%dT%H:%M:%fZ','now','-14 days')",
+            [],
+        )
+        .map_err(map_database_error)?;
+    connection.execute("DELETE FROM claim_samples WHERE identity_json=?1 AND sequence NOT IN
+        (SELECT sequence FROM claim_samples WHERE identity_json=?1 ORDER BY sequence DESC LIMIT ?2)",
+        params![identity,WINDOW]).map_err(map_database_error)?;
+    Ok(())
+}
+
+pub fn recommend(
+    connection: &Connection,
+    request: &SubmitRequest,
+    bindings: &BTreeMap<String, Binding>,
+) -> Result<(SubmitRequest, Value)> {
+    if request
+        .environment
+        .get(OPT_OUT)
+        .is_some_and(|value| value != "1")
+    {
+        return Err(AppError::new(
+            "broker-submission-invalid",
+            "learned-claims opt-out must be 1",
+        ));
+    }
+    let id = identity(&request.repository_id, &request.kind, &request.command);
+    let encoded = id.to_string();
+    prune(connection, &encoded)?;
+    let mut decision = default_decision(id, &request.resources);
+    decision["enabled"] =
+        json!(!request.environment.contains_key(OPT_OUT) && request.kind != "merge");
+    let mut statement = connection
+        .prepare(
+            "SELECT peaks_json FROM claim_samples
+        WHERE identity_json=?1 ORDER BY sequence DESC LIMIT ?2",
+        )
+        .map_err(map_database_error)?;
+    let samples = statement
+        .query_map(params![encoded, WINDOW], |row| row.get::<_, String>(0))
+        .map_err(map_database_error)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(map_database_error)?;
+    let samples = samples
+        .iter()
+        .map(|raw| parse_peaks(raw))
+        .collect::<Result<Vec<_>>>()?;
+    let mut effective = request.clone();
+    for (name, ceiling) in &request.resources {
+        let Some(binding) = bindings.get(name).filter(|binding| {
+            matches!(binding.kind.as_str(), "memory" | "tmpfs") && binding.unit == "bytes"
+        }) else {
+            continue;
+        };
+        let peaks = samples
+            .iter()
+            .filter_map(|sample| {
+                (sample[name]["kind"] == binding.kind)
+                    .then(|| sample[name]["peak"].as_u64())
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        let highest = peaks.iter().copied().max().unwrap_or(0);
+        decision["basis"][name] = json!({"samples":peaks.len(),"highest_peak":highest});
+        if peaks.len() >= 3 && decision["enabled"] == true {
+            let recommendation = (u128::from(highest) * 5)
+                .div_ceil(4 * u128::from(GIB))
+                .max(1)
+                * u128::from(GIB);
+            effective.resources.insert(
+                name.clone(),
+                recommendation.min(u128::from(*ceiling)) as u64,
+            );
+        }
+    }
+    // A tmpfs without three measurements keeps its ceiling; shrink it to fit the
+    // learned memory envelope even when memory alone has enough samples.
+    let memory = effective
+        .resources
+        .iter()
+        .filter(|(name, _)| bindings.get(*name).is_some_and(|b| b.kind == "memory"))
+        .map(|(_, units)| *units)
+        .min();
+    if let Some(memory) = memory {
+        for (name, units) in &mut effective.resources {
+            if bindings.get(name).is_some_and(|b| b.kind == "tmpfs") {
+                *units = (*units).min(memory);
+            }
+        }
+    }
+    decision["learned"] = json!(effective.resources);
+    Ok((effective, decision))
+}
+
+pub fn insert(connection: &Connection, run_id: &str, decision: &Value) -> Result<()> {
+    connection
+        .execute(
+            "INSERT INTO run_claims(run_id,decision_json) VALUES (?1,?2)",
+            params![run_id, decision.to_string()],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
+fn parse_peaks(raw: &str) -> Result<Value> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+    if !value.as_object().is_some_and(|peaks| {
+        !peaks.is_empty()
+            && peaks.iter().all(|(name, peak)| {
+                crate::resources::name_valid(name)
+                    && keys(peak, &["kind", "peak"])
+                    && matches!(peak["kind"].as_str(), Some("memory" | "tmpfs"))
+                    && peak["peak"].as_u64().is_some()
+            })
+    }) {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+fn limit_hit(run: &RunRecord, name: &str, kind: &str) -> bool {
+    run.resource_receipt["events"]
+        .as_array()
+        .is_some_and(|events| {
+            events.iter().any(|event| {
+                event["resource"] == name
+                    && event["status"] == "recorded"
+                    && event["code"]
+                        == if kind == "memory" {
+                            "memory-max-hit"
+                        } else {
+                            "tmpfs-byte-limit-hit"
+                        }
+            })
+        })
+}
+
+pub fn record(
+    connection: &Connection,
+    run: &RunRecord,
+    status: &str,
+    reason: Option<&str>,
+    hit: bool,
+) -> Result<()> {
+    if !matches!(status, "passed" | "failed")
+        || (status == "failed" && !matches!(reason, None | Some("gate-failed" | "memory-oom")))
+        || run.kind == "merge"
+        || run.resource_receipt["events"]
+            .as_array()
+            .is_some_and(|events| events.iter().any(|event| event["status"] == "failed"))
+    {
+        return Ok(());
+    }
+    let mut peaks = json!({});
+    let mut enforced_memory = false;
+    for (name, binding) in run.resource_contract.as_object().ok_or_else(invalid)? {
+        let Some(kind) = binding["kind"]
+            .as_str()
+            .filter(|kind| matches!(*kind, "memory" | "tmpfs"))
+        else {
+            continue;
+        };
+        if binding["unit"] != "bytes"
+            || run.resource_receipt["applied"][name].as_u64().is_none()
+            || run.resource_receipt["peak"][name].as_u64().is_none()
+        {
+            continue;
+        }
+        let mut peak = run.resource_receipt["peak"][name].as_u64().unwrap();
+        if limit_hit(run, name, kind) {
+            peak = peak.max(run.resources[name]);
+        }
+        peaks[name] = json!({"kind":kind,"peak":peak});
+        enforced_memory |= kind == "memory";
+    }
+    if !enforced_memory {
+        return Ok(());
+    }
+    let decision = decision(connection, run)?;
+    let identity = decision["identity"].to_string();
+    connection.execute("INSERT OR IGNORE INTO claim_samples(identity_json,run_id,attempt,observed_at,peaks_json)
+        VALUES (?1,?2,?3,?4,?5)",params![identity,run.run_id,
+        if decision["retried"]==true {2} else {1},
+        if hit {now(connection)?} else {run.finished_at.clone().unwrap_or(now(connection)?)},peaks.to_string()])
+        .map_err(map_database_error)?;
+    prune(connection, &identity)
+}
+
+pub fn retain(connection: &Connection, run: &RunRecord) -> Result<()> {
+    let decision = decision(connection, run)?;
+    if decision["enabled"] == true
+        && decision["retried"] == false
+        && decision["submitted"] != decision["learned"]
+    {
+        connection
+            .execute(
+                "UPDATE run_claims SET environment_json=?1 WHERE run_id=?2",
+                params![serde_json::to_string(&run.environment).unwrap(), run.run_id],
+            )
+            .map_err(map_database_error)?;
+    }
+    Ok(())
+}
+
+pub fn release(connection: &Connection, id: &str) -> Result<()> {
+    connection
+        .execute(
+            "UPDATE run_claims SET environment_json=NULL WHERE run_id=?1",
+            params![id],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
+// Called only after the worker group has emptied and all backends were reclaimed,
+// inside the same transaction that would otherwise commit the terminal verdict.
+pub fn retry(
+    connection: &Connection,
+    run: &RunRecord,
+    status: &str,
+    reason: Option<&str>,
+) -> Result<bool> {
+    let mut decision = decision(connection, run)?;
+    if (run.kind == "land"
+        && run.phase == "publishing"
+        && run.failure_reason.as_deref() != Some("learned-limit-hit"))
+        || run.cancel_requested
+        || !matches!(status, "passed" | "failed")
+        || !matches!(reason, None | Some("gate-failed" | "memory-oom"))
+        || decision["enabled"] != true
+        || decision["retried"] != false
+        || crate::preempt::reclaim_failed(&run.resource_receipt)
+    {
+        return Ok(false);
+    }
+    let reduced_hit = run.resources.iter().any(|(name, units)| {
+        decision["submitted"][name]
+            .as_u64()
+            .is_some_and(|cap| cap > *units)
+            && run.resource_contract[name]["kind"]
+                .as_str()
+                .is_some_and(|kind| {
+                    matches!(kind, "memory" | "tmpfs") && limit_hit(run, name, kind)
+                })
+    });
+    if !reduced_hit {
+        return Ok(false);
+    }
+    let environment: Option<String> = connection
+        .query_row(
+            "SELECT environment_json FROM run_claims WHERE run_id=?1",
+            params![run.run_id],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    let environment = environment.ok_or_else(invalid)?;
+    let _: BTreeMap<String, String> = serde_json::from_str(&environment).map_err(|_| invalid())?;
+    record(connection, run, status, reason, true)?;
+    decision["retried"] = json!(true);
+    decision["retry_receipt"] = run.resource_receipt.clone();
+    let submitted = resource_map(&decision["submitted"]).ok_or_else(invalid)?;
+    connection
+        .execute(
+            "UPDATE runs SET status='queued',phase='queued',started_at=NULL,finished_at=NULL,
+        exit_status=NULL,reported_exit_status=NULL,failure_reason=NULL,gate_exit_status=NULL,
+        worker_pid=NULL,worker_start_token=NULL,resource_state_json='{}',resources_json=?1,
+        resource_receipt_json=?2,environment_json=?3 WHERE run_id=?4",
+            params![
+                serde_json::to_string(&submitted).unwrap(),
+                initial_receipt(&submitted).to_string(),
+                environment,
+                run.run_id
+            ],
+        )
+        .map_err(map_database_error)?;
+    connection
+        .execute(
+            "UPDATE run_claims SET decision_json=?1,environment_json=NULL WHERE run_id=?2",
+            params![decision.to_string(), run.run_id],
+        )
+        .map_err(map_database_error)?;
+    Ok(true)
+}
+
+pub fn recover(connection: &Connection) -> Result<()> {
+    connection
+        .execute(
+            "UPDATE run_claims SET environment_json=NULL WHERE run_id NOT IN
+        (SELECT run_id FROM runs WHERE status='running')",
+            [],
+        )
+        .map_err(map_database_error)?;
+    prune(connection, "")
+}
+
+/// A gate must obtain a fresh broker measurement before it can publish. The
+/// authenticated phase callback waits across a scheduler observation, so a fast
+/// successful gate cannot publish between the last periodic sample and its exit.
+/// Every caller owns a phase transaction; pending/refused checkpoints commit the
+/// request before returning their explicit handback.
+pub fn gate_checkpoint(connection: &Connection, run: &RunRecord) -> Result<()> {
+    let decision = decision(connection, run)?;
+    if decision["enabled"] != true
+        || decision["retried"] == true
+        || decision["submitted"] == decision["learned"]
+        || run.resource_state.is_empty()
+    {
+        return Ok(());
+    }
+    let state: i64 = connection
+        .query_row(
+            "SELECT sample_state FROM run_claims WHERE run_id=?1",
+            params![run.run_id],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    if state != 2 {
+        connection
+            .execute(
+                "UPDATE run_claims SET sample_state=1 WHERE run_id=?1",
+                params![run.run_id],
+            )
+            .map_err(map_database_error)?;
+        connection
+            .execute_batch("COMMIT")
+            .map_err(map_database_error)?;
+        return Err(AppError::new(
+            "broker-claim-sample-pending",
+            "waiting for the broker's gate resource measurement",
+        ));
+    }
+    connection
+        .execute(
+            "UPDATE run_claims SET sample_state=0 WHERE run_id=?1",
+            params![run.run_id],
+        )
+        .map_err(map_database_error)?;
+    let hit = run.resources.iter().any(|(name, units)| {
+        decision["submitted"][name]
+            .as_u64()
+            .is_some_and(|cap| cap > *units)
+            && run.resource_contract[name]["kind"]
+                .as_str()
+                .is_some_and(|kind| {
+                    matches!(kind, "memory" | "tmpfs") && limit_hit(run, name, kind)
+                })
+    });
+    if hit {
+        connection
+            .execute(
+                "UPDATE runs SET failure_reason='learned-limit-hit' WHERE run_id=?1",
+                params![run.run_id],
+            )
+            .map_err(map_database_error)?;
+        connection
+            .execute_batch("COMMIT")
+            .map_err(map_database_error)?;
+        return Err(AppError::new(
+            "broker-learned-limit-hit",
+            "gate hit its learned envelope; publication is refused until a retry at the submitted claim",
+        ));
+    }
+    if run.resource_receipt["events"]
+        .as_array()
+        .is_some_and(|events| {
+            events
+                .iter()
+                .any(|event| event["stage"] == "usage" && event["status"] == "failed")
+        })
+    {
+        return Err(AppError::new(
+            "resource-enforcement-failed",
+            "gate resource measurement failed",
+        ));
+    }
+    Ok(())
+}
+
+pub fn sampled(connection: &Connection, id: &str) -> Result<()> {
+    connection
+        .execute(
+            "UPDATE run_claims SET sample_state=2 WHERE run_id=?1 AND sample_state=1",
+            params![id],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}

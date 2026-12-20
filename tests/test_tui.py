@@ -79,6 +79,13 @@ def _row(
         "head_sha": head_sha,
         "barrier": kind in {"merge", "land"},
         "resources": resources,
+        "claim_identity": {"repository": repository_id, "kind": kind, "command": ["pytest"]},
+        "submitted_resources": resources,
+        "learned_resources": resources,
+        "claim_basis": {},
+        "claim_learning": True,
+        "memory_retry": False,
+        "memory_retry_receipt": None,
         "resource_contract": {
             name: {
                 "backend": None,

@@ -1,5 +1,6 @@
 mod broker;
 mod cgroup;
+mod claims;
 mod error;
 mod gate_tree;
 mod host;

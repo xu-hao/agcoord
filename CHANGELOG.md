@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Added: memory and tmpfs claims learn from up to 20 recent enforced receipts within
+  14 days, using the highest peak plus 25%, rounded up to a GiB and capped by the
+  submitted claim. Admission and overflow placement use the learned envelope after
+  three samples. A reduced-limit hit retries once at the submitted ceiling at the
+  original queue position. `agc show`, JSON, and the TUI expose the identity,
+  submitted and learned claims, sample basis, and retry receipt; `--no-learned-claims`
+  uses the submitted envelope exactly.
+
 ## 0.17.1 — 2026-12-19
 
 0.17.1 is a patch release on the 0.17 line. A 0.17.1 client works with a 0.17.0 broker, and a

@@ -83,6 +83,13 @@ def _row(
         "head_sha": head_sha,
         "barrier": kind in {"merge", "land"},
         "resources": {"jobs": 1, "cpu": 1},
+        "claim_identity": {"repository": "repo-abc", "kind": kind, "command": ["pytest"]},
+        "submitted_resources": {"jobs": 1, "cpu": 1},
+        "learned_resources": {"jobs": 1, "cpu": 1},
+        "claim_basis": {},
+        "claim_learning": True,
+        "memory_retry": False,
+        "memory_retry_receipt": None,
         "resource_contract": {
             name: {
                 "backend": None,
@@ -2487,3 +2494,29 @@ def test_host_cli_subprocess_prints_resolved_symlink_path_and_version_first(
         lines = completed.stdout.splitlines()
         assert lines == [f"AGCoord: using agc {__version__} ({agc_bin.resolve()})"]
         assert "error:" in completed.stderr
+
+
+def test_learned_claims_opt_out_is_forwarded_for_every_submission(fake_client):
+    for arguments in (
+        ("run", "--label", "exact check", "--no-learned-claims", "--detach", "--", "true"),
+        ("full", "--label", "exact gate", "--no-learned-claims", "--detach", "--", "true"),
+        ("land", "123", "--label", "exact landing", "--no-learned-claims", "--detach", "--", "true"),
+    ):
+        assert cli.run(_args(*arguments), out=StringIO()) == 0
+    assert all(call[1]["learned_claims"] is False for call in fake_client["submitted"])
+    assert all(call[3]["learned_claims"] is False for call in fake_client["landed"])
+
+
+def test_show_displays_the_learned_claim_and_its_basis():
+    row = _row("learned", "running", "check", "learned memory")
+    row.update(
+        resources={"jobs": 1, "memory": 4 * 1024**3},
+        submitted_resources={"jobs": 1, "memory": 8 * 1024**3},
+        learned_resources={"jobs": 1, "memory": 4 * 1024**3},
+        claim_basis={"memory": {"samples": 3, "highest_peak": 2791728742}},
+    )
+    shown = cli._format_run_show(row)
+    assert "Claim identity:" in shown
+    assert "Submitted resources: jobs=1, memory=8589934592" in shown
+    assert "Learned resources: jobs=1, memory=4294967296" in shown
+    assert "Claim basis: memory: 3 samples, highest peak 2791728742" in shown

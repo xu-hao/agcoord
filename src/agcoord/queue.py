@@ -76,6 +76,7 @@ CHILD_LEASE_MAX_BYPASSES = 1
 LAND_TARGET_SYNC_ENV = "_AGCOORD_LAND_TARGET_SYNC"
 OVERFLOW_ENV = "_AGCOORD_OVERFLOW"
 NO_PREEMPT_ENV = "_AGCOORD_NO_PREEMPT"
+NO_LEARNED_CLAIMS_ENV = "_AGCOORD_NO_LEARNED_CLAIMS"
 CAPABILITIES_ENV = "_AGCOORD_CAPABILITIES"
 RUNTIMES_ENV = "_AGCOORD_RUNTIMES"
 #: Variables, as a JSON object, that only a run admitted on this machine receives.
@@ -959,6 +960,15 @@ def validate_tmpfs_claims(
         )
 
 
+def _declare_claim_learning(environment: dict[str, str], enabled: bool) -> None:
+    if not isinstance(enabled, bool):
+        raise CoordinatorError("learned_claims must be boolean")
+    if NO_LEARNED_CLAIMS_ENV in environment:
+        raise CoordinatorError(f"gate environment uses the reserved {NO_LEARNED_CLAIMS_ENV} name")
+    if not enabled:
+        environment[NO_LEARNED_CLAIMS_ENV] = "1"
+
+
 def _validate_resources(
     resources: Mapping[str, int] | None,
     capacities: Mapping[str, int],
@@ -968,6 +978,7 @@ def _validate_resources(
     local_capabilities: Sequence[str] = (),
     require_capabilities: Sequence[str] = (),
     runtimes: Sequence[str] = (),
+    defer_memory: bool = False,
 ) -> dict[str, int]:
     """Validate claims, required capabilities, and runtime selectors jointly.
 
@@ -978,6 +989,12 @@ def _validate_resources(
     """
     selected = _positive_mapping(resources, subject="resource", include_job=True)
     validate_tmpfs_claims(selected, bindings)
+    # The broker computes recommendations atomically with insertion. Validate the
+    # submitted shape here and leave memory/tmpfs capacity checks to that decision.
+    placement = {
+        name: (1 if defer_memory and bindings.get(name, {}).get("kind") in {"memory", "tmpfs"} else units)
+        for name, units in selected.items()
+    }
     local_allowed = not runtimes or LOCAL_RUNTIME in runtimes
     allowed_pools = [
         pool
@@ -989,12 +1006,12 @@ def _validate_resources(
 
     if (
         local_allowed
-        and _local_fits_resources(selected, capacities)
+        and _local_fits_resources(placement, capacities)
         and all(cap in local_cap_set for cap in required_caps)
     ):
         return selected
     if any(
-        _pool_fits_resources(selected, pool)
+        _pool_fits_resources(placement, pool)
         and all(cap in set(pool.get("capabilities", ())) for cap in required_caps)
         for pool in allowed_pools
     ):
@@ -1010,8 +1027,8 @@ def _validate_resources(
             )
 
     any_fits_resources = (
-        local_allowed and _local_fits_resources(selected, capacities)
-    ) or any(_pool_fits_resources(selected, pool) for pool in allowed_pools)
+        local_allowed and _local_fits_resources(placement, capacities)
+    ) or any(_pool_fits_resources(placement, pool) for pool in allowed_pools)
     if required_caps and any_fits_resources:
         raise CoordinatorError(
             "no single allowed runtime satisfies both the requested resources and "
@@ -1466,14 +1483,18 @@ class CoordinatorClient:
         command: str,
         arguments: Sequence[str] = (),
     ) -> Any:
-        try:
-            return self._native_callback_command().invoke(
-                command,
-                state_dir=self.paths.state_dir,
-                arguments=arguments,
-            )
-        except NativeClientError as exc:
-            raise CoordinatorError(str(exc), code=exc.code) from exc
+        while True:
+            try:
+                return self._native_callback_command().invoke(
+                    command,
+                    state_dir=self.paths.state_dir,
+                    arguments=arguments,
+                )
+            except NativeClientError as exc:
+                if exc.code == "broker-claim-sample-pending":
+                    time.sleep(0.01)
+                    continue
+                raise CoordinatorError(str(exc), code=exc.code) from exc
 
     def _admitted_callback_run_id(self) -> str:
         run_id = os.environ.get(RUN_ID_ENV)
@@ -1725,10 +1746,13 @@ class CoordinatorClient:
         overflow: bool | None = None,
         require_capabilities: Sequence[str] | None = None,
         runtimes: Sequence[str] | None = None,
+        learned_claims: bool = True,
         preempt: bool = True,
         gate_environment: Sequence[str] | None = None,
     ) -> str:
         """Submit a check or a full gate and return its run ID.
+
+        ``learned_claims=False`` uses the submitted memory and tmpfs claims exactly.
 
         ``preempt=False`` opts a check out of preemption: the broker then never stops it
         to let an older starving row start. A full gate is never preempted either way.
@@ -1784,6 +1808,7 @@ class CoordinatorClient:
             overflow=overflow,
             require_capabilities=selected_capabilities,
             runtimes=selected_runtimes,
+            learned_claims=learned_claims,
             preempt=preempt,
             gate_environment=selected_gate_environment,
         )
@@ -1846,6 +1871,7 @@ class CoordinatorClient:
         overflow: bool | None = None,
         require_capabilities: Sequence[str] = (),
         runtimes: Sequence[str] = (),
+        learned_claims: bool = True,
         preempt: bool = True,
         gate_environment: tuple[str, ...] | None = None,
     ) -> str:
@@ -1858,6 +1884,7 @@ class CoordinatorClient:
             runtimes=runtimes,
         )
         _declare_gate_environment(environment, gate_environment)
+        _declare_claim_learning(environment, learned_claims)
         if NO_PREEMPT_ENV in environment:
             raise CoordinatorError(f"gate environment uses the reserved {NO_PREEMPT_ENV} name")
         if kind == "check" and not preempt:
@@ -1878,6 +1905,7 @@ class CoordinatorClient:
                 local_capabilities=owner.get("local_runtime", {}).get("capabilities", ()),
                 require_capabilities=require_capabilities,
                 runtimes=runtimes,
+                defer_memory=learned_claims,
             ),
             agent=_agent_identity(agent),
             caller_pid=prepared.caller_pid,
@@ -2070,6 +2098,7 @@ class CoordinatorClient:
         overflow: bool | None = None,
         require_capabilities: Sequence[str] | None = None,
         runtimes: Sequence[str] | None = None,
+        learned_claims: bool = True,
         gate_environment: Sequence[str] | None = None,
     ) -> str:
         selected_command = _validate_command(command)
@@ -2128,6 +2157,7 @@ class CoordinatorClient:
             overflow=overflow,
             require_capabilities=selected_capabilities,
             runtimes=selected_runtimes,
+            learned_claims=learned_claims,
             gate_environment=selected_gate_environment,
         )
 
@@ -2149,6 +2179,7 @@ class CoordinatorClient:
         overflow: bool | None = None,
         require_capabilities: Sequence[str] = (),
         runtimes: Sequence[str] = (),
+        learned_claims: bool = True,
         gate_environment: tuple[str, ...] | None = None,
     ) -> str:
         selected_environment, effective_overflow = _placement_environment(
@@ -2160,6 +2191,7 @@ class CoordinatorClient:
             runtimes=runtimes,
         )
         _declare_gate_environment(selected_environment, gate_environment)
+        _declare_claim_learning(selected_environment, learned_claims)
         selected_avoid = _validate_avoid_commits(avoid_commits)
         if LAND_TARGET_SYNC_ENV in selected_environment:
             raise CoordinatorError(
@@ -2210,6 +2242,7 @@ class CoordinatorClient:
                 local_capabilities=owner.get("local_runtime", {}).get("capabilities", ()),
                 require_capabilities=require_capabilities,
                 runtimes=runtimes,
+                defer_memory=learned_claims,
             ),
             agent=_agent_identity(agent),
             caller_pid=prepared.caller_pid,
