@@ -13,7 +13,7 @@ import pytest
 
 from agcoord.queue import CoordinatorError, wait
 from conftest import (
-    HANG_GUARD, RunningCoordinator, _broker_listening, caller_environment,
+    HANG_GUARD, RunningCoordinator, broker_listening, caller_environment,
     native_broker_executable, wait_for, write_broker_config,
 )
 from test_land_batch import _env_with_gh, _install_stateful_gh, _python, _setup_remote_and_worktrees
@@ -261,7 +261,7 @@ def test_offline_status_of_queued_land_before_upgrade(tmp_path, released):
             executable, "serve", "--state-dir", str(state), "--capacity", "jobs=1",
         ], stderr=subprocess.PIPE)
         try:
-            wait_for(lambda: _broker_listening(state), "broker did not listen", timeout=HANG_GUARD)
+            wait_for(lambda: broker_listening(state), "broker did not listen", timeout=HANG_GUARD)
             submitted = subprocess.run([
                 python, *(["-I"] if released else []), "-c", """
 import os, sys
