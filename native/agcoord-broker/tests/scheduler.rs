@@ -18106,3 +18106,44 @@ fn learned_claims_history_keeps_only_the_twenty_most_recent_receipts() {
     assert_eq!(row["claim_basis"]["memory"]["samples"], 0);
     fixture.finish("other-history", GIB);
 }
+
+#[test]
+fn learned_claims_a_hit_cannot_leave_an_unplaceable_cap_queued_forever() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    assert!(fixture.broker.terminate().success());
+    fixture.broker = RunningBroker::start_with_options(
+        &fixture.state,
+        &[
+            ("jobs", 1),
+            ("memory", 4 * GIB),
+            ("tmpfs", 4 * GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &["--cgroup-fixture", fixture.root.to_str().unwrap()],
+    );
+    let row = fixture.submit("cap-unavailable", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(row["resources"]["memory"], 2 * GIB);
+    let leaf = only_cgroup_leaf(&fixture.root);
+    fs::write(
+        leaf.join("memory.events"),
+        "high 0\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n",
+    )
+    .unwrap();
+    wait_for(|| {
+        status(&fixture.state, "cap-unavailable")["resource_receipt"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["code"] == "memory-max-hit")
+    });
+    signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
+    wait_for(|| {
+        let row = status(&fixture.state, "cap-unavailable");
+        row["status"] == "failed" || row["memory_retry"] == true
+    });
+    let ended = status(&fixture.state, "cap-unavailable");
+    assert_eq!(ended["status"], "failed");
+    assert_eq!(ended["failure_reason"], "memory-retry-unavailable");
+    assert_eq!(ended["sequence"], row["sequence"]);
+}
