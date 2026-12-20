@@ -3092,6 +3092,15 @@ fn native_owner_refuses_invalid_sections_in_the_shared_broker_config() {
 }
 
 #[test]
+fn broker_serves_with_the_image_store_limit_in_the_shared_config() {
+    let temporary = TestDirectory::new("image-store-limit");
+    let state = temporary.path().join("state");
+    write_broker_config(&state, json!({"image_store_limit": 1}));
+    let _broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    assert_eq!(snapshot(&state).unwrap()["capacities"]["jobs"], 1);
+}
+
+#[test]
 fn required_cgroup_binding_refuses_before_user_code_when_delegation_is_unavailable() {
     let temporary = TestDirectory::new("required-cgroup-unavailable");
     let state = temporary.path().join("state");
