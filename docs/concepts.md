@@ -211,7 +211,8 @@ The original ceiling need not fit the selected destination when the learned clai
 
 The identity contains the stable repository id, row kind, and command arguments.
 It excludes the worktree, branch, head, label, and environment. Every full 40- or
-64-character hexadecimal git object id bounded by non-word characters in an argument
+64-character hexadecimal git object id bounded by characters other than ASCII
+letters, digits, or underscores in an argument
 is replaced with a typed marker. All other text, argument boundaries, whitespace,
 punctuation, and abbreviated ids stay exact. The typed marker is distinct from every
 literal argument. Thus two commits tested by the same command share a history;

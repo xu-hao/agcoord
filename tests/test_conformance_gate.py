@@ -35,7 +35,7 @@ def test_versioned_conformance_manifest_passes_its_public_validator():
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == (
-        "conformance manifest v3 passed: 45 behaviors, 1 intentional difference"
+        "conformance manifest v3 passed: 46 behaviors, 1 intentional difference"
     )
     assert completed.stderr == ""
 
@@ -46,7 +46,11 @@ def test_public_checker_lists_both_implementation_selector_sets():
     assert completed.returncode == 0, completed.stderr
     selectors = json.loads(completed.stdout)
     assert set(selectors) == {"rust_native"}
-    assert len(selectors["rust_native"]) == 114
+    assert len(selectors["rust_native"]) == 118
+    assert (
+        "scheduler::learned_claims_land_waits_for_a_fresh_measurement_before_publication"
+        in selectors["rust_native"]
+    )
     assert "scheduler::invalid_cgroup_tmpfs_policy_refuses_at_submission" in selectors["rust_native"]
     assert (
         "client_compatibility::python_public_commands_keep_the_protocol_five_json_contract"
