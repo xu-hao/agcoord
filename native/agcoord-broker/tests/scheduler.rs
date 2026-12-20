@@ -17683,19 +17683,47 @@ fn learned_claims_are_capped_and_opt_out_uses_the_submission_exactly() {
 #[test]
 fn learned_claims_identity_removes_full_git_ids_but_keeps_commands_distinct() {
     let fixture = LearnedClaimsFixture::new();
-    let mut command = fixture.command();
-    command.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());
-    let first = fixture.submit("first", command.clone(), 8 * GIB, &[]);
-    fixture.finish("first", GIB);
-    *command.last_mut().unwrap() = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
-    let second = fixture.submit("second", command.clone(), 8 * GIB, &[]);
-    assert_eq!(first["claim_identity"], second["claim_identity"]);
-    assert!(first["claim_identity"].is_object());
-    fixture.finish("second", GIB);
-    command.push("different-command".into());
-    let third = fixture.submit("third", command, 8 * GIB, &[]);
-    assert_ne!(first["claim_identity"], third["claim_identity"]);
-    fixture.finish("third", GIB);
+    fixture.submit("initialize-repository", fixture.command(), 8 * GIB, &[]);
+    let initialized = fixture.finish("initialize-repository", GIB);
+    let first_object = initialized["head_sha"].as_str().unwrap();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&fixture.checkout)
+            .args(["commit", "-q", "--allow-empty", "-m", "another commit"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(&fixture.checkout)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    let second_object = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+    for (index, (prefix, suffix)) in [("", ""), ("--commit=", ""), ("--source=/data/", "/input")]
+        .iter()
+        .enumerate()
+    {
+        let mut command = fixture.command();
+        command.push(format!("{prefix}{first_object}{suffix}"));
+        let first_id = format!("first-{index}");
+        let first = fixture.submit(&first_id, command.clone(), 8 * GIB, &[]);
+        fixture.finish(&first_id, GIB);
+        *command.last_mut().unwrap() = format!("{prefix}{second_object}{suffix}");
+        let second_id = format!("second-{index}");
+        let second = fixture.submit(&second_id, command.clone(), 8 * GIB, &[]);
+        assert_eq!(first["claim_identity"], second["claim_identity"]);
+        assert!(first["claim_identity"].is_object());
+        fixture.finish(&second_id, GIB);
+        command.push("different-command".into());
+        let third_id = format!("third-{index}");
+        let third = fixture.submit(&third_id, command, 8 * GIB, &[]);
+        assert_ne!(first["claim_identity"], third["claim_identity"]);
+        fixture.finish(&third_id, GIB);
+    }
 }
 
 fn assert_non_object_hex_stays_literal(argument: impl Fn(&str) -> String) {

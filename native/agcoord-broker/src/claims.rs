@@ -6,6 +6,9 @@ use crate::store::{RunRecord, SubmitRequest, map_database_error, now};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 pub const OPT_OUT: &str = "_AGCOORD_NO_LEARNED_CLAIMS";
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -47,7 +50,7 @@ fn keys(value: &Value, expected: &[&str]) -> bool {
 
 // Full SHA-1/SHA-256 object ids bounded by non-word characters. Keep argv boundaries,
 // punctuation, whitespace, and every other byte, including abbreviated ids, exactly.
-fn normalize(argument: &str) -> Value {
+fn normalize(argument: &str, is_object: &mut impl FnMut(&str) -> bool) -> Value {
     let mut segments = Vec::new();
     let mut word_start = 0;
     let mut literal_start = 0;
@@ -56,7 +59,10 @@ fn normalize(argument: &str) -> Value {
             continue;
         }
         let word = &argument[word_start..index];
-        if matches!(word.len(), 40 | 64) && word.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if matches!(word.len(), 40 | 64)
+            && word.bytes().all(|b| b.is_ascii_hexdigit())
+            && is_object(word)
+        {
             segments.push(json!(&argument[literal_start..word_start]));
             // A typed marker cannot collide with any literal command argument.
             segments.push(Value::Null);
@@ -72,9 +78,154 @@ fn normalize(argument: &str) -> Value {
     }
 }
 
-pub fn identity(repository: &str, kind: &str, command: &[String]) -> Value {
-    json!({"repository":repository, "kind":kind,
-        "command":command.iter().map(|argument| normalize(argument)).collect::<Vec<_>>()})
+fn literal_identity(repository: &str, kind: &str, command: &[String]) -> Value {
+    json!({"repository":repository, "kind":kind,"command":command})
+}
+
+struct ObjectStore {
+    process: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+    objects: BTreeMap<String, bool>,
+}
+
+impl ObjectStore {
+    fn open(checkout: &Path) -> Option<Self> {
+        if !checkout.join(".git").exists() {
+            return None;
+        }
+        let mut process = Command::new("git")
+            .args(["--no-replace-objects", "-C"])
+            .arg(checkout)
+            .args(["cat-file", "--batch-check"])
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        Some(Self {
+            input: process.stdin.take(),
+            output: BufReader::new(process.stdout.take()?),
+            process,
+            objects: BTreeMap::new(),
+        })
+    }
+
+    fn contains(&mut self, candidate: &str) -> bool {
+        let candidate = candidate.to_ascii_lowercase();
+        if let Some(present) = self.objects.get(&candidate) {
+            return *present;
+        }
+        let present = (|| -> Option<bool> {
+            let input = self.input.as_mut()?;
+            writeln!(input, "{candidate}").ok()?;
+            input.flush().ok()?;
+            let mut line = String::new();
+            self.output.read_line(&mut line).ok()?;
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            Some(
+                fields.len() == 3
+                    && fields[0] == candidate
+                    && matches!(fields[1], "blob" | "tree" | "commit" | "tag")
+                    && fields[2].parse::<u64>().is_ok(),
+            )
+        })()
+        .unwrap_or(false);
+        self.objects.insert(candidate, present);
+        present
+    }
+}
+
+impl Drop for ObjectStore {
+    fn drop(&mut self) {
+        self.input.take();
+        let _ = self.process.wait();
+    }
+}
+
+#[derive(Default)]
+struct IdentityResolver(BTreeMap<PathBuf, Option<ObjectStore>>);
+
+impl IdentityResolver {
+    fn identity(
+        &mut self,
+        checkout: &Path,
+        repository: &str,
+        kind: &str,
+        command: &[String],
+    ) -> Value {
+        let mut is_object = |word: &str| {
+            self.0
+                .entry(checkout.to_owned())
+                .or_insert_with(|| ObjectStore::open(checkout))
+                .as_mut()
+                .is_some_and(|store| store.contains(word))
+        };
+        json!({"repository":repository, "kind":kind,
+            "command":command.iter().map(|argument| normalize(argument, &mut is_object)).collect::<Vec<_>>()})
+    }
+}
+
+// A decision freezes the object-store resolution at acceptance. Validate its exact
+// typed shape against argv without consulting Git again: objects may later be pruned
+// and the source worktree may disappear, neither of which changes the frozen identity.
+fn argument_matches(argument: &str, encoded: &Value) -> bool {
+    if let Some(literal) = encoded.as_str() {
+        return literal == argument;
+    }
+    let Some(segments) = encoded
+        .as_array()
+        .filter(|parts| parts.len() >= 3 && parts.len() % 2 == 1)
+    else {
+        return false;
+    };
+    let mut offset = 0;
+    for (index, segment) in segments.iter().enumerate() {
+        if index % 2 == 0 {
+            let Some(literal) = segment.as_str() else {
+                return false;
+            };
+            if !argument[offset..].starts_with(literal) {
+                return false;
+            }
+            offset += literal.len();
+        } else {
+            if !segment.is_null()
+                || argument[..offset]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return false;
+            }
+            let word = argument[offset..]
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap();
+            if !matches!(word.len(), 40 | 64) || !word.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return false;
+            }
+            offset += word.len();
+        }
+    }
+    offset == argument.len()
+}
+
+fn identity_matches(run: &RunRecord, identity: &Value) -> bool {
+    keys(identity, &["repository", "kind", "command"])
+        && identity["repository"] == run.repository_id
+        && identity["kind"] == run.kind
+        && identity["command"].as_array().is_some_and(|command| {
+            command.len() == run.command.len()
+                && run
+                    .command
+                    .iter()
+                    .zip(command)
+                    .all(|(argument, encoded)| argument_matches(argument, encoded))
+        })
 }
 
 fn default_decision(identity: Value, resources: &BTreeMap<String, u64>) -> Value {
@@ -123,8 +274,16 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
                 .map_err(map_database_error)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_database_error)?;
+            let mut identities = IdentityResolver::default();
             for id in ids {
                 let run = crate::store::load_run(connection, &id)?;
+                let identity =
+                    identities.identity(&run.checkout, &run.repository_id, &run.kind, &run.command);
+                insert(
+                    connection,
+                    &run.run_id,
+                    &default_decision(identity, &run.resources),
+                )?;
                 record(
                     connection,
                     &run,
@@ -207,7 +366,6 @@ pub fn decision(connection: &Connection, run: &RunRecord) -> Result<Value> {
         )
         .optional()
         .map_err(map_database_error)?;
-    let expected_identity = identity(&run.repository_id, &run.kind, &run.command);
     // Only rows predating the atomic upgrade may lack a decision. Deleting a
     // current row's metadata is corruption, not a reason to reinterpret its ceiling.
     let floor: String = connection
@@ -226,7 +384,10 @@ pub fn decision(connection: &Connection, run: &RunRecord) -> Result<Value> {
         if run.sequence >= floor {
             return Err(invalid());
         }
-        return Ok(default_decision(expected_identity, &run.resources));
+        return Ok(default_decision(
+            literal_identity(&run.repository_id, &run.kind, &run.command),
+            &run.resources,
+        ));
     };
     let value: Value = serde_json::from_str(&stored).map_err(|_| invalid())?;
     if !keys(
@@ -240,7 +401,7 @@ pub fn decision(connection: &Connection, run: &RunRecord) -> Result<Value> {
             "retried",
             "retry_receipt",
         ],
-    ) || value["identity"] != expected_identity
+    ) || !identity_matches(run, &value["identity"])
         || !value["enabled"].is_boolean()
         || !value["retried"].is_boolean()
     {
@@ -318,7 +479,12 @@ pub fn recommend(
             "learned-claims opt-out must be 1",
         ));
     }
-    let id = identity(&request.repository_id, &request.kind, &request.command);
+    let id = IdentityResolver::default().identity(
+        &request.checkout,
+        &request.repository_id,
+        &request.kind,
+        &request.command,
+    );
     let encoded = id.to_string();
     prune(connection, &encoded)?;
     let mut decision = default_decision(id, &request.resources);
