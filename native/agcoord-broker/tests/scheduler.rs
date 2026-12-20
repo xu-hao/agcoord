@@ -18015,3 +18015,70 @@ fn learned_claims_land_waits_for_a_fresh_measurement_before_publication() {
     assert_eq!(retry["sequence"], row["sequence"]);
     fixture.finish("guarded-land", GIB);
 }
+
+#[test]
+fn learned_claims_tmpfs_limit_retries_once_and_raises_the_next_tmpfs_claim() {
+    let fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let row = fixture.submit("tmpfs-hit", fixture.command(), 8 * GIB, &[]);
+    let mut receipt = row["resource_receipt"].clone();
+    receipt["peak"]["tmpfs"] = json!(GIB);
+    receipt["events"].as_array_mut().unwrap().push(json!({
+        "at":row["started_at"],"backend":"cgroup-v2","resource":"tmpfs",
+        "stage":"usage","status":"recorded","code":"tmpfs-byte-limit-hit"
+    }));
+    let database = Connection::open(fixture.state.join("queue.sqlite3")).unwrap();
+    database
+        .execute(
+            "UPDATE runs SET resource_receipt_json=?1 WHERE run_id='tmpfs-hit'",
+            params![receipt.to_string()],
+        )
+        .unwrap();
+    signal_process(row["worker_pid"].as_u64().unwrap() as u32, "-KILL");
+    wait_for(|| status(&fixture.state, "tmpfs-hit")["memory_retry"] == true);
+    let retry = wait_status(&fixture.state, "tmpfs-hit", "running");
+    assert_eq!(retry["sequence"], row["sequence"]);
+    assert_eq!(retry["resources"]["memory"], 8 * GIB);
+    assert_eq!(retry["resources"]["tmpfs"], 4 * GIB);
+    fixture.finish("tmpfs-hit", GIB);
+    let next = fixture.submit("after-tmpfs-hit", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(next["resources"]["tmpfs"], 2 * GIB);
+    assert!(
+        next["resources"]["tmpfs"].as_u64().unwrap()
+            <= next["resources"]["memory"].as_u64().unwrap()
+    );
+    fixture.finish("after-tmpfs-hit", GIB);
+}
+
+#[test]
+fn learned_claims_history_keeps_only_the_twenty_most_recent_receipts() {
+    let fixture = LearnedClaimsFixture::new();
+    for index in 0..22 {
+        let id = format!("bounded-{index}");
+        fixture.submit(&id, fixture.command(), 8 * GIB, &[]);
+        fixture.finish(&id, if index < 2 { 5 * GIB } else { GIB });
+    }
+    let row = fixture.submit("after-window", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(row["resources"]["memory"], 2 * GIB);
+    assert_eq!(row["claim_basis"]["memory"]["samples"], 20);
+    fixture.finish("after-window", GIB);
+    let database = Connection::open(fixture.state.join("queue.sqlite3")).unwrap();
+    let count: i64 = database
+        .query_row("SELECT COUNT(*) FROM claim_samples", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 20);
+    let kept: i64 = database
+        .query_row(
+            "SELECT COUNT(*) FROM run_claims WHERE environment_json IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 0);
+    let mut other = fixture.command();
+    other.push("different-check".to_owned());
+    let row = fixture.submit("other-history", other, 8 * GIB, &[]);
+    assert_eq!(row["resources"]["memory"], 8 * GIB);
+    assert_eq!(row["claim_basis"]["memory"]["samples"], 0);
+    fixture.finish("other-history", GIB);
+}
