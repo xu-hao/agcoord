@@ -18527,3 +18527,58 @@ fn learned_claims_never_restart_a_batch_after_a_follower_publishes() {
             .any(|member| member["status"] == "requeued")
     );
 }
+
+#[test]
+fn learned_claims_released_0171_client_can_publish_after_a_reduced_gate() {
+    let Ok(python) = std::env::var("AGCOORD_TEST_RELEASED_CLIENT_PYTHON") else {
+        eprintln!(
+            "set AGCOORD_TEST_RELEASED_CLIENT_PYTHON to an unmodified PyPI 0.17.1 environment"
+        );
+        return;
+    };
+    let fixture = LearnedClaimsFixture::new();
+    for index in 0..3 {
+        let id = format!("land-sample-{index}");
+        fixture.submit_kind(&id, "land", fixture.command(), 8 * GIB, &[]);
+        fixture.finish(&id, GIB);
+    }
+    let row = fixture.submit_kind("released-land", "land", fixture.command(), 8 * GIB, &[]);
+    assert_eq!(row["resources"]["memory"], 2 * GIB);
+    let config = fixture.state.join("config.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    document["native_broker"] = json!({"path":BROKER,"allow_development":true});
+    fs::write(config, serde_json::to_vec(&document).unwrap()).unwrap();
+    let leaf = only_cgroup_leaf(&fixture.root);
+    write_claim_metric(&leaf.join("memory.peak"), GIB.to_string());
+    let mut callback = Command::new(python);
+    callback.args([
+        "-I", "-c", concat!(
+            "import agcoord,sys; from agcoord.queue import CoordinatorClient; ",
+            "assert agcoord.__version__ == '0.17.1'; ",
+            "c=CoordinatorClient(state_dir=sys.argv[1],autostart=False); ",
+            "c.update_land_phase('released-land',phase='gating',gate_exit_status=None,worker_pid=int(sys.argv[2])); ",
+            "c.update_land_phase('released-land',phase='publishing',gate_exit_status=0,worker_pid=int(sys.argv[2])); ",
+            "assert c.admitted_run_status('released-land')['phase'] == 'publishing'; ",
+            "print('released 0.17.1 publishing callback passed')"
+        ),
+        fixture.state.to_str().unwrap(), &row["worker_pid"].as_u64().unwrap().to_string(),
+    ])
+    .env("AGCOORD_RUN_ID", "released-land")
+    .env("AGCOORD_RUN_KIND", "land")
+    .env("AGCOORD_STATE_DIR", &fixture.state)
+    .env("HOME", fixture._directory.path().join("client-home"));
+    let result = output_within_hang_guard(&mut callback);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stdout)
+            .contains("released 0.17.1 publishing callback passed")
+    );
+    let published = status(&fixture.state, "released-land");
+    assert_eq!(published["phase"], "publishing");
+    assert_eq!(published["memory_retry"], false);
+    fixture.finish("released-land", GIB);
+}
