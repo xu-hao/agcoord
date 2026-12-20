@@ -1500,6 +1500,7 @@ impl Broker {
         if matches!(retry, crate::claims::Retry::Queued) {
             let settled_at = overflow::clock(connection, &self.paths.state_dir)?;
             overflow::settle(connection, &current, true, &settled_at)?;
+            overflow::archive_settled_attempt(connection, &current.run_id)?;
             preempt::release(connection, &run.run_id)?;
             if current.kind == "land" {
                 reconcile_batch_on_leader_exit(

@@ -98,6 +98,16 @@ CREATE INDEX IF NOT EXISTS overflow_placements_budget
     ON overflow_placements(pool, budget_day);
 CREATE INDEX IF NOT EXISTS overflow_placements_live
     ON overflow_placements(settled);
+CREATE TABLE IF NOT EXISTS overflow_charge_history (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    budget_day TEXT NOT NULL,
+    cpu_seconds INTEGER NOT NULL CHECK (cpu_seconds >= 0),
+    placed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS overflow_charge_history_budget
+    ON overflow_charge_history(pool,budget_day);
 CREATE TABLE IF NOT EXISTS overflow_attempts (
     run_id TEXT PRIMARY KEY,
     returns INTEGER NOT NULL DEFAULT 0 CHECK (returns >= 0),
@@ -1410,7 +1420,12 @@ pub fn budget_used(connection: &Connection, pool: &Pool) -> Result<u64> {
             |row| row.get(0),
         )
         .map_err(map_database_error)?;
-    Ok(used.max(0) as u64)
+    let previous: i64 = if table_present(connection, "overflow_charge_history")? {
+        connection.query_row("SELECT COALESCE(SUM(cpu_seconds),0) FROM overflow_charge_history WHERE pool=?1 AND budget_day=?2",params![pool.name,day],|row| row.get(0)).map_err(map_database_error)?
+    } else {
+        0
+    };
+    Ok((used.max(0) as u64).saturating_add(previous.max(0) as u64))
 }
 
 /// Whether the pool's remaining daily budget covers this claim's worst case.
@@ -1595,11 +1610,18 @@ pub fn place(
     now: &str,
 ) -> Result<()> {
     ensure_schema(connection)?;
+    archive_settled_attempt(connection, &run.run_id)?;
     let day = budget_day(connection, pool.budget.as_ref())?;
     connection
         .execute(
             "DELETE FROM overflow_placements
              WHERE settled = 1 AND julianday(placed_at) < julianday('now') - ?1",
+            params![RETAINED_DAYS],
+        )
+        .map_err(map_database_error)?;
+    connection
+        .execute(
+            "DELETE FROM overflow_charge_history WHERE julianday(placed_at)<julianday('now')-?1",
             params![RETAINED_DAYS],
         )
         .map_err(map_database_error)?;
@@ -1644,6 +1666,20 @@ pub fn place(
                 SET probe_run_id = ?1
               WHERE pool = ?2 AND unavailable_since IS NOT NULL",
             params![run.run_id, pool.name],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
+/// Keep each attempt's settled charge independently of the current placement.
+/// The caller's admission/finish transaction makes archive-and-delete atomic.
+pub fn archive_settled_attempt(connection: &Connection, run_id: &str) -> Result<()> {
+    connection.execute("INSERT INTO overflow_charge_history(run_id,pool,budget_day,cpu_seconds,placed_at)
+        SELECT run_id,pool,budget_day,cpu_seconds,placed_at FROM overflow_placements WHERE run_id=?1 AND settled=1",params![run_id]).map_err(map_database_error)?;
+    connection
+        .execute(
+            "DELETE FROM overflow_placements WHERE run_id=?1 AND settled=1",
+            params![run_id],
         )
         .map_err(map_database_error)?;
     Ok(())
