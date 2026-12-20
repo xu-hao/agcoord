@@ -18319,6 +18319,10 @@ fn learned_claims_never_restart_a_batch_after_a_follower_publishes() {
         fixture.submit_kind(&id, "land", fixture.command(), 8 * GIB, &[]);
         fixture.finish(&id, GIB);
     }
+    let head = status(&fixture.state, "land-sample-2")["head_sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let queue_land = |id: &str, branch: &str, request: &str| {
         let mut command = Command::new(BROKER);
         command
@@ -18343,7 +18347,7 @@ fn learned_claims_never_restart_a_batch_after_a_follower_publishes() {
                 "--branch",
                 branch,
                 "--head",
-                &git_head(&fixture.checkout),
+                &head,
                 "--resource",
                 "jobs=1",
                 "--resource",
