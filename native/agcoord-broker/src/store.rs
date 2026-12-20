@@ -6562,6 +6562,9 @@ fn apply_land_phase_update(
         };
         crate::claims::gate_checkpoint(connection, &measured)?;
     }
+    if phase == "publishing" {
+        crate::claims::mark_publication(connection, run)?;
+    }
     connection
         .execute(
             "UPDATE runs SET phase = ?1, gate_exit_status = ?2, head_sha = ?3

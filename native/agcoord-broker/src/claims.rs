@@ -15,7 +15,8 @@ CREATE TABLE run_claims (
  run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
  decision_json TEXT NOT NULL,
  environment_json TEXT,
- sample_state INTEGER NOT NULL DEFAULT 0 CHECK(sample_state IN (0,1,2))
+ sample_state INTEGER NOT NULL DEFAULT 0 CHECK(sample_state IN (0,1,2)),
+ publication_authority INTEGER NOT NULL DEFAULT 0 CHECK(publication_authority IN (0,1))
 );
 CREATE TABLE claim_samples (
  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -150,6 +151,7 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
             "decision_json",
             "environment_json",
             "sample_state",
+            "publication_authority",
         ]
         || samples
             != [
@@ -520,7 +522,17 @@ pub fn retry(
     paths: &crate::store::Paths,
 ) -> Result<Retry> {
     let mut decision = decision(connection, run)?;
-    if (run.kind == "land" && run.phase == "publishing")
+    let publication_authority: bool = connection
+        .query_row(
+            "SELECT publication_authority FROM run_claims WHERE run_id=?1",
+            params![run.run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_database_error)?
+        .unwrap_or(false);
+    if publication_authority
+        || (run.kind == "land" && run.phase == "publishing")
         || run.cancel_requested
         || !matches!(status, "passed" | "failed")
         || !matches!(reason, None | Some("gate-failed" | "memory-oom"))
@@ -587,6 +599,20 @@ pub fn retry(
         )
         .map_err(map_database_error)?;
     Ok(Retry::Queued)
+}
+
+/// Publication is sticky for the worker's whole batch, including members that
+/// already finished or left the active slice before a later gate hits its limit.
+pub fn mark_publication(connection: &Connection, run: &RunRecord) -> Result<()> {
+    let owners = crate::store::active_batch_owners(connection)?;
+    let leader = owners.get(&run.run_id).unwrap_or(&run.run_id);
+    connection
+        .execute(
+            "UPDATE run_claims SET publication_authority=1 WHERE run_id=?1",
+            params![leader],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
 }
 
 pub fn recover(connection: &Connection) -> Result<()> {

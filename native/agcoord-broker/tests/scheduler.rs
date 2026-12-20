@@ -18344,8 +18344,7 @@ fn learned_claims_never_restart_a_land_after_publication_is_authoritative() {
     assert_eq!(ended["status"], "failed");
 }
 
-#[test]
-fn learned_claims_never_restart_a_batch_after_a_follower_publishes() {
+fn assert_batch_publication_prevents_claim_retry(finish_follower: bool) {
     let fixture = LearnedClaimsFixture::new();
     for index in 0..3 {
         let id = format!("land-sample-{index}");
@@ -18497,6 +18496,25 @@ fn learned_claims_never_restart_a_batch_after_a_follower_publishes() {
         status(&fixture.state, "batch-leader")["phase"],
         "publishing"
     );
+    if finish_follower {
+        let result = callback(
+            "batch-finish",
+            &[
+                "--member-run-id",
+                "batch-follower",
+                "--exit-status",
+                "0",
+                "--gate-exit-status",
+                "0",
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        wait_status(&fixture.state, "batch-follower", "passed");
+    }
     let leaf = only_cgroup_leaf(&fixture.root);
     write_claim_metric(
         &leaf.join("memory.events"),
@@ -18517,7 +18535,11 @@ fn learned_claims_never_restart_a_batch_after_a_follower_publishes() {
     let ended = status(&fixture.state, "batch-leader");
     assert_eq!(ended["memory_retry"], false);
     assert_eq!(ended["status"], "failed");
-    let follower = wait_status(&fixture.state, "batch-follower", "failed");
+    let follower = wait_status(
+        &fixture.state,
+        "batch-follower",
+        if finish_follower { "passed" } else { "failed" },
+    );
     assert_eq!(follower["memory_retry"], false);
     assert!(
         !follower["batch"]["members"]
@@ -18526,6 +18548,16 @@ fn learned_claims_never_restart_a_batch_after_a_follower_publishes() {
             .iter()
             .any(|member| member["status"] == "requeued")
     );
+}
+
+#[test]
+fn learned_claims_never_restart_a_batch_after_a_follower_publishes() {
+    assert_batch_publication_prevents_claim_retry(false);
+}
+
+#[test]
+fn learned_claims_never_restart_a_batch_after_a_published_follower_finishes() {
+    assert_batch_publication_prevents_claim_retry(true);
 }
 
 #[test]
