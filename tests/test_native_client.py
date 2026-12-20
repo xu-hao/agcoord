@@ -1581,8 +1581,9 @@ def test_client_reads_inspect_once_per_operation_and_once_across_multipage_read_
 
 @pytest.mark.parametrize("different_identity", [False, True])
 @pytest.mark.parametrize("spool_exists", [False, True])
+@pytest.mark.parametrize("host_maintenance", [False, True])
 def test_locked_starting_owner_is_identified_before_the_spool_exists(
-    tmp_path, different_identity, spool_exists,
+    tmp_path, different_identity, spool_exists, host_maintenance,
 ):
     import fcntl
     from conftest import RunningCoordinator
@@ -1607,7 +1608,7 @@ def test_locked_starting_owner_is_identified_before_the_spool_exists(
             'capacities={"jobs":1}\nresource_bindings={}\nresource_capabilities={}\n'
         )
         lock.flush()
-        client = CoordinatorClient(state_dir=state, autostart=False)
+        client = CoordinatorClient(state_dir=state, autostart=False, host_maintenance=host_maintenance)
         with pytest.raises(CoordinatorError) as refused:
             client.ping()
         if different_identity:
