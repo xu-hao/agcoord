@@ -20107,3 +20107,41 @@ fn overflow_memory_cooldown_expiry_wakes_queued_row() {
     assert_eq!(fs::read_to_string(executor.with_extension("seen")).unwrap().lines().count(), 2);
 
 }
+
+#[test]
+fn overflow_memory_package_probe_does_not_wait_for_inherited_pipes() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let search = fixture._directory.path().join("modules");
+    fs::create_dir_all(search.join("agcoord")).unwrap();
+    fs::write(search.join("agcoord/__init__.py"), "").unwrap();
+    fs::write(search.join("agcoord/overflow_ssh.py"), fs::read(memory_executor(&fixture,"valid")).unwrap()).unwrap();
+    let release = fixture._directory.path().join("release-probe-child");
+    let entered = fixture._directory.path().join("probe-child");
+    let _release = ReleaseFiles(vec![release.clone()]);
+    fs::write(search.join("sitecustomize.py"), format!(r#"import os, sys, subprocess
+if sys.argv[0] == '-c':
+    subprocess.Popen(['/bin/sh', '-c', 'echo $$ > "$1"; while [ ! -e "$2" ]; do {alive} || exit; sleep 0.02; done', 'probe-child', {entered:?}, {release:?}])
+"#,alive=shell_test_alive(),entered=entered.to_str().unwrap(),release=release.to_str().unwrap())).unwrap();
+    restart_learned_overflow(&mut fixture,json!([{
+        "name":"package", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+        "executor":["/usr/bin/python3","-m","agcoord.overflow_ssh"],"wait_threshold":0,"max_runtime":600
+    }]),GIB);
+    let state = fixture.state.clone();
+    let checkout = fixture.checkout.clone();
+    let command = fixture.command();
+    let (send, receive) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let result=submit_with_resources_and_environment(&state,&Submission{
+            run_id:"bounded-probe",kind:"check",repository:"repo-a",checkout:&checkout,command,gate_run_id:None
+        },&[("cpu",1),("memory",8*GIB),("tmpfs",GIB),("tmpfs_inodes",128)],
+        &[("_AGCOORD_OVERFLOW","1"),("PYTHONPATH",search.to_str().unwrap())]);
+        let _=send.send(result.status.success());
+    });
+    wait_for_nonempty_file(&entered);
+    let finished = receive.recv_timeout(HANG_GUARD);
+    fs::write(&release,"release").unwrap();
+    thread.join().unwrap();
+    assert_eq!(finished.ok(),Some(true),"package probe waited for a child's inherited pipe");
+    wait_status(&fixture.state,"bounded-probe","passed");
+}
