@@ -781,7 +781,10 @@ def test_enter_step_failure_unknown_user_reports_local_image_unavailable(tmp_pat
         running.stop()
 
 
-def test_ensure_mount_points_confines_symlinks_and_replaces_resolv_conf_symlink(tmp_path: Path):
+def test_ensure_mount_points_confines_symlinks_and_replaces_resolv_conf_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.chdir(tmp_path)
     outside = tmp_path / "outside"
     outside.mkdir()
     rootfs = tmp_path / "rootfs"
@@ -806,7 +809,10 @@ def test_ensure_mount_points_confines_symlinks_and_replaces_resolv_conf_symlink(
     assert not (rootfs / "etc/resolv.conf").is_symlink() and (rootfs / "etc/resolv.conf").is_file()
 
 
-def test_image_user_confines_symlinks_and_handles_malformed_passwd(tmp_path: Path):
+def test_image_user_confines_symlinks_and_handles_malformed_passwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.chdir(tmp_path)
     rootfs = tmp_path / "rootfs"
     (rootfs / "etc").mkdir(parents=True)
     (rootfs / "usr/lib").mkdir(parents=True)
