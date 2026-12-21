@@ -75,8 +75,8 @@ pub fn output(command: &mut std::process::Command) -> Option<Vec<u8>> {
         match child.try_wait() {
             Ok(Some(status)) => {
                 // Drain only bytes already available; descendants cannot hold this open.
-                let _ = pipe.take(65537).read_to_end(&mut bytes);
-                break status.success() && bytes.len() <= 65536;
+                let complete = pipe.take(65537).read_to_end(&mut bytes).is_ok();
+                break status.success() && complete && bytes.len() <= 65536;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(_) => break false,

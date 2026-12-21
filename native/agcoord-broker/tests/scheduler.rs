@@ -19884,7 +19884,9 @@ if sys.argv[0] == '-c':
         Some(true),
         "package probe waited for a child's inherited pipe"
     );
-    wait_status(&fixture.state, "bounded-probe", "passed");
+    let row = wait_status(&fixture.state, "bounded-probe", "passed");
+    assert_eq!(row["resources"]["memory"], 8 * GIB);
+    assert_eq!(row["memory_retry"], false);
 }
 
 fn finished_command_case(mode: &str) {
