@@ -12,7 +12,7 @@ from agcoord.overflow_image import ContainerLimits
 
 
 @pytest.mark.parametrize('status', [0, 137])
-@pytest.mark.parametrize('restriction', ['none', 'manager-permission', 'private-bus', 'chroot', 'bus-policy', 'properties-policy', 'timer-private-bus', 'timer-arguments'])
+@pytest.mark.parametrize('restriction', ['none', 'manager-permission', 'private-bus', 'chroot', 'bus-policy', 'properties-policy'])
 def test_docker_group_helper_retains_bounded_peak_without_sudo(tmp_path, monkeypatch, status, restriction):
     binary=tmp_path/'bin'; binary.mkdir()
     root=tmp_path/'cgroups'; root.mkdir()
@@ -41,7 +41,7 @@ elif args[0]=='run' and any('@sha256:' in a for a in args):
    name,value=option[6:].split('=',1);os.environ[name]=value
  os.execvp('sh',['sh','-c',script,*args[i+5:]])
 elif args[0]=='run':
- assert '--rm' not in args
+ assert '--rm' in args
  assert '--security-opt=apparmor=unconfined' not in args
  parent=next(a.split('=',1)[1] for a in args if a.startswith('--cgroup-parent='))
  limit=int(next(a.split('=',1)[1] for a in args if a.startswith('--memory=')))
@@ -59,7 +59,6 @@ else:raise SystemExit(1)
     (binary/'docker').write_text(f'#!{sys.executable}\n'+program)
     (binary/'docker').chmod(0o755)
     programs={
-        'systemd-run':'#!/bin/sh\nif [ "$DOUBLE_RESTRICTION" = timer-private-bus ]; then echo "Failed to connect to system scope bus via local transport: No data available" >&2; exit 1; fi\nexit 0\n',
         'id':'#!/bin/sh\nif [ "$DOUBLE_HELPER" = 1 ]; then echo 0; else echo 1000; fi\n',
         'sudo':'#!/bin/sh\necho forbidden-sudo >&2\nexit 99\n',
         'busctl':f'''#!{sys.executable}
@@ -70,15 +69,10 @@ if os.environ['DOUBLE_RESTRICTION']=='manager-permission' and os.environ.get('DO
 if os.environ['DOUBLE_RESTRICTION']=='bus-policy' and os.environ.get('DOUBLE_BUS_ALLOWED')!='True':
  print('Call failed: Access denied',file=sys.stderr);raise SystemExit(1)
 args=sys.argv
-if os.environ['DOUBLE_RESTRICTION']=='timer-arguments' and '-c' in args and '--' not in args[:args.index('call')]:
- print("busctl: invalid option -- 'c'",file=sys.stderr);raise SystemExit(1)
-if args[args.index('StartTransientUnit')+2].endswith('.timer'):
- assert 'ExecStartEx' in args and 'no-env-expand' in args
- raise SystemExit(0)
 unit=next(a for a in args if a.startswith('agcoord') and a.endswith('.slice'))
 limit=args[args.index('MemoryMax')+2]
 p=Path(os.environ['DOUBLE_CGROUP'])/unit;p.mkdir()
-for name,value in [('memory.max',limit),('memory.peak','0'),('memory.events','oom_kill 0\\n')]: (p/name).write_text(value)
+for name,value in [('memory.max',limit),('memory.peak','0'),('memory.events','oom_kill 0\\n'),('cgroup.events','populated 0\\n')]: (p/name).write_text(value)
 ''',
         'systemctl':f'''#!{sys.executable}
 import os,sys,shutil
