@@ -18959,7 +18959,7 @@ fn memory_executor(fixture: &LearnedClaimsFixture, mode: &str) -> PathBuf {
 import json, os, pathlib, sys
 mode = {mode:?}
 if '--describe-memory' in sys.argv:
-    with open(__file__ + '.probes', 'a') as f: f.write(pathlib.Path('/proc/' + str(os.getppid()) + '/stat').read_text().split()[3] + '\n')
+    with open(__file__ + '.probes', 'a') as f: f.write(str(os.getppid()) + '\n')
     if mode == 'undeclared' or (mode == 'environment' and os.environ.get('MEASUREMENT_DISABLED') == '1'): raise SystemExit(2)
     print('{{"memory_readings":1}}')
     raise SystemExit(0)

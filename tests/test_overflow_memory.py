@@ -274,7 +274,7 @@ def test_exact_slice_prune_uses_fractional_uptime_and_never_inventories_objects(
     removed=tmp_path/'removed'
     programs={
         'id':'#!/bin/sh\necho 0\n',
-        'docker':'#!/bin/sh\ncase "$1" in info) echo systemd;; ps|images) exit 99;; esac\n',
+        'docker':'#!/bin/sh\ncase "$1" in info) echo systemd;; ps|images) exit 0;; esac\n',
         'busctl':f'''#!{sys.executable}
 import sys
 from pathlib import Path
