@@ -448,19 +448,25 @@ def main(arguments: Sequence[str] | None = None) -> int:
         completion_accepted = False
         refused = False
         telemetry_deadline = None
+        preparation_ready = None if measured else True
 
         def note_state(observed: str) -> None:
-            nonlocal started, command_status, completion_accepted, refused, telemetry_deadline
+            nonlocal started, command_status, completion_accepted, refused, telemetry_deadline, preparation_ready
             stages.submitted()
             if observed == "SCHEDULED":
                 stages.once("scheduled")
-            if not declared and observed in {"RUNNING", "SUCCEEDED"}:
+            if measured and observed == "RUNNING" and preparation_ready is None:
+                try:
+                    preparation_ready = job.preparation()
+                except (ExecutorError, OSError, ValueError):
+                    pass
+            if observed in {"RUNNING", "SUCCEEDED"} and (not measured or preparation_ready is True):
                 started = True
                 stages.running()
             if declared and observed in {"SUCCEEDED", "FAILED"} and command_status is None:
                 telemetry_deadline = time.monotonic() + TELEMETRY_SECONDS
                 try:
-                    prepared = True if observed == "SUCCEEDED" or not measured else job.preparation(timeout=TELEMETRY_SECONDS)
+                    prepared = True if observed == "SUCCEEDED" else (preparation_ready if preparation_ready is not None else job.preparation(timeout=TELEMETRY_SECONDS))
                 except (ExecutorError, OSError, ValueError) as error:
                     _say(f"preparation evidence unavailable: {error}")
                     prepared = None
@@ -548,6 +554,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         if images is not None:
             images.tidy_detached()
         if confirmed_not_started:
+            overflow_memory.record_preparation(False)
             _say("stopped before the Batch job started")
             return EXIT_NOT_STARTED if overflow_memory.refused() or not overflow_memory.protocol() else EXIT_NO_VERDICT
         return 128 + signal.SIGTERM
