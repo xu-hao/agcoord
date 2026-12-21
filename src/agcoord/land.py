@@ -84,8 +84,9 @@ def _run_gate(
     previous_int = signal.getsignal(signal.SIGINT)
     try:
         # Every gate invocation needs its own reading, including a failed exec/import.
-        if reading_path := environment.get("AGCOORD_OVERFLOW_READING"):
-            Path(reading_path).unlink(missing_ok=True)
+        for key in ("AGCOORD_OVERFLOW_READING", "AGCOORD_OVERFLOW_PREPARATION"):
+            if reading_path := environment.get(key):
+                Path(reading_path).unlink(missing_ok=True)
         out.flush()
         try:
             out.fileno()

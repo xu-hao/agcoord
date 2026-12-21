@@ -322,6 +322,8 @@ class Destination:
             "AGCOORD_OVERFLOW_CONTRACT": json.dumps(CONTRACT),
         }
         environment.update(overrides)
+        if environment.get('AGCOORD_OVERFLOW_READING') or os.environ.get('AGCOORD_OVERFLOW_READING'):
+            environment['AGCOORD_OVERFLOW_PREPARATION'] = str(self.state/'preparation')
         return environment
 
     def start(
@@ -1115,7 +1117,7 @@ def test_measurement_preparation_refuses_before_running(destination: Destination
     completed = destination.run('true', AGCOORD_OVERFLOW_READING=str(destination.state / 'reading'), AGCOORD_OVERFLOW_ATTEMPT='attempt')
     assert completed.returncode == 123, completed.stderr
     assert not any(call[0] == 'run' for call in destination.calls(remote=True))
-    reading = json.loads((destination.state / 'reading').read_text())
+    reading = json.loads((destination.state / 'preparation').read_text())
     assert reading['attempt']=='attempt' and reading['unavailable'] is True
     assert reading['reason']
 

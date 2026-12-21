@@ -389,6 +389,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     stops = stop_on_signals()
     try:
         overflow_memory.clear()
+        overflow_memory.record_preparation(False)
         command = command_line(args.command)
         placed = placement(os.environ)
         root = repository_root(Path.cwd())
@@ -425,6 +426,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
 
         job = BatchJob(gcloud, args.region, resource_name("agcoord", attempt))
         cleanup.append(job.delete_command())
+        overflow_memory.record_preparation(True)
         job.submit(
             job_config(
                 image=reference,
@@ -440,6 +442,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         # Batch pulls the job's image from the registry, so its local copy can go.
         images.tidy()
 
+        declared = overflow_memory.protocol()
         measured = overflow_memory.enabled() and placed.limits.memory is not None
         command_status = None
         completion_accepted = False
@@ -451,13 +454,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
             stages.submitted()
             if observed == "SCHEDULED":
                 stages.once("scheduled")
-            if not measured and observed in {"RUNNING", "SUCCEEDED"}:
+            if not declared and observed in {"RUNNING", "SUCCEEDED"}:
                 started = True
                 stages.running()
-            if measured and observed in {"SUCCEEDED", "FAILED"} and command_status is None:
+            if declared and observed in {"SUCCEEDED", "FAILED"} and command_status is None:
                 telemetry_deadline = time.monotonic() + TELEMETRY_SECONDS
                 try:
-                    prepared = True if observed == "SUCCEEDED" else job.preparation(timeout=TELEMETRY_SECONDS)
+                    prepared = True if observed == "SUCCEEDED" or not measured else job.preparation(timeout=TELEMETRY_SECONDS)
                 except (ExecutorError, OSError, ValueError) as error:
                     _say(f"preparation evidence unavailable: {error}")
                     prepared = None
@@ -466,6 +469,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     refused = True
                     command_status = EXIT_NOT_STARTED
                     return
+                if prepared is None:
+                    raise ExecutorLostContact("Batch ended without preparation evidence; no command verdict")
                 # Missing evidence is never permission to repeat a command.
                 started = True
                 command_status = 0 if observed == "SUCCEEDED" else job.exit_status(started=True)
@@ -482,9 +487,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
             has_pending=job.has_pending_output,
             flush=job.flush_output,
             on_state=note_state,
-            drain_finished=not measured,
+            drain_finished=not declared,
         )
-        if measured and command_status is None:
+        if declared and command_status is None:
             note_state(state)
         if command_status is not None:
             status = command_status
@@ -494,11 +499,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
             status = job.exit_status(started=started)
         else:
             raise ExecutorError(f"the Batch job ended as {state} without a verdict")
-        if measured and not refused and completion_accepted:
+        if declared and not refused and completion_accepted:
             # The broker already knows the command verdict. Logs and memory telemetry
             # share five seconds, including requests, and cannot consume its runtime.
             deadline = telemetry_deadline
-            sampled = False
+            sampled = not measured
             for read_attempt in range(LOST_CONTACT_CHECKS):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -512,7 +517,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 except (ExecutorError, OSError, ValueError) as error:
                     _say(f"telemetry unavailable: {error}")
                     break
-                if sampled or read_attempt == LOST_CONTACT_CHECKS - 1:
+                if (sampled and not job.has_pending_output()) or read_attempt == LOST_CONTACT_CHECKS - 1:
                     break
                 pause = min(options.poll_interval, 1.0)
                 if deadline - time.monotonic() <= pause:
@@ -522,7 +527,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 _say("Batch ended without its final parent memory reading; no sample recorded")
             if job.flush_output():
                 _say("remote output had missing sequence numbers; remaining lines were written in sequence order")
-        elif measured and not refused:
+        elif declared and not refused:
             _say("broker did not accept the command verdict; optional telemetry skipped")
 
     except Stopped:
@@ -544,7 +549,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             images.tidy_detached()
         if confirmed_not_started:
             _say("stopped before the Batch job started")
-            return EXIT_NO_VERDICT if overflow_memory.enabled() else EXIT_NOT_STARTED
+            return EXIT_NOT_STARTED if overflow_memory.refused() or not overflow_memory.protocol() else EXIT_NO_VERDICT
         return 128 + signal.SIGTERM
     except (PlacementRefused, ExecutorLostContact) as error:
         _say(str(error))
@@ -557,7 +562,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         run_detached(list(reversed(cleanup)))
         if images is not None:
             images.tidy()
-        return EXIT_NO_VERDICT if started or (overflow_memory.enabled() and submitted) else EXIT_NOT_STARTED
+        return (EXIT_NOT_STARTED if overflow_memory.refused() else EXIT_NO_VERDICT) if overflow_memory.protocol() else (EXIT_NO_VERDICT if started else EXIT_NOT_STARTED)
     run_detached(list(reversed(cleanup)))
     return status
 

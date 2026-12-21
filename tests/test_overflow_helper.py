@@ -10,6 +10,11 @@ import pytest
 from agcoord.overflow_ssh import SshExecutor
 from agcoord.overflow_image import ContainerLimits
 
+@pytest.fixture(autouse=True)
+def preparation_channel(tmp_path, monkeypatch):
+    monkeypatch.setenv('AGCOORD_OVERFLOW_PREPARATION', str(tmp_path/'preparation'))
+
+
 
 @pytest.mark.parametrize('status', [0, 137])
 @pytest.mark.parametrize('restriction', ['none', 'manager-permission', 'private-bus', 'chroot', 'bus-policy', 'properties-policy'])

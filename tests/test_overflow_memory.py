@@ -11,6 +11,11 @@ from agcoord.overflow_ssh import SshExecutor
 from agcoord.overflow_image import ContainerLimits, Placement
 from agcoord.overflow_gcp_batch import BatchOptions, job_config
 
+@pytest.fixture(autouse=True)
+def preparation_channel(tmp_path, monkeypatch):
+    monkeypatch.setenv('AGCOORD_OVERFLOW_PREPARATION', str(tmp_path/'preparation'))
+
+
 
 class RemoteProcess:
     def __init__(self, output=b'', status=0):

@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS overflow_memory_backoff (
 );
 CREATE TABLE IF NOT EXISTS overflow_memory_attempts (
     run_id TEXT PRIMARY KEY, token TEXT NOT NULL, destination TEXT NOT NULL, identity TEXT NOT NULL,
+    measured INTEGER NOT NULL CHECK(measured IN (0,1)),
     finished_at TEXT, exit_status INTEGER CHECK(exit_status BETWEEN 0 AND 255),
     collector_pid INTEGER CHECK(collector_pid > 0), collector_token TEXT,
     CHECK((finished_at IS NULL) = (exit_status IS NULL)),
@@ -1206,6 +1207,7 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
                 "token",
                 "destination",
                 "identity",
+                "measured",
                 "finished_at",
                 "exit_status",
                 "collector_pid",

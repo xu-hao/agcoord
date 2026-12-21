@@ -964,7 +964,7 @@ def test_batch_prepare_failure_is_refusal_not_command_verdict(cloud: Cloud, monk
     completed = cloud.run('true', AGCOORD_OVERFLOW_READING=str(result),
                           AGCOORD_OVERFLOW_ATTEMPT='prepare-failed')
     assert completed.returncode == 123, completed.stderr
-    refusal = json.loads(result.read_text())
+    refusal = json.loads((cloud.state/'preparation').read_text())
     assert refusal['attempt'] == 'prepare-failed'
     assert refusal['unavailable'] is True
     assert refusal['reason']
