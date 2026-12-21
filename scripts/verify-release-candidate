@@ -150,9 +150,141 @@ def _metadata(raw: bytes, subject: str) -> Any:
     return message
 
 
+def _git_tracked_entries() -> dict[str, tuple[str, str | None]]:
+    raw = subprocess.run(
+        ["git", "ls-files", "-s", "-z"],
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+    )
+    if raw.returncode != 0:
+        raise CandidateError(
+            "cannot list tracked git files: "
+            + raw.stderr.decode("utf-8", errors="replace").strip()
+        )
+    entries: dict[str, tuple[str, str | None]] = {}
+    for record in raw.stdout.split(b"\0"):
+        if not record:
+            continue
+        meta, path_bytes = record.split(b"\t", 1)
+        git_mode, object_id, _stage = meta.decode("ascii").split(" ", 2)
+        relative = path_bytes.decode("utf-8")
+        target: str | None = None
+        if git_mode == "120000":
+            blob = subprocess.run(
+                ["git", "cat-file", "blob", object_id],
+                cwd=ROOT,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+            )
+            if blob.returncode != 0:
+                raise CandidateError(
+                    f"cannot read tracked symlink target for {relative}"
+                )
+            target = blob.stdout.decode("utf-8")
+        entries[relative] = (git_mode, target)
+    return entries
+
+
+def _tracked_directories(entries: dict[str, tuple[str, str | None]]) -> set[str]:
+    directories: set[str] = set()
+    for path in entries:
+        parent = PurePosixPath(path).parent
+        while parent != PurePosixPath("."):
+            directories.add(parent.as_posix())
+            parent = parent.parent
+    return directories
+
+
+def _require_exact_member_modes(
+    archive_name: str,
+    members: Iterable[tuple[str, int, bool, int | None]],
+) -> None:
+    """Require exact 0644/0755 modes with no special bits, matching git's exec bit.
+
+    Each entry is ``(archive_member_name, stored_mode, is_dir, expected_mode)``.
+    ``expected_mode`` is ``None`` for untracked regular files (neither git-tracked
+    nor generated metadata), which may hold 0644 or 0755 here and are rejected by
+    the untracked-member check immediately afterwards.
+    """
+    unexpected: list[str] = []
+    for name, mode, is_dir, expected in members:
+        if expected is None:
+            if is_dir:
+                expected = 0o755
+            elif mode in (0o644, 0o755):
+                continue
+            else:
+                expected = 0o644
+        if mode != expected:
+            unexpected.append(f"{name} ({mode:04o}, expected {expected:04o})")
+    if unexpected:
+        raise CandidateError(
+            f"Members in {archive_name} with unexpected modes: {', '.join(unexpected)}"
+        )
+
+
+def _expected_file_mode(
+    tracked: dict[str, tuple[str, str | None]],
+    repo_relative: str | None,
+    *,
+    generated: bool = False,
+) -> int | None:
+    if generated:
+        return 0o644
+    if repo_relative is None:
+        return None
+    entry = tracked.get(repo_relative)
+    if entry is None:
+        return None
+    git_mode, _target = entry
+    if git_mode == "100755":
+        return 0o755
+    if git_mode == "100644":
+        return 0o644
+    return None
+
+
+def _zip_member_kind(info: zipfile.ZipInfo) -> str:
+    file_type = stat.S_IFMT(info.external_attr >> 16)
+    if file_type == stat.S_IFIFO:
+        return "FIFO"
+    if file_type == stat.S_IFCHR:
+        return "character device"
+    if file_type == stat.S_IFBLK:
+        return "block device"
+    if file_type == stat.S_IFSOCK:
+        return "socket"
+    return "unsupported entry"
+
+
 def _wheel_metadata(wheel: Path, version: str) -> None:
+    tracked = _git_tracked_entries()
+    tracked_dirs = _tracked_directories(tracked)
+    dist_info_prefix = f"agcoord-{version.replace('-', '_')}.dist-info/"
     with zipfile.ZipFile(wheel) as archive:
-        names = archive.namelist()
+        infos = archive.infolist()
+        mode_checks: list[tuple[str, int, bool, int | None]] = []
+        for info in infos:
+            raw_mode = info.external_attr >> 16
+            file_type = stat.S_IFMT(raw_mode)
+            if file_type == stat.S_IFLNK or file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                continue
+            is_dir = info.is_dir() or file_type == stat.S_IFDIR
+            mode = stat.S_IMODE(raw_mode)
+            if is_dir:
+                expected: int | None = 0o755
+            elif info.filename.startswith("agcoord/"):
+                expected = _expected_file_mode(tracked, f"src/{info.filename}")
+            elif info.filename.startswith(dist_info_prefix):
+                expected = _expected_file_mode(tracked, None, generated=True)
+            else:
+                expected = None
+            mode_checks.append((info.filename, mode, is_dir, expected))
+        _require_exact_member_modes(wheel.name, mode_checks)
+        names = [info.filename for info in infos]
         if any(name.startswith("agcoord/skills/") for name in names):
             raise CandidateError("wheel bundles top-level skills inside agcoord/")
         if any(
@@ -163,6 +295,42 @@ def _wheel_metadata(wheel: Path, version: str) -> None:
             for name in names
         ):
             raise CandidateError("wheel contains an unsafe path or native broker executable")
+        untracked: list[str] = []
+        for info in infos:
+            raw_mode = info.external_attr >> 16
+            file_type = stat.S_IFMT(raw_mode)
+            if file_type not in (0, stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK):
+                raise CandidateError(
+                    f"wheel contains an unsupported member: "
+                    f"{info.filename} ({_zip_member_kind(info)})"
+                )
+            if file_type == stat.S_IFLNK:
+                repo_rel = f"src/{info.filename}" if info.filename.startswith("agcoord/") else None
+                entry = tracked.get(repo_rel) if repo_rel else None
+                target = archive.read(info).decode("utf-8", errors="replace")
+                if entry is None or entry[0] != "120000" or entry[1] != target:
+                    raise CandidateError(
+                        f"wheel contains an unsupported or mismatched symlink: {info.filename}"
+                    )
+                continue
+            if info.filename.startswith(dist_info_prefix):
+                continue
+            if not info.filename.startswith("agcoord/"):
+                untracked.append(info.filename)
+                continue
+            is_dir = info.is_dir() or file_type == stat.S_IFDIR
+            repo_rel = f"src/{info.filename.rstrip('/')}"
+            if is_dir:
+                if repo_rel not in tracked_dirs:
+                    untracked.append(info.filename)
+            else:
+                entry = tracked.get(repo_rel)
+                if entry is None or entry[0] not in ("100644", "100755"):
+                    untracked.append(info.filename)
+        if untracked:
+            raise CandidateError(
+                f"Untracked members in {wheel.name}: {', '.join(untracked)}"
+            )
         metadata_names = [name for name in names if name.endswith(".dist-info/METADATA")]
         entry_names = [name for name in names if name.endswith(".dist-info/entry_points.txt")]
         if len(metadata_names) != 1 or len(entry_names) != 1:
@@ -184,7 +352,7 @@ def _wheel_metadata(wheel: Path, version: str) -> None:
         message = _metadata(archive.read(metadata_names[0]), "wheel")
         if message.get("Version") != version:
             raise CandidateError("wheel version does not match the source release version")
-        parser = configparser.ConfigParser(interpolation=None)
+        parser = configparser.ConfigParser(delimiters=("=",), interpolation=None)
         parser.optionxform = str
         parser.read_string(archive.read(entry_names[0]).decode("utf-8"))
         console = dict(parser.items("console_scripts")) if parser.has_section("console_scripts") else {}
@@ -213,6 +381,22 @@ def _plugin_sources(version: str) -> None:
             raise CandidateError(f"plugin marketplace {relative} does not declare agcoord")
 
 
+def _tar_member_kind(member: tarfile.TarInfo) -> str:
+    if member.issym():
+        return "symlink"
+    if member.islnk():
+        return "hard link"
+    if member.isfile():
+        return "regular file"
+    if member.ischr():
+        return "character device"
+    if member.isblk():
+        return "block device"
+    if member.isfifo():
+        return "FIFO"
+    return "unsupported entry"
+
+
 def _sdist_metadata(sdist: Path, version: str) -> None:
     prefix = f"agcoord-{version}/"
     required = {
@@ -227,22 +411,72 @@ def _sdist_metadata(sdist: Path, version: str) -> None:
         f"{prefix}.antigravity-plugin/plugin.json",
         f"{prefix}skills/agcoord/SKILL.md",
     }
+    tracked = _git_tracked_entries()
+    tracked_dirs = _tracked_directories(tracked)
+    root_dir = prefix.rstrip("/")
     with tarfile.open(sdist, "r:gz") as archive:
         members = archive.getmembers()
+        mode_checks: list[tuple[str, int, bool, int | None]] = []
+        for member in members:
+            if member.issym():
+                continue
+            if member.name == root_dir and not member.isdir():
+                continue
+            relative = member.name.removeprefix(prefix) if member.name.startswith(prefix) else None
+            if member.isdir():
+                expected: int | None = 0o755
+            else:
+                expected = _expected_file_mode(
+                    tracked,
+                    relative,
+                    generated=(relative == "PKG-INFO"),
+                )
+            mode_checks.append(
+                (member.name, stat.S_IMODE(member.mode), member.isdir(), expected)
+            )
+        _require_exact_member_modes(sdist.name, mode_checks)
         names = {member.name for member in members}
+        untracked: list[str] = []
         for member in members:
             path = PurePosixPath(member.name)
             if (
                 path.is_absolute()
                 or ".." in path.parts
                 or (
-                    member.name != prefix.rstrip("/")
+                    member.name != root_dir
                     and not member.name.startswith(prefix)
                 )
             ):
                 raise CandidateError(f"sdist contains an unsafe or foreign path: {member.name}")
-            if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+            if member.name == root_dir:
+                if not member.isdir():
+                    raise CandidateError(
+                        f"sdist top-level member {member.name} is a "
+                        f"{_tar_member_kind(member)}, expected directory"
+                    )
+                continue
+            if member.islnk() or not (member.isfile() or member.isdir() or member.issym()):
                 raise CandidateError(f"sdist contains an unsupported member: {member.name}")
+            relative = member.name.removeprefix(prefix)
+            if member.issym():
+                entry = tracked.get(relative)
+                if entry is None or entry[0] != "120000" or entry[1] != member.linkname:
+                    raise CandidateError(
+                        f"sdist contains an unsupported or mismatched symlink: "
+                        f"{member.name} -> {member.linkname}"
+                    )
+                continue
+            if member.isdir():
+                if relative not in tracked_dirs:
+                    untracked.append(member.name)
+            elif relative != "PKG-INFO":
+                entry = tracked.get(relative)
+                if entry is None or entry[0] not in ("100644", "100755"):
+                    untracked.append(member.name)
+        if untracked:
+            raise CandidateError(
+                f"Untracked members in {sdist.name}: {', '.join(untracked)}"
+            )
         if not required <= names:
             raise CandidateError(f"sdist is missing release contracts: {sorted(required - names)}")
         for relative in ("plugin.json", ".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json"):
@@ -278,10 +512,6 @@ def _sdist_metadata(sdist: Path, version: str) -> None:
         message = _metadata(package_info.read(), "sdist")
         if message.get("Version") != version:
             raise CandidateError("sdist version does not match the source release version")
-        for script in ("verify-release-candidate",):
-            member = archive.getmember(f"{prefix}scripts/{script}")
-            if member.mode & 0o111 == 0:
-                raise CandidateError(f"sdist release script is not executable: {script}")
 
 
 def _declared_c_toolchain(provenance: Path) -> None:
@@ -665,7 +895,14 @@ def main() -> int:
             arguments.tag,
             **kwargs,
         )
-    except (CandidateError, OSError, tarfile.TarError, zipfile.BadZipFile) as exc:
+    except (
+        CandidateError,
+        UnicodeDecodeError,
+        configparser.Error,
+        OSError,
+        tarfile.TarError,
+        zipfile.BadZipFile,
+    ) as exc:
         print(f"release candidate refused: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(receipt, indent=2, sort_keys=True))
