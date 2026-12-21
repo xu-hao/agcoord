@@ -1147,3 +1147,87 @@ def test_batch_late_logs_relayed_when_preparation_set(cloud: Cloud, measured: bo
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == "235 passed in 0.4s\n"
+
+
+@pytest.mark.parametrize("declared", [False, True])
+@pytest.mark.parametrize("measured", [False, True])
+def test_batch_missing_uid_submit_fails_closed(cloud: Cloud, monkeypatch, declared: bool, measured: bool):
+    from agcoord import overflow_gcp_batch as batch, overflow_memory
+
+    prep_path = cloud.state / "preparation"
+    if declared:
+        monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "missing-uid")
+        monkeypatch.setenv("AGCOORD_OVERFLOW_PREPARATION", str(prep_path))
+        if measured:
+            monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(cloud.state / "reading"))
+    elif measured:
+        return
+
+    original_run = batch.Gcloud.run
+
+    def fake_run(self, *arguments, **kwargs):
+        if arguments[:3] == ("batch", "jobs", "submit"):
+            return json.dumps({"name": "projects/test/locations/us-central1/jobs/j"})
+        return original_run(self, *arguments, **kwargs)
+
+    monkeypatch.setattr(batch.Gcloud, "run", fake_run)
+    rc = cloud.run_in_process(monkeypatch, batch, "true")
+    assert rc == 125
+    if declared:
+        assert not overflow_memory.refused()
+
+
+def test_batch_none_memory_log_read_does_not_abort_telemetry(cloud: Cloud, monkeypatch, capsys):
+    from agcoord import overflow_gcp_batch as batch
+
+    reading = cloud.state / "reading"
+    monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "none-memory-read")
+    monkeypatch.setenv("AGCOORD_OVERFLOW_PREPARATION", str(cloud.state / "preparation"))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(reading))
+    monkeypatch.setattr(batch, "report_stage", lambda *args, **kwargs: True)
+    cloud.answer("states", ["RUNNING", "SUCCEEDED"])
+    cloud.answer("logs", [[], [], [entry("a1", "late output")], []])
+
+    original_json = batch.Gcloud.json
+    memory_calls = 0
+
+    def fake_json(self, *arguments, **kwargs):
+        nonlocal memory_calls
+        if arguments[:2] == ("logging", "read") and "jsonPayload.agcoord_memory:*" in arguments[2]:
+            memory_calls += 1
+            if memory_calls == 1:
+                return None
+            return [
+                {
+                    "labels": {"agcoord-reading": "none-memory-read"},
+                    "jsonPayload": {
+                        "agcoord_memory": {"limit": MEMORY, "peak": MEMORY // 2, "oom_kill": 0}
+                    },
+                }
+            ]
+        return original_json(self, *arguments, **kwargs)
+
+    monkeypatch.setattr(batch.Gcloud, "json", fake_json)
+    rc = cloud.run_in_process(monkeypatch, batch, "pytest", "-q")
+    assert rc == 0
+    assert json.loads(reading.read_text())["peak"] == MEMORY // 2
+    assert capsys.readouterr().out == "late output\n"
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_batch_runtime_exceeded_drains_late_logs_without_verdict_warning(cloud: Cloud, measured: bool):
+    cloud.answer("states", ["RUNNING", "FAILED"])
+    cloud.state.joinpath("exit-code").write_text("50005")
+    cloud.answer("logs", [[], [], [entry("a1", "output before timeout")], []])
+    overrides = {
+        "AGCOORD_OVERFLOW_PREPARATION": str(cloud.state / "preparation"),
+        "AGCOORD_OVERFLOW_ATTEMPT": "runtime-exceeded-drain",
+    }
+    if measured:
+        overrides["AGCOORD_OVERFLOW_READING"] = str(cloud.state / "reading")
+
+    completed = cloud.run("pytest", "-q", **overrides)
+
+    assert completed.returncode == 124, completed.stderr
+    assert completed.stdout == "output before timeout\n"
+    assert "broker did not accept the command verdict" not in completed.stderr
