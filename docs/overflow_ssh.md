@@ -40,6 +40,13 @@ PID 1 transport, which does not work from its private PID namespace. It sets
 and newer systemctl versions execute start/stop inside the chroot. See systemd's
 [environment controls](https://systemd.io/ENVIRONMENT/). The read-only root bind
 includes the destination's existing `/run` sockets; no socket or service is created.
+When Docker reports AppArmor enabled, only this management helper uses
+`--security-opt=apparmor=unconfined`. Docker's default application profile can deny
+host D-Bus calls, including property reads, independently of UID and capabilities.
+This explicit helper exception avoids changing destination policies or provisioning;
+it does not change the carried job's AppArmor options. The helper retains its
+read-only root mount, private namespaces, capability allowlist and resource limits.
+See [Docker's AppArmor policy selection](https://docs.docker.com/engine/security/apparmor/).
 No management step executes code from the job image. The helper's own memory is
 bounded at 64 MiB and runs outside the measured parent, whose `MemoryMax` remains
 exactly the attempt limit. Rootless Docker and Podman use the login's existing user

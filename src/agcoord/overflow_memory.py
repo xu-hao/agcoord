@@ -111,11 +111,23 @@ def parent_command(action: str, attempt: str, limit: int, tool: str, image: str,
     script = r'''
 set -eu
 action=$1; unit=$2; limit=$3; tool=$4; program=$5; lifetime=$6; helper=$7
-if [ "${tool##*/}" = podman ] || "$tool" info --format '{{json .SecurityOptions}}' | grep -q rootless; then
+if [ "${tool##*/}" = podman ]; then
     exec /bin/sh -c "$program" agcoord-memory "$action" "$unit" "$limit" "$tool" "$lifetime"
+fi
+security=$("$tool" info --format '{{json .SecurityOptions}}')
+if printf '%s' "$security" | grep -q rootless; then
+    exec /bin/sh -c "$program" agcoord-memory "$action" "$unit" "$limit" "$tool" "$lifetime"
+fi
+# Docker's application profile can deny host D-Bus messages independently of
+# Unix credentials and capabilities. This exception is only for the pinned
+# management helper, which must operate the host manager through the existing bus.
+apparmor=
+if printf '%s' "$security" | grep -q 'name=apparmor'; then
+    apparmor=--security-opt=apparmor=unconfined
 fi
 exec "$tool" run --rm --network=none --cgroupns=private --read-only \
     --cap-drop=ALL --cap-add=SYS_CHROOT --cap-add=SYS_ADMIN --security-opt=no-new-privileges \
+    $apparmor \
     --user=0:0 --pids-limit=32 --memory=67108864 --memory-swap=67108864 \
     --mount=type=bind,source=/,target=/agcoord-host,readonly \
     --env=DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket \

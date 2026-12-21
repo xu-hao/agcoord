@@ -39,7 +39,9 @@ versioning; dates use ISO 8601.
   Rootful Docker uses a pinned independent helper and destination-owned management
   binaries through docker-group access, without sudo or job-image code. The helper
   explicitly selects the host system bus, authorizes unit management and disables
-  systemctl's chroot no-op. Failed
+  systemctl's chroot no-op. On AppArmor-enabled Docker it also exempts only the pinned
+  management helper from the application profile so host D-Bus calls are permitted,
+  without changing destination policy or carried-job options. Failed
   post-exit reads supply no sample without changing successful command status; later
   SSH connections reap expired slices. Batch always attempts final cleanup.
   Batch uses a final always-run VM step, without changing machine
