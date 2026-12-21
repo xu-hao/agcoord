@@ -959,6 +959,7 @@ def test_batch_prepare_failure_is_refusal_not_command_verdict(cloud: Cloud, monk
             options=batch.BatchOptions('region', None, None, False, [], 1))
     script = config['taskGroups'][0]['taskSpec']['runnables'][0]['script']['text']
     prepared = subprocess.run(['sh', '-c', script], capture_output=True)
+    cloud.answer('preparations', [json.loads(prepared.stdout)['agcoord_preparation']])
     (cloud.state / 'exit-code').write_text(str(prepared.returncode))
     completed = cloud.run('true', AGCOORD_OVERFLOW_READING=str(result),
                           AGCOORD_OVERFLOW_ATTEMPT='prepare-failed')

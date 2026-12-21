@@ -19763,8 +19763,12 @@ exit 0
     );
     set_overflow_clock(&fixture.state, 0);
     submit_measured_overflow(&fixture, "telemetry-after-success");
-    wait_for(|| reported.exists());
-    assert_eq!(fs::read_to_string(&reported).unwrap().trim(), "0");
+    assert_eq!(
+        String::from_utf8(wait_for_nonempty_file(&reported))
+            .unwrap()
+            .trim(),
+        "0"
+    );
     // Provider verdict is already recorded; collector expiry must preserve it.
     set_overflow_clock(&fixture.state, 601);
     let ended = wait_status(&fixture.state, "telemetry-after-success", "passed");
@@ -19885,7 +19889,10 @@ fn overflow_memory_support_cache_separates_row_environments() {
                 ("tmpfs", GIB),
                 ("tmpfs_inodes", 128),
             ],
-            &[("_AGCOORD_OVERFLOW", "1"), ("MEASUREMENT_DISABLED", disabled)],
+            &[
+                ("_AGCOORD_OVERFLOW", "1"),
+                ("MEASUREMENT_DISABLED", disabled),
+            ],
         );
         assert!(result.status.success());
         wait_status(&fixture.state, id, "passed");
@@ -19893,7 +19900,14 @@ fn overflow_memory_support_cache_separates_row_environments() {
     }
     assert_eq!(
         fs::read_to_string(executor.with_extension("seen")).unwrap(),
-        format!("{}\n{}\n{}\n{}\n{}\n", 2 * GIB, 8 * GIB, 8 * GIB, 3 * GIB, 8 * GIB)
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            2 * GIB,
+            8 * GIB,
+            8 * GIB,
+            3 * GIB,
+            8 * GIB
+        )
     );
 }
 
@@ -20031,7 +20045,8 @@ fn overflow_memory_console_safepath_fingerprints_actual_package() {
                 ],
                 &[
                     ("_AGCOORD_OVERFLOW", "1"),
-                    ("PYTHONPATH", search.to_str().unwrap()), ("PYTHONSAFEPATH", "1"),
+                    ("PYTHONPATH", search.to_str().unwrap()),
+                    ("PYTHONSAFEPATH", "1"),
                 ],
             );
             assert!(
@@ -20106,8 +20121,13 @@ fn overflow_memory_cooldown_expiry_wakes_queued_row() {
     wait_for_nonempty_file(&fixture.state.join("test-admission-idle"));
     set_overflow_clock(&fixture.state, 301 + CLOCK_MARGIN);
     wait_status(&fixture.state, "during-cooldown", "interrupted");
-    assert_eq!(fs::read_to_string(executor.with_extension("seen")).unwrap().lines().count(), 2);
-
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -20117,7 +20137,11 @@ fn overflow_memory_package_probe_does_not_wait_for_inherited_pipes() {
     let search = fixture._directory.path().join("modules");
     fs::create_dir_all(search.join("agcoord")).unwrap();
     fs::write(search.join("agcoord/__init__.py"), "").unwrap();
-    fs::write(search.join("agcoord/overflow_ssh.py"), fs::read(memory_executor(&fixture,"valid")).unwrap()).unwrap();
+    fs::write(
+        search.join("agcoord/overflow_ssh.py"),
+        fs::read(memory_executor(&fixture, "valid")).unwrap(),
+    )
+    .unwrap();
     let release = fixture._directory.path().join("release-probe-child");
     let entered = fixture._directory.path().join("probe-child");
     let _release = ReleaseFiles(vec![release.clone()]);
@@ -20125,25 +20149,50 @@ fn overflow_memory_package_probe_does_not_wait_for_inherited_pipes() {
 if sys.argv[0] == '-c':
     subprocess.Popen(['/bin/sh', '-c', 'echo $$ > "$1"; while [ ! -e "$2" ]; do {alive} || exit; sleep 0.02; done', 'probe-child', {entered:?}, {release:?}])
 "#,alive=shell_test_alive(),entered=entered.to_str().unwrap(),release=release.to_str().unwrap())).unwrap();
-    restart_learned_overflow(&mut fixture,json!([{
-        "name":"package", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
-        "executor":["/usr/bin/python3","-m","agcoord.overflow_ssh"],"wait_threshold":0,"max_runtime":600
-    }]),GIB);
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"package", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":["/usr/bin/python3","-m","agcoord.overflow_ssh"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
     let state = fixture.state.clone();
     let checkout = fixture.checkout.clone();
     let command = fixture.command();
     let (send, receive) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
-        let result=submit_with_resources_and_environment(&state,&Submission{
-            run_id:"bounded-probe",kind:"check",repository:"repo-a",checkout:&checkout,command,gate_run_id:None
-        },&[("cpu",1),("memory",8*GIB),("tmpfs",GIB),("tmpfs_inodes",128)],
-        &[("_AGCOORD_OVERFLOW","1"),("PYTHONPATH",search.to_str().unwrap())]);
-        let _=send.send(result.status.success());
+        let result = submit_with_resources_and_environment(
+            &state,
+            &Submission {
+                run_id: "bounded-probe",
+                kind: "check",
+                repository: "repo-a",
+                checkout: &checkout,
+                command,
+                gate_run_id: None,
+            },
+            &[
+                ("cpu", 1),
+                ("memory", 8 * GIB),
+                ("tmpfs", GIB),
+                ("tmpfs_inodes", 128),
+            ],
+            &[
+                ("_AGCOORD_OVERFLOW", "1"),
+                ("PYTHONPATH", search.to_str().unwrap()),
+            ],
+        );
+        let _ = send.send(result.status.success());
     });
     wait_for_nonempty_file(&entered);
     let finished = receive.recv_timeout(HANG_GUARD);
-    fs::write(&release,"release").unwrap();
+    fs::write(&release, "release").unwrap();
     thread.join().unwrap();
-    assert_eq!(finished.ok(),Some(true),"package probe waited for a child's inherited pipe");
-    wait_status(&fixture.state,"bounded-probe","passed");
+    assert_eq!(
+        finished.ok(),
+        Some(true),
+        "package probe waited for a child's inherited pipe"
+    );
+    wait_status(&fixture.state, "bounded-probe", "passed");
 }

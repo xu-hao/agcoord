@@ -148,6 +148,12 @@ elif argv[:2] == ["logging", "read"]:
     import re
     from datetime import datetime, timezone
     query = argv[2] if len(argv) > 2 else ""
+    if 'jsonPayload.agcoord_preparation:*' in query:
+        doc = json.loads((state / "job.json").read_text())
+        token = doc["taskGroups"][0]["taskSpec"]["runnables"][-1]["labels"]["agcoord-reading"]
+        result = next_of("preparations", [{{"attempt": token, "prepared": True}}])
+        print(json.dumps([] if result is None else [{{"labels": {{"agcoord-preparation": token}}, "jsonPayload": {{"agcoord_preparation": result}}}}]))
+        raise SystemExit(0)
     if 'jsonPayload.agcoord_memory:*' in query:
         doc = json.loads((state / "job.json").read_text())
         final = doc["taskGroups"][0]["taskSpec"]["runnables"][-1]
@@ -241,7 +247,7 @@ elif verb == ["batch", "jobs", "submit"]:
     if (state / "simulate-chunked-logs.json").exists():
         cfg = json.loads((state / "simulate-chunked-logs.json").read_text())
         job_doc = json.loads(stdin)
-        container = job_doc["taskGroups"][0]["taskSpec"]["runnables"][0]["container"]
+        container = next(r["container"] for r in job_doc["taskGroups"][0]["taskSpec"]["runnables"] if "container" in r)
         cmd = [container["entrypoint"], *container["commands"]]
         rc, chunk_count = simulate_submitted_command(
             cmd,
