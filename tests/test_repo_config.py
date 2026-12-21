@@ -982,3 +982,25 @@ def test_the_policy_error_never_starts_a_broker(tmp_path):
             cli.build_parser().parse_args(["repo-config", "--checkout", str(checkout)]),
             out=StringIO(),
         )
+
+
+@pytest.mark.parametrize("verb", ["full", "land"])
+def test_undeclared_gate_warning_once_per_submission(submissions, capsys, tmp_path, verb):
+    checkout = _repository(tmp_path / "repo", {})
+    for declaration in (None, [], ["HOME"]):
+        if declaration is not None:
+            (checkout / "agcoord.toml").write_text(
+                f"[gate]\nenvironment = {json.dumps(declaration)}\n"
+            )
+        for _ in range(2):
+            _submit(submissions, verb, checkout, "--", "true")
+            lines = capsys.readouterr().err.splitlines()
+            if declaration is None:
+                assert len(lines) == 1
+                assert "whole submitter environment" in lines[0]
+                assert "different shells or worktrees do not batch" in lines[0]
+                assert "coordinator" in lines[0] and "#making-lands-batch" in lines[0]
+            else:
+                assert not lines
+    _submit(submissions, "run", checkout, "--", "true")
+    assert not capsys.readouterr().err

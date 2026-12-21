@@ -67,8 +67,10 @@ Exact rules: [repository lanes and resources](coordinator.md#repository-lanes-an
 A job *claims* resources with `--resource name=units`, and every job implicitly claims one
 `jobs` slot. The broker's `config.json` declares *capacities*, the total units of each name
 the machine hands out. Admission is arithmetic: a job starts when, for every name it claims,
-the units already held plus its own fit under the capacity. A name with no capacity is refused
-at submission, and so is a claim larger than the capacity, because neither could ever run.
+the units already held plus its own fit under the capacity. Submitted memory and tmpfs values
+are ceilings: the broker can learn smaller effective claims from receipts, using the
+[learned claim rule](#learned-memory-and-tmpfs-claims). A name with no capacity, or an effective
+claim that no allowed runtime can hold, is refused at submission.
 
 Jobs are admitted *first fit* in submission order: whatever fits starts, and nothing is held
 back for a job that does not fit yet. A large job can therefore keep waiting while later,
@@ -112,6 +114,64 @@ division inside the job without creating new jobs.
 Exact rules: [repository lanes and resources](coordinator.md#repository-lanes-and-resources),
 [delegated cgroup v2 lifecycle](coordinator.md#delegated-cgroup-v2-lifecycle), and
 [child CPU leases](coordinator.md#child-cpu-leases-for-parallel-tools).
+
+### Learned memory and tmpfs claims
+
+A submitted memory or tmpfs claim is a ceiling. The broker learns from the last 20
+eligible receipts for the same claim identity within 14 days. With at least three
+samples, it uses the highest measured peak times 1.25, rounded up to a whole GiB,
+with a 1 GiB minimum and the submitted claim as the maximum. A submitted ceiling
+below 1 GiB still wins. Tmpfs is learned independently and is capped by the effective
+memory envelope. CPU, jobs, and inode claims stay as submitted.
+
+For example, memory peaks of 1.2, 2.1, and 2.6 GiB produce a 4 GiB claim from an
+8 GiB submission: `ceil(2.6 × 1.25) = 4`. Local admission uses this recommendation.
+Every overflow pool uses all submitted claims, regardless of its executor or
+capabilities. Placement, pool `max_claim` checks, enforcement, budget reservations,
+and pool waiting demand use that submitted envelope. A pool whose `max_claim` is
+below the submitted claim cannot take the row, even when it could hold the local
+recommendation. Local cgroup memory and tmpfs admission and enforcement keep learning.
+Overflow attempts supply no learning samples or memory-hit retries; exit 137 alone
+is never evidence of a memory hit. Attested overflow learning is tracked in
+[overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
+
+The identity contains the stable repository id, row kind, and command arguments.
+It excludes the worktree, branch, head, label, and environment. A full 40- or
+64-character hexadecimal word in an argument is replaced with a typed marker only
+when Git confirms that object exists in the submitted repository's object store.
+Word boundaries are characters other than ASCII letters, digits, or underscores.
+The rule applies to standalone arguments, flag values, and path segments. Unrelated
+hexadecimal values stay literal. Object resolution is frozen at submission; deleting
+the source worktree or pruning an object later does not change its recorded identity.
+All other text, argument boundaries, whitespace,
+punctuation, and abbreviated ids stay exact. The typed marker is distinct from every
+literal argument. Thus two commits tested by the same command share a history;
+changing the command, repository, or kind gives a different history. `full` and
+`land` use their submitted gate command, and have separate histories by kind.
+
+Only passed rows and failures of the command itself contribute. Their receipts must
+contain an enforced memory peak; admission-only measurements, cancellations,
+interruptions, and infrastructure failures are excluded. Tmpfs samples must also carry
+an enforced tmpfs peak. Samples and decisions live in the broker's SQLite spool, so
+restarts retain them. The recent window is pruned on submissions and recorded samples;
+clearing terminal history also clears its samples.
+
+A row that hits a reduced memory or tmpfs byte limit is requeued once at its submitted
+claims, after its worker and resources have been reclaimed. It keeps its run id and
+sequence, so its caller continues waiting and it keeps its original queue position.
+The hit contributes a sample at least as high as the limit reached. A reduced land
+gate obtains a fresh broker measurement before publication; released 0.17.1 clients
+can finish this checkpoint without handling a new pending refusal. A limit hit refuses
+publication and returns it for the capped retry. Once any member of a land batch gains
+publication authority, no member of that batch restarts, including after that member
+has finished. A pre-start overflow refusal restores the local learned claim before
+checking whether the row can return to its original queue position. A row already
+retried at the ceiling stays at the ceiling. If no allowed
+runtime can hold the ceiling, the row fails with
+`memory-retry-unavailable` instead of queuing an impossible retry. A second hit, or a
+hit when already using the submitted claim, follows the ordinary failure behavior.
+Pass `--no-learned-claims` to `agc run`, `agc full`, or `agc land` to use the submitted
+claim exactly. The native-host enforcement proof uses this opt-out.
 
 ## Receipts
 

@@ -192,6 +192,19 @@ elif remote and argv[0] == "rmi" and argv[1] != "-f":
     images = load("images.json", {})
     images.pop(argv[1], None)
     store("images.json", images)
+elif not remote and argv[0] == "tag":
+    # This machine's own images: each tag and the image it names.
+    images = load("local-images.json", {})
+    images[argv[2]] = argv[1]
+    store("local-images.json", images)
+elif not remote and argv[:2] == ["image", "ls"]:
+    for tag in sorted(load("local-images.json", {})):
+        print(tag)
+elif not remote and argv[0] == "rmi":
+    images = load("local-images.json", {})
+    for tag in argv[1:]:
+        images.pop(tag, None)
+    store("local-images.json", images)
 elif argv[0] == "save":
     save(argv[2], argv[3])
 elif argv[0] == "build" and argv[-1] == "-":
@@ -204,6 +217,14 @@ elif argv[0] == "build":
     identifier = (state / "build-id").read_text() if (state / "build-id").exists() else "ab" * 32
     print("sha256:" + identifier)
 elif argv[0] == "run":
+    if (state / "image-path").exists():
+        image = next(i for i, arg in enumerate(argv) if arg.startswith("agcoord-run:"))
+        environment = {"PATH": (state / "image-path").read_text()}
+        for option in argv[:image]:
+            if option.startswith("--env="):
+                name, value = option[6:].split("=", 1)
+                environment[name] = value
+        os.execve(argv[image + 1], argv[image + 1:], environment)
     (state / "run-started").touch()
     print("remote output", flush=True)
     deadline = time.monotonic() + 20
@@ -235,6 +256,9 @@ class Destination:
         # never shares them with another test or with this machine's own placements.
         self.scratch = tmp_path / "scratch"
         self.scratch.mkdir()
+        # The state directory the broker gives its executors, owned by the test.
+        self.broker_state = tmp_path / "broker-state"
+        self.broker_state.mkdir(mode=0o700)
         for name, body in (
             ("ssh", FAKE_SSH),
             ("docker", FAKE_DOCKER),
@@ -276,6 +300,7 @@ class Destination:
             ),
             "FAKE_STATE": str(self.state),
             "TMPDIR": str(self.scratch),
+            "AGCOORD_STATE_DIR": str(self.broker_state),
             "AGCOORD_RUN_ID": RUN_ID,
             "AGCOORD_OVERFLOW_POOL": "workstation",
             "AGCOORD_OVERFLOW_MAX_RUNTIME": "60",
@@ -408,6 +433,38 @@ def test_the_command_runs_in_a_container_sized_to_the_claim(destination: Destina
     # Nothing of the job is left on the destination.
     assert ["rm", "-f", f"agcoord-{attempt}"] in remote
     assert ["rmi", "-f", f"agcoord-run:{attempt}"] in remote
+
+
+def test_only_the_current_toolchain_stays_on_this_machine_and_its_build_cache_is_capped(
+    destination: Destination,
+):
+    assert destination.run("true").returncode == 0
+    destination.state.joinpath("build-id").write_text("ef" * 32)
+
+    completed = destination.run("true")
+
+    assert completed.returncode == 0, completed.stderr
+    # Once the destination holds the new toolchain, the one it superseded leaves this machine.
+    local_images = json.loads(destination.state.joinpath("local-images.json").read_text())
+    assert set(local_images) == {"agcoord-toolchain:" + ("ef" * 32)[:24]}
+    # Each build is followed by a trim of the local build cache to the default 20 GiB.
+    prunes = [call for call in destination.calls(remote=False) if call[:2] == ["builder", "prune"]]
+    assert prunes == 2 * [["builder", "prune", "--force", f"--max-used-space={20 * 1024**3}"]]
+
+
+def test_a_toolchain_that_never_reached_the_destination_leaves_this_machine(
+    destination: Destination,
+):
+    assert destination.run("true").returncode == 0
+    destination.state.joinpath("build-id").write_text("ef" * 32)
+    destination.state.joinpath("forward-refused").touch()
+
+    completed = destination.run("true")
+
+    assert completed.returncode == 123, completed.stderr
+    # The new toolchain is current for nothing, so only the one the destination holds stays.
+    local_images = json.loads(destination.state.joinpath("local-images.json").read_text())
+    assert set(local_images) == {"agcoord-toolchain:" + ("ab" * 32)[:24]}
 
 
 def test_a_toolchain_the_destination_already_holds_is_not_sent_again(destination: Destination):

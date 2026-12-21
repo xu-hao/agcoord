@@ -1221,6 +1221,7 @@ def _verify_running_host(
                 kind="check",
                 label=f"native host enforcement {expected_identity['version']}",
                 resources={"cpu": 1},
+                learned_claims=False,
             )
         except CoordinatorError as exc:
             if "is not inside a Git repository" not in str(exc):
@@ -1234,6 +1235,7 @@ def _verify_running_host(
                 kind="check",
                 label=f"native host enforcement {expected_identity['version']}",
                 resources={"cpu": 1},
+                learned_claims=False,
             )
         proof = _validate_proof(
             wait(proof_client, proof_run_id),
@@ -1756,7 +1758,7 @@ def recover_native_host(
             arguments = client._native_submission_arguments(run_id=proof_id, kind="check",
                 label="native host recovery enforcement", identity=prepared.identity,
                 branch=prepared.branch, head_sha=prepared.head_sha, resources={"jobs":1,"cpu":1},
-                agent="host-recovery", caller_pid=prepared.caller_pid, environment=prepared.environment,
+                agent="host-recovery", caller_pid=prepared.caller_pid, environment={**prepared.environment, "_AGCOORD_NO_LEARNED_CLAIMS": "1"},
                 command=[str(probe)])
             phase = "proof-submission"
             settlement_deadline = time.monotonic() + OWNERSHIP_TIMEOUT

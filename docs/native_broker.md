@@ -14,7 +14,7 @@ Python or loads AGCoord project files.
 The one-executable contract does not fold mutable operator data into the binary. These remain
 external:
 
-- the state directory, `config.json`, SQLite spool, logs, and recovery manifests;
+- the state directory, `config.json`, optional `gate.json`, SQLite spool, logs, and recovery manifests;
 - the systemd service and AppArmor policy;
 - the package manifest, checksums, provenance, and reviewed license inventory;
 - the submitted command, its repository, and its own runtime dependencies;
@@ -224,6 +224,13 @@ migrated without reinterpretation. It adds these `coordinator_meta` values:
   "schema_fingerprint": "agcoord-spool-v5"
 }
 ```
+
+Native `status` can inspect a queued land offline before the first upgraded broker starts.
+On a protocol-5 spool written by 0.17.1 it reports `not_batched` as `null` without installing
+the diagnostic schema. At startup the upgraded broker records the `gate_path` key in
+`coordinator_meta` (even for the default path) in the transaction that installs
+`land_batch_wait`, `land_gate_paths` and the cleanup trigger. That key marks the schema
+revision within protocol 5. Once recorded, a missing table or trigger is a schema error.
 
 While maintenance is active, either protocol also carries the complete conditional key set
 `maintenance_state`, `maintenance_id`, `maintenance_reason`, and `maintenance_started_at`.
