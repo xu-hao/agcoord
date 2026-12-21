@@ -6,30 +6,32 @@ import argparse
 import importlib
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import shutil
 import sys
-from typing import Callable, Iterable, TextIO
+from collections.abc import Callable, Iterable
+from pathlib import Path
+from typing import TextIO
 
 from . import __version__
+from .claims import format_claims
 from .config import config_path
 from .native_host import (
     compare_versions,
     host_config,
     install_native_host,
     install_user_broker,
-    upgrade_native_host,
     recover_native_host,
+    upgrade_native_host,
 )
 from .queue import (
+    EXIT_COORDINATOR_UNREACHABLE,
+    EXIT_INTERRUPTED,
     RUN_ID_ENV,
     CoordinatorClient,
     CoordinatorError,
     CoordinatorUnreachable,
-    EXIT_COORDINATOR_UNREACHABLE,
-    EXIT_INTERRUPTED,
     LogText,
     TmpfsClaimError,
     _report_interruption,
@@ -45,14 +47,12 @@ from .queue import (
     wait,
 )
 from .repo_config import REFUSED_CODE, RepoConfig, load_repo_config
-from .claims import format_claims
 from .resources import (
     ResourceContractError,
     placement_summary,
     resource_enforcement_summary,
     validate_resource_bindings,
 )
-
 
 #: Overflow executors: subcommand -> (module with ``main``, help text).  The broker starts
 #: one as a placed job's worker; each is an optional adapter loaded only when used.
@@ -231,15 +231,21 @@ def _format_run_show(row: dict) -> str:
     exit_code = row["exit_status"] if row.get("exit_status") is not None else "—"
     lines.extend(
         [
-            f"Gate exit: {gate_exit} · Exit: {exit_code} · "
-            f"Failure reason: {row.get('failure_reason') or '—'}",
+            (
+                f"Gate exit: {gate_exit} · Exit: {exit_code} · "
+                f"Failure reason: {row.get('failure_reason') or '—'}"
+            ),
             f"Checkout: {row['checkout']}",
-            f"Caller PID: {row['caller_pid']} · "
-            f"Worker PID: {row['worker_pid'] if row.get('worker_pid') is not None else '—'} · "
-            f"Log: {row['log_bytes']} bytes",
-            f"Created: {row['created_at']} · "
-            f"Started: {row.get('started_at') or '—'} · "
-            f"Finished: {row.get('finished_at') or '—'}",
+            (
+                f"Caller PID: {row['caller_pid']} · "
+                f"Worker PID: {row['worker_pid'] if row.get('worker_pid') is not None else '—'} · "
+                f"Log: {row['log_bytes']} bytes"
+            ),
+            (
+                f"Created: {row['created_at']} · "
+                f"Started: {row.get('started_at') or '—'} · "
+                f"Finished: {row.get('finished_at') or '—'}"
+            ),
             f"Command: {shlex.join(row['command'])}",
         ]
     )
@@ -602,6 +608,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     land_command.required = False
 
+    image = commands.add_parser(
+        "image", help="manage this machine's unpacked copies of repository images"
+    )
+    image_commands = image.add_subparsers(dest="image_command", required=True)
+    image_prepare = state(
+        image_commands.add_parser(
+            "prepare",
+            help="build or fetch the repository's overflow image and unpack it once",
+        )
+    )
+    image_prepare.add_argument(
+        "--checkout",
+        default=".",
+        help="working tree whose .agcoord/overflow.json declares the image",
+    )
+    state(
+        image_commands.add_parser(
+            "list", help="show each unpacked image, its size, last use, and whether it is in use"
+        )
+    )
+    image_remove = state(
+        image_commands.add_parser("remove", help="delete one unpacked image that nothing uses")
+    )
+    image_remove.add_argument("image", help="content ID from agc image list, or its start")
+
     repo_config = state(
         commands.add_parser(
             "repo-config",
@@ -705,6 +736,82 @@ def _avoid(
         for entry in entries:
             reason = f"  {entry['reason']}" if entry["reason"] else ""
             print(f"{entry['sha']}  {entry['added_at']}{reason}", file=out)
+    return 0
+
+
+def _image(
+    args: argparse.Namespace,
+    *,
+    checkout: Path,
+    emit: Callable[[object], None] | None,
+    out: TextIO,
+) -> int:
+    from .image_store import (
+        ImageStore,
+        ImageUnavailable,
+        load_image_store_limit,
+        size_text,
+    )
+    from .overflow_image import (
+        EXIT_NO_VERDICT,
+        PlacementRefused,
+        load_repository_config,
+        repository_root,
+    )
+
+    state_dir = queue_paths(state_dir=args.state_dir).state_dir
+    store = ImageStore(
+        state_dir,
+        limit=load_image_store_limit(state_dir),
+        say=lambda line: print(f"AGCoord: {line}", file=sys.stderr, flush=True),
+    )
+    if args.image_command == "prepare":
+        try:
+            root = repository_root(checkout)
+            declaration = load_repository_config(root)
+        except PlacementRefused as exc:
+            raise CoordinatorError(str(exc), code="image-declaration-invalid") from exc
+        try:
+            prepared = store.prepare(root, declaration)
+        except ImageUnavailable as exc:
+            print(f"AGCoord: incident: {exc}", file=sys.stderr, flush=True)
+            return EXIT_NO_VERDICT
+        except KeyboardInterrupt:
+            return EXIT_INTERRUPTED
+        if emit:
+            emit(prepared)
+        else:
+            done = "unpacked" if prepared["unpacked"] else "was already unpacked"
+            print(f"AGCoord: image {prepared['image']} {done} at {prepared['path']}", file=out)
+        return 0
+    if args.image_command == "remove":
+        removed = store.remove(args.image)
+        if emit:
+            emit({"image": removed, "removed": True})
+        else:
+            print(f"AGCoord: removed image {removed}", file=out)
+        return 0
+    copies = store.listed()
+    if emit:
+        emit({"images": [copy.as_dict() for copy in copies]})
+    elif not copies:
+        print("AGCoord: no unpacked images", file=out)
+    else:
+        print(f"{'IMAGE':<12}  {'SIZE':>10}  {'LAST USED':<25}  IN USE", file=out)
+        for copy in copies:
+            pids = ", ".join(str(pid) for pid in copy.processes)
+            size = size_text(copy.bytes) if copy.bytes is not None else "unknown"
+            if copy.size_source == "recorded":
+                size += " (recorded)"
+            if copy.processes:
+                in_use = f"yes ({pids})" if copy.published else f"yes, removing ({pids})"
+            else:
+                in_use = "no"
+            print(
+                f"{copy.image_id[:12]}  {size:>10}  "
+                f"{copy.as_dict()['last_used']}  {in_use}",
+                file=out,
+            )
     return 0
 
 
@@ -909,6 +1016,9 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
 
     if args.command == "avoid":
         return _avoid(args, emit=emit, out=out)
+
+    if args.command == "image":
+        return _image(args, checkout=checkout, emit=emit, out=out)
 
     if args.command == "repo-config":
         config = load_repo_config(checkout)
