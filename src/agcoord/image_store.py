@@ -132,7 +132,7 @@ def load_image_store_limit(state_dir: str | os.PathLike[str]) -> int:
         raw_text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return DEFAULT_LIMIT
-    except OSError as error:
+    except (OSError, UnicodeError) as error:
         raise CoordinatorError(
             f"cannot read image store configuration {path}: {error}",
             code="image-config-invalid",
@@ -458,13 +458,13 @@ class ImageStore:
                     export_errors = read_export_errors()
                     if (
                         export.returncode not in (None, 0, -signal.SIGPIPE)
-                        and export_errors
                         and "broken pipe" not in export_errors.lower()
                         and "epipe" not in export_errors.lower()
                     ):
-                        raise StepFailed(
-                            "export", f"{tool} export exited {export.returncode}: {export_errors}"
-                        )
+                        detail = f"{tool} export exited {export.returncode}"
+                        if export_errors:
+                            detail += f": {export_errors}"
+                        raise StepFailed("export", detail)
                     raise StepFailed("unpack", tar_errors or f"tar exited {unpack.returncode}")
                 with _step("export"):
                     status = export.wait(timeout=deadline.left())
@@ -496,8 +496,7 @@ class ImageStore:
             if name is None:
                 continue
             with contextlib.suppress(FileNotFoundError):  # Removed since it was listed.
-                record = _read_record(path)
-                size = _listing(path / "rootfs")[2] if record is None else record["bytes"]
+                size = _listing(path / "rootfs")[2]
                 assert isinstance(size, int)
                 last_used, processes = _read_use(path)
                 users = [pid for pid, _start in processes]

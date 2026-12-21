@@ -1426,6 +1426,9 @@ also has to leave the disk at most 89% full, so that `df` shows less than 90%. B
 checked before anything is written, with the size that the container tool reports. The unpacked
 files can take more space than that, so the disk is watched during the unpack and both bounds are
 checked again before the copy is published.
+Sizes used for the limit and `list` come from the files currently on disk, including a damaged
+copy held by a process after it is set aside. A grown held copy can prevent a replacement from
+being published until the holding process exits.
 
 A process uses a copy from the moment it has prepared it until it ends. For `agc image prepare` at
 a shell that is the command itself, so nothing protects a copy that you go on to use by hand, except
@@ -1438,6 +1441,7 @@ operators can see every copy that counts against the limit. With `--json` it pri
 list of objects with `image` (the content ID), `bytes`, `last_used`, `processes` (the PIDs of the
 live processes that use it), and `published` (`true` for published copies, `false` for in-use
 set-aside copies).
+Invalid `images.json` content, including invalid UTF-8, is refused with `image-config-invalid`.
 
 **`remove`** deletes one image, given its content ID or the start of it. It refuses an image in use.
 

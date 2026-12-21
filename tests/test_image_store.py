@@ -447,6 +447,27 @@ def test_a_damaged_copy_stays_until_the_process_that_uses_it_ends(host: Host):
     assert host.copies() == [image_id]
 
 
+def test_grown_damaged_copy_counts_actual_bytes_while_held(host: Host):
+    image_id = host.image("a")
+    with host.in_use():
+        size = int(host.listed()[image_id]["bytes"])
+        host.set_limit(2 * size)
+        (host.store / image_id / "rootfs/data").chmod(0o700)
+        (host.store / image_id / "rootfs/data/extra").write_bytes(b"x" * (2 * size))
+        refused = host.prepare()
+        assert refused.returncode == 125, refused.stderr
+        assert "step room failed" in refused.stderr
+        copies = host.copies()
+        assert len(copies) == 1 and copies[0].startswith(".removed-")
+        listed = host.run("list")
+        assert listed.returncode == 0, listed.stderr
+        retained = json.loads(listed.stdout)["images"][0]
+        assert retained["bytes"] > size
+        assert retained["bytes"] == image_store._listing(host.store / copies[0] / "rootfs")[2]
+    assert host.prepared()["unpacked"] is True
+    assert host.copies() == [image_id]
+
+
 # Steps that fail
 
 
@@ -832,6 +853,10 @@ def test_image_store_limit_lives_in_images_json_and_rejects_null(host: Host):
         refused = host.run("list")
         assert refused.returncode == 2, raw
         assert json.loads(refused.stderr)["code"] == "image-config-invalid", raw
+    (host.state / "images.json").write_bytes(b"\xff")
+    refused = host.run("list")
+    assert refused.returncode == 2
+    assert json.loads(refused.stderr)["code"] == "image-config-invalid"
 
 
 def test_use_json_is_written_before_publish_and_missing_use_json_uses_mtime(
@@ -897,6 +922,19 @@ def test_export_reports_unpack_on_epipe_nonzero_and_captures_export_stderr(
     assert "tar" in err.lower()
 
 
+def test_export_failure_without_stderr_reports_export(host: Host, capfd):
+    host.image("a")
+    tool = TOOL.replace(
+        '    exec cat "$files" ;;',
+        '    exit 7 ;;',
+    )
+    (host.tool / "docker").write_text(tool, encoding="utf-8")
+    assert cli.main(host.prepare_arguments()) == 125
+    err = incident(capfd.readouterr().err)
+    assert "step export failed on attempt 3 of 3" in err
+    assert "export exited 7" in err
+
+
 def test_host_fixture_close_kills_and_reaps_gated_process_groups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -947,7 +985,7 @@ def test_list_surfaces_in_use_set_aside_copies_and_pids(host: Host):
 
 
 def test_build_toolchain_applies_remaining_timeout_and_captures_stderr_on_tag(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     # Finding 10: build_toolchain(timeout=...) must enforce remaining timeout on tag
     # and capture tag stderr.
@@ -959,17 +997,28 @@ def test_build_toolchain_applies_remaining_timeout_and_captures_stderr_on_tag(
         context=checkout / ".agcoord",
         image=None,
     )
-    slow_tag = tmp_path / "docker-slow-tag"
-    slow_tag.write_text(
-        "#!/bin/sh\n"
-        'if [ "$1" = build ]; then echo "sha256:' + "a" * 64 + '"; exit 0; fi\n'
-        'if [ "$1" = tag ]; then sleep 2; exit 0; fi\n'
-        "exit 1\n",
-        encoding="utf-8",
-    )
-    slow_tag.chmod(0o755)
-    with pytest.raises(subprocess.TimeoutExpired):
-        overflow_image.build_toolchain(str(slow_tag), checkout, cfg, timeout=0.1)
+    now = 100.0
+    calls: list[tuple[str, float | None]] = []
+
+    def clock() -> float:
+        return now
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal now
+        calls.append((command[1], kwargs.get("timeout")))
+        if command[1] == "build":
+            now += 0.25
+            return subprocess.CompletedProcess(command, 0, "sha256:" + "a" * 64 + "\n")
+        assert command[1] == "tag"
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    with monkeypatch.context() as controlled:
+        controlled.setattr(overflow_image.time, "monotonic", clock)
+        controlled.setattr(overflow_image.subprocess, "run", run)
+        with pytest.raises(subprocess.TimeoutExpired) as timed_out:
+            overflow_image.build_toolchain("docker", checkout, cfg, timeout=1.0)
+    assert timed_out.value.cmd[1] == "tag"
+    assert calls == [("build", 1.0), ("tag", 0.75)]
 
     fail_tag = tmp_path / "docker-fail-tag"
     fail_tag.write_text(

@@ -15,6 +15,9 @@ versioning; dates use ISO 8601.
   `images.json` beside `config.json`, leaving `config.json` and broker compatibility/rollback
   untouched; the images used least recently go first. No job runs in an unpacked image yet. See
   [Unpacked repository images](docs/coordinator.md#unpacked-repository-images).
+- Fixed: image store accounting now includes the current size of grown damaged copies, an
+  exporter failure without diagnostics is reported as an export failure, and invalid UTF-8 in
+  `images.json` produces a configuration refusal rather than a traceback.
 - Fixed: the overflow executors no longer fill the broker's machine with images and build cache.
   A Google Cloud executor removes its local copy of a job's image once Batch or Cloud Run has
   accepted the job, and at the latest when the job ends however it ends; every executor keeps only
