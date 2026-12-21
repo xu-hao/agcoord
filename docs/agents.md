@@ -231,6 +231,7 @@ with `agc --json show <id>` rather than parsing the log, and read the log for th
 | `Gate queue: <id> waiting at position N for branch …` | Queued, not refused. | Wait; `blocked_by` in `agc --json show <id>` names the jobs ahead. |
 | `AGCoord: preempted by <run> at <time>, attempt 1; requeued at its original position as attempt 2`, then `Gate queue: <id> waiting …` again | The check was stopped so that an older job that had waited long enough could start. It waits again at its original place, and the same `agc run` exits with the final attempt's status. | Wait, and do not resubmit: the row is still live. Pass `--no-preempt` to a check that must not be restarted. |
 | `blocked_by` contains `preemption:<run>` | Checks are being stopped to free capacity for that older job; a later job that would leave it unable to fit waits until they are gone, normally a few seconds. | Wait. |
+| `Not batched` in `agc show <id>` or TUI detail | The latest leader that screened this waiting land for its target left it queued. | Read `not_batched` in `agc show <id> --json`. For environment differences it lists names only. See [making lands batch](coordinator.md#making-lands-batch). |
 | `blocked_by` contains `backoff:<pool>` | The pool has room, but is in capacity backoff after a start-wait timeout and accepts no new placements until the backoff ends. | Wait for local capacity, another pool, or the backoff to end (`overflow_pools[].capacity_backoff` in `agc --json list` shows `until`). |
 | `blocked_by` contains `excluded-pool:<pool>` | A placement of this job on the pool failed before start, so the job is never placed there again; it stays eligible for this machine and its other allowed pools. | Wait for another runtime. If the pool has been repaired, `agc pool reset <pool>` makes it eligible again. |
 | `blocked_by` contains `budget:<pool>` | The pool has room, but its remaining daily budget cannot cover the job's worst-case reservation (claimed CPUs for `max_start_wait` plus `max_runtime`). A claim whose reservation exceeds the pool's whole daily budget shows this whenever it waits. | Wait for local capacity, for ended jobs to return budget, or for the budget day to roll over; if the reservation exceeds the whole budget, lower the claim instead. |
@@ -277,6 +278,53 @@ enforcement, `peak` is the backend's measurement in the bound unit, such as byte
 or tmpfs, and `events` records throttling or limit hits with stable codes. A CPU peak far
 below the claim means the next claim can shrink; a throttle event means it should grow.
 Admission-only names carry empty `applied`, `peak`, and `events` fields.
+
+### Read learned claims
+
+Memory and tmpfs submissions are ceilings. After three eligible receipts for the same
+repository, kind, and command, the broker may reserve and enforce less, using the
+[learned claims rule](concepts.md#learned-memory-and-tmpfs-claims). Keep a ceiling that
+can accommodate the command's largest expected use. Use `--no-learned-claims` when a
+submission must use that exact envelope.
+
+Every overflow pool runs at all submitted claims, including SSH, Batch, Cloud Run
+and custom executors, regardless of capabilities. Pool capacity, `max_claim`, budget
+reservations and waiting demand use that envelope. Learning applies to local
+admission and enforcement. Attested overflow learning is deferred to
+[overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
+
+`agc show` and the TUI display the claim identity, submitted resources, learned
+resources, and basis for each byte resource. For the example with an 8 GiB ceiling
+and a highest peak of 2.6 GiB, the relevant `agc show` lines are:
+
+```text
+Submitted resources: jobs=1, memory=8589934592
+Learned resources: jobs=1, memory=4294967296
+Claim basis: memory: 3 samples, highest peak 2791728742
+Claim learning: enabled · Memory retry: no
+```
+
+JSON exposes `claim_identity`, `submitted_resources`, `learned_resources`,
+`claim_basis` (`samples` and `highest_peak` per resource), `claim_learning`,
+`memory_retry`, and `memory_retry_receipt`. `resources` and the receipt's `requested`
+are the effective envelope for the current attempt. They show the submitted envelope
+on every overflow destination and after a limit-hit retry; `learned_resources` retains the first recommendation
+and `memory_retry_receipt` retains the hit attempt's receipt. Readable show and the
+TUI modal print this prior receipt under `Memory retry receipt`, including its
+applied limit, peak and hit events. A pre-start overflow refusal returns the row
+to local admission at its learned claim, unless it already used its capped retry.
+A retry appears in the
+log as:
+
+```text
+AGCoord: learned memory or tmpfs limit hit; requeued once at the submitted claim at its original position
+```
+
+Wait for that row; its original submission still returns the final attempt's result.
+
+If a hit cannot be retried because no allowed runtime fits the submitted ceiling,
+the row ends with `failure_reason: memory-retry-unavailable`. Allow a runtime that
+can hold that ceiling before resubmitting.
 
 ## Parallel tools inside one job
 

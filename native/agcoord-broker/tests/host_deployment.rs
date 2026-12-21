@@ -469,6 +469,32 @@ impl Drop for KilledOnDrop {
     }
 }
 
+fn wait_until(done: &mut dyn FnMut() -> bool, failure: &str) {
+    let deadline = std::time::Instant::now() + HANG_GUARD;
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{failure}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for_managed_broker(broker: &mut KilledOnDrop, state: &Path, stderr: &Path) {
+    let owner_record = state.join("broker.owner");
+    wait_until(
+        &mut || {
+            if let Some(status) = broker.0.try_wait().unwrap() {
+                panic!(
+                    "managed broker exited before serving as {status}: {}",
+                    fs::read_to_string(stderr).unwrap()
+                );
+            }
+            connect_broker_socket(state).is_ok()
+                && fs::read_to_string(&owner_record)
+                    .is_ok_and(|owner| owner.contains("phase=serving\n"))
+        },
+        "managed broker did not start",
+    );
+}
+
 #[test]
 fn managed_service_waits_for_what_is_left_in_its_supervisor_subgroup_after_a_drain() {
     let fixture = HostFixture::new();
@@ -500,22 +526,7 @@ fn managed_service_waits_for_what_is_left_in_its_supervisor_subgroup_after_a_dra
             .spawn()
             .unwrap(),
     );
-    let wait_until = |done: &mut dyn FnMut() -> bool, failure: &str| {
-        let deadline = std::time::Instant::now() + HANG_GUARD;
-        while !done() {
-            assert!(std::time::Instant::now() < deadline, "{failure}");
-            thread::sleep(Duration::from_millis(20));
-        }
-    };
-    let owner_record = fixture.state.join("broker.owner");
-    wait_until(
-        &mut || {
-            connect_broker_socket(&fixture.state).is_ok()
-                && fs::read_to_string(&owner_record)
-                    .is_ok_and(|owner| owner.contains("phase=serving\n"))
-        },
-        "managed broker did not start",
-    );
+    wait_for_managed_broker(&mut broker, &fixture.state, &stderr);
     let drained = Command::new(BROKER)
         .args([
             "drain",
@@ -646,41 +657,35 @@ fn host_installer_stages_without_live_changes_and_activates_only_after_drain() {
     assert!(!installed.exists(), "staging changed the live binary");
 
     let fixture = HostFixture::new();
-    let mut broker = Command::new(BROKER)
-        .args([
-            "serve",
-            "--state-dir",
-            fixture.state.to_str().unwrap(),
-            "--host-managed",
-            "--host-fixture-root",
-            fixture.root.to_str().unwrap(),
-            "--host-executable",
-            fixture.executable.to_str().unwrap(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    let stderr = fixture.root.with_file_name("installer-broker-stderr");
+    let mut broker = KilledOnDrop(
+        Command::new(BROKER)
+            .args([
+                "serve",
+                "--state-dir",
+                fixture.state.to_str().unwrap(),
+                "--host-managed",
+                "--host-fixture-root",
+                fixture.root.to_str().unwrap(),
+                "--host-executable",
+                fixture.executable.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    // Snapshot can read the spool while startup still checks for a pending drain.
+    wait_for_managed_broker(&mut broker, &fixture.state, &stderr);
+    let ready = Command::new(BROKER)
+        .args(["snapshot", "--state-dir", fixture.state.to_str().unwrap()])
+        .output()
         .unwrap();
-    let deadline = std::time::Instant::now() + HANG_GUARD;
-    loop {
-        let ready = Command::new(BROKER)
-            .args(["snapshot", "--state-dir", fixture.state.to_str().unwrap()])
-            .output()
-            .unwrap();
-        if ready.status.success() {
-            break;
-        }
-        assert!(
-            broker.try_wait().unwrap().is_none(),
-            "managed broker exited early"
-        );
-        assert!(
-            std::time::Instant::now() < deadline,
-            "managed broker did not become queryable: {}",
-            String::from_utf8_lossy(&ready.stderr)
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    assert!(
+        ready.status.success(),
+        "managed broker snapshot failed: {}",
+        String::from_utf8_lossy(&ready.stderr)
+    );
 
     let refused = Command::new(&installer)
         .args([
@@ -717,7 +722,16 @@ fn host_installer_stages_without_live_changes_and_activates_only_after_drain() {
         "host drain failed: {}",
         String::from_utf8_lossy(&drained.stderr)
     );
-    assert!(broker.wait().unwrap().success());
+    wait_until(
+        &mut || broker.0.try_wait().unwrap().is_some(),
+        "managed broker did not exit after drain",
+    );
+    let status = broker.0.wait().unwrap();
+    assert!(
+        status.success(),
+        "managed broker exited as {status}: {}",
+        fs::read_to_string(&stderr).unwrap()
+    );
     let wrong_drain = Command::new(&installer)
         .args([
             "activate",

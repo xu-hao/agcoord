@@ -13,6 +13,38 @@ versioning; dates use ISO 8601.
   environment, including `TMPDIR` when the broker provisions managed scratch, and admitted jobs
   still get one working level of Bubblewrap. An operator installs the updated policy on a managed
   host.
+- Fixed: the overflow executors no longer fill the broker's machine with images and build cache.
+  A Google Cloud executor removes its local copy of a job's image once Batch or Cloud Run has
+  accepted the job, and at the latest when the job ends however it ends; every executor keeps only
+  the current toolchain of each pool and repository and removes the ones it superseded; and
+  Docker's build cache is trimmed after each build to the new `--build-cache-limit BYTES`
+  executor option (default 20 GiB). Removal is never forced, so an image a container uses stays,
+  and a failed removal is reported in the job's log, never fails the job, and is tried again after
+  the next build. The first jobs after the upgrade also remove every toolchain image the executors
+  tagged earlier, because none is recorded as current yet, so each pool and repository builds its
+  toolchain once more. See
+  [Images and build cache on this machine](docs/coordinator.md#images-and-build-cache-on-this-machine).
+- Hosts can set `gate_path` in the broker-only `gate.json` for local gates that declare
+  their environment and omit `PATH`. See the effective path in `agc list --json`.
+  `agc full` and `agc land` warn when the declaration is missing. Waiting lands show
+  the latest reason they missed a batch in `agc show`, JSON (`not_batched`) and TUI
+  detail, with variable names only. Offline native `status` on a pre-upgrade spool
+  reports no reason until the upgraded broker starts screening lands.
+
+- Added: memory and tmpfs claims learn from up to 20 recent enforced receipts within
+  14 days, using the highest peak plus 25%, rounded up to a GiB and capped by the
+  submitted claim. Local admission and enforcement use the learned envelope after three samples.
+  Every overflow pool uses all submitted claims for placement, `max_claim`, limits,
+  budget reservations and waiting demand, regardless of capabilities. Overflow learning
+  is deferred to [#615](https://github.com/xu-hao/agcoord/issues/615). Only verified repository object ids are removed from command identities;
+  unrelated hexadecimal arguments remain distinct. A reduced-limit hit retries once at the submitted ceiling at the
+  original queue position. `agc show`, JSON, and the TUI expose the identity,
+  submitted and learned claims, sample basis, and retry receipt; `--no-learned-claims`
+  uses the submitted envelope exactly. Once any batch member gains publication
+  authority, no member restarts, including after the publishing member finishes.
+  Released 0.17.1 clients complete reduced land callbacks. A pre-start overflow refusal restores
+  the local learned claim and queue position. Recent receipts seed learning
+  in one atomic startup transaction.
 
 - Commit startup placement-scope backfills atomically in one transaction. Brokers publish
   their own `starting` identity before opening the spool, and clients retry startup without
