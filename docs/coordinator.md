@@ -1014,7 +1014,8 @@ Every declaring executor receives a fresh placement token and preparation-file p
 including unmeasured cooldown fallbacks. Before allowing a command to start, preparation
 records the token and its outcome. A generic confirmed non-start has exactly `attempt`
 and `prepared: false`; a measurement refusal has exactly `attempt`, `unavailable: true`
-and `reason`. Only matching evidence allows pre-start requeueing. A command’s exit 123,
+and `reason`. Only matching evidence allows pre-start requeueing, and only a matching
+live attempt can start the measurement cooldown. A command’s exit 123,
 a failed task lookup or an uncertain start-wait timeout cannot provide that evidence.
 Released executors without the declaration retain the current-release protocol.
 
@@ -1023,9 +1024,7 @@ that permission with the attempt and rejects memory samples from unmeasured atte
 Executors atomically write exactly `attempt`, `limit`, `peak`, and `oom_kill`. The
 broker requires the current token, an exact applied limit, nonnegative integer counters
 and `peak <= limit`. Missing, malformed, stale and oversized readings never train history and do not
-change the carried command’s verdict. A pre-start refusal instead has exactly
-`attempt`, `unavailable: true` and a nonempty `reason`; only a matching live attempt
-can start the measurement cooldown. The ordinary stage callback remains separate; there is no
+change the carried command’s verdict. The ordinary stage callback remains separate; there is no
 resource-receipt callback. Each land gate clears its predecessor's result before
 starting, including before an exec failure. These files are accidental-mixup guards,
 not secrets or a security boundary against someone deliberately using executor access.

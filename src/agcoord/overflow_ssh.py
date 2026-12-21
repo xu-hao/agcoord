@@ -424,6 +424,7 @@ class SshExecutor:
         environment = container_environment(os.environ, self.passed_environment, limits)
         wrapped_command = container_command(command)
         overflow_memory.record_preparation(True)
+        self.containers.add(name)
         process = self.remote(
             [
                 # The destination enforces the runtime limit itself, so a lost connection
@@ -454,7 +455,6 @@ class SshExecutor:
             ],
             stdin=subprocess.DEVNULL,
         )
-        self.containers.add(name)
         status = process.wait()
         if overflow_memory.protocol() and status != SSH_FAILED:
             if overflow_memory.enabled():

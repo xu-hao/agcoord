@@ -75,8 +75,8 @@ versioning; dates use ISO 8601.
   management helper from the application profile so host D-Bus calls are permitted,
   without changing destination policy or carried-job options. Failed
   post-exit reads supply no sample without changing successful command status; measured
-  SSH containers auto-remove with `--rm`, and later SSH connections prune expired exact
-  recorded slices. Ordinary CI metadata does not
+  SSH containers auto-remove with `--rm`, and later measured SSH connections prune expired
+  exact recorded slices. Ordinary CI metadata does not
   reset a destination cooldown. Unmeasured SSH placements skip the helper. Mixed
   memory/tmpfs envelopes use one page-rounding rule and stay within submitted ceilings;
   admission and retries preserve the exact vector. Refusals with no fallback runtime
