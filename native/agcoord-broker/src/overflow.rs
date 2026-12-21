@@ -35,6 +35,7 @@ pub const USERNS_CAPABILITY: &str = "userns";
 /// The resource whose claim a budget counts.
 pub const BUDGET_RESOURCE: &str = "cpu";
 pub const RUNTIME_EXCEEDED: &str = "overflow-runtime-exceeded";
+pub const COLLECTION_EXCEEDED: &str = "overflow-collection-exceeded";
 pub const RUNTIME_EXCEEDED_EXIT: i64 = 124;
 /// The stop reason of a placed run whose command was not reported running within the pool's
 /// start wait.  An executor that then confirms nothing started requeues the run (with a
@@ -114,7 +115,9 @@ CREATE TABLE IF NOT EXISTS overflow_memory_backoff (
     retry_at TEXT, probe_run_id TEXT
 );
 CREATE TABLE IF NOT EXISTS overflow_memory_attempts (
-    run_id TEXT PRIMARY KEY, token TEXT NOT NULL, destination TEXT NOT NULL, identity TEXT NOT NULL
+    run_id TEXT PRIMARY KEY, token TEXT NOT NULL, destination TEXT NOT NULL, identity TEXT NOT NULL,
+    finished_at TEXT, exit_status INTEGER CHECK(exit_status BETWEEN 0 AND 255),
+    CHECK((finished_at IS NULL) = (exit_status IS NULL))
 );
 CREATE TABLE IF NOT EXISTS overflow_attempts (
     run_id TEXT PRIMARY KEY,
@@ -1193,7 +1196,17 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         .map_err(map_database_error)?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(map_database_error)?;
-    if !columns.is_empty() && columns != ["run_id", "token", "destination", "identity"] {
+    if !columns.is_empty()
+        && columns
+            != [
+                "run_id",
+                "token",
+                "destination",
+                "identity",
+                "finished_at",
+                "exit_status",
+            ]
+    {
         return Err(AppError::new(
             "broker-schema-invalid",
             "overflow memory attempts have an unsupported shape",
@@ -2469,6 +2482,14 @@ pub fn bound_exceeded(
     pool: &Pool,
     now: &str,
 ) -> Result<Option<&'static str>> {
+    // Once the provider has returned a command verdict, optional collection gets
+    // its own short bound. A missing sample cannot erase the known verdict.
+    let collection: Option<i64> = connection.query_row(
+        "SELECT CAST(round((julianday(?2)-julianday(finished_at))*86400000.0) AS INTEGER) FROM overflow_memory_attempts WHERE run_id=?1 AND finished_at IS NOT NULL",
+        params![run_id, now], |r| r.get(0)).optional().map_err(map_database_error)?;
+    if let Some(elapsed) = collection {
+        return Ok((elapsed >= 30_000).then_some(COLLECTION_EXCEEDED));
+    }
     // Whole milliseconds, so a bound is reached exactly at its second.
     let placement: Option<(i64, Option<i64>)> = connection
         .query_row(
@@ -2505,6 +2526,12 @@ pub fn request_bound_stop(
                AND status = 'running'
                AND cancel_requested = 0
                AND NOT (kind = 'land' AND phase = 'publishing')
+               AND (?2 NOT IN ('overflow-runtime-exceeded','overflow-start-wait-exceeded') OR NOT EXISTS (
+                   SELECT 1 FROM overflow_memory_attempts WHERE run_id=?3 AND finished_at IS NOT NULL
+               ))
+               AND (?2 != 'overflow-collection-exceeded' OR EXISTS (
+                   SELECT 1 FROM overflow_memory_attempts WHERE run_id=?3 AND finished_at IS NOT NULL
+               ))
                AND (?2 != ?4 OR NOT EXISTS (
                    SELECT 1 FROM overflow_placements
                     WHERE run_id = ?3 AND settled = 0 AND running_at IS NOT NULL
@@ -2558,6 +2585,7 @@ pub fn record_stage(
         )
         .map_err(map_database_error)?;
     if stage == "running" {
+        connection.execute("UPDATE overflow_memory_attempts SET finished_at=NULL,exit_status=NULL WHERE run_id=?1",params![run.run_id]).map_err(map_database_error)?;
         let cpus = run.resources.get(BUDGET_RESOURCE).copied().unwrap_or(0);
         connection
             .execute(

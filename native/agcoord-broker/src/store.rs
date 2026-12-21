@@ -741,6 +741,7 @@ pub struct ChildLeaseRequest {
 pub struct OverflowStageRequest {
     pub run_id: String,
     pub stage: String,
+    pub exit_status: Option<i64>,
     pub owner_pid: u32,
     pub owner_start_token: String,
 }
@@ -3905,7 +3906,23 @@ pub fn report_overflow_stage(paths: &Paths, request: &OverflowStageRequest) -> R
     let run = load_run(&connection, &request.run_id)?;
     let pool = verified_overflow_executor(&connection, &owner, &run, request)?;
     let now = crate::overflow::clock(&connection, &paths.state_dir)?;
-    let at = crate::overflow::record_stage(&connection, &run, &pool, &request.stage, &now)?;
+    let at = if request.stage == "command-finished" {
+        crate::overflow_memory::record_finished(
+            &connection,
+            &run,
+            &pool,
+            request.exit_status,
+            &now,
+        )?
+    } else {
+        if request.exit_status.is_some() {
+            return Err(AppError::new(
+                "broker-overflow-stage-invalid",
+                "exit status requires command-finished",
+            ));
+        }
+        crate::overflow::record_stage(&connection, &run, &pool, &request.stage, &now)?
+    };
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;

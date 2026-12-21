@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+import time
 from typing import Sequence
 
 from agcoord.overflow_gcp import (
@@ -89,6 +90,7 @@ MIB = 1024 * 1024
 BATCH_RESERVED = 50000
 #: The reserved code for a task that ran past ``maxRunDuration``.
 BATCH_RUNTIME_EXCEEDED = 50005
+TELEMETRY_SECONDS = 5.0
 FINISHED = {"SUCCEEDED", "FAILED", "CANCELLED", "DELETION_IN_PROGRESS"}
 
 
@@ -152,7 +154,7 @@ def job_config(
         attempt = os.environ["AGCOORD_OVERFLOW_ATTEMPT"]
         limit = placed.limits.memory
         container["options"] = str(container.get("options", "")) + f" --cgroup-parent={overflow_memory.unit(attempt)}"
-        prepare = overflow_memory.batch_script("prepare", attempt, limit)
+        prepare = "( " + overflow_memory.batch_script("prepare", attempt, limit) + " ) || exit 123"
         read = overflow_memory.batch_script("read", attempt, limit)
         remove = overflow_memory.batch_script("remove", attempt, limit)
         final = ("value=$(" + read + "); read_status=$?\n" + remove + " || true\n"
@@ -213,6 +215,7 @@ class BatchJob(CloudJobOutput):
             f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs")',
             str(job.get("createTime") or ""),
             log_token=self.log_token,
+            request_timeout=TELEMETRY_SECONDS,
         )
 
     def state(self, *, timeout: float | None = None) -> str:
@@ -224,7 +227,7 @@ class BatchJob(CloudJobOutput):
     def exit_status(self, *, started: bool = True) -> int:
         """Return the command's exit status, or report why Batch produced no verdict."""
         task = self.gcloud.json(
-            "batch", "tasks", "describe", f"{self.path}/taskGroups/group0/tasks/0"
+            "batch", "tasks", "describe", f"{self.path}/taskGroups/group0/tasks/0", timeout=TELEMETRY_SECONDS
         )
         events = ((task or {}).get("status") or {}).get("statusEvents") or []
         codes = [
@@ -251,10 +254,10 @@ class BatchJob(CloudJobOutput):
             raise ExecutorLostContact("the Batch job failed although its command succeeded")
         return code
 
-    def memory_reading(self, limit: int) -> bool:
+    def memory_reading(self, limit: int, *, timeout: float = TELEMETRY_SECONDS) -> bool:
         attempt = os.environ["AGCOORD_OVERFLOW_ATTEMPT"]
         entries = self.gcloud.json("logging", "read",
-            f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs") AND labels."agcoord-reading"="{attempt}" AND jsonPayload.agcoord_memory:*', "--order=asc")
+            f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs") AND labels."agcoord-reading"="{attempt}" AND jsonPayload.agcoord_memory:*', "--order=asc", timeout=timeout)
         if not isinstance(entries, list):
             raise ExecutorError("invalid Batch memory results")
         readings = [e["jsonPayload"]["agcoord_memory"] for e in entries
@@ -414,14 +417,22 @@ def main(arguments: Sequence[str] | None = None) -> int:
         # Batch pulls the job's image from the registry, so its local copy can go.
         images.tidy()
 
+        measured = overflow_memory.enabled() and placed.limits.memory is not None
+        command_status = None
+        completion_accepted = False
+
         def note_state(observed: str) -> None:
-            nonlocal started
+            nonlocal started, command_status, completion_accepted
             stages.submitted()
             if observed == "SCHEDULED":
                 stages.once("scheduled")
             if observed in {"RUNNING", "SUCCEEDED"}:
                 started = True
                 stages.running()
+            if measured and observed in {"SUCCEEDED", "FAILED"} and command_status is None:
+                command_status = 0 if observed == "SUCCEEDED" else job.exit_status(started=started)
+                if command_status != EXIT_NOT_STARTED:
+                    completion_accepted = report_stage("command-finished", _say, exit_status=command_status)
 
         state = follow_job(
             state=job.state,
@@ -433,24 +444,51 @@ def main(arguments: Sequence[str] | None = None) -> int:
             has_pending=job.has_pending_output,
             flush=job.flush_output,
             on_state=note_state,
+            drain_finished=not measured,
         )
-        if state == "SUCCEEDED":
+        if measured and command_status is None:
+            note_state(state)
+        if command_status is not None:
+            status = command_status
+        elif state == "SUCCEEDED":
             status = 0
         elif state == "FAILED":
             status = job.exit_status(started=started)
         else:
             raise ExecutorError(f"the Batch job ended as {state} without a verdict")
-        if overflow_memory.enabled() and placed.limits.memory is not None:
+        if status == EXIT_NOT_STARTED and overflow_memory.enabled():
+            overflow_memory.unavailable("Batch VM could not prepare memory measurement")
+        elif measured and completion_accepted:
+            # The broker already knows the command verdict. Logs and memory telemetry
+            # share five seconds, including requests, and cannot consume its runtime.
+            deadline = time.monotonic() + TELEMETRY_SECONDS
+            sampled = False
             for read_attempt in range(LOST_CONTACT_CHECKS):
-                try:
-                    if job.memory_reading(placed.limits.memory):
-                        break
-                except ExecutorError as error:
-                    _say(f"memory reading unavailable: {error}")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     break
-                if read_attempt == LOST_CONTACT_CHECKS - 1:
-                    _say("Batch ended without its final parent memory reading; no sample recorded")
-                stops.sleep(options.poll_interval)
+                try:
+                    if not sampled:
+                        sampled = job.memory_reading(placed.limits.memory, timeout=remaining)
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0 and job.output is not None:
+                        job.output.relay(timeout=remaining)
+                except ExecutorError as error:
+                    _say(f"telemetry unavailable: {error}")
+                    break
+                if sampled or read_attempt == LOST_CONTACT_CHECKS - 1:
+                    break
+                pause = min(options.poll_interval, 1.0)
+                if deadline - time.monotonic() <= pause:
+                    break
+                stops.sleep(pause)
+            if not sampled:
+                _say("Batch ended without its final parent memory reading; no sample recorded")
+            if job.flush_output():
+                _say("remote output had missing sequence numbers; remaining lines were written in sequence order")
+        elif measured:
+            _say("broker did not accept the command verdict; optional telemetry skipped")
+
     except Stopped:
         ignore_stop_signals()
         # The job is deleted first: that is what stops the machine.

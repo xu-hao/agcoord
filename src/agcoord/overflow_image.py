@@ -38,7 +38,7 @@ EXIT_NO_VERDICT = 125
 EXIT_RUNTIME_EXCEEDED = 124
 
 
-def report_stage(stage: str, say: Callable[[str], None]) -> bool:
+def report_stage(stage: str, say: Callable[[str], None], *, exit_status: int | None = None) -> bool:
     """Tell the broker that the placed job reached ``stage``, and say whether it accepted.
 
     The broker counts the pool's runtime bound from ``running`` and shows every stage's
@@ -52,7 +52,7 @@ def report_stage(stage: str, say: Callable[[str], None]) -> bool:
         say(f"cannot report stage {stage} to the broker: {STATE_DIR_ENV} is not set")
         return False
     try:
-        CoordinatorClient(state_dir=state_dir, autostart=False).report_overflow_stage(stage)
+        CoordinatorClient(state_dir=state_dir, autostart=False).report_overflow_stage(stage, **({"exit_status": exit_status} if exit_status is not None else {}))
     except (CoordinatorError, OSError) as error:
         say(f"cannot report stage {stage} to the broker: {error}")
         return False

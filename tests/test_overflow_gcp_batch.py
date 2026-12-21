@@ -978,6 +978,7 @@ def test_batch_missing_telemetry_has_bounded_requests_and_no_final_sleep(cloud: 
     monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(cloud.state/'reading'))
     monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'missing-telemetry')
     # The provider has finished. Only the telemetry collection budget advances here.
+    monkeypatch.setattr(batch, 'report_stage', lambda *args, **kwargs: True)
     monkeypatch.setattr(batch, 'follow_job', lambda **kwargs: 'SUCCEEDED')
     monkeypatch.setattr(overflow_image.StopSignals, 'sleep', lambda self, seconds: (sleeps.append(seconds), clock.__setitem__(0, clock[0]+seconds)))
     import time

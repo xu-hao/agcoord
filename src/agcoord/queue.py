@@ -2751,7 +2751,7 @@ class CoordinatorClient:
             raise CoordinatorError("native broker returned an invalid child lease list")
         return result
 
-    def report_overflow_stage(self, stage: str) -> str | None:
+    def report_overflow_stage(self, stage: str, *, exit_status: int | None = None) -> str | None:
         """Report that the placed job this overflow executor carries reached ``stage``.
 
         ``stage`` is ``image-pushed``, ``submitted``, ``scheduled``, or ``running``; the
@@ -2780,6 +2780,7 @@ class CoordinatorClient:
                 str(owner_pid),
                 "--owner-start-token",
                 owner_token,
+                *(("--exit-status", str(exit_status)) if exit_status is not None else ()),
             ),
         )
         if (

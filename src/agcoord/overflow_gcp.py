@@ -197,8 +197,10 @@ class LogRelay:
         is_output: Callable[[dict[str, object]], bool] = lambda entry: True,
         *,
         log_token: str | None = None,
+        request_timeout: float | None = None,
     ) -> None:
         self.gcloud = gcloud
+        self.request_timeout = request_timeout
         self.log_filter = log_filter
         self.is_output = is_output
         self._since = since or "1970-01-01T00:00:00Z"
@@ -236,7 +238,7 @@ class LogRelay:
         sys.stdout.flush()
         return had_gap
 
-    def relay(self) -> int:
+    def relay(self, *, timeout: float | None = None) -> int:
         """Read newly arrived entries, print ready output in sequence, and return item count.
 
         The job's own output goes to standard output unchanged.  Anything else the
@@ -252,6 +254,7 @@ class LogRelay:
             "read",
             query,
             "--order=asc",
+            **({"timeout": timeout or self.request_timeout} if timeout or self.request_timeout else {}),
         )
         received = 0
         wrote_stdout = False
@@ -418,6 +421,7 @@ def follow_job(
     has_pending: Callable[[], bool] = lambda: False,
     flush: Callable[[], bool] = lambda: False,
     on_state: Callable[[str], None] = lambda _state: None,
+    drain_finished: bool = True,
 ) -> str:
     """Relay a running job's output until the job ends, and return its final state.
 
@@ -448,11 +452,13 @@ def follow_job(
             # Called at every observation, so a report the broker did not accept is sent
             # again at the next one.
             on_state(current)
+            if current in finished and not drain_finished:
+                break
             try:
                 relay()
             except ExecutorError:
                 pass
-        for drain_index in range(MAX_LOG_DRAIN_READS):
+        for drain_index in range(MAX_LOG_DRAIN_READS if drain_finished else 0):
             sleep(poll_interval)
             try:
                 printed = relay()

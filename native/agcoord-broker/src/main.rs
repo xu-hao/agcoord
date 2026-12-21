@@ -1423,21 +1423,34 @@ fn parse_overflow_stage(arguments: &[String]) -> Result<(Paths, OverflowStageReq
     let mut state_dir = None;
     let mut run_id = None;
     let mut stage = None;
+    let mut exit_status = None;
     let mut owner_pid = None;
     let mut owner_start_token = None;
     let mut index = 0;
     while index < arguments.len() {
         let option = arguments[index].clone();
         let value = match option.as_str() {
-            "--state-dir" | "--run-id" | "--stage" | "--owner-pid" | "--owner-start-token" => {
-                option_value(arguments, &mut index, &option)?
-            }
+            "--state-dir"
+            | "--run-id"
+            | "--stage"
+            | "--owner-pid"
+            | "--owner-start-token"
+            | "--exit-status" => option_value(arguments, &mut index, &option)?,
             option => return Err(AppError::usage(format!("unknown option: {option}"))),
         };
         match option.as_str() {
             "--state-dir" => state_dir = Some(PathBuf::from(value)),
             "--run-id" => run_id = Some(value),
             "--stage" => stage = Some(value),
+            "--exit-status" => {
+                exit_status = Some(
+                    value
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|v| (0..=255).contains(v))
+                        .ok_or_else(|| AppError::usage("--exit-status must be from 0 to 255"))?,
+                )
+            }
             "--owner-pid" => {
                 owner_pid = Some(
                     value
@@ -1457,6 +1470,7 @@ fn parse_overflow_stage(arguments: &[String]) -> Result<(Paths, OverflowStageReq
         Paths::new(&state_dir).configured()?,
         OverflowStageRequest {
             run_id: run_id.ok_or_else(|| AppError::usage("--run-id is required"))?,
+            exit_status,
             stage: stage.ok_or_else(|| AppError::usage("--stage is required"))?,
             owner_pid: owner_pid.ok_or_else(|| AppError::usage("--owner-pid is required"))?,
             owner_start_token: owner_start_token
