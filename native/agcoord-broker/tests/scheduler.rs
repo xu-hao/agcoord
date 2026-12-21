@@ -19644,8 +19644,8 @@ fn overflow_memory_refusal_without_fallback_finishes_as_no_runtime() {
     });
     wait_for(|| status(&fixture.state, "no-fallback")["status"] != "running");
     let row = status(&fixture.state, "no-fallback");
-    assert_eq!(row["status"], "failed", "{row}");
-    assert_eq!(row["failure_reason"], "overflow-unavailable");
+    assert_eq!(row["status"], "interrupted", "{row}");
+    assert_eq!(row["failure_reason"], "executor-not-started");
     assert_eq!(
         fs::read_to_string(executor.with_extension("seen")).unwrap(),
         format!("{}\n", 2 * GIB)

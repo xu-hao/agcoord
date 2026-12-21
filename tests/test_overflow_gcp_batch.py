@@ -941,3 +941,17 @@ def test_batch_executor_collects_final_kernel_reading_after_container_exit(cloud
     steps = cloud.job()["taskGroups"][0]["taskSpec"]["runnables"]
     assert len(steps) == 3 and steps[-1]["alwaysRun"]
     assert "container" not in steps[-1]
+
+
+def test_batch_prepare_failure_is_refusal_not_command_verdict(cloud: Cloud):
+    result = cloud.state / 'memory-refusal'
+    cloud.answer('states', ['RUNNING', 'FAILED'])
+    (cloud.state / 'exit-code').write_text('1')
+    completed = cloud.run('true', AGCOORD_OVERFLOW_READING=str(result),
+                          AGCOORD_OVERFLOW_ATTEMPT='prepare-failed')
+    assert completed.returncode == 123, completed.stderr
+    refusal = json.loads(result.read_text())
+    assert refusal['attempt'] == 'prepare-failed'
+    assert refusal['unavailable'] is True
+    assert refusal['reason']
+    assert 'running' not in (cloud.state / 'stages.log').read_text().splitlines()

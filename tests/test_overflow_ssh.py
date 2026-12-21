@@ -1162,3 +1162,10 @@ def test_released_client_executor_runs_submitted_claim(destination: Destination,
         print((state/'logs'/f'{run_id}.log').read_text())
     finally:
         running.stop()
+
+
+def test_unmeasured_ssh_uses_no_management_helper(destination: Destination):
+    from agcoord.overflow_memory import MANAGEMENT_IMAGE
+    completed = destination.run('true')
+    assert completed.returncode == 0, completed.stderr
+    assert not any(MANAGEMENT_IMAGE in call for call in destination.calls(remote=True))
