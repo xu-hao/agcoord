@@ -12,7 +12,8 @@ from agcoord.overflow_image import ContainerLimits
 
 
 @pytest.mark.parametrize('status', [0, 137])
-def test_docker_group_helper_retains_bounded_peak_without_sudo(tmp_path, monkeypatch, status):
+@pytest.mark.parametrize('restriction', ['none', 'manager-permission', 'private-bus', 'chroot'])
+def test_docker_group_helper_retains_bounded_peak_without_sudo(tmp_path, monkeypatch, status, restriction):
     binary=tmp_path/'bin'; binary.mkdir()
     root=tmp_path/'cgroups'; root.mkdir()
     events=tmp_path/'events'
@@ -31,6 +32,11 @@ elif args[0]=='run' and any('@sha256:' in a for a in args):
  action=args[i+6]
  with open(os.environ['DOUBLE_EVENTS'],'a') as f:f.write(action+'\\n')
  os.environ['DOUBLE_HELPER']='1'
+ os.environ['DOUBLE_SYS_ADMIN']=str('--cap-add=SYS_ADMIN' in args)
+ for name in ['SYSTEMD_IGNORE_CHROOT','SYSTEMD_IN_CHROOT','SYSTEMD_OFFLINE','SYSTEMCTL_FORCE_BUS','DBUS_SYSTEM_BUS_ADDRESS']: os.environ.pop(name,None)
+ for option in args:
+  if option.startswith('--env='):
+   name,value=option[6:].split('=',1);os.environ[name]=value
  os.execvp('sh',['sh','-c',script,*args[i+5:]])
 elif args[0]=='run':
  assert '--rm' not in args
@@ -54,6 +60,8 @@ else:raise SystemExit(1)
         'busctl':f'''#!{sys.executable}
 import os,sys
 from pathlib import Path
+if os.environ['DOUBLE_RESTRICTION']=='manager-permission' and os.environ.get('DOUBLE_SYS_ADMIN')!='True':
+ print('Call failed: Access denied',file=sys.stderr);raise SystemExit(1)
 args=sys.argv;unit=next(a for a in args if a.startswith('agcoord') and a.endswith('.slice'))
 limit=args[args.index('MemoryMax')+2]
 p=Path(os.environ['DOUBLE_CGROUP'])/unit;p.mkdir()
@@ -63,6 +71,10 @@ for name,value in [('memory.max',limit),('memory.peak','0'),('memory.events','oo
 import os,sys,shutil
 from pathlib import Path
 args=sys.argv[1:]
+if os.environ['DOUBLE_RESTRICTION']=='private-bus' and os.environ.get('SYSTEMCTL_FORCE_BUS')!='1':
+ print('Failed to connect to system scope bus via local transport: No data available',file=sys.stderr);raise SystemExit(1)
+if os.environ['DOUBLE_RESTRICTION']=='chroot' and args[0] in ['start','stop'] and os.environ.get('SYSTEMD_IGNORE_CHROOT')!='1' and os.environ.get('SYSTEMD_IN_CHROOT')!='0':
+ print('Running in chroot, ignoring command',file=sys.stderr);raise SystemExit(0)
 if args[0]=='show':print('/'+args[1])
 elif args[0]=='stop':shutil.rmtree(Path(os.environ['DOUBLE_CGROUP'])/args[1])
 ''',
@@ -73,6 +85,7 @@ elif args[0]=='stop':shutil.rmtree(Path(os.environ['DOUBLE_CGROUP'])/args[1])
     monkeypatch.setenv('DOUBLE_CGROUP',str(root))
     monkeypatch.setenv('DOUBLE_STATUS',str(status))
     monkeypatch.setenv('DOUBLE_EVENTS',str(events))
+    monkeypatch.setenv('DOUBLE_RESTRICTION',restriction)
     result=tmp_path/'reading'
     monkeypatch.setenv('AGCOORD_OVERFLOW_READING',str(result))
     monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT','attempt')

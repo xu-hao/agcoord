@@ -19360,3 +19360,75 @@ fn overflow_memory_refusal_rechecks_new_executor_or_destination() {
         );
     }
 }
+
+#[test]
+fn overflow_memory_declaration_rechecks_python_package_changed_in_place() {
+    for module in ["overflow_ssh", "overflow_gcp_batch"] {
+        let mut fixture = LearnedClaimsFixture::new();
+        fixture.seed();
+        let search = fixture._directory.path().join("python-modules");
+        let package = search.join("agcoord");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("__init__.py"), "").unwrap();
+        let source = package.join(format!("{module}.py"));
+        let install = |mode: &str| {
+            fs::write(&source, fs::read(memory_executor(&fixture, mode)).unwrap()).unwrap();
+        };
+        install("undeclared");
+        restart_learned_overflow(
+            &mut fixture,
+            json!([{
+                "name":"python-package", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+                "executor":["/usr/bin/python3","-m",format!("agcoord.{module}")],"wait_threshold":0,"max_runtime":600
+            }]),
+            GIB,
+        );
+        let submit = |run_id: &str| {
+            let result = submit_with_resources_and_environment(
+                &fixture.state,
+                &Submission {
+                    run_id,
+                    kind: "check",
+                    repository: "repo-a",
+                    checkout: &fixture.checkout,
+                    command: fixture.command(),
+                    gate_run_id: None,
+                },
+                &[
+                    ("cpu", 1),
+                    ("memory", 8 * GIB),
+                    ("tmpfs", GIB),
+                    ("tmpfs_inodes", 128),
+                ],
+                &[
+                    ("_AGCOORD_OVERFLOW", "1"),
+                    ("PYTHONPATH", search.to_str().unwrap()),
+                ],
+            );
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            wait_status(&fixture.state, run_id, "passed")
+        };
+        assert_eq!(submit("before-upgrade")["memory_retry"], false);
+        // Same interpreter, argv, environment and package path; only loaded code changes.
+        fs::write(
+            &source,
+            fs::read(memory_executor(&fixture, "valid")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(submit("after-upgrade")["memory_retry"], true);
+        fs::write(
+            &source,
+            fs::read(memory_executor(&fixture, "undeclared")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(submit("after-support-removed")["memory_retry"], false);
+        assert_eq!(
+            fs::read_to_string(source.with_extension("py.seen")).unwrap(),
+            format!("{}\n{}\n{}\n{}\n", 8 * GIB, 2 * GIB, 8 * GIB, 8 * GIB)
+        );
+    }
+}
