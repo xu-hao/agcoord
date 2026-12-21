@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: harden how an admitted job starts Bubblewrap. The `agcoord-bwrap` AppArmor profile
+  now permits executable file mappings only under `/usr`, `/lib`, `/lib32`, and `/lib64`. To
+  prevent job-controlled libraries from running with the sandbox builder's namespace and capability
+  rights, admitted jobs must have no write access anywhere in those trees, including `/usr/local`.
+  System libraries in the allowed trees can still be mapped. The transition preserves the job
+  environment, including `TMPDIR` when the broker provisions managed scratch, and admitted jobs
+  still get one working level of Bubblewrap. An operator installs the updated policy on a managed
+  host.
 - Fixed: the overflow executors no longer fill the broker's machine with images and build cache.
   A Google Cloud executor removes its local copy of a job's image once Batch or Cloud Run has
   accepted the job, and at the latest when the job ends however it ends; every executor keeps only
