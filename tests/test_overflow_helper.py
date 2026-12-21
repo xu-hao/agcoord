@@ -12,7 +12,7 @@ from agcoord.overflow_image import ContainerLimits
 
 
 @pytest.mark.parametrize('status', [0, 137])
-@pytest.mark.parametrize('restriction', ['none', 'manager-permission', 'private-bus', 'chroot', 'bus-policy', 'properties-policy', 'timer-private-bus'])
+@pytest.mark.parametrize('restriction', ['none', 'manager-permission', 'private-bus', 'chroot', 'bus-policy', 'properties-policy', 'timer-private-bus', 'timer-arguments'])
 def test_docker_group_helper_retains_bounded_peak_without_sudo(tmp_path, monkeypatch, status, restriction):
     binary=tmp_path/'bin'; binary.mkdir()
     root=tmp_path/'cgroups'; root.mkdir()
@@ -70,6 +70,8 @@ if os.environ['DOUBLE_RESTRICTION']=='manager-permission' and os.environ.get('DO
 if os.environ['DOUBLE_RESTRICTION']=='bus-policy' and os.environ.get('DOUBLE_BUS_ALLOWED')!='True':
  print('Call failed: Access denied',file=sys.stderr);raise SystemExit(1)
 args=sys.argv
+if os.environ['DOUBLE_RESTRICTION']=='timer-arguments' and '-c' in args and '--' not in args[:args.index('call')]:
+ print("busctl: invalid option -- 'c'",file=sys.stderr);raise SystemExit(1)
 if args[args.index('StartTransientUnit')+2].endswith('.timer'):
  assert 'ExecStartEx' in args and 'no-env-expand' in args
  raise SystemExit(0)
