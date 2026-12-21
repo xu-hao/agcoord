@@ -5,11 +5,18 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
-- Fixed: `scripts/verify-release-candidate` now refuses a Python wheel or source distribution
-  containing any member that others cannot read (files require `o+r`; directories require `o+r`
-  and `o+x`). The check runs first on each archive and lists every offending member with its
-  four-digit octal mode. #624 — Build the sdist and wheel with the same file modes whatever the
-  umask.
+- Fixed: the Python sdist and wheel are now built with `flit_core` instead of `setuptools`, so
+  every file in them has mode `0644`, or `0755` for an executable script, whatever the umask.
+  The sdist no longer contains `MANIFEST.in`, `setup.cfg`, or the `egg-info` directory, and the
+  wheel has no `top_level.txt`. `scripts/verify-release-candidate` now refuses Python archive
+  members whose mode is not exactly `0644` (regular files and generated metadata) or `0755`
+  (executable files and directories) with no setuid, setgid, or sticky bit, refuses tracked files
+  whose executable bit disagrees with git (`git ls-files -s`), refuses files others cannot read,
+  refuses symlinks unless git tracks that path as `120000` with the same target, and refuses
+  untracked sdist or `agcoord/` package members (generated metadata such as `PKG-INFO` and
+  `.dist-info/` excepted). It reads `entry_points.txt` with `=` as the sole delimiter per the
+  entry points specification. #624 — Build the sdist and wheel with the same file modes whatever
+  the umask.
 
 - Security: harden how an admitted job starts Bubblewrap. The `agcoord-bwrap` AppArmor profile
   now permits executable file mappings only under `/usr`, `/lib`, `/lib32`, and `/lib64`. To
