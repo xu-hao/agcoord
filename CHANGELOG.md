@@ -10,6 +10,21 @@ versioning; dates use ISO 8601.
   completed verdicts. Declaration caches distinguish executor environments, destination
   cooldowns wake waiting rows, and package probes have bounded process-group lifetimes.
   Measured SSH containers auto-remove; exact recorded slices replace timer-based cleanup.
+- Fixed: the Python sdist and wheel are now built with `flit_core` instead of `setuptools`, so
+  every file in them has mode `0644`, or `0755` for an executable script, whatever the umask.
+  The sdist no longer contains `MANIFEST.in`, `setup.cfg`, or the `egg-info` directory, and the
+  wheel has no `top_level.txt`. `scripts/verify-release-candidate` now refuses Python archive
+  members whose mode is not exactly `0644` (regular files and generated metadata) or `0755`
+  (executable files and directories) with no setuid, setgid, or sticky bit, refuses tracked files
+  whose executable bit disagrees with git (`git ls-files -s`), refuses files others cannot read,
+  refuses symlinks unless git tracks that path as `120000` with the same target, requires the
+  sdist top-level member to be a `0755` directory, and refuses untracked sdist members, untracked
+  wheel members inside `agcoord/`, and wheel members outside `agcoord/` and
+  `agcoord-<version>.dist-info/` (generated metadata such as `PKG-INFO` and the matching
+  `.dist-info/` excepted). It reads `entry_points.txt` with `=` as the sole delimiter per the
+  entry points specification. #624 — Build the sdist and wheel with the same file modes whatever
+  the umask.
+
 - New: `agc image prepare` builds or fetches the image a repository declares in
   `.agcoord/overflow.json` and unpacks it once on this machine, below `images/` in the state
   directory. Every use checks the copy, and a damaged one is unpacked again. A failing step is tried
