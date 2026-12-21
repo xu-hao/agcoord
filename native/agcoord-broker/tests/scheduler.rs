@@ -19727,3 +19727,43 @@ fn overflow_memory_cooldown_survives_different_job_metadata() {
         format!("{}\n{}\n{}\n", 2 * GIB, 8 * GIB, 8 * GIB)
     );
 }
+
+#[test]
+fn overflow_memory_finished_command_survives_telemetry_past_runtime_bound() {
+    let mut fixture = LearnedClaimsFixture::new();
+    let executor = fixture._directory.path().join("agc");
+    let reported = fixture._directory.path().join("command-result");
+    let release = fixture._directory.path().join("telemetry-release");
+    let _release = ReleaseFiles(vec![release.clone()]);
+    fs::write(&executor,format!(r#"#!/bin/sh
+if [ "$2" = --describe-memory ]; then echo '{{"memory_readings":1}}'; exit 0; fi
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+report() {{ '{broker}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" "$@"; }}
+report --stage running || exit 125
+report --stage command-finished --exit-status 0
+status=$?
+echo "$status" > '{reported}'
+[ "$status" = 0 ] || exit 125
+trap 'exit 143' TERM
+while [ ! -e '{release}' ]; do {alive} || exit 125; sleep 0.02; done
+exit 0
+"#,broker=BROKER,reported=reported.display(),release=release.display(),alive=shell_test_alive())).unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"collecting", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-gcp-batch"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    set_overflow_clock(&fixture.state, 0);
+    submit_measured_overflow(&fixture, "telemetry-after-success");
+    wait_for(|| reported.exists());
+    assert_eq!(fs::read_to_string(&reported).unwrap().trim(), "0");
+    // Provider verdict is already recorded; collector expiry must preserve it.
+    set_overflow_clock(&fixture.state, 601);
+    let ended = wait_status(&fixture.state, "telemetry-after-success", "passed");
+    assert!(ended["failure_reason"].is_null(), "{ended}");
+    assert_eq!(ended["exit_status"], 0);
+}
