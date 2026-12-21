@@ -77,7 +77,7 @@ def test_parent_counters_survive_child_removal_and_batch_final_step(tmp_path, mo
     group = root / unit('attempt-one')
     import sys
     programs = {
-        'docker': '#!/bin/sh\necho systemd\n',
+        'docker': '#!/bin/sh\n[ "$1" != info ] || echo systemd\n',
         'id': '#!/bin/sh\necho 0\n',
         'busctl': f'''#!{sys.executable}
 from pathlib import Path
@@ -86,12 +86,12 @@ Path({str(group.with_suffix('.pending'))!r}).touch()
         'systemctl': f'''#!{sys.executable}
 import sys, shutil
 from pathlib import Path
-if 'show' in sys.argv: print('/{group.name}')
+if 'show' in sys.argv: print('agcoord-memory-expiry=0' if '--property=Description' in sys.argv else '/{group.name}')
 elif 'start' in sys.argv:
     p=Path({str(group)!r});p.mkdir()
     for name,value in [('memory.max','1024'),('memory.peak','0'),('memory.events','oom_kill 0\\n')]:
         (p/name).write_text(value)
-else: shutil.rmtree({str(group)!r})
+elif sys.argv[-1].endswith('.slice'): shutil.rmtree({str(group)!r})
 ''',
     }
     for name, content in programs.items():
@@ -120,7 +120,7 @@ else: shutil.rmtree({str(group)!r})
     assert not group.exists()
     class CloudDouble:
         project = 'test-project'
-        def json(self, *args):
+        def json(self, *args, **kwargs):
             assert args[:2] == ('logging', 'read')
             return [
                 {'textPayload': json.dumps(result)},  # carried output cannot qualify
@@ -213,14 +213,14 @@ def test_later_connection_removes_only_expired_owned_slices(tmp_path, monkeypatc
     binary.mkdir()
     removed = tmp_path / 'removed'
     programs = {
-        'id':'echo 0', 'docker':'echo systemd',
+        'id':'echo 0', 'docker':'[ "$1" != info ] || echo systemd',
         'systemctl': '''case "$1" in
 list-units) printf '%s\\n' agcoordold.slice agcoordlive.slice agcoordother.slice;;
 show) case "$2" in
 agcoordold.slice) echo agcoord-memory-expiry=100;;
 agcoordlive.slice) echo agcoord-memory-expiry=300;;
 agcoordother.slice) echo unrelated;; esac;;
-stop) echo "$2" >> "$REMOVED";;
+stop) case "$2" in *.slice) echo "$2" >> "$REMOVED";; esac;;
 esac''',
     }
     for name, body in programs.items():
@@ -265,7 +265,7 @@ show) case "$2" in
 agcoordold.slice) echo agcoord-memory-expiry=100;;
 agcoordlive.slice) echo agcoord-memory-expiry=300;;
 agcoordother.slice) echo unrelated;; esac;;
-stop) echo "$2" >> "$REMOVED";;
+stop) case "$2" in *.slice) echo "$2" >> "$REMOVED";; esac;;
 esac
 ''',
         'docker': f'''#!{sys.executable}
@@ -277,9 +277,11 @@ elif args[0]=='ps':
  print('owned\\nlive\\nforeign')
 elif args[0]=='inspect':
  name=args[-1]
- unit='agcoordold.slice' if name in ['owned','foreign'] else 'agcoordlive.slice'
+ unit={{'owned':'agcoordold.slice','foreign':'agcoordother.slice','live':'agcoordlive.slice'}}[name]
  labels={{'agcoord.memory-owner':'v1','agcoord.memory-unit':unit}} if name!='foreign' else {{}}
- print(json.dumps([{{'Id':name,'Config':{{'Labels':labels}},'HostConfig':{{'CgroupParent':unit}},'State':{{'Running':{not exited!r}}}}}]))
+ assert '--format' in args
+ print('|'.join([labels.get('agcoord.memory-owner',''),labels.get('agcoord.memory-unit',''),unit]))
+elif args[0]=='images': pass
 elif args[0]=='rm':
  with open(os.environ['REMOVED'],'a') as f: f.write(args[-1]+'\\n')
 else: raise SystemExit(1)
@@ -297,37 +299,69 @@ else: raise SystemExit(1)
 
 
 def test_prepared_parent_schedules_destination_expiry_without_an_observer(tmp_path, monkeypatch):
-    """A lost SSH session cannot make expiry depend on another connection."""
+    """Execute the scheduled action before/after expiry, without a second connection."""
     import sys
     from agcoord.overflow_memory import PARENT_SCRIPT, unit
-    root=tmp_path/'cgroup'; root.mkdir()
-    binary=tmp_path/'bin'; binary.mkdir()
-    scheduled=tmp_path/'scheduled'
-    group=root/unit('orphan')
-    programs={
-        'id':'#!/bin/sh\necho 0\n',
-        'docker':'#!/bin/sh\necho systemd\n',
-        'busctl':f'''#!{sys.executable}
+    root = tmp_path / 'cgroup'; root.mkdir()
+    binary = tmp_path / 'bin'; binary.mkdir()
+    scheduled = tmp_path / 'scheduled'
+    removed = tmp_path / 'removed'
+    uptime = tmp_path / 'uptime'; uptime.write_text('0.00 0.00\n')
+    group = root / unit('orphan')
+    programs = {
+        'id': '#!/bin/sh\necho 0\n',
+        'docker': f'''#!{sys.executable}
+import sys
 from pathlib import Path
-p=Path({str(group)!r});p.mkdir()
+args=sys.argv[1:]
+if args[0]=='info': print('systemd')
+elif args[0]=='ps':
+ assert '--all' in args
+ print('owned')
+elif args[0]=='inspect': print('v1|{group.name}|{group.name}')
+elif args[0]=='images': print('owned-image')
+elif args[:2]==['image','inspect']: print('v1|{group.name}')
+elif args[0] in ['rm','rmi']:
+ with Path({str(removed)!r}).open('a') as f: f.write(args[-1]+'\\n')
+else: raise SystemExit(1)
+''',
+        'busctl': f'''#!{sys.executable}
+from pathlib import Path
+p=Path({str(group)!r}); p.mkdir()
 for name,value in [('memory.max','1024'),('memory.peak','0'),('memory.events','oom_kill 0\\n')]: (p/name).write_text(value)
 ''',
-        'systemctl':f'#!/bin/sh\nif [ "$1" = show ]; then echo /{group.name}; fi\n',
-        'systemd-run':f'''#!{sys.executable}
+        'systemctl': f'''#!{sys.executable}
+import sys,shutil
+from pathlib import Path
+if sys.argv[1]=='show': print('agcoord-memory-expiry=90' if '--property=Description' in sys.argv else '/{group.name}')
+elif sys.argv[1]=='stop':
+ with Path({str(removed)!r}).open('a') as f: f.write(sys.argv[2]+'\\n')
+ if sys.argv[2].endswith('.slice'): shutil.rmtree({str(group)!r})
+''',
+        'systemd-run': f'''#!{sys.executable}
 import json,sys
 from pathlib import Path
 Path({str(scheduled)!r}).write_text(json.dumps(sys.argv[1:]))
 ''',
     }
-    for name,body in programs.items():
-        (binary/name).write_text(body);(binary/name).chmod(0o755)
-    monkeypatch.setenv('PATH',str(binary)+os.pathsep+os.environ['PATH'])
-    result=subprocess.run(['sh','-c',PARENT_SCRIPT.replace('/sys/fs/cgroup',str(root)),
-                           'test','prepare',group.name,'1024','docker','90'],capture_output=True)
-    assert result.returncode==0, result.stderr
+    for name, body in programs.items():
+        (binary / name).write_text(body); (binary / name).chmod(0o755)
+    monkeypatch.setenv('PATH', str(binary) + os.pathsep + os.environ['PATH'])
+    script = PARENT_SCRIPT.replace('/sys/fs/cgroup', str(root)).replace('/proc/uptime', str(uptime))
+    result = subprocess.run(['sh', '-c', script, 'test', 'prepare', group.name, '1024', 'docker', '90'], capture_output=True)
+    assert result.returncode == 0, result.stderr
     assert scheduled.exists(), 'preparation must arm destination-side cleanup'
-    args=json.loads(scheduled.read_text())
-    assert '--on-active=90s' in args
-    assert '--collect' in args
-    assert '/bin/sh' in args
-    assert 'expire' in args
+    args = json.loads(scheduled.read_text())
+    assert '--on-active=90s' in args and '--collect' in args
+    action = args[args.index('/bin/sh'):]
+    assert 'expire' in action
+    # The executor is gone. Only the timer's fixed destination program executes.
+    uptime.write_text('89.00 0.00\n')
+    subprocess.run(action, check=True, capture_output=True)
+    assert group.exists() and not removed.exists()
+    uptime.write_text('90.00 0.00\n')
+    subprocess.run(action, check=True, capture_output=True)
+    assert not group.exists()
+    assert set(removed.read_text().splitlines()) == {
+        'owned', 'owned-image', group.name, group.name.removesuffix('.slice') + '-expiry.timer'
+    }
