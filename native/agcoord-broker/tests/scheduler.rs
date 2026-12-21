@@ -19767,3 +19767,86 @@ exit 0
     assert!(ended["failure_reason"].is_null(), "{ended}");
     assert_eq!(ended["exit_status"], 0);
 }
+
+#[test]
+fn overflow_memory_finished_collector_does_not_expire_later_land_work() {
+    let mut fixture = LearnedClaimsFixture::new();
+    let executor = fixture._directory.path().join("agc");
+    let wrapper = fixture._directory.path().join("land-wrapper");
+    let between = fixture._directory.path().join("between-gates");
+    let proceed = fixture._directory.path().join("proceed");
+    let report = fixture._directory.path().join("report");
+    let _release = ReleaseFiles(vec![proceed.clone()]);
+    fs::write(&executor, format!(r#"#!/bin/sh
+if [ "$2" = --describe-memory ]; then echo '{{"memory_readings":1}}'; exit 0; fi
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+report() {{ '{BROKER}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" "$@"; }}
+report --stage running || exit 125
+report --stage command-finished --exit-status 0 || exit 125
+exit 0
+"#)).unwrap();
+    fs::write(&wrapper,format!(r#"#!/bin/sh
+while [ "$1" != -- ]; do shift; done
+shift
+"$@" || exit 125
+trap 'echo stopped > "{report}"; exit 143' TERM
+: > '{between}'
+while [ ! -e '{proceed}' ]; do {alive} || exit 125; sleep 0.02; done
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+'{BROKER}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" --stage scheduled
+code=$?; echo "$code" > '{report}'; exit "$code"
+"#,report=report.display(),between=between.display(),proceed=proceed.display(),alive=shell_test_alive())).unwrap();
+    for file in [&executor, &wrapper] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"collecting","capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-gcp-batch"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    set_overflow_clock(&fixture.state, 0);
+    let submitted = submit_with_resources_and_environment(
+        &fixture.state,
+        &Submission {
+            run_id: "land-after-collector",
+            kind: "land",
+            repository: "repo-a",
+            checkout: &fixture.checkout,
+            command: vec!["true".into()],
+            gate_run_id: None,
+        },
+        &[
+            ("cpu", 1),
+            ("memory", 8 * GIB),
+            ("tmpfs", GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_LAND_PYTHON", wrapper.to_str().unwrap()),
+        ],
+    );
+    assert!(
+        submitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&submitted.stderr)
+    );
+    wait_for(|| between.exists());
+    // The collector has exited and been reaped by its land worker. A subsequent
+    // phase still has the original runtime budget, not the collector's grace.
+    set_overflow_clock(&fixture.state, 31 + CLOCK_MARGIN);
+    fs::write(&proceed, "go").unwrap();
+    assert_eq!(
+        String::from_utf8(wait_for_nonempty_file(&report))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    assert_eq!(
+        wait_status(&fixture.state, "land-after-collector", "passed")["exit_status"],
+        0
+    );
+}
