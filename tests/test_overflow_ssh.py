@@ -1143,14 +1143,53 @@ def test_released_client_executor_runs_submitted_claim(destination: Destination,
     for key in list(environment):
         if key.startswith('AGCOORD_'):
             del environment[key]
-    try:
-        run_id = client.submit(['cat'], checkout=str(destination.repository),
-            label='released client compatibility', resources={'cpu':2,'memory':8*1024**3},
-            environment=environment, overflow=True, runtimes=['released'])
+    def terminal_for(run_id):
         def terminal():
             row = client.status(run_id)
             return row if row['status'] in {'passed','failed','interrupted'} else None
-        row = wait_for(terminal, 'released executor did not finish', timeout=60)
+        return wait_for(terminal, 'executor did not finish', timeout=60)
+    try:
+        # Establish three measured samples through normal admissions, never database edits.
+        running.stop()
+        config_path = state/'config.json'
+        config = json.loads(config_path.read_text())
+        seed = tmp_path/'agc'
+        seed.write_text(f'''#!{sys.executable}
+import json, os, pathlib, sys
+if '--describe-memory' in sys.argv:
+    print('{{"memory_readings":1}}'); raise SystemExit(0)
+limit=json.loads(os.environ['AGCOORD_OVERFLOW_RESOURCES'])['memory']
+pathlib.Path(os.environ['AGCOORD_OVERFLOW_READING']).write_text(json.dumps(dict(
+    attempt=os.environ['AGCOORD_OVERFLOW_ATTEMPT'], limit=limit, peak=1073741824, oom_kill=0)))
+''')
+        seed.chmod(0o755)
+        original_executor = config['overflow_pools'][0]['executor']
+        config['overflow_pools'][0]['executor'] = [str(seed),'overflow-ssh']
+        config_path.write_text(json.dumps(config))
+        client = running.start()
+        for index in range(3):
+            warmup = client.submit(['cat'], checkout=str(destination.repository),
+                label='measured compatibility history', resources={'cpu':2,'memory':8*1024**3},
+                environment=environment, overflow=True, runtimes=['released'])
+            assert terminal_for(warmup)['status'] == 'passed'
+        running.stop()
+        config['overflow_pools'][0]['executor'] = original_executor
+        config_path.write_text(json.dumps(config))
+        client = running.start()
+        request = tmp_path/'released-request.json'
+        request.write_text(json.dumps(dict(state=str(state), checkout=str(destination.repository), environment=environment)))
+        released = subprocess.run([str(Path(executable).with_name('python')), '-I', '-c',
+            "import agcoord,json,sys; from agcoord.queue import CoordinatorClient; "
+            "assert agcoord.__version__ == '0.17.1'; a=json.load(open(sys.argv[1])); "
+            "c=CoordinatorClient(state_dir=a['state'],autostart=False); "
+            "print(c.submit(['cat'],checkout=a['checkout'],label='released submitter and executor',"
+            "resources={'cpu':2,'memory':8589934592},environment=a['environment'],overflow=True,runtimes=['released']))",
+            str(request)], capture_output=True, text=True, check=True)
+        run_id = released.stdout.strip()
+        row = terminal_for(run_id)
+        assert row['learned_resources']['memory'] == 2*1024**3
+        assert row['claim_basis']['memory']['samples'] >= 3
+        # Both submission serialization and execution came from the installed wheel.
         assert row['status'] == 'passed', (row, (state/'logs'/f'{run_id}.log').read_text())
         runs = [call for call in destination.calls(remote=True) if call[0] == 'run']
         assert len(runs) == 1
