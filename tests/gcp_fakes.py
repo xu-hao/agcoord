@@ -780,6 +780,8 @@ class Cloud:
             "AGCOORD_OVERFLOW_CONTRACT": json.dumps(CONTRACT),
         }
         environment.update(overrides)
+        if environment.get('AGCOORD_OVERFLOW_READING') or os.environ.get('AGCOORD_OVERFLOW_READING'):
+            environment['AGCOORD_OVERFLOW_PREPARATION'] = str(self.state/'preparation')
         return environment
 
     def command(self, *command: str, options: tuple[str, ...] = ()) -> list[str]:

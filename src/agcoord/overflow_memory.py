@@ -16,9 +16,31 @@ def enabled() -> bool:
     return 'AGCOORD_OVERFLOW_READING' in os.environ
 
 
+def protocol() -> bool:
+    return 'AGCOORD_OVERFLOW_PREPARATION' in os.environ
+
+
 def clear() -> None:
-    if enabled():
-        Path(os.environ['AGCOORD_OVERFLOW_READING']).unlink(missing_ok=True)
+    for key in ('AGCOORD_OVERFLOW_READING', 'AGCOORD_OVERFLOW_PREPARATION'):
+        if key in os.environ:
+            Path(os.environ[key]).unlink(missing_ok=True)
+
+
+def record_preparation(prepared: bool) -> None:
+    if protocol():
+        Path(os.environ['AGCOORD_OVERFLOW_PREPARATION']).write_text(json.dumps({
+            'attempt': os.environ['AGCOORD_OVERFLOW_ATTEMPT'], 'prepared': prepared}))
+
+
+def refused() -> bool:
+    if not protocol():
+        return False
+    try:
+        value = json.loads(Path(os.environ['AGCOORD_OVERFLOW_PREPARATION']).read_text())
+        return value.get('attempt') == os.environ['AGCOORD_OVERFLOW_ATTEMPT'] and (
+            value.get('unavailable') is True or value.get('prepared') is False)
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def reading(value: object, limit: int) -> dict:
@@ -152,7 +174,7 @@ def batch_script(action: str, attempt: str, limit: int) -> str:
 
 
 def unavailable(reason: str) -> None:
-    target = Path(os.environ['AGCOORD_OVERFLOW_READING'])
+    target = Path(os.environ['AGCOORD_OVERFLOW_PREPARATION'])
     target.write_text(json.dumps({'attempt': os.environ['AGCOORD_OVERFLOW_ATTEMPT'], 'unavailable': True, 'reason': reason}))
 
 

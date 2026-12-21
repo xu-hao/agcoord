@@ -271,15 +271,14 @@ pub fn begin(connection: &Connection, run: &RunRecord, pool: &Pool, paths: &Path
             params![run.run_id],
         )
         .map_err(map_database_error)?;
-    let _ = std::fs::remove_file(file(paths, run));
-    if !disabled(connection, pool, run)?
-        && measures(pool, &run.environment)
-        && memory(run).is_some()
-    {
-        connection.execute("UPDATE overflow_memory_backoff SET probe_run_id=?2, identity=?3, failures=CASE WHEN identity=?3 THEN failures ELSE 0 END WHERE destination=?1",
-            params![destination_key(pool),run.run_id,identity(pool,&run.environment).0]).map_err(map_database_error)?;
-
-        connection.execute("INSERT INTO overflow_memory_attempts(run_id,token,destination,identity) VALUES (?1,lower(hex(randomblob(16))),?2,?3)",params![run.run_id,destination_key(pool),identity(pool,&run.environment).0]).map_err(map_database_error)?;
+    remove_file(paths, run);
+    if measures(pool, &run.environment) {
+        let measured = !disabled(connection, pool, run)? && memory(run).is_some();
+        if measured {
+            connection.execute("UPDATE overflow_memory_backoff SET probe_run_id=?2, identity=?3, failures=CASE WHEN identity=?3 THEN failures ELSE 0 END WHERE destination=?1",
+                params![destination_key(pool),run.run_id,identity(pool,&run.environment).0]).map_err(map_database_error)?;
+        }
+        connection.execute("INSERT INTO overflow_memory_attempts(run_id,token,destination,identity,measured) VALUES (?1,lower(hex(randomblob(16))),?2,?3,?4)",params![run.run_id,destination_key(pool),identity(pool,&run.environment).0,measured]).map_err(map_database_error)?;
     }
     Ok(())
 }
@@ -292,9 +291,19 @@ pub fn environment(
     if let Some(token) = token(connection, run)? {
         env.insert("AGCOORD_OVERFLOW_ATTEMPT".into(), token);
         env.insert(
-            "AGCOORD_OVERFLOW_READING".into(),
-            file(paths, run).to_string_lossy().into_owned(),
+            "AGCOORD_OVERFLOW_PREPARATION".into(),
+            paths
+                .logs
+                .join(format!("{}.preparation.json", run.run_id))
+                .to_string_lossy()
+                .into_owned(),
         );
+        if measured(connection, run)? {
+            env.insert(
+                "AGCOORD_OVERFLOW_READING".into(),
+                file(paths, run).to_string_lossy().into_owned(),
+            );
+        }
     }
     Ok(())
 }
@@ -309,6 +318,9 @@ pub fn collect(connection: &Connection, run: &RunRecord, paths: &Paths) -> Resul
     let Some(token) = token(connection, run)? else {
         return Ok(true);
     };
+    if !measured(connection, run)? {
+        return Ok(false);
+    }
     let Some(name) = memory(run) else {
         return Ok(false);
     };
@@ -382,6 +394,7 @@ pub fn forget(connection: &Connection, run: &RunRecord) -> Result<()> {
 }
 pub fn remove_file(paths: &Paths, run: &RunRecord) {
     let _ = std::fs::remove_file(file(paths, run));
+    let _ = std::fs::remove_file(paths.logs.join(format!("{}.preparation.json", run.run_id)));
 }
 
 fn destination_key(pool: &Pool) -> String {
@@ -419,31 +432,54 @@ pub fn row_state(connection: &Connection, row: &Value, pools: &[Pool]) -> Result
         None => Ok(Value::Null),
     }
 }
-fn refusal_reason(connection: &Connection, run: &RunRecord, logs: &Path) -> Result<Option<String>> {
+fn preparation(connection: &Connection, run: &RunRecord, logs: &Path) -> Result<Option<Value>> {
     let Some(token) = token(connection, run)? else {
         return Ok(None);
     };
-    let path = logs.join(format!("{}.memory.json", run.run_id));
-    let value = std::fs::read(path)
+    use std::io::Read;
+    let value = std::fs::File::open(logs.join(format!("{}.preparation.json", run.run_id)))
         .ok()
-        .filter(|v| v.len() < 4096)
-        .and_then(|v| serde_json::from_slice::<Value>(&v).ok());
-    let Some(value) = value else {
+        .and_then(|f| {
+            let mut bytes = Vec::new();
+            f.take(4097).read_to_end(&mut bytes).ok()?;
+            (bytes.len() <= 4096)
+                .then(|| serde_json::from_slice::<Value>(&bytes).ok())
+                .flatten()
+        });
+    Ok(value.filter(|v| v["attempt"] == token))
+}
+fn refusal_reason(connection: &Connection, run: &RunRecord, logs: &Path) -> Result<Option<String>> {
+    let Some(value) = preparation(connection, run, logs)? else {
         return Ok(None);
     };
-    if value.as_object().is_none_or(|v| v.len() != 3)
-        || value["attempt"] != token
+    if !measured(connection, run)?
+        || value.as_object().is_none_or(|v| v.len() != 3)
         || value["unavailable"] != true
         || value["reason"]
             .as_str()
-            .is_none_or(|v| v.is_empty() || v.len() > 2048)
+            .is_none_or(|s| s.is_empty() || s.len() > 2048)
     {
         return Ok(None);
     }
     Ok(value["reason"].as_str().map(str::to_owned))
 }
 pub fn refusal_evidence(connection: &Connection, run: &RunRecord, logs: &Path) -> Result<bool> {
-    Ok(refusal_reason(connection, run, logs)?.is_some())
+    if refusal_reason(connection, run, logs)?.is_some() {
+        return Ok(true);
+    }
+    Ok(preparation(connection, run, logs)?
+        .is_some_and(|v| v.as_object().is_some_and(|m| m.len() == 2) && v["prepared"] == false))
+}
+fn measured(connection: &Connection, run: &RunRecord) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT measured FROM overflow_memory_attempts WHERE run_id=?1",
+            params![run.run_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map(|v| v.unwrap_or(false))
+        .map_err(map_database_error)
 }
 pub fn refusal(connection: &Connection, run: &RunRecord, pool: &Pool, logs: &Path) -> Result<bool> {
     let Some(reason) = refusal_reason(connection, run, logs)? else {

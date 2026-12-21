@@ -18967,7 +18967,7 @@ limit = json.loads(os.environ['AGCOORD_OVERFLOW_RESOURCES'])['memory']
 with open(__file__ + '.seen', 'a') as f: f.write(str(limit) + '\n')
 if os.environ.get('LEGITIMATE_123') == '1': raise SystemExit(123)
 if mode == 'refuse' and not pathlib.Path(__file__ + '.repaired').exists() and 'AGCOORD_OVERFLOW_READING' in os.environ:
-    pathlib.Path(os.environ['AGCOORD_OVERFLOW_READING']).write_text(json.dumps(dict(attempt=os.environ['AGCOORD_OVERFLOW_ATTEMPT'], unavailable=True, reason="memory.peak unavailable")))
+    pathlib.Path(os.environ['AGCOORD_OVERFLOW_PREPARATION']).write_text(json.dumps(dict(attempt=os.environ['AGCOORD_OVERFLOW_ATTEMPT'], unavailable=True, reason="memory.peak unavailable")))
     raise SystemExit(123)
 reading = dict(attempt=os.environ.get('AGCOORD_OVERFLOW_ATTEMPT', ''),
                limit=limit, peak=limit if limit < 8589934592 else 1073741824,
@@ -20110,11 +20110,25 @@ fn overflow_memory_unmeasured_cooldown_command_exit123_runs_once() {
                 ("tmpfs", GIB),
                 ("tmpfs_inodes", 128),
             ],
-            &[("_AGCOORD_OVERFLOW", "1"), ("LEGITIMATE_123", if id == "build-two" { "1" } else { "0" })],
+            &[
+                ("_AGCOORD_OVERFLOW", "1"),
+                ("LEGITIMATE_123", if id == "build-two" { "1" } else { "0" }),
+            ],
         );
         assert!(result.status.success());
-        let ended=wait_status(&fixture.state, id, if id == "build-two" { "failed" } else { "passed" });
-        if id == "build-two" { assert_eq!(ended["exit_status"],123); assert_eq!(ended["attempts"],1); }
+        let ended = wait_status(
+            &fixture.state,
+            id,
+            if id == "build-two" {
+                "failed"
+            } else {
+                "passed"
+            },
+        );
+        if id == "build-two" {
+            assert_eq!(ended["exit_status"], 123);
+            assert_eq!(ended["attempts"], 1);
+        }
         set_overflow_clock(&fixture.state, -CLOCK_MARGIN);
     }
     assert_eq!(

@@ -389,6 +389,7 @@ class SshExecutor:
     def prepare_memory(self, name: str, limits: ContainerLimits, lifetime: int = 600) -> None:
         if overflow_memory.enabled() and limits.memory is not None:
             overflow_memory.clear()
+            overflow_memory.record_preparation(False)
             prepared = self.remote(overflow_memory.parent_command("prepare", name, limits.memory, self.remote_tool, lifetime), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             output, error = prepared.communicate()
             try:
@@ -406,8 +407,7 @@ class SshExecutor:
                 raise ExecutorError("destination cannot measure memory; retry with submitted claims")
             self.memory_attempts.add(name)
             self.memory_journal(name)
-            Path(os.environ['AGCOORD_OVERFLOW_READING']).write_text(json.dumps({
-                'attempt': os.environ['AGCOORD_OVERFLOW_ATTEMPT'], 'prepared': True}))
+
 
     def run(
         self,
@@ -422,6 +422,7 @@ class SshExecutor:
         measured = overflow_memory.enabled() and limits.memory is not None
         environment = container_environment(os.environ, self.passed_environment, limits)
         wrapped_command = container_command(command)
+        overflow_memory.record_preparation(True)
         process = self.remote(
             [
                 # The destination enforces the runtime limit itself, so a lost connection
@@ -453,9 +454,9 @@ class SshExecutor:
             stdin=subprocess.DEVNULL,
         )
         status = process.wait()
+        if overflow_memory.protocol() and status != SSH_FAILED:
+            report_stage("command-finished", _say, exit_status=status)
         if measured:
-            if status != SSH_FAILED:
-                report_stage("command-finished", _say, exit_status=status)
             try:
                 measurement = self.remote(overflow_memory.parent_command("read", name, limits.memory, self.remote_tool), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
                 output, _ = measurement.communicate()
@@ -604,6 +605,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     started = False
     stops = stop_on_signals()
     try:
+        overflow_memory.clear()
+        overflow_memory.record_preparation(False)
         command = command_line(args.command)
         placed = placement(os.environ)
         root = repository_root(Path.cwd())
@@ -670,7 +673,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             images.tidy_detached()
         if not started:
             _say("stopped before the remote container started")
-            return EXIT_NO_VERDICT if overflow_memory.enabled() else EXIT_NOT_STARTED
+            return EXIT_NOT_STARTED if overflow_memory.refused() or not overflow_memory.protocol() else EXIT_NO_VERDICT
         return 128 + signal.SIGTERM
     except PlacementRefused as error:
         _say(str(error))
@@ -685,13 +688,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
             executor.cleanup(name, image, detached=False)
         if images is not None:
             images.tidy()
-        if overflow_memory.enabled():
-            try:
-                record = json.loads(Path(os.environ["AGCOORD_OVERFLOW_READING"]).read_text())
-                if not started and record.get("attempt") == os.environ["AGCOORD_OVERFLOW_ATTEMPT"] and record.get("unavailable") is True:
-                    return EXIT_NOT_STARTED
-            except (OSError, ValueError):
-                pass
+        if overflow_memory.protocol():
+            if not started and overflow_memory.refused():
+                return EXIT_NOT_STARTED
             return EXIT_NO_VERDICT
         return EXIT_NO_VERDICT if started else EXIT_NOT_STARTED
     executor.cleanup(name, image, detached=False)
