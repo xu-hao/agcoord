@@ -1245,7 +1245,10 @@ def test_stopping_a_measured_ssh_executor_stops_and_removes_the_remote_container
         process.send_signal(signal.SIGTERM)
 
         assert process.wait(timeout=10) == 128 + signal.SIGTERM
-        destination.wait_for_call("rm")
+        destination.wait_until(
+            lambda: ["rmi", "-f", "agcoord-run:measured-cancel"] in destination.calls(remote=True),
+            "remote job image cleanup",
+        )
         remote = destination.calls(remote=True)
         (run,) = [call for call in remote if call[0] == "run"]
         container_name = next(arg.removeprefix("--name=") for arg in run if arg.startswith("--name="))
