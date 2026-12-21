@@ -70,6 +70,8 @@ remote = os.environ.get("FAKE_REMOTE") == "1"
 # Management is unavailable in this general-purpose double; dedicated helper tests
 # execute the complete protocol against fake host counters and systemd commands.
 if remote and '--entrypoint=/bin/busybox' in argv:
+    with open(state / 'management.log', 'a') as log:
+        log.write(json.dumps(argv) + '\\n')
     raise SystemExit(1)
 with open(state / "docker.log", "a", encoding="utf-8") as log:
     log.write(json.dumps({"remote": remote, "argv": argv}) + "\\n")
@@ -1204,7 +1206,6 @@ pathlib.Path(os.environ['AGCOORD_OVERFLOW_READING']).write_text(json.dumps(dict(
 
 
 def test_unmeasured_ssh_uses_no_management_helper(destination: Destination):
-    from agcoord.overflow_memory import MANAGEMENT_IMAGE
     completed = destination.run('true', options=('--remote-runtime', 'docker'))
     assert completed.returncode == 0, completed.stderr
-    assert not any(MANAGEMENT_IMAGE in call for call in destination.calls(remote=True))
+    assert not (destination.state/'management.log').exists()
