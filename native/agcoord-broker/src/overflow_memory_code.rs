@@ -43,7 +43,11 @@ fn watched(paths: &[PathBuf]) -> u64 {
     hash.finish()
 }
 
-fn locate(executable: &Path, environment: &BTreeMap<String, String>) -> Option<Locations> {
+fn locate(
+    executable: &Path,
+    environment: &BTreeMap<String, String>,
+    script_directory: Option<&Path>,
+) -> Option<Locations> {
     let output = std::process::Command::new("/usr/bin/timeout")
         .env_clear()
         .envs(environment)
@@ -53,11 +57,13 @@ fn locate(executable: &Path, environment: &BTreeMap<String, String>) -> Option<L
             "-c",
             r#"
 import importlib.util, json, os, sys
+if sys.argv[1]: sys.path[0] = sys.argv[1]
 s = importlib.util.find_spec('agcoord')
 roots = list(s.submodule_search_locations or [s.origin]) if s else []
 print(json.dumps(dict(roots=roots, search=[os.path.abspath(p) for p in sys.path])))
 "#,
         ])
+        .arg(script_directory.unwrap_or_else(|| Path::new("")))
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -117,6 +123,7 @@ pub fn identity(
     base: u64,
     executable: &Path,
     environment: &BTreeMap<String, String>,
+    script_directory: Option<&Path>,
 ) -> Option<u64> {
     static CACHE: OnceLock<Mutex<BTreeMap<u64, Cached>>> = OnceLock::new();
     let mut cache = CACHE
@@ -128,7 +135,7 @@ pub fn identity(
             || (v.locations.is_none() && v.checked.elapsed() >= Duration::from_secs(60))
     });
     if refresh {
-        let locations = locate(executable, environment);
+        let locations = locate(executable, environment, script_directory);
         let mut watch = Vec::new();
         if let Some(locations) = &locations {
             watch.extend(locations.roots.clone());

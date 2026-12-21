@@ -93,14 +93,65 @@ fn identity(pool: &Pool, environment: &BTreeMap<String, String>) -> (String, boo
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     pool.executor.hash(&mut hash);
-    environment.hash(&mut hash);
     let mut known = true;
     if let Some(path) = resolve(pool, environment) {
         crate::overflow_memory_code::stamp(&path, &mut hash);
-        if declaration_prefix(pool).is_some() && pool.executor.get(1).is_some_and(|s| s == "-m") {
-            let package = crate::overflow_memory_code::identity(hash.finish(), &path, environment);
-            known = package.is_some();
-            package.hash(&mut hash);
+        if declaration_prefix(pool).is_some() {
+            let module = pool.executor.get(1).is_some_and(|s| s == "-m");
+            // Standard console scripts keep their shebang/launcher across an in-place
+            // package upgrade. Inspect their imported AGCoord code as for python -m.
+            let source = std::fs::read_to_string(&path).unwrap_or_default();
+            let console =
+                !module && (source.contains("from agcoord") || source.contains("import agcoord"));
+            let interpreter = if module {
+                Some(path.clone())
+            } else if console {
+                source
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_prefix("#!"))
+                    .map(str::trim)
+                    .map(PathBuf::from)
+                    .filter(|python| {
+                        python.is_absolute()
+                            && python.is_file()
+                            && python
+                                .file_name()
+                                .is_some_and(|name| name.to_string_lossy().starts_with("python"))
+                    })
+            } else {
+                None
+            };
+            if let Some(python) = interpreter {
+                crate::overflow_memory_code::stamp(&python, &mut hash);
+                // Only import-location inputs key the resolver cache. Ordinary job
+                // metadata does not change either support or a destination's refusal.
+                let mut location = std::collections::hash_map::DefaultHasher::new();
+                hash.finish().hash(&mut location);
+                for name in [
+                    "HOME",
+                    "PATH",
+                    "PYTHONPATH",
+                    "PYTHONHOME",
+                    "PYTHONUSERBASE",
+                    "PYTHONNOUSERSITE",
+                    "PYTHONSAFEPATH",
+                    "PYTHONPLATLIBDIR",
+                    "VIRTUAL_ENV",
+                ] {
+                    environment.get(name).hash(&mut location);
+                }
+                let package = crate::overflow_memory_code::identity(
+                    location.finish(),
+                    &python,
+                    environment,
+                    if console { path.parent() } else { None },
+                );
+                known = package.is_some();
+                package.hash(&mut hash);
+            } else if console {
+                known = false;
+            }
         }
     }
     (format!("{:016x}", hash.finish()), known)
