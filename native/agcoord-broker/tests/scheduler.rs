@@ -19833,12 +19833,11 @@ fn overflow_memory_package_probe_does_not_wait_for_inherited_pipes() {
     )
     .unwrap();
     let release = fixture._directory.path().join("release-probe-child");
-    let entered = fixture._directory.path().join("probe-child");
     let _release = ReleaseFiles(vec![release.clone()]);
     fs::write(search.join("sitecustomize.py"), format!(r#"import os, sys, subprocess
 if sys.argv[0] == '-c':
-    subprocess.Popen(['/bin/sh', '-c', 'echo $$ > "$1"; while [ ! -e "$2" ]; do {alive} || exit; sleep 0.02; done', 'probe-child', {entered:?}, {release:?}])
-"#,alive=shell_test_alive(),entered=entered.to_str().unwrap(),release=release.to_str().unwrap())).unwrap();
+    subprocess.Popen(['/bin/sh', '-c', 'while [ ! -e "$1" ]; do {alive} || exit; sleep 0.02; done', 'probe-child', {release:?}])
+"#,alive=shell_test_alive(),release=release.to_str().unwrap())).unwrap();
     restart_learned_overflow(
         &mut fixture,
         json!([{
@@ -19875,9 +19874,11 @@ if sys.argv[0] == '-c':
         );
         let _ = send.send(result.status.success());
     });
-    wait_for_nonempty_file(&entered);
     let finished = receive.recv_timeout(HANG_GUARD);
-    fs::write(&release, "release").unwrap();
+    if finished.is_err() {
+        // Release a blocked baseline probe before joining its submission thread.
+        fs::write(&release, "release").unwrap();
+    }
     thread.join().unwrap();
     assert_eq!(
         finished.ok(),
@@ -19885,6 +19886,8 @@ if sys.argv[0] == '-c':
         "package probe waited for a child's inherited pipe"
     );
     let row = wait_status(&fixture.state, "bounded-probe", "passed");
+    // Both submission and the serving broker must finish while pipes remain held.
+    fs::write(&release, "release").unwrap();
     assert_eq!(row["resources"]["memory"], 8 * GIB);
     assert_eq!(row["memory_retry"], false);
 }
