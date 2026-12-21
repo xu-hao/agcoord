@@ -28,6 +28,7 @@ from .native_host import (
 from .queue import (
     EXIT_COORDINATOR_UNREACHABLE,
     EXIT_INTERRUPTED,
+    LOCAL_RUNTIME,
     RUN_ID_ENV,
     CoordinatorClient,
     CoordinatorError,
@@ -496,6 +497,23 @@ def build_parser() -> argparse.ArgumentParser:
             metavar="NAME",
             help="restrict execution to named runtimes: local or pool names (repeatable)",
         )
+        local_image_group = command.add_mutually_exclusive_group()
+        local_image_group.add_argument(
+            "--local-image",
+            dest="local_image",
+            action="store_true",
+            default=None,
+            help=(
+                "run this job inside the unpacked toolchain image declared in "
+                ".agcoord/overflow.json using Bubblewrap when placed on this machine"
+            ),
+        )
+        local_image_group.add_argument(
+            "--no-local-image",
+            dest="local_image",
+            action="store_false",
+            help="run this job natively on this machine, overriding agcoord.toml",
+        )
 
     _label_help = (
         "short plain-English summary for humans in agc list and agc tui "
@@ -538,14 +556,6 @@ def build_parser() -> argparse.ArgumentParser:
                 help=(
                     "never stop this check to let an older starving job start "
                     "(by default it may be stopped and requeued, at most twice)"
-                ),
-            )
-            command.add_argument(
-                "--local-image",
-                action="store_true",
-                help=(
-                    "run this local check inside the unpacked toolchain image declared in "
-                    ".agcoord/overflow.json using Bubblewrap"
                 ),
             )
         command.add_argument(
@@ -1264,6 +1274,15 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
     overflow = args.overflow
     if overflow is None and section.no_overflow:
         overflow = False
+    local_image = args.local_image
+    if local_image is None:
+        local_image = bool(section.local_image)
+        if (
+            local_image
+            and selected_runtimes is not None
+            and LOCAL_RUNTIME not in selected_runtimes
+        ):
+            local_image = False
     selected_capabilities = list(
         dict.fromkeys([*section.require_capabilities, *selected_capabilities])
     )
@@ -1287,8 +1306,14 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 require_capabilities=selected_capabilities,
                 runtimes=selected_runtimes,
                 gate_environment=repository_config.gate.environment,
+                local_image=local_image,
             )
         else:
+            extra_env: dict[str, object] = {}
+            if args.command == "full":
+                extra_env["gate_environment"] = repository_config.gate.environment
+            elif local_image and repository_config.run.environment is not None:
+                extra_env["local_image_environment"] = repository_config.run.environment
             run_id = client.submit(
                 command,
                 checkout=str(checkout),
@@ -1302,12 +1327,8 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 require_capabilities=selected_capabilities,
                 runtimes=selected_runtimes,
                 preempt=getattr(args, "preempt", True),
-                local_image=getattr(args, "local_image", False),
-                **(
-                    {"gate_environment": repository_config.gate.environment}
-                    if args.command == "full"
-                    else {}
-                ),
+                local_image=local_image,
+                **extra_env,
             )
     except TmpfsClaimError as exc:
         defaults = (claims.keys() - explicit_claims.keys()) & exc.claims.keys()
@@ -1318,7 +1339,11 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
         detail = exc.describe(dict.fromkeys(defaults, source))
         raise CoordinatorError(f"{exc.code}: {detail}", code=REFUSED_CODE) from exc
 
-    if args.command in {"full", "land"} and repository_config.gate.environment is None:
+    if (
+        args.command in {"full", "land"}
+        and not local_image
+        and repository_config.gate.environment is None
+    ):
         print(
             "AGCoord: no [gate] environment declared. Gates compare the whole submitter "
             "environment, so lands from different shells or worktrees do not batch. "

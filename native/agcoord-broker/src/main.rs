@@ -869,6 +869,7 @@ fn parse_reuse(arguments: &[String]) -> Result<(Paths, ReuseRequest)> {
     let mut worker_start_token = None;
     let mut checkout = None;
     let mut head_sha = None;
+    let mut image_id = None;
     let mut index = 0;
     while index < arguments.len() {
         let option = arguments[index].clone();
@@ -878,7 +879,8 @@ fn parse_reuse(arguments: &[String]) -> Result<(Paths, ReuseRequest)> {
             | "--worker-pid"
             | "--worker-start-token"
             | "--checkout"
-            | "--head" => option_value(arguments, &mut index, &option)?,
+            | "--head"
+            | "--image-id" => option_value(arguments, &mut index, &option)?,
             option => return Err(AppError::usage(format!("unknown option: {option}"))),
         };
         match option.as_str() {
@@ -898,6 +900,7 @@ fn parse_reuse(arguments: &[String]) -> Result<(Paths, ReuseRequest)> {
             "--worker-start-token" => worker_start_token = Some(value),
             "--checkout" => checkout = Some(PathBuf::from(value)),
             "--head" => head_sha = Some(value),
+            "--image-id" => image_id = Some(value),
             _ => unreachable!(),
         }
         index += 1;
@@ -913,6 +916,7 @@ fn parse_reuse(arguments: &[String]) -> Result<(Paths, ReuseRequest)> {
                 .ok_or_else(|| AppError::usage("--worker-start-token is required"))?,
             checkout: checkout.ok_or_else(|| AppError::usage("--checkout is required"))?,
             head_sha: head_sha.ok_or_else(|| AppError::usage("--head is required"))?,
+            image_id,
         },
     ))
 }
@@ -937,6 +941,7 @@ struct BatchArgs {
     gate_exit_status: Option<i64>,
     exit_status: Option<i64>,
     failure_reason: Option<String>,
+    image_id: Option<String>,
     crash_after_commit: bool,
 }
 
@@ -1009,6 +1014,7 @@ fn parse_batch_args(arguments: &[String], allowed: &[&str]) -> Result<(Paths, Ba
                 );
             }
             "--failure-reason" => parsed.failure_reason = Some(value),
+            "--image-id" => parsed.image_id = Some(value),
             "--crash-after" => {
                 if !cfg!(debug_assertions) {
                     return Err(AppError::usage("unknown option: --crash-after"));
@@ -1188,7 +1194,7 @@ fn parse_batch_phase(arguments: &[String]) -> Result<(Paths, BatchMemberPhaseReq
 }
 
 fn parse_batch_reuse(arguments: &[String]) -> Result<(Paths, BatchMemberReuseRequest)> {
-    let (paths, args) = parse_batch_args(arguments, &["--member-run-id"])?;
+    let (paths, args) = parse_batch_args(arguments, &["--member-run-id", "--image-id"])?;
     let (run_id, worker_pid, worker_start_token, checkout, head_sha) =
         require_batch_identity(&args)?;
     Ok((
@@ -1202,6 +1208,7 @@ fn parse_batch_reuse(arguments: &[String]) -> Result<(Paths, BatchMemberReuseReq
             member_run_id: args
                 .member_run_id
                 .ok_or_else(|| AppError::usage("--member-run-id is required"))?,
+            image_id: args.image_id,
         },
     ))
 }

@@ -47,13 +47,21 @@ _GATE_KEYS = frozenset(
         "command",
         "docs_command",
         "environment",
+        "local_image",
         "no_overflow",
         "require_capabilities",
         "resources",
     }
 )
 _RUN_KEYS = frozenset(
-    {"no_overflow", "require_capabilities", "allow_undeclared_resources", "resources"}
+    {
+        "environment",
+        "local_image",
+        "no_overflow",
+        "require_capabilities",
+        "allow_undeclared_resources",
+        "resources",
+    }
 )
 _RULE_KEYS = ("type", "required", "default", "min", "max", "requires")
 _NOT_IN_A_WORKTREE = ("not a git repository", "must be run in a work tree")
@@ -79,6 +87,7 @@ class GateConfig:
     docs_command: tuple[str, ...] | None = None
     #: The only submitter variables a gate receives, sorted; ``None`` when undeclared.
     environment: tuple[str, ...] | None = None
+    local_image: bool | None = None
     no_overflow: bool | None = None
     require_capabilities: tuple[str, ...] = ()
     resources: Mapping[str, ResourceRule] = field(default_factory=dict)
@@ -88,6 +97,9 @@ class GateConfig:
 class RunConfig:
     """What ``agc run`` takes from the repository."""
 
+    #: The only submitter variables an image check receives, sorted; ``None`` when undeclared.
+    environment: tuple[str, ...] | None = None
+    local_image: bool | None = None
     no_overflow: bool | None = None
     require_capabilities: tuple[str, ...] = ()
     allow_undeclared_resources: bool = True
@@ -311,6 +323,8 @@ def _parse(root: Path, path: Path, document: object, *, prefix: str) -> RepoConf
         path, run, "allow_undeclared_resources", f"[{dotted('run')}]"
     )
     run_config = RunConfig(
+        environment=_gate_environment(path, run, dotted("run")),
+        local_image=_boolean(path, run, "local_image", f"[{dotted('run')}]"),
         no_overflow=_boolean(path, run, "no_overflow", f"[{dotted('run')}]"),
         require_capabilities=_capabilities(path, run, dotted("run")),
         allow_undeclared_resources=True if allow_undeclared is None else allow_undeclared,
@@ -332,6 +346,7 @@ def _parse(root: Path, path: Path, document: object, *, prefix: str) -> RepoConf
             command=_command(path, gate, "command", dotted("gate")),
             docs_command=_command(path, gate, "docs_command", dotted("gate")),
             environment=_gate_environment(path, gate, dotted("gate")),
+            local_image=_boolean(path, gate, "local_image", f"[{dotted('gate')}]"),
             no_overflow=_boolean(path, gate, "no_overflow", f"[{dotted('gate')}]"),
             require_capabilities=_capabilities(path, gate, dotted("gate")),
             resources=_resources(path, gate, dotted("gate"), scalars=True),

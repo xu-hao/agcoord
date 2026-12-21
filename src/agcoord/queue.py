@@ -89,6 +89,8 @@ LAND_DEDUCTIVE_BISECT_ENV = "_AGCOORD_LAND_DEDUCTIVE_BISECT"
 BATCH_ATTRIBUTION_FILE_ENV = "AGCOORD_BATCH_ATTRIBUTION_FILE"
 #: The names a repository declares as its gate environment, sent with the submission.
 GATE_ENVIRONMENT_ENV = "_AGCOORD_GATE_ENVIRONMENT"
+#: The names a repository declares as a local-image check's environment.
+LOCAL_IMAGE_ENVIRONMENT_ENV = "_AGCOORD_LOCAL_IMAGE_ENVIRONMENT"
 #: The complete environment the broker hands a land worker for a declared gate.
 LAND_GATE_ENVIRONMENT_ENV = "AGCOORD_LAND_GATE_ENVIRONMENT"
 _GATE_ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -739,6 +741,17 @@ def _declare_gate_environment(
         raise CoordinatorError(f"gate environment uses the reserved {GATE_ENVIRONMENT_ENV} name")
     if names is not None:
         environment[GATE_ENVIRONMENT_ENV] = json.dumps(list(names), separators=(",", ":"))
+
+
+def _declare_local_image_environment(
+    environment: dict[str, str], names: tuple[str, ...] | None,
+) -> None:
+    if LOCAL_IMAGE_ENVIRONMENT_ENV in environment:
+        raise CoordinatorError(
+            f"gate environment uses the reserved {LOCAL_IMAGE_ENVIRONMENT_ENV} name"
+        )
+    if names is not None:
+        environment[LOCAL_IMAGE_ENVIRONMENT_ENV] = json.dumps(list(names), separators=(",", ":"))
 
 
 def _validate_environment(environment: Mapping[str, str] | None) -> dict[str, str]:
@@ -1853,6 +1866,7 @@ class CoordinatorClient:
         preempt: bool = True,
         gate_environment: Sequence[str] | None = None,
         local_image: bool = False,
+        local_image_environment: Sequence[str] | None = None,
     ) -> str:
         """Submit a check or a full gate and return its run ID.
 
@@ -1862,22 +1876,28 @@ class CoordinatorClient:
         to let an older starving row start. A full gate is never preempted either way.
 
         ``gate_environment`` names the only variables of ``environment`` that a full gate
-        run on this machine receives; ``None`` gives it the whole environment.
+        run on this machine receives; ``None`` gives it the whole environment (for a
+        local-image full gate, ``PATH`` and ``HOME`` always come from the image, and
+        ``None`` passes no submitter variables).
 
-        ``local_image=True`` runs a local check inside the repository's unpacked toolchain
-        image declared in ``.agcoord/overflow.json``.
+        ``local_image=True`` runs the job inside the repository's unpacked toolchain image
+        declared in ``.agcoord/overflow.json`` when placed on this machine.
+
+        ``local_image_environment`` names the only submitter variables a local-image check
+        receives (``PATH``, ``HOME``, and ``AGCOORD_*`` still come from the image/sandbox).
         """
         selected_command = _validate_command(command)
         selected_gate_environment = validate_gate_environment(gate_environment)
         if selected_gate_environment is not None and kind != "full":
             raise CoordinatorError("only a full or land gate takes a gate environment")
+        selected_local_image_environment = validate_gate_environment(local_image_environment)
         if not isinstance(preempt, bool):
             raise CoordinatorError("preempt must be boolean")
         if not isinstance(local_image, bool):
             raise CoordinatorError("local_image must be boolean")
-        if local_image and kind != "check":
+        if selected_local_image_environment is not None and (kind != "check" or not local_image):
             raise CoordinatorError(
-                "--local-image is currently supported only for check submissions"
+                "local_image_environment is only supported for local-image check submissions"
             )
         if kind not in RUN_KINDS:
             raise CoordinatorError(
@@ -1900,18 +1920,11 @@ class CoordinatorClient:
             raise CoordinatorError(
                 "selecting only overflow runtimes conflicts with --no-overflow"
             )
-        if local_image:
-            if overflow is True:
-                raise CoordinatorError(
-                    "--local-image conflicts with --overflow",
-                    code="local-image-placement-conflict",
-                )
-            if selected_runtimes and selected_runtimes != (LOCAL_RUNTIME,):
-                raise CoordinatorError(
-                    "--local-image runs on this machine and cannot select overflow runtimes",
-                    code="local-image-placement-conflict",
-                )
-            overflow = False
+        if local_image and selected_runtimes and LOCAL_RUNTIME not in selected_runtimes:
+            raise CoordinatorError(
+                "--local-image applies to local placement and conflicts with selecting only overflow runtimes",
+                code="local-image-placement-conflict",
+            )
         prepared = self._prepare_submission(
             checkout=checkout,
             repository=repository,
@@ -1946,6 +1959,7 @@ class CoordinatorClient:
             preempt=preempt,
             gate_environment=selected_gate_environment,
             local_image=local_image,
+            local_image_environment=selected_local_image_environment,
         )
 
     def _prepare_submission(
@@ -2010,6 +2024,7 @@ class CoordinatorClient:
         preempt: bool = True,
         gate_environment: tuple[str, ...] | None = None,
         local_image: bool = False,
+        local_image_environment: tuple[str, ...] | None = None,
     ) -> str:
         if local_image and not owner.get("local_image", False):
             raise CoordinatorError(
@@ -2033,6 +2048,7 @@ class CoordinatorClient:
             runtimes=runtimes,
         )
         _declare_gate_environment(environment, gate_environment)
+        _declare_local_image_environment(environment, local_image_environment)
         _declare_claim_learning(environment, learned_claims)
         if NO_PREEMPT_ENV in environment:
             raise CoordinatorError(f"gate environment uses the reserved {NO_PREEMPT_ENV} name")
@@ -2264,6 +2280,7 @@ class CoordinatorClient:
         runtimes: Sequence[str] | None = None,
         learned_claims: bool = True,
         gate_environment: Sequence[str] | None = None,
+        local_image: bool = False,
     ) -> str:
         selected_command = _validate_command(command)
         selected_gate_environment = validate_gate_environment(gate_environment)
@@ -2281,6 +2298,8 @@ class CoordinatorClient:
             raise CoordinatorError("reuse_full must be boolean")
         if not isinstance(deductive_bisect, bool):
             raise CoordinatorError("deductive_bisect must be boolean")
+        if not isinstance(local_image, bool):
+            raise CoordinatorError("local_image must be boolean")
         selected_avoid = _validate_avoid_commits(avoid_commits)
         selected_capabilities = parse_name_selectors(
             require_capabilities,
@@ -2295,6 +2314,11 @@ class CoordinatorClient:
             raise CoordinatorError(
                 "selecting only overflow runtimes conflicts with --no-overflow"
             )
+        if local_image and selected_runtimes and LOCAL_RUNTIME not in selected_runtimes:
+            raise CoordinatorError(
+                "--local-image applies to local placement and conflicts with selecting only overflow runtimes",
+                code="local-image-placement-conflict",
+            )
         prepared = self._prepare_submission(
             checkout=checkout,
             repository=repository,
@@ -2304,6 +2328,15 @@ class CoordinatorClient:
             environment=environment,
             exact_head=True,
         )
+        if local_image:
+            try:
+                root = repository_root(prepared.identity.checkout)
+                load_repository_config(root)
+            except ExecutorError as exc:
+                raise CoordinatorError(
+                    f"--local-image needs a valid {REPOSITORY_CONFIG} in the checkout: {exc}",
+                    code="image-declaration-invalid",
+                ) from exc
         owner = self._ensure_broker(for_submission=True)
         return self._native_submit_land(
             adapter,
@@ -2323,6 +2356,7 @@ class CoordinatorClient:
             runtimes=selected_runtimes,
             learned_claims=learned_claims,
             gate_environment=selected_gate_environment,
+            local_image=local_image,
         )
 
     def _native_submit_land(
@@ -2345,7 +2379,21 @@ class CoordinatorClient:
         runtimes: Sequence[str] = (),
         learned_claims: bool = True,
         gate_environment: tuple[str, ...] | None = None,
+        local_image: bool = False,
     ) -> str:
+        if local_image and not owner.get("local_image", False):
+            raise CoordinatorError(
+                "the running broker does not support --local-image; upgrade the broker first",
+                code="broker-local-image-unsupported",
+            )
+        if local_image and USERNS_CAPABILITY not in owner.get("local_runtime", {}).get(
+            "capabilities", ()
+        ):
+            raise CoordinatorError(
+                "--local-image requires unprivileged user namespaces (capability 'userns'), "
+                "which this broker does not advertise",
+                code="local-image-userns-unavailable",
+            )
         selected_environment, effective_overflow = _placement_environment(
             prepared.environment,
             overflow=overflow,
@@ -2390,6 +2438,23 @@ class CoordinatorClient:
         if not Path(executable).is_file():
             raise CoordinatorError(f"land worker Python does not exist: {executable}")
         selected_environment["_AGCOORD_LAND_PYTHON"] = executable
+        selected_resources = _validate_resources(
+            resources,
+            owner["capacities"],
+            owner.get("overflow_pools", ()) if effective_overflow else (),
+            bindings=owner["resource_bindings"],
+            local_capabilities=owner.get("local_runtime", {}).get("capabilities", ()),
+            require_capabilities=require_capabilities,
+            runtimes=runtimes,
+            defer_memory=learned_claims,
+        )
+        if local_image:
+            _validate_local_image_scratch(selected_resources, owner["resource_bindings"])
+            if "_AGCOORD_LOCAL_IMAGE_PYTHON" in selected_environment:
+                raise CoordinatorError(
+                    "gate environment uses the reserved _AGCOORD_LOCAL_IMAGE_PYTHON name"
+                )
+            selected_environment["_AGCOORD_LOCAL_IMAGE_PYTHON"] = executable
         run_id = f"land-{uuid4().hex[:12]}"
         arguments = self._native_submission_arguments(
             run_id=run_id,
@@ -2398,21 +2463,13 @@ class CoordinatorClient:
             identity=prepared.identity,
             branch=prepared.branch,
             head_sha=prepared.exact_head(),
-            resources=_validate_resources(
-                resources,
-                owner["capacities"],
-                owner.get("overflow_pools", ()) if effective_overflow else (),
-                bindings=owner["resource_bindings"],
-                local_capabilities=owner.get("local_runtime", {}).get("capabilities", ()),
-                require_capabilities=require_capabilities,
-                runtimes=runtimes,
-                defer_memory=learned_claims,
-            ),
+            resources=selected_resources,
             agent=_agent_identity(agent),
             caller_pid=prepared.caller_pid,
             environment=selected_environment,
             publication=(adapter, request),
             command=command,
+            local_image=local_image,
         )
         if adapter == "github":
             from .github import SubmissionRefusal, verify_submission_head
@@ -3081,7 +3138,13 @@ class CoordinatorClient:
             raise CoordinatorError("native broker returned an invalid land phase receipt")
         return
 
-    def reuse_gate(self, run_id: str, *, worker_pid: int) -> str | None:
+    def reuse_gate(
+        self,
+        run_id: str,
+        *,
+        worker_pid: int,
+        image_id: str | None = None,
+    ) -> str | None:
         """Ask the coordinator to authorize this land gate from a passed full receipt.
 
         The broker decides and records; a worker never skips its gate on its own claim.
@@ -3093,21 +3156,21 @@ class CoordinatorClient:
         if token is None:
             raise CoordinatorError("cannot identify admitted land worker process")
         row = self.admitted_run_status(run_id)
-        result = self._native_callback_invoke(
-            "reuse-gate",
-            [
-                "--run-id",
-                run_id,
-                "--worker-pid",
-                str(worker_pid),
-                "--worker-start-token",
-                token,
-                "--checkout",
-                str(row["checkout"]),
-                "--head",
-                str(row["head_sha"]),
-            ],
-        )
+        arguments = [
+            "--run-id",
+            run_id,
+            "--worker-pid",
+            str(worker_pid),
+            "--worker-start-token",
+            token,
+            "--checkout",
+            str(row["checkout"]),
+            "--head",
+            str(row["head_sha"]),
+        ]
+        if image_id is not None:
+            arguments.extend(("--image-id", image_id))
+        result = self._native_callback_invoke("reuse-gate", arguments)
         if not isinstance(result, dict) or not isinstance(result.get("reused"), bool):
             raise CoordinatorError("native broker returned an invalid gate reuse receipt")
         if not result["reused"]:
@@ -3307,9 +3370,12 @@ class CoordinatorClient:
         *,
         member_run_id: str,
         worker_pid: int,
+        image_id: str | None = None,
     ) -> str | None:
         arguments = self._admitted_leader_arguments(leader_run_id, worker_pid=worker_pid)
         arguments.extend(("--member-run-id", member_run_id))
+        if image_id is not None:
+            arguments.extend(("--image-id", image_id))
         result = self._native_callback_invoke("batch-reuse-gate", arguments)
         if not isinstance(result, dict) or not isinstance(result.get("reused"), bool):
             raise CoordinatorError("native broker returned an invalid batch gate reuse receipt")

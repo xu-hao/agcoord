@@ -619,7 +619,7 @@ def test_outside_git_the_checkout_itself_holds_the_policy(
             "[gate]\nenvironment = ['_AGCOORD_LAND_AVOID']\n",
             "'_AGCOORD_LAND_AVOID' is set by AGCoord",
         ),
-        ("[run]\nenvironment = ['PATH']\n", "[run] has unknown keys: environment"),
+        ("[run]\ndocs_command = ['true']\n", "[run] has unknown keys: docs_command"),
         ("[run]\nno_overflow = 1\n", "[run] no_overflow must be a boolean"),
         (
             "[run]\nallow_undeclared_resources = 'no'\n",
@@ -1004,3 +1004,132 @@ def test_undeclared_gate_warning_once_per_submission(submissions, capsys, tmp_pa
                 assert not lines
     _submit(submissions, "run", checkout, "--", "true")
     assert not capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("configured", "options", "expected"),
+    [
+        ("true", (), True),
+        ("true", ("--no-local-image",), False),
+        ("true", ("--local-image",), True),
+        ("false", (), False),
+        ("false", ("--local-image",), True),
+        ("false", ("--no-local-image",), False),
+    ],
+)
+@pytest.mark.parametrize("verb", ["run", "full", "land"])
+def test_local_image_repo_default_and_cli_overrides(
+    submissions, tmp_path, verb, configured, options, expected
+):
+    checkout = _repository(
+        tmp_path / "checkout",
+        {
+            "agcoord.toml": (
+                f"[gate]\nlocal_image = {configured}\n"
+                f"[run]\nlocal_image = {configured}\n"
+            )
+        },
+    )
+
+    entry = _submit(submissions, verb, checkout, *options, "--", "true")
+
+    assert entry["local_image"] is expected
+    # no_overflow stays independent of local_image.
+    assert entry["overflow"] is None
+
+
+def test_local_image_and_run_environment_in_agcoord_toml_and_pyproject(
+    submissions, capsys, tmp_path
+):
+    checkout = _repository(
+        tmp_path / "checkout",
+        {
+            "agcoord.toml": (
+                "[gate]\ncommand = 'pytest -q'\nlocal_image = true\n"
+                'environment = ["CI", "HOME", "PATH"]\n'
+                "[run]\nlocal_image = true\n"
+                'environment = ["CI", "MODE"]\n'
+            )
+        },
+    )
+
+    printed = _repo_config(capsys, checkout)
+    assert printed["gate"]["local_image"] is True
+    assert printed["gate"]["environment"] == ["CI", "HOME", "PATH"]
+    assert printed["run"]["local_image"] is True
+    assert printed["run"]["environment"] == ["CI", "MODE"]
+
+    # Human output also displays the new keys cleanly.
+    assert cli.main(["repo-config", "--checkout", str(checkout)]) == 0
+    human = capsys.readouterr().out
+    assert '"local_image": true' in human
+    assert '"environment": [' in human
+
+    # Run passes [run] environment only when local_image is active.
+    run_entry = _submit(submissions, "run", checkout, "--", "true")
+    assert run_entry["local_image"] is True
+    assert list(run_entry["local_image_environment"]) == ["CI", "MODE"]
+    assert "gate_environment" not in run_entry
+
+    native_run = _submit(submissions, "run", checkout, "--no-local-image", "--", "true")
+    assert native_run["local_image"] is False
+    assert "local_image_environment" not in native_run
+
+    # Selecting only an overflow runtime disables the repo-default local_image cleanly.
+    overflow_run = _submit(
+        submissions, "run", checkout, "--runtime", "pool-a", "--", "true"
+    )
+    assert overflow_run["local_image"] is False
+    assert overflow_run["runtimes"] == ["pool-a"]
+
+    # [tool.agcoord] in pyproject.toml supports the same keys.
+    py_checkout = _repository(
+        tmp_path / "pyproject-repo",
+        {
+            "pyproject.toml": (
+                "[tool.agcoord.gate]\nlocal_image = true\n"
+                "[tool.agcoord.run]\nlocal_image = false\n"
+                'environment = ["CI"]\n'
+            )
+        },
+    )
+    py_printed = _repo_config(capsys, py_checkout)
+    assert py_printed["gate"]["local_image"] is True
+    assert py_printed["run"]["local_image"] is False
+    assert py_printed["run"]["environment"] == ["CI"]
+
+
+@pytest.mark.parametrize(
+    ("toml_text", "detail"),
+    [
+        ('[gate]\nlocal_image = "yes"\n', "local_image must be a boolean"),
+        ('[run]\nlocal_image = 1\n', "local_image must be a boolean"),
+        ('[run]\nenvironment = "CI"\n', "[run] environment must be a list"),
+        ('[run]\nenvironment = ["CI", "CI"]\n', "names 'CI' twice"),
+        ('[run]\nenvironment = ["AGCOORD_RUN_ID"]\n', "set by AGCoord"),
+        ('[run]\nenvironment = ["TMPDIR"]\n', "set by AGCoord"),
+    ],
+)
+def test_invalid_local_image_and_run_environment_in_repo_config_are_refused(
+    capsys, tmp_path, toml_text, detail
+):
+    checkout = _repository(tmp_path / "bad", {"agcoord.toml": toml_text})
+    refused = _refusal(capsys, ["repo-config", "--checkout", str(checkout)])
+    assert refused["code"] == "repo-config-invalid"
+    assert detail in refused["message"]
+
+
+@pytest.mark.parametrize("verb", ["full", "land"])
+def test_local_image_gate_omits_whole_shell_environment_warning(
+    submissions, capsys, tmp_path, verb
+):
+    checkout = _repository(
+        tmp_path / "repo",
+        {"agcoord.toml": "[gate]\ncommand = 'true'\nlocal_image = true\n"},
+    )
+    _submit(submissions, verb, checkout)
+    assert not capsys.readouterr().err
+
+    # Opting out with --no-local-image restores the native undeclared-environment warning.
+    _submit(submissions, verb, checkout, "--no-local-image")
+    assert "whole submitter environment" in capsys.readouterr().err

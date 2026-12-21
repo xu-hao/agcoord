@@ -5,6 +5,27 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: `agcoord.toml` (and `[tool.agcoord]` in `pyproject.toml`) now supports
+  `local_image = true|false` under `[gate]` and `[run]`, plus `[run] environment = [...]` for
+  submitter variables forwarded into local-image checks (`PATH` and `HOME` still come from the
+  image even if listed, and `AGCOORD_*` never leaks into the image). `agc repo-config` displays
+  the new keys in both text and `--json` output, and `no_overflow` remains independent of
+  `local_image` so overflow pools stay eligible when busy (with overflow-placed runs reporting
+  `local_image: false` and `Execution: overflow (<pool>)`). `agc run`, `agc full`, and
+  `agc land` accept mutually exclusive `--local-image` and `--no-local-image` overrides and
+  refuse missing/invalid `.agcoord/overflow.json`, missing bounded scratch claims, missing
+  local `userns`, or older brokers (`broker-local-image-unsupported`). When opted in, `agc full`
+  and `agc land` gates (including every batch and bisection step) run inside the repository's
+  unpacked image resolved from the exact tree being gated — so a batch modifying
+  `.agcoord/Dockerfile` runs in the changed image — while the land worker itself stays native
+  for Git and forge credentials. Queued local-image lands batch whenever their declared
+  `[gate] environment` values match (excluding `PATH` and `HOME`), even across submitters with
+  different `PATH`, `PWD`, and `VIRTUAL_ENV`, without needing a host gate `PATH`; native and
+  local-image lands never share a gate (`execution mode differs (local image vs native)`).
+  Gate receipts record the image content ID (`local_image_id`), and `--reuse-full` requires a
+  matching image ID and execution mode in addition to head, command, and declared environment.
+  #628 — Add `local_image` in `agcoord.toml` and run `full` and `land` gates in the image so
+  lands batch.
 - New: `agc run --local-image` runs a local check on this machine inside the unpacked copy of the
   repository's declared toolchain image (`.agcoord/overflow.json`) using `/usr/bin/bwrap`,
   reusing the image store with in-use tracking for the job's lifetime. The unpacked rootfs is

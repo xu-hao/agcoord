@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 /// local-image executor (`python -m agcoord.local_image`).
 pub const PYTHON_ENV: &str = "_AGCOORD_LOCAL_IMAGE_PYTHON";
 
+/// Internal submission variable carrying the sorted JSON list of declared submitter
+/// environment names for a local-image check (`[run] environment`).
+pub const ENVIRONMENT_ENV: &str = "_AGCOORD_LOCAL_IMAGE_ENVIRONMENT";
+
 /// Terminal failure reason when preparing or entering the unpacked image fails.
 pub const FAILURE_REASON: &str = "local-image-unavailable";
 
@@ -299,6 +303,63 @@ pub fn record_stage(
     }
 }
 
+pub fn record_reused(
+    connection: &Connection,
+    run_id: &str,
+    image_id: &str,
+    now: &str,
+) -> Result<()> {
+    ensure_schema(connection)?;
+    connection
+        .execute(
+            "INSERT INTO run_local_images (run_id, image_id, stage, stage_at, failed_step, failed_detail)
+             VALUES (?1, ?2, 'enter', ?3, NULL, NULL)
+             ON CONFLICT(run_id) DO UPDATE SET
+                 image_id = excluded.image_id,
+                 stage = 'enter',
+                 stage_at = excluded.stage_at,
+                 failed_step = NULL,
+                 failed_detail = NULL",
+            params![run_id, image_id, now],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
+pub fn copy_from_leader(
+    connection: &Connection,
+    leader_run_id: &str,
+    member_run_id: &str,
+    now: &str,
+) -> Result<()> {
+    if !schema_present(connection)? {
+        return Ok(());
+    }
+    let Some(leader) = load(connection, leader_run_id)? else {
+        return Ok(());
+    };
+    let Some(image_id) = leader.image_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(member) = load(connection, member_run_id)? else {
+        return Ok(());
+    };
+    if member.image_id.is_some() {
+        return Ok(());
+    }
+    connection
+        .execute(
+            "UPDATE run_local_images
+                SET image_id = ?1,
+                    stage = COALESCE(stage, 'enter'),
+                    stage_at = COALESCE(stage_at, ?2)
+              WHERE run_id = ?3",
+            params![image_id, now, member_run_id],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
 pub fn forget_cleared(connection: &Connection) -> Result<()> {
     if !schema_present(connection)? {
         return Ok(());
@@ -396,5 +457,44 @@ mod tests {
         assert_eq!(reset.image_id, None);
         assert_eq!(reset.stage, None);
         assert_eq!(reset.failed_step, None);
+    }
+
+    #[test]
+    fn record_reused_and_copy_from_leader_populate_image_id() {
+        let conn = test_conn();
+        let img_a = "a".repeat(64);
+        let img_b = "b".repeat(64);
+        record_requested(&conn, "land-1").unwrap();
+        record_requested(&conn, "land-2").unwrap();
+        record_requested(&conn, "land-3").unwrap();
+
+        record_reused(&conn, "land-1", &img_a, "2026-12-21T00:00:01Z").unwrap();
+        let leader = load(&conn, "land-1").unwrap().unwrap();
+        assert_eq!(leader.image_id.as_deref(), Some(img_a.as_str()));
+        assert_eq!(leader.stage.as_deref(), Some("enter"));
+
+        // Follower without image_id inherits leader's image_id.
+        copy_from_leader(&conn, "land-1", "land-2", "2026-12-21T00:00:02Z").unwrap();
+        let follower = load(&conn, "land-2").unwrap().unwrap();
+        assert_eq!(follower.image_id.as_deref(), Some(img_a.as_str()));
+        assert_eq!(follower.stage.as_deref(), Some("enter"));
+
+        // Follower that already recorded its own reused image_id keeps it.
+        record_reused(&conn, "land-3", &img_b, "2026-12-21T00:00:03Z").unwrap();
+        copy_from_leader(&conn, "land-1", "land-3", "2026-12-21T00:00:04Z").unwrap();
+        let reused_follower = load(&conn, "land-3").unwrap().unwrap();
+        assert_eq!(reused_follower.image_id.as_deref(), Some(img_b.as_str()));
+    }
+
+    #[test]
+    fn schema_absent_reads_and_resets_are_noop_for_upgraded_spools() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE runs (run_id TEXT PRIMARY KEY);")
+            .unwrap();
+        assert_eq!(load(&conn, "run-1").unwrap(), None);
+        assert!(load_many(&conn, ["run-1"]).unwrap().is_empty());
+        reset_attempt(&conn, "run-1").unwrap();
+        copy_from_leader(&conn, "land-1", "land-2", "2026-12-21T00:00:00Z").unwrap();
+        forget_cleared(&conn).unwrap();
     }
 }

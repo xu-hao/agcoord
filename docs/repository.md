@@ -45,9 +45,46 @@ environment = ["HOME", "PATH"]
 
 A `full` or `land` gate on this machine then receives only those variables from the
 submitter, plus what AGCoord sets for the job, and queued `land` requests are gated together
-only when those variables are equal. Without the list, the gate inherits the whole shell and
-requests batch only from identical shells. The
+only when those variables are equal. Without the list, a native gate inherits the whole shell
+and requests batch only from identical shells. The
 [declared gate environment](coordinator.md#declared-gate-environment) contract has the details.
+
+If the repository declares a toolchain image in `.agcoord/overflow.json`, you can opt local
+checks and gates into running inside the unpacked image with Bubblewrap instead of depending on
+the host's tools or a host gate `PATH`:
+
+```toml
+[gate]
+command = ["pytest", "-q"]
+local_image = true
+environment = ["CI"]
+
+[gate.resources]
+cpu = 4
+memory = "8G"
+tmpfs = "2G"
+tmpfs_inodes = 262144
+
+[run]
+local_image = true
+environment = ["CI"]
+
+[run.resources]
+cpu = { default = 1, max = 4 }
+memory = { type = "bytes", default = "2G" }
+tmpfs = { type = "bytes", default = "1G", requires = ["memory", "tmpfs_inodes"] }
+tmpfs_inodes = { default = 65536, requires = ["tmpfs"] }
+```
+
+`local_image = true` is independent of `no_overflow = true`: omit `no_overflow = true` to let
+jobs overflow to configured pools when this machine is busy while still using the unpacked image
+locally. Inside the image, `PATH` and `HOME` always come from the image (even if listed in
+`environment`), `AGCOORD_*` never enters, and a bounded scratch claim (`tmpfs` or
+`project-quota`) is required for `/tmp`. Two queued local-image lands batch whenever their
+declared `[gate] environment` values match (excluding `PATH` and `HOME`), even from different
+worktrees and shells. Pass `--no-local-image` to run a single `agc run`, `agc full`, or
+`agc land` natively (for example, a check that talks to a host daemon), or `--local-image` to
+opt one submission in.
 
 If you prefer `pyproject.toml`, use `[tool.agcoord.gate]`,
 `[tool.agcoord.gate.resources]`, `[tool.agcoord.run]`, and

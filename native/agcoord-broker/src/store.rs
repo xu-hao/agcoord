@@ -396,6 +396,7 @@ pub struct ReuseRequest {
     pub worker_start_token: String,
     pub checkout: PathBuf,
     pub head_sha: String,
+    pub image_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -726,6 +727,7 @@ pub struct BatchMemberReuseRequest {
     pub checkout: PathBuf,
     pub head_sha: String,
     pub member_run_id: String,
+    pub image_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -4018,8 +4020,27 @@ pub fn report_local_image_stage(
             ),
         ));
     }
+    let target_run_ids: Vec<String> =
+        if run.kind == "land" && land_batch_schema_present(&connection)? {
+            connection
+                .query_row(
+                    "SELECT slice_member_ids_json FROM land_batch_slices WHERE leader_run_id = ?1",
+                    params![run.run_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(map_database_error)?
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                .filter(|ids| !ids.is_empty())
+                .unwrap_or_else(|| vec![run.run_id.clone()])
+        } else {
+            vec![run.run_id.clone()]
+        };
     let timestamp = now(&connection)?;
-    let at = crate::local_image::record_stage(&connection, &run.run_id, request, &timestamp)?;
+    let mut at = timestamp.clone();
+    for target_id in &target_run_ids {
+        at = crate::local_image::record_stage(&connection, target_id, request, &timestamp)?;
+    }
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
@@ -4490,10 +4511,10 @@ fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<(
         }
     }
     if request.local_image {
-        if request.kind != "check" {
+        if !matches!(request.kind.as_str(), "check" | "full" | "land") {
             return Err(AppError::new(
                 "broker-submission-invalid",
-                "--local-image is currently supported only for check submissions",
+                "--local-image is supported only for check, full, and land submissions",
             ));
         }
         if !owner
@@ -4504,16 +4525,6 @@ fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<(
             return Err(AppError::new(
                 "local-image-userns-unavailable",
                 "--local-image requires unprivileged user namespaces (capability 'userns') on the local runtime",
-            ));
-        }
-        if request
-            .environment
-            .get(crate::overflow::ELIGIBLE)
-            .is_some_and(|value| value == "1")
-        {
-            return Err(AppError::new(
-                "local-image-placement-conflict",
-                "--local-image runs on this machine and cannot be marked overflow-eligible",
             ));
         }
         let executor_python = request.environment.get(crate::local_image::PYTHON_ENV);
@@ -4581,6 +4592,14 @@ fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<(
             "only a full or land gate takes a gate environment",
         ));
     }
+    if parse_local_image_environment(&request.environment)?.is_some()
+        && (!request.local_image || request.kind != "check")
+    {
+        return Err(AppError::new(
+            "broker-submission-invalid",
+            "local-image check environment is only valid for local-image check submissions",
+        ));
+    }
     let (allowed_runtimes, _) = crate::overflow::parse_placement_constraints(&request.environment)?;
     if let Some(allowed) = &allowed_runtimes {
         for runtime_name in allowed {
@@ -4596,13 +4615,19 @@ fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<(
                 ));
             }
         }
-        if !allowed.contains(crate::overflow::LOCAL_RUNTIME)
-            && !overflow_candidate(&request.kind, &request.environment)
-        {
-            return Err(AppError::new(
-                "broker-submission-invalid",
-                "selecting only overflow runtimes requires overflow eligibility",
-            ));
+        if !allowed.contains(crate::overflow::LOCAL_RUNTIME) {
+            if request.local_image {
+                return Err(AppError::new(
+                    "local-image-placement-conflict",
+                    "--local-image applies to local placement and conflicts with selecting only overflow runtimes",
+                ));
+            }
+            if !overflow_candidate(&request.kind, &request.environment) {
+                return Err(AppError::new(
+                    "broker-submission-invalid",
+                    "selecting only overflow runtimes requires overflow eligibility",
+                ));
+            }
         }
     }
     for (name, units) in &request.resources {
@@ -5429,7 +5454,13 @@ pub fn reuse_gate(paths: &Paths, request: &ReuseRequest) -> Result<Value> {
             .optional()
             .map_err(map_database_error)?
             .is_some();
-    let outcome = try_reuse_gate_for_run(paths, &connection, &run, in_active_batch)?;
+    let outcome = try_reuse_gate_for_run(
+        paths,
+        &connection,
+        &run,
+        in_active_batch,
+        request.image_id.as_deref(),
+    )?;
     if outcome["reused"] == true {
         connection
             .execute_batch("COMMIT")
@@ -6011,18 +6042,21 @@ pub fn coordinator_sets(name: &str) -> bool {
         )
 }
 
-/// Read the gate environment a submission declares: `None` when it declares none.
-pub fn parse_gate_environment(
+fn parse_declared_environment_list(
     environment: &BTreeMap<String, String>,
+    key: &str,
+    subject: &str,
 ) -> Result<Option<BTreeSet<String>>> {
-    let Some(raw) = environment.get(GATE_ENVIRONMENT_ENV) else {
+    let Some(raw) = environment.get(key) else {
         return Ok(None);
     };
     let invalid = || {
         AppError::new(
             "broker-submission-invalid",
-            "gate environment must be a sorted JSON list of distinct variable names that \
-             the coordinator does not set",
+            format!(
+                "{subject} must be a sorted JSON list of distinct variable names that \
+                 the coordinator does not set"
+            ),
         )
     };
     let names: Vec<String> = serde_json::from_str(raw).map_err(|_| invalid())?;
@@ -6036,6 +6070,32 @@ pub fn parse_gate_environment(
         return Err(invalid());
     }
     Ok(Some(names.into_iter().collect()))
+}
+
+/// Read the gate environment a submission declares: `None` when it declares none.
+pub fn parse_gate_environment(
+    environment: &BTreeMap<String, String>,
+) -> Result<Option<BTreeSet<String>>> {
+    parse_declared_environment_list(environment, GATE_ENVIRONMENT_ENV, "gate environment")
+}
+
+/// Read the local-image check environment a submission declares: `None` when undeclared.
+pub fn parse_local_image_environment(
+    environment: &BTreeMap<String, String>,
+) -> Result<Option<BTreeSet<String>>> {
+    parse_declared_environment_list(
+        environment,
+        crate::local_image::ENVIRONMENT_ENV,
+        "local-image environment",
+    )
+}
+
+/// Execution mode deciding how a gate's submitter environment is narrowed and compared.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GateEnvironmentMode<'a> {
+    NativeLocal(&'a str),
+    LocalImage,
+    OverflowPool,
 }
 
 /// Apply the declaration, using the host search path only for a local gate that omits PATH.
@@ -6059,17 +6119,49 @@ pub fn narrow_gate_environment(
 
 /// The input to both the gate verdict digest and the names-only comparison.
 pub struct GateEnvironmentKey {
+    pub local_image: bool,
     pub declared: Option<BTreeSet<String>>,
     pub environment: BTreeMap<String, String>,
 }
 
+/// Filter declared names to the variables a local-image sandbox may receive from the submitter.
+pub fn local_image_declared_names(names: &BTreeSet<String>) -> BTreeSet<String> {
+    names
+        .iter()
+        .filter(|name| {
+            !matches!(name.as_str(), "PATH" | "HOME" | "TMPDIR" | "TMP" | "TEMP")
+                && !name.starts_with("AGCOORD_")
+                && !name.starts_with("_AGCOORD_")
+        })
+        .cloned()
+        .collect()
+}
+
 /// In an overflow pool the executor passes on a subset of these variables.
-/// Locally include what the client resolved for jobs on this machine.
+/// Locally in an image, only declared names (without `PATH`, `HOME`, or `AGCOORD_*`) enter.
+/// Locally native, include what the client resolved for jobs on this machine.
 fn gate_environment_key(
     environment: &BTreeMap<String, String>,
-    local_gate_path: Option<&str>,
+    mode: GateEnvironmentMode<'_>,
 ) -> Result<GateEnvironmentKey> {
     let declared = parse_gate_environment(environment)?;
+    if matches!(mode, GateEnvironmentMode::LocalImage) {
+        let effective = local_image_declared_names(&declared.unwrap_or_default());
+        let received = environment
+            .iter()
+            .filter(|(name, _value)| effective.contains(*name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        return Ok(GateEnvironmentKey {
+            local_image: true,
+            declared: Some(effective),
+            environment: received,
+        });
+    }
+    let local_gate_path = match mode {
+        GateEnvironmentMode::NativeLocal(path) => Some(path),
+        GateEnvironmentMode::OverflowPool | GateEnvironmentMode::LocalImage => None,
+    };
     let mut received: BTreeMap<String, String> = match &declared {
         Some(names) => narrow_gate_environment(environment, names, local_gate_path),
         None => environment
@@ -6089,6 +6181,7 @@ fn gate_environment_key(
         }
     }
     Ok(GateEnvironmentKey {
+        local_image: false,
         declared,
         environment: received,
     })
@@ -6096,7 +6189,11 @@ fn gate_environment_key(
 
 /// A digest of [`gate_environment_key`], so that no variable outlives its row's environment.
 fn gate_environment_digest(key: &GateEnvironmentKey) -> String {
-    let encoded = json!({"declared": key.declared, "environment": key.environment});
+    let encoded = if key.local_image {
+        json!({"local_image": true, "declared": key.declared, "environment": key.environment})
+    } else {
+        json!({"declared": key.declared, "environment": key.environment})
+    };
     crate::cgroup::sha256_prefix(encoded.to_string().as_bytes(), 32)
 }
 
@@ -6116,11 +6213,11 @@ fn ensure_gate_environment_schema(connection: &Connection) -> Result<()> {
 pub fn record_gate_environment(
     connection: &Connection,
     run: &RunRecord,
-    local_gate_path: Option<&str>,
+    mode: GateEnvironmentMode<'_>,
 ) -> Result<()> {
     ensure_gate_environment_schema(connection)?;
     if run.kind == "land"
-        && let Some(path) = local_gate_path
+        && let GateEnvironmentMode::NativeLocal(path) = mode
     {
         connection
             .execute(
@@ -6134,7 +6231,7 @@ pub fn record_gate_environment(
             "INSERT OR REPLACE INTO gate_environment_digests (run_id, digest) VALUES (?1, ?2)",
             params![
                 run.run_id,
-                gate_environment_digest(&gate_environment_key(&run.environment, local_gate_path)?)
+                gate_environment_digest(&gate_environment_key(&run.environment, mode)?)
             ],
         )
         .map_err(map_database_error)?;
@@ -6192,7 +6289,8 @@ struct BatchSelectionContext<'a> {
     leader: &'a RunRecord,
     /// `None` when the leader's digest is unknown, which makes no candidate eligible.
     leader_gate_environment: Option<String>,
-    local_gate_path: Option<&'a str>,
+    mode: GateEnvironmentMode<'a>,
+    local_images: BTreeSet<String>,
     leader_command: Vec<String>,
     same_active: Vec<&'a RunRecord>,
     repo_queued: Vec<&'a RunRecord>,
@@ -6205,12 +6303,14 @@ impl<'a> BatchSelectionContext<'a> {
         live: &'a [RunRecord],
         target_runtime: &'a crate::overflow::Runtime,
         leader_gate_environment: Option<String>,
-        local_gate_path: Option<&'a str>,
+        mode: GateEnvironmentMode<'a>,
+        local_images: BTreeSet<String>,
     ) -> Self {
         Self {
             leader,
             leader_gate_environment,
-            local_gate_path,
+            mode,
+            local_images,
             leader_command: normalize_gate_command(&leader.command),
             same_active: live
                 .iter()
@@ -6231,7 +6331,8 @@ impl<'a> BatchSelectionContext<'a> {
         seen_requests: &[Option<Value>],
         leader_key: Option<&GateEnvironmentKey>,
     ) -> Option<String> {
-        let on_overflow_pool = self.local_gate_path.is_none();
+        let on_overflow_pool = matches!(self.mode, GateEnvironmentMode::OverflowPool);
+        let leader_local_image = matches!(self.mode, GateEnvironmentMode::LocalImage);
         let Ok((allowed_runtimes, required_capabilities)) =
             crate::overflow::parse_placement_constraints(&candidate.environment)
         else {
@@ -6248,6 +6349,10 @@ impl<'a> BatchSelectionContext<'a> {
         {
             return Some(batch_wait::READINESS.to_owned());
         }
+        if !on_overflow_pool && self.local_images.contains(&candidate.run_id) != leader_local_image
+        {
+            return Some("execution mode differs (local image vs native)".to_owned());
+        }
         if normalize_gate_command(&candidate.command) != self.leader_command {
             return Some("gate command differs".to_owned());
         }
@@ -6262,7 +6367,7 @@ impl<'a> BatchSelectionContext<'a> {
         {
             return Some(batch_wait::RESOURCES.to_owned());
         }
-        let Ok(key) = gate_environment_key(&candidate.environment, self.local_gate_path) else {
+        let Ok(key) = gate_environment_key(&candidate.environment, self.mode) else {
             return Some(batch_wait::READINESS.to_owned());
         };
         if Some(gate_environment_digest(&key)) != self.leader_gate_environment {
@@ -6325,15 +6430,29 @@ pub fn select_land_batch_candidates(
     let max_batch_size =
         compute_adaptive_land_batch_size(paths, connection, &leader.repository_id)?;
     let live = load_live_runs(connection)?;
-    let local_gate_path =
-        (target_runtime.name == crate::overflow::LOCAL_RUNTIME).then_some(paths.gate_path.as_str());
-    let leader_key = gate_environment_key(&leader.environment, local_gate_path)?;
+    let local_images: BTreeSet<String> = crate::local_image::load_many(
+        connection,
+        live.iter()
+            .map(|run| run.run_id.as_str())
+            .chain(std::iter::once(leader.run_id.as_str())),
+    )?
+    .into_keys()
+    .collect();
+    let mode = if target_runtime.name != crate::overflow::LOCAL_RUNTIME {
+        GateEnvironmentMode::OverflowPool
+    } else if local_images.contains(&leader.run_id) {
+        GateEnvironmentMode::LocalImage
+    } else {
+        GateEnvironmentMode::NativeLocal(paths.gate_path.as_str())
+    };
+    let leader_key = gate_environment_key(&leader.environment, mode)?;
     let context = BatchSelectionContext::from_live(
         leader,
         &live,
         target_runtime,
         Some(gate_environment_digest(&leader_key)),
-        local_gate_path,
+        mode,
+        local_images,
     );
     let mut seen_branches = BTreeSet::new();
     seen_branches.insert(leader.branch.clone());
@@ -6448,6 +6567,12 @@ pub fn set_batch_slice(paths: &Paths, request: &BatchSliceRequest) -> Result<Val
     let raw = serde_json::to_string(&request.member_run_ids)
         .map_err(|_| AppError::new("broker-batch-slice-invalid", "invalid members"))?;
     connection.execute("INSERT OR REPLACE INTO land_batch_slices (leader_run_id, gating_head_sha, slice_member_ids_json) VALUES (?1, ?2, ?3)", params![identity.run_id, sha, raw]).map_err(map_database_error)?;
+    // Each batch or bisection slice starts a fresh gate invocation for its members,
+    // potentially against a different merged tree and Dockerfile, without touching
+    // already-resolved batch members outside this slice.
+    for id in &request.member_run_ids {
+        crate::local_image::reset_attempt(&connection, id)?;
+    }
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
@@ -6934,25 +7059,44 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
         }
         None => adaptive_max,
     };
-    let gate_path: Option<String> = if target_runtime.name == crate::overflow::LOCAL_RUNTIME {
-        Some(
-            connection
-                .query_row(
-                    "SELECT gate_path FROM land_gate_paths WHERE run_id = ?1",
-                    [&leader.run_id],
-                    |row| row.get(0),
-                )
-                .map_err(map_database_error)?,
-        )
+    let local_images: BTreeSet<String> = crate::local_image::load_many(
+        &connection,
+        live.iter()
+            .map(|run| run.run_id.as_str())
+            .chain(std::iter::once(leader.run_id.as_str())),
+    )?
+    .into_keys()
+    .collect();
+    let leader_local_image = target_runtime.name == crate::overflow::LOCAL_RUNTIME
+        && local_images.contains(&leader.run_id);
+    let gate_path: Option<String> =
+        if target_runtime.name == crate::overflow::LOCAL_RUNTIME && !leader_local_image {
+            Some(
+                connection
+                    .query_row(
+                        "SELECT gate_path FROM land_gate_paths WHERE run_id = ?1",
+                        [&leader.run_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_database_error)?,
+            )
+        } else {
+            None
+        };
+    let mode = if target_runtime.name != crate::overflow::LOCAL_RUNTIME {
+        GateEnvironmentMode::OverflowPool
+    } else if leader_local_image {
+        GateEnvironmentMode::LocalImage
     } else {
-        None
+        GateEnvironmentMode::NativeLocal(gate_path.as_deref().unwrap())
     };
     let context = BatchSelectionContext::from_live(
         &leader,
         &live,
         &target_runtime,
         recorded_gate_environment(&connection, &leader.run_id)?,
-        gate_path.as_deref(),
+        mode,
+        local_images,
     );
     for (id, reason) in &request.screened {
         if !identifier_valid(id)
@@ -7247,6 +7391,7 @@ fn try_reuse_gate_for_run(
     connection: &Connection,
     run: &RunRecord,
     allow_batch_gating: bool,
+    image_id: Option<&str>,
 ) -> Result<Value> {
     let max_age = land_gate_reuse_max_age(paths)?;
     let phase_ok = run.phase == "preflight" || (allow_batch_gating && run.phase == "gating");
@@ -7296,11 +7441,32 @@ fn try_reuse_gate_for_run(
         None
     }
     .unwrap_or_else(|| run.run_id.clone());
+    let gating_placed = crate::overflow::live_placements(connection)?.contains_key(&gating_run_id);
+    let gating_local_image =
+        !gating_placed && crate::local_image::load(connection, &gating_run_id)?.is_some();
+    if gating_local_image {
+        if let Some(id) = image_id
+            && !crate::local_image::is_image_id(id)
+        {
+            return Err(AppError::new(
+                "broker-gate-reuse-invalid",
+                "reuse --image-id must be a 64-character lowercase hex digest",
+            ));
+        }
+        if image_id.is_none() {
+            return Ok(json!({"reused": false, "run_id": Value::Null, "reason": "no-receipt"}));
+        }
+    } else if image_id.is_some() {
+        return Err(AppError::new(
+            "broker-gate-reuse-invalid",
+            "reuse --image-id is only valid for local-image lands",
+        ));
+    }
     let Some(gate_environment) = recorded_gate_environment(connection, &gating_run_id)? else {
         return Ok(json!({"reused": false, "run_id": Value::Null, "reason": "no-receipt"}));
     };
-    let candidate = connection
-        .query_row(
+    let mut statement = connection
+        .prepare(
             "SELECT run_id, finished_at FROM runs
              WHERE kind = 'full' AND status = 'passed'
                AND repository_id = ?1 AND worktree_id = ?2
@@ -7310,7 +7476,11 @@ fn try_reuse_gate_for_run(
                AND EXISTS (SELECT 1 FROM gate_environment_digests
                            WHERE gate_environment_digests.run_id = runs.run_id
                              AND gate_environment_digests.digest = ?6)
-             ORDER BY sequence DESC LIMIT 1",
+             ORDER BY sequence DESC",
+        )
+        .map_err(map_database_error)?;
+    let candidates: Vec<(String, String)> = statement
+        .query_map(
             params![
                 run.repository_id,
                 run.worktree_id,
@@ -7321,9 +7491,29 @@ fn try_reuse_gate_for_run(
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
-        .optional()
+        .map_err(map_database_error)?
+        .collect::<std::result::Result<_, _>>()
         .map_err(map_database_error)?;
-    let Some((source, finished_at)) = candidate else {
+    let mut matched = None;
+    for (cand_id, finished_at) in candidates {
+        let cand_placed =
+            crate::overflow::placements_for(connection, [cand_id.as_str()])?.contains_key(&cand_id);
+        let cand_local = crate::local_image::load(connection, &cand_id)?;
+        let ok = if gating_local_image {
+            !cand_placed
+                && cand_local.is_some_and(|record| {
+                    record.stage.as_deref() == Some("enter")
+                        && record.image_id.as_deref() == image_id
+                })
+        } else {
+            cand_placed || cand_local.is_none()
+        };
+        if ok {
+            matched = Some((cand_id, finished_at));
+            break;
+        }
+    }
+    let Some((source, finished_at)) = matched else {
         return Ok(json!({"reused": false, "run_id": Value::Null, "reason": "no-receipt"}));
     };
     connection
@@ -7333,6 +7523,10 @@ fn try_reuse_gate_for_run(
             params![source, run.run_id],
         )
         .map_err(map_database_error)?;
+    if gating_local_image && let Some(expected_image_id) = image_id {
+        let timestamp = now(connection)?;
+        crate::local_image::record_reused(connection, &run.run_id, expected_image_id, &timestamp)?;
+    }
     Ok(json!({
         "reused": true,
         "run_id": source,
@@ -7357,7 +7551,13 @@ pub fn reuse_batch_member_gate(paths: &Paths, request: &BatchMemberReuseRequest)
         true,
     )?;
     let member = verify_active_batch_member(&connection, &request.run_id, &request.member_run_id)?;
-    let outcome = try_reuse_gate_for_run(paths, &connection, &member, true)?;
+    let outcome = try_reuse_gate_for_run(
+        paths,
+        &connection,
+        &member,
+        true,
+        request.image_id.as_deref(),
+    )?;
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
@@ -7520,6 +7720,7 @@ pub fn finish_batch_member(
             };
             ("failed", request.exit_status, Some(inferred))
         };
+    let finished_at = now(&connection)?;
     connection
         .execute(
             "UPDATE runs
@@ -7530,7 +7731,7 @@ pub fn finish_batch_member(
              WHERE run_id = ?6",
             params![
                 member_status,
-                now(&connection)?,
+                finished_at,
                 exit_status,
                 failure_reason,
                 request.gate_exit_status,
@@ -7538,6 +7739,14 @@ pub fn finish_batch_member(
             ],
         )
         .map_err(map_database_error)?;
+    if member.phase != "preflight" || effective_gate.is_some() || member_status == "passed" {
+        crate::local_image::copy_from_leader(
+            &connection,
+            &request.run_id,
+            &member.run_id,
+            &finished_at,
+        )?;
+    }
     connection
         .execute(
             "UPDATE land_batch_members SET active = 0, original_environment_json = '{}'
@@ -7711,6 +7920,7 @@ pub fn reconcile_batch_on_leader_exit(
                     params![member_id],
                 )
                 .map_err(map_database_error)?;
+            crate::local_image::reset_attempt(connection, &member_id)?;
             if let Some(batch_id) = active_batch_id {
                 connection
                     .execute(

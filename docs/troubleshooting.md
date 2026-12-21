@@ -124,10 +124,10 @@ error.
 | `image-store-unreadable` | `<state-dir>/images/` or something in it cannot be read. | Check the owner and the mode of the path in the message. |
 | `image-remove-failed` | The store's lock was held for 15 minutes, or the files could not be deleted. | Follow the reason in the message, then repeat the command. |
 | status `failed`, exit 125, reason `local-image-unavailable` | A local-image job could not prepare or enter its unpacked image after 3 attempts within 15 minutes; an `AGCoord: incident:` line naming the failing step appears in both the job log and broker journal, and the command never ran natively. | Read `agc log <id>` and the broker journal to fix the failing step (`build`, `fetch`, `check`, `room`, `export`, `unpack`, or `enter`), then resubmit. |
-| `local-image-scratch-required` | `agc run --local-image` was submitted without a bounded scratch claim (`tmpfs` or `project-quota`) for `/tmp`. | Add the scratch `--resource` claim named in the refusal message. |
-| `local-image-userns-unavailable` | The local runtime does not advertise capability `userns` (unprivileged user namespaces for `/usr/bin/bwrap`). | Install or enable the host user-namespace support, or run without `--local-image`. |
-| `local-image-placement-conflict` | `agc run --local-image` was combined with `--overflow` or a non-local `--runtime`. | Drop `--overflow` / non-local `--runtime` when running in a local image. |
-| `broker-local-image-unsupported` | The running broker predates `--local-image` support; the client refused instead of running natively. | Upgrade the broker before submitting with `--local-image`. |
+| `local-image-scratch-required` | A local-image `agc run`, `agc full`, or `agc land` was submitted without a bounded scratch claim (`tmpfs` or `project-quota`) for `/tmp`. | Add the scratch `--resource` claim named in the refusal message (or configure a scratch default in `agcoord.toml`). |
+| `local-image-userns-unavailable` | The local runtime does not advertise capability `userns` (unprivileged user namespaces for `/usr/bin/bwrap`). | Install or enable the host user-namespace support, or run natively with `--no-local-image`. |
+| `local-image-placement-conflict` | Explicit `--local-image` was combined with `--runtime` selectors that exclude `local`. | Include `local` in `--runtime` or omit `--local-image` when targeting only overflow pools. |
+| `broker-local-image-unsupported` | The running broker predates `--local-image` support; the client refused instead of running natively. | Upgrade the broker before submitting with `local_image = true` or `--local-image`. |
 
 ## Maintenance
 
