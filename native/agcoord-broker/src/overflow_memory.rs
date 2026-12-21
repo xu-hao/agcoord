@@ -531,10 +531,17 @@ pub fn finish_collection(connection: &Connection, run: &RunRecord) -> Result<Opt
 /// exits. The collector's grace belongs to that process, not the enclosing land.
 pub fn clear_finished_land_collector(connection: &Connection, run_id: &str) -> Result<()> {
     let collector: Option<(u32,String)> = connection.query_row(
-        "SELECT collector_pid,collector_token FROM overflow_memory_attempts JOIN runs USING(run_id) WHERE run_id=?1 AND kind='land' AND finished_at IS NOT NULL",
+        "SELECT collector_pid,collector_token FROM overflow_memory_attempts WHERE run_id=?1 AND finished_at IS NOT NULL",
         params![run_id], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(map_database_error)?;
     if let Some((pid, token)) = collector
         && !crate::platform::same_process(pid, &token)
+        && connection
+            .query_row(
+                "SELECT kind='land' FROM runs WHERE run_id=?1",
+                params![run_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(map_database_error)?
     {
         connection.execute("UPDATE overflow_memory_attempts SET finished_at=NULL,exit_status=NULL,collector_pid=NULL,collector_token=NULL WHERE run_id=?1 AND collector_pid=?2 AND collector_token=?3",params![run_id,pid,token]).map_err(map_database_error)?;
     }
