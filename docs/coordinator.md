@@ -1418,19 +1418,34 @@ minutes in total, waiting for other processes included. Then `prepare` prints on
 `AGCoord: incident:` line that names the step, and exits with status 125. It offers nothing in place
 of the image. A missing or invalid declaration is refused at once with exit status 2.
 
-**The limit.** All copies together stay within `image_store_limit` bytes (20 GiB by default),
-configured in the optional owner-only `images.json` beside `config.json`
-([host configuration](#coordinator-owned-gate-trees)). When a new image does not fit, the images
-used least recently are deleted first. An image that a live process uses is never deleted. An unpack
-also has to leave the disk at most 89% full, so that `df` shows less than 90%. Both bounds are
-checked before anything is written, with the size that the container tool reports. The unpacked
-files can take more space than that, so the disk is watched during the unpack and both bounds are
-checked again before the copy is published.
-Sizes used for the limit and `list` come from the blocks currently allocated to each copy, with
-hard links within a copy counted once. A file that disappears during the scan is skipped. If a
-copy's root filesystem is missing or cannot be fully read, the store uses the bytes it could count,
-with the recorded size as a lower bound when available. A grown held copy can prevent a replacement from
-being published until the holding process exits.
+**The limit.** All copies together must fit within `image_store_limit` bytes (20 GiB by default)
+in the optional owner-only `images.json` beside `config.json`
+([host configuration](#coordinator-owned-gate-trees)). The disk must stay at most 89% full so
+that `df` shows less than 90%. Under the store lock, `prepare` checks both bounds before unpacking
+with the size the container tool reports, watches the disk during unpacking, and checks both bounds
+again after writing the files and records, just before publication. Idle copies go first in order
+of least recent use. A live process protects its copy, even when that copy has been set aside.
+
+**How space is counted.** A size shown to an operator, a measurement for the store limit and
+space freed on disk serve different purposes.
+
+- **Admission requires a complete measurement.** The limit counts the blocks currently allocated
+  to the files and directories below each `rootfs/`, including growth since unpacking. It also
+  counts stray files in a damaged copy, such as a tree moved aside inside the copy. A hard-linked
+  inode counts once per copy even if a link disappears during the scan. The store retries a scan
+  interrupted by an unlink or a detected change. A file can grow without changing its directory,
+  so admission requires two complete walks to agree on each copy's size. A partial scan or the
+  bytes in `image.json` cannot establish that a new image fits.
+- **A failed measurement stops admission.** If a required scan still fails, the `room` step
+  follows the retry policy above. The final incident names the copy and `prepare` exits 125.
+  Wait for any users, remove the named image with `agc image remove IMAGE`, and retry.
+  For a set-aside copy, wait for its users to exit and retry so the store can clean it up.
+  Reusing a verified image requires no new space and no scan of other copies.
+- **The filesystem decides disk space.** The store reads free space with `statvfs`. It plans
+  evictions from the blocks still present, including the copy's metadata. A file with links
+  outside the proposed deletions cannot free its blocks. After eviction the store measures
+  both bounds again. A missing or shortened file earns no credit for its former size, and even
+  an unlinked file may still occupy space while open.
 
 A process uses a copy from the moment it has prepared it until it ends. For `agc image prepare` at
 a shell that is the command itself, so nothing protects a copy that you go on to use by hand, except
@@ -1442,7 +1457,15 @@ that was replaced) while live processes still hold them, marked as `yes, removin
 operators can see every copy that counts against the limit. With `--json` it prints `images`, a
 list of objects with `image` (the content ID), `bytes`, `last_used`, `processes` (the PIDs of the
 live processes that use it), and `published` (`true` for published copies, `false` for in-use
-set-aside copies).
+set-aside copies). If an image is republished under the same ID during a listing, the store
+reads the replacement's size and use record together.
+
+A damaged copy stays visible and removable even when its `rootfs/` is missing or unreadable.
+If the current size cannot be shown, `list` labels the unpack size as `recorded`, or shows
+`unknown` when that record is also unavailable. In these cases JSON adds `size_source` with
+the same label and `bytes` is the recorded count or `null`, respectively. Removal needs no
+size measurement and still refuses a copy in use.
+
 Invalid `images.json` content, including invalid UTF-8, is refused with `image-config-invalid`.
 
 **`remove`** deletes one image, given its content ID or the start of it. It refuses an image in use.

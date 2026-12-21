@@ -21,13 +21,10 @@ the other two names.  Lock files stay, because a process may already have opened
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import shutil
@@ -36,9 +33,18 @@ import stat
 import subprocess
 import tempfile
 import time
-from typing import Callable, Iterator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 
-from .overflow_image import ExecutorError, RepositoryOverflow, build_toolchain, container_tool
+from .overflow_image import (
+    ExecutorError,
+    RepositoryOverflow,
+    build_toolchain,
+    container_tool,
+)
 from .queue import CoordinatorError, _process_start_token, _same_process
 
 DIRECTORY = "images"
@@ -105,6 +111,7 @@ def _run(command: Sequence[str], timeout: float) -> str:
     """Return what a command printed, or raise what it wrote to standard error."""
     done = subprocess.run(
         command,
+        check=False,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -179,27 +186,31 @@ class _Image:
 
 @dataclass(frozen=True)
 class Copy:
-    """One unpacked image on disk."""
+    """One row of a listing. A displayed size is never an admission measurement."""
 
     path: Path
     image_id: str
-    bytes: int
+    bytes: int | None
     last_used: float
     processes: list[int]
+    size_source: str = "measured"
 
     @property
     def published(self) -> bool:
         return self.path.name == self.image_id
 
     def as_dict(self) -> dict[str, object]:
-        moment = datetime.fromtimestamp(self.last_used, timezone.utc)
-        return {
+        moment = datetime.fromtimestamp(self.last_used, UTC)
+        row = {
             "image": self.image_id,
             "bytes": self.bytes,
             "last_used": moment.isoformat(timespec="seconds"),
             "processes": self.processes,
             "published": self.published,
         }
+        if self.size_source != "measured":
+            row["size_source"] = self.size_source
+        return row
 
 
 class ImageStore:
@@ -239,26 +250,12 @@ class ImageStore:
         raise AssertionError("unreachable")
 
     def published(self) -> list[Copy]:
-        """Return the images that can be used, the most recently used first."""
-        try:
-            copies = [copy for copy in self._copies() if copy.published]
-        except OSError as error:
-            raise CoordinatorError(
-                f"cannot read {self.root}: {error}", code="image-store-unreadable"
-            ) from error
-        return sorted(copies, key=lambda copy: copy.last_used, reverse=True)
+        """Return all published copies, including damaged ones, most recently used first."""
+        return self._copies(include_retiring=False)
 
     def listed(self) -> list[Copy]:
         """Return published images and any set-aside copies still held by live processes."""
-        try:
-            copies = [
-                copy for copy in self._copies(include_idle=False) if copy.published or copy.processes
-            ]
-        except OSError as error:
-            raise CoordinatorError(
-                f"cannot read {self.root}: {error}", code="image-store-unreadable"
-            ) from error
-        return sorted(copies, key=lambda copy: copy.last_used, reverse=True)
+        return self._copies(include_retiring=True)
 
     def remove(self, prefix: str) -> str:
         """Delete the one image whose ID starts with the prefix, unless a process uses it."""
@@ -388,7 +385,6 @@ class ImageStore:
                 # Nobody could check a directory that its own owner may not read.
                 _open_directories(root, 0o500)
                 listing, entries, size = _listing(root)
-                self._make_room(size, unpacked=True)
                 record = {
                     "id": image.id,
                     **image.settings,
@@ -400,6 +396,7 @@ class ImageStore:
                 _note_use(incoming)
                 # A rename can reach the disk before the files it publishes, so flush them first.
                 _run(["sync", "--file-system", str(incoming)], deadline.left())
+                self._make_room(size, unpacked=True)
                 incoming.rename(self.root / image.id)
             except BaseException:
                 _delete_tree(incoming)
@@ -505,59 +502,86 @@ class ImageStore:
             if name is not None:
                 yield path, name[1]
 
-    def _copies(self, *, include_idle: bool = True) -> list[Copy]:
+    def _copies(self, *, include_retiring: bool) -> list[Copy]:
         copies = []
-        for path, image_id in self._copy_paths():
-            if not include_idle and path.name != image_id and not _read_use(path)[1]:
-                continue
-            size = _copy_size(path)
-            last_used, processes = _read_use(path)
-            # An unlocked reader may race with a rename or deletion during the scan.
-            if path.is_dir():
-                users = [pid for pid, _start in processes]
-                copies.append(Copy(path, image_id, size, last_used, users))
-        return copies
+        try:
+            for path, image_id in self._copy_paths():
+                if path.name != image_id and (not include_retiring or not _read_use(path)[1]):
+                    continue
+                with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                    copy = _listed_copy(path, image_id)
+                    if copy.published or copy.processes:
+                        copies.append(copy)
+        except OSError as error:
+            raise CoordinatorError(
+                f"cannot read {self.root}: {error}", code="image-store-unreadable"
+            ) from error
+        return sorted(copies, key=lambda copy: copy.last_used, reverse=True)
 
     def _make_room(self, size: int, *, unpacked: bool) -> None:
-        """Delete the least recently used images that nothing uses until this one fits.
+        """Admit only on a complete measurement under the store lock.
 
-        Nothing is deleted when that would not be enough.  The caller holds the store's lock.
+        An eviction plan cannot tell us how much space was actually released. For
+        example, an unlinked file can still be open. Check both bounds afresh.
         """
-        with _step("room"), contextlib.ExitStack() as held:
-            copies = sorted(self._copies(), key=lambda copy: copy.last_used)
-            over_limit = sum(copy.bytes for copy in copies) + size - self.limit
-            over_disk = (0 if unpacked else size) - self._disk_room()
+        with _step("room"):
+            while True:
+                sizes = {}
+                for path, image_id in self._copy_paths():
+                    with _measuring(path, image_id):
+                        sizes[path, image_id] = _copy_size(path)
+                # A live user can extend a file in place without changing its
+                # directory. Require agreement across complete walks of the store.
+                for (path, image_id), measured in sizes.items():
+                    with _measuring(path, image_id):
+                        if _copy_size(path) != measured:
+                            raise _ScanChanged("size changed between scans")
+                over_limit = sum(sizes.values()) + size - self.limit
+                over_disk = (0 if unpacked else size) - self._disk_room()
+                if over_limit <= 0 and over_disk <= 0:
+                    return
+                self._evict(sizes, size, over_limit, over_disk)
+
+    def _evict(
+        self, sizes: dict[tuple[Path, str], int], size: int, over_limit: int, over_disk: int
+    ) -> None:
+        """Remove the oldest idle copies only if their blocks could cover both deficits."""
+        with contextlib.ExitStack() as held:
             evicted = []
             locked = set(self._held_locks)
-            for copy in copies:
-                if max(over_limit, over_disk) <= 0:
+            links: Counter[tuple[int, int]] = Counter()
+            possible = 0
+            for path, image_id in sorted(sizes, key=lambda item: _read_use(item[0])[0]):
+                if over_limit <= 0 and possible >= over_disk:
                     break
-                if copy.published and copy.image_id not in locked:
-                    lock = self._try_lock(copy.image_id)
+                if path.name == image_id and image_id not in locked:
+                    lock = self._try_lock(image_id)
                     if lock is None:
                         continue  # Another process is about to use it.
                     held.callback(os.close, lock)
-                    locked.add(copy.image_id)
-                if _read_use(copy.path)[1]:
+                    locked.add(image_id)
+                if _read_use(path)[1]:
                     continue
-                evicted.append(copy)
-                over_limit -= copy.bytes
-                over_disk -= copy.bytes
+                evicted.append((path, image_id))
+                over_limit -= sizes[path, image_id]
+                if possible < over_disk:
+                    with _measuring(path, image_id):
+                        possible += _reclaimable(path, links)
             if over_limit > 0:
                 raise StepFailed(
                     "room",
                     f"the image needs {size_text(size)}, which does not fit in the "
                     f"{size_text(self.limit)} the store may hold (image_store_limit)",
                 )
-            if over_disk > 0:
+            if possible < over_disk:
                 raise StepFailed(
                     "room",
                     f"the image needs {size_text(size)}, which would leave the disk more than "
                     f"{MAX_DISK_PERCENT}% full",
                 )
-            for copy in evicted:
-                self.say(f"removing image {copy.image_id[:12]}, the least recently used")
-                _delete_tree(self._set_aside(copy.path) if copy.published else copy.path)
+            for path, image_id in evicted:
+                self.say(f"removing image {image_id[:12]}, the least recently used")
+                _delete_tree(self._set_aside(path))
 
     def _disk_room(self) -> int:
         """Return how many bytes may be written before the disk is too full."""
@@ -661,11 +685,27 @@ def _remove_container(tool: str, name: str) -> None:
     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
         subprocess.run(
             [tool, "rm", "-f", name],
+            check=False,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=CLEANUP_TIMEOUT,
         )
+
+
+class _ScanChanged(OSError):
+    """The walk observed incompatible states of the same tree."""
+
+
+def _blocks(details: os.stat_result, seen: dict[tuple[int, int], int]) -> int:
+    """Count an inode once, even when unlinking another name changes its link count."""
+    inode = (details.st_dev, details.st_ino)
+    if inode in seen:
+        if seen[inode] != details.st_blocks:
+            raise _ScanChanged("allocation changed between hard links")
+        return 0
+    seen[inode] = details.st_blocks
+    return details.st_blocks
 
 
 def _listing(root: Path) -> tuple[str, int, int]:
@@ -677,7 +717,7 @@ def _listing(root: Path) -> tuple[str, int, int]:
     """
     digest = hashlib.sha256()
     entries = blocks = 0
-    linked = set()
+    seen: dict[tuple[int, int], int] = {}
     pending = [(os.fsencode(root), b"")]
     while pending:
         directory, prefix = pending.pop()
@@ -696,49 +736,113 @@ def _listing(root: Path) -> tuple[str, int, int]:
             entries += 1
             if kind == stat.S_IFDIR:
                 pending.append((entry.path, name + b"/"))
-            elif details.st_nlink > 1:
-                if details.st_ino in linked:
-                    continue
-                linked.add(details.st_ino)
-            blocks += details.st_blocks
+            blocks += _blocks(details, seen)
     return digest.hexdigest(), entries, blocks * 512
 
 
-def _copy_size(copy: Path) -> int:
-    """Count allocated bytes, falling back to the unpack record for an incomplete tree."""
-    root = os.fspath(copy / "rootfs")
-    pending = [root]
-    linked = set()
-    blocks = 0
-    incomplete = False
+def _allocations(copy: Path) -> Iterator[tuple[bool, os.stat_result]]:
+    """Yield every allocation and whether it belongs to the image payload.
+
+    Walk from the copy itself so we can measure what remains even if rootfs
+    was removed or renamed. A failed walk never produces a usable total.
+    """
+    root = os.fspath(copy)
+    top = copy.lstat()
+    yield False, top
+    pending = [(root, top)]
     while pending:
-        directory = pending.pop()
+        directory, before = pending.pop()
+        with os.scandir(directory) as scan:
+            for entry in scan:
+                details = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(details.st_mode):
+                    pending.append((entry.path, details))
+                    payload = directory != root or entry.name != "rootfs"
+                else:
+                    payload = directory != root or entry.name not in (
+                        "image.json", "use.json", "use.json.new"
+                    )
+                yield payload, details
+        after = os.lstat(directory)
+        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+            raise _ScanChanged("directory changed during the scan")
+
+
+def _copy_size(copy: Path) -> int:
+    """Measure the same payload as _listing, including any stray files in a damaged copy."""
+
+    def scan() -> int:
+        seen: dict[tuple[int, int], int] = {}
+        return sum(_blocks(info, seen) for payload, info in _allocations(copy) if payload) * 512
+
+    try:
+        return scan()
+    except (FileNotFoundError, _ScanChanged):
+        # An unlink may have invalidated more than one entry. Start from scratch
+        # once so a transient change doesn't spoil the listing or force an eviction.
+        return scan()
+
+
+def _reclaimable(copy: Path, links: Counter[tuple[int, int]]) -> int:
+    """Bound what eviction could free, including metadata, across the planned copies.
+
+    Only the last link to a file can release its blocks. Only statvfs after
+    deletion can tell us whether those blocks actually became available.
+    """
+    device = copy.parent.stat().st_dev
+    blocks = 0
+    for _, info in _allocations(copy):
+        if info.st_dev != device:
+            continue
+        if not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
+            inode = (info.st_dev, info.st_ino)
+            links[inode] += 1
+            if links[inode] < info.st_nlink:
+                continue
+        blocks += info.st_blocks
+    return blocks * 512
+
+
+@contextlib.contextmanager
+def _measuring(path: Path, image_id: str) -> Iterator[None]:
+    """Name the failed dependency and give the operator a way to retry."""
+    try:
+        yield
+    except OSError as error:
+        action = (
+            f"run agc image remove {image_id} once idle and retry"
+            if path.name == image_id
+            else "wait for its users to exit and retry"
+        )
+        raise StepFailed("room", f"cannot measure copy {path.name}, {action}: {error}") from error
+
+
+def _display_size(path: Path) -> tuple[int | None, str]:
+    """Keep historical information available to operators even after a failed scan."""
+    with contextlib.suppress(OSError):
+        if stat.S_ISDIR((path / "rootfs").lstat().st_mode):
+            return _copy_size(path), "measured"
+    record = _read_record(path)
+    if record is None:
+        return None, "unknown"
+    recorded = record["bytes"]
+    assert isinstance(recorded, int)
+    return recorded, "recorded"
+
+
+def _listed_copy(path: Path, image_id: str) -> Copy:
+    """Read a single generation without holding up an unpack or blocking behind one."""
+    while True:
+        # Pin the directory so its inode cannot be reused while we read size and use.
+        descriptor = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            with os.scandir(directory) as scan:
-                for entry in scan:
-                    try:
-                        details = entry.stat(follow_symlinks=False)
-                    except FileNotFoundError:
-                        continue
-                    if stat.S_ISDIR(details.st_mode):
-                        pending.append(entry.path)
-                    elif details.st_nlink > 1:
-                        inode = (details.st_dev, details.st_ino)
-                        if inode in linked:
-                            continue
-                        linked.add(inode)
-                    blocks += details.st_blocks
-        except FileNotFoundError:
-            if directory == root:
-                incomplete = True
-        except (PermissionError, NotADirectoryError):
-            incomplete = True
-    size = blocks * 512
-    if incomplete and (record := _read_record(copy)) is not None:
-        recorded_bytes = record["bytes"]
-        assert isinstance(recorded_bytes, int)
-        return max(size, recorded_bytes)
-    return size
+            size, source = _display_size(path)
+            last_used, processes = _read_use(path)
+            if os.path.samestat(os.fstat(descriptor), path.stat()):
+                users = [pid for pid, _start in processes]
+                return Copy(path, image_id, size, last_used, users, source)
+        finally:
+            os.close(descriptor)
 
 
 def _open_directories(root: Path, mode: int) -> None:
