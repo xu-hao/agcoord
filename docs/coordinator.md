@@ -1003,7 +1003,16 @@ after that process exits, the collection grace cannot expire later land work. A 
 gate gets a fresh collection phase after the previous collector exits.
 If the completion report is refused, optional collection is skipped.
 
-The broker creates a fresh placement token and separate result-file path in its spool.
+Every declaring executor receives a fresh placement token and preparation-file path,
+including unmeasured cooldown fallbacks. Before allowing a command to start, preparation
+records the token and its outcome. A generic confirmed non-start has exactly `attempt`
+and `prepared: false`; a measurement refusal has exactly `attempt`, `unavailable: true`
+and `reason`. Only matching evidence allows pre-start requeueing. A command’s exit 123,
+a failed task lookup or an uncertain start-wait timeout cannot provide that evidence.
+Released executors without the declaration retain the current-release protocol.
+
+Only measured attempts also receive a separate memory-result path. The broker records
+that permission with the attempt and rejects memory samples from unmeasured attempts.
 Executors atomically write exactly `attempt`, `limit`, `peak`, and `oom_kill`. The
 broker requires the current token, an exact applied limit, nonnegative integer counters
 and `peak <= limit`. Missing, malformed, stale and oversized readings never train history and do not
