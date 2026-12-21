@@ -341,10 +341,11 @@ class SshExecutor:
             f"{shlex.join(remove)} >/dev/null 2>&1; exit $status",
         ]
 
-    def build_run_image(self, root: Path, toolchain: str, image: str) -> None:
+    def build_run_image(self, root: Path, toolchain: str, image: str, name: str | None = None) -> None:
         """Build the job's image on the destination from a streamed build context."""
         build = self.remote(
-            [self.remote_tool, "build", "-q", "-t", image, "-"],
+            [self.remote_tool, "build", "-q", "-t", image,
+             *(["--label=agcoord.memory-owner=v1", f"--label=agcoord.memory-unit={overflow_memory.unit(name)}"] if name in self.memory_attempts else []), "-"],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
         )
@@ -396,7 +397,8 @@ class SshExecutor:
                 *(["--privileged"] if self.privileged else []),
                 *container_security_options(),
                 *limits.run_options(),
-                *([f"--cgroup-parent={overflow_memory.unit(name)}"] if measured else []),
+                *([f"--cgroup-parent={overflow_memory.unit(name)}", "--label=agcoord.memory-owner=v1",
+                   f"--label=agcoord.memory-unit={overflow_memory.unit(name)}"] if measured else []),
                 *(f"--env={name}={value}" for name, value in environment.items()),
                 *(
                     option
@@ -596,8 +598,6 @@ def main(arguments: Sequence[str] | None = None) -> int:
         attempt = attempt_name(placed.run_id)
         name = f"agcoord-{attempt}"
         image = f"agcoord-run:{attempt}"
-        executor.build_run_image(root, toolchain, image)
-        report_stage("image-pushed", _say)
         if overflow_memory.enabled() and placed.limits.memory is not None:
             # Retry cleanup of this executor's expired, explicitly tagged slices. Failure
             # affects neither ordinary work nor the measurement preparation verdict.
@@ -606,6 +606,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             except OSError:
                 pass
         executor.prepare_memory(name, placed.limits, placed.max_start_wait + placed.max_runtime + STOP_GRACE)
+        executor.build_run_image(root, toolchain, image, name)
+        report_stage("image-pushed", _say)
         # The broker counts the runtime from this report and the destination's own limit
         # from the container's start, which follows it, so the broker ends the job first.
         # Nothing has run yet, so a report the broker never accepts ends as not started.

@@ -53,6 +53,7 @@ elif args[0]=='run':
  with open(os.environ['DOUBLE_EVENTS'],'a') as f:f.write('job-exit\\n')
  raise SystemExit(int(os.environ['DOUBLE_STATUS']))
 elif args[0]=='inspect': print('true' if os.environ['DOUBLE_STATUS']=='137' else 'false')
+elif args[0] in ['ps','images']: pass
 else:raise SystemExit(1)
 '''
     (binary/'docker').write_text(f'#!{sys.executable}\n'+program)
@@ -83,8 +84,8 @@ if os.environ['DOUBLE_RESTRICTION']=='private-bus' and (os.environ.get('SYSTEMCT
  print('Failed to connect to system scope bus via local transport: No data available',file=sys.stderr);raise SystemExit(1)
 if os.environ['DOUBLE_RESTRICTION']=='chroot' and args[0] in ['start','stop'] and os.environ.get('SYSTEMD_IGNORE_CHROOT')!='1' and os.environ.get('SYSTEMD_IN_CHROOT')!='0':
  print('Running in chroot, ignoring command',file=sys.stderr);raise SystemExit(0)
-if args[0]=='show':print('/'+args[1])
-elif args[0]=='stop':shutil.rmtree(Path(os.environ['DOUBLE_CGROUP'])/args[1])
+if args[0]=='show':print('agcoord-memory-expiry=600' if '--property=Description' in args else '/'+args[1])
+elif args[0]=='stop' and args[1].endswith('.slice'):shutil.rmtree(Path(os.environ['DOUBLE_CGROUP'])/args[1])
 ''',
     }
     for name,body in programs.items():
