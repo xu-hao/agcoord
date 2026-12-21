@@ -985,7 +985,9 @@ def test_batch_missing_telemetry_has_bounded_requests_and_no_final_sleep(cloud: 
     original = batch.Gcloud.json
     def read(self, *args, **kwargs):
         if args[:2] == ('logging', 'read'):
-            calls.append(kwargs.get('timeout'))
+            timeout = kwargs.get('timeout')
+            calls.append(timeout)
+            clock[0] += min(2.0, timeout) if timeout is not None else 2.0
             return []
         return original(self, *args, **kwargs)
     monkeypatch.setattr(batch.Gcloud, 'json', read)
