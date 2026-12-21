@@ -315,6 +315,12 @@ def _zip_bytes(
     archive.writestr(info, data)
 
 
+def _zip_symlink(archive: zipfile.ZipFile, name: str, target: str) -> None:
+    info = zipfile.ZipInfo(name)
+    info.external_attr = (stat.S_IFLNK | 0o777) << 16
+    archive.writestr(info, target.encode("utf-8"))
+
+
 def _write_wheel(
     path: Path,
     *,
@@ -323,8 +329,10 @@ def _write_wheel(
     member_modes: dict[str, int] | None = None,
     directories: dict[str, int] | None = None,
     extra_files: dict[str, tuple[bytes, int]] | None = None,
+    symlinks: dict[str, str] | None = None,
 ) -> None:
     modes = member_modes or {}
+    links = symlinks or {}
     console = "agc = agcoord.cli:main\n"
     if legacy_console:
         console += "agcoord = agcoord.cli:main\n"
@@ -352,9 +360,13 @@ def _write_wheel(
         for source in sorted(source_root.rglob("*")):
             if source.is_file() and "__pycache__" not in source.parts:
                 name = f"agcoord/{source.relative_to(source_root).as_posix()}"
+                if name in links:
+                    continue
                 _zip_bytes(archive, name, source.read_bytes(), modes.get(name, 0o644))
         for name, (data, mode) in (extra_files or {}).items():
             _zip_bytes(archive, name, data, mode)
+        for name, target in links.items():
+            _zip_symlink(archive, name, target)
         if include_skill:
             name = "agcoord/skills/agcoord/SKILL.md"
             _zip_bytes(archive, name, b"packaging error", modes.get(name, 0o644))
@@ -454,6 +466,59 @@ def test_wheel_contract_refuses_untracked_package_members(tmp_path: Path):
     assert str(exc_info.value) == expected
 
 
+def test_wheel_contract_refuses_untracked_top_level_members(tmp_path: Path):
+    wheel = tmp_path / "agcoord-0.3.0-py3-none-any.whl"
+
+    _write_wheel(wheel, extra_files={"stray.py": (b"stray", 0o644)})
+    expected = "Untracked members in agcoord-0.3.0-py3-none-any.whl: stray.py"
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+    assert str(exc_info.value) == expected
+
+    _write_wheel(
+        wheel,
+        extra_files={"agcoord-9.9.9.dist-info/METADATA": (b"other", 0o644)},
+    )
+    expected = (
+        "Untracked members in agcoord-0.3.0-py3-none-any.whl: "
+        "agcoord-9.9.9.dist-info/METADATA"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+    assert str(exc_info.value) == expected
+
+
+def test_wheel_contract_refuses_symlinks(tmp_path: Path):
+    wheel = tmp_path / "agcoord-0.3.0-py3-none-any.whl"
+
+    _write_wheel(wheel, symlinks={"agcoord/untracked-link": "AGENTS.md"})
+    with pytest.raises(
+        CandidateError,
+        match=re.escape(
+            "wheel contains an unsupported or mismatched symlink: agcoord/untracked-link"
+        ),
+    ):
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+
+    _write_wheel(wheel, symlinks={"agcoord/__init__.py": "__main__.py"})
+    with pytest.raises(
+        CandidateError,
+        match=re.escape(
+            "wheel contains an unsupported or mismatched symlink: agcoord/__init__.py"
+        ),
+    ):
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+
+    _write_wheel(wheel, symlinks={"CLAUDE.md": "AGENTS.md"})
+    with pytest.raises(
+        CandidateError,
+        match=re.escape(
+            "wheel contains an unsupported or mismatched symlink: CLAUDE.md"
+        ),
+    ):
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+
+
 def _tar_file(archive: tarfile.TarFile, name: str, data: bytes, mode: int) -> None:
     member = tarfile.TarInfo(name)
     member.size = len(data)
@@ -483,6 +548,8 @@ def _write_sdist(
     executable: bool = True,
     toolchain_declaration: bool = True,
     root_mode: int = 0o755,
+    root_kind: str = "dir",
+    root_target: str = "/etc/passwd",
     directories: dict[str, int] | None = None,
     member_modes: dict[str, int] | None = None,
     extra_files: dict[str, tuple[bytes, int]] | None = None,
@@ -491,7 +558,14 @@ def _write_sdist(
     modes = member_modes or {}
     prefix = f"agcoord-{version}/"
     with tarfile.open(path, "w:gz") as archive:
-        _tar_dir(archive, prefix.rstrip("/"), root_mode)
+        if root_kind == "dir":
+            _tar_dir(archive, prefix.rstrip("/"), root_mode)
+        elif root_kind == "symlink":
+            _tar_symlink(archive, prefix.rstrip("/"), root_target)
+        elif root_kind == "file":
+            _tar_file(archive, prefix.rstrip("/"), b"not a directory", root_mode)
+        else:
+            raise ValueError(f"unsupported root_kind: {root_kind!r}")
         for relative, mode in (directories or {}).items():
             _tar_dir(archive, f"{prefix}{relative}", mode)
         _tar_file(
@@ -658,6 +732,24 @@ def test_sdist_contract_refuses_untracked_members_and_bad_symlinks(tmp_path: Pat
         symlinks={"CLAUDE.md": "AGENTS.md"},
     )
     RELEASE["_sdist_metadata"](sdist, version)
+
+
+def test_sdist_contract_refuses_non_directory_top_level_entry(tmp_path: Path):
+    version = RELEASE["source_versions"]()[0]
+    sdist = tmp_path / f"agcoord-{version}.tar.gz"
+    root = f"agcoord-{version}"
+
+    _write_sdist(sdist, version=version, root_kind="symlink", root_target="/etc/passwd")
+    expected = f"sdist top-level member {root} is a symlink, expected directory"
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_sdist_metadata"](sdist, version)
+    assert str(exc_info.value) == expected
+
+    _write_sdist(sdist, version=version, root_kind="file", root_mode=0o644)
+    expected = f"sdist top-level member {root} is a regular file, expected directory"
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_sdist_metadata"](sdist, version)
+    assert str(exc_info.value) == expected
 
 
 def test_flit_core_build_under_umask_077_matches_git_modes(
