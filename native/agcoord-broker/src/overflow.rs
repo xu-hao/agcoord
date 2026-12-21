@@ -2043,8 +2043,7 @@ pub fn handle_unstarted_exit(
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let runtime_left = measurement_refused
-        || backoff.is_some()
+    let runtime_left = backoff.is_some()
         || environment_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(raw).ok())
@@ -2059,9 +2058,8 @@ pub fn handle_unstarted_exit(
                 )
             });
 
-    if (measurement_refused
-        || backoff.is_some()
-        || (returns < MAX_UNSTARTED_RETURNS && runtime_left))
+    if runtime_left
+        && (measurement_refused || backoff.is_some() || returns < MAX_UNSTARTED_RETURNS)
         && let (Some(orig_checkout), Some(orig_env)) = (original_checkout, environment_json)
     {
         let next_returns = if measurement_refused || backoff.is_some() {
