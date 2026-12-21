@@ -25,8 +25,10 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import sys
+import time
 from typing import Sequence
 
 from agcoord.overflow_gcp import (
@@ -35,6 +37,7 @@ from agcoord.overflow_gcp import (
     CloudJobOutput,
     ExecutorLostContact,
     Gcloud,
+    LOG_DRAIN_READS,
     LOST_CONTACT_CHECKS,
     LogRelay,
     Registry,
@@ -80,6 +83,7 @@ from agcoord.overflow_image import (
     run_detached,
     stop_on_signals,
 )
+from agcoord import overflow_memory
 from agcoord.overflow_local_images import LocalImages, add_build_cache_option
 
 
@@ -88,6 +92,7 @@ MIB = 1024 * 1024
 BATCH_RESERVED = 50000
 #: The reserved code for a task that ran past ``maxRunDuration``.
 BATCH_RUNTIME_EXCEEDED = 50005
+TELEMETRY_SECONDS = 5.0
 FINISHED = {"SUCCEEDED", "FAILED", "CANCELLED", "DELETION_IN_PROGRESS"}
 
 
@@ -147,6 +152,27 @@ def job_config(
         # A retry would run the command a second time without the broker knowing.
         "maxRetryCount": 0,
     }
+    if overflow_memory.enabled() and placed.limits.memory is not None:
+        attempt = os.environ["AGCOORD_OVERFLOW_ATTEMPT"]
+        limit = placed.limits.memory
+        container["options"] = str(container.get("options", "")) + f" --cgroup-parent={overflow_memory.unit(attempt)}"
+        # The VM writes start evidence before the container runnable is eligible.
+        # Failure of this *preparation step* never impersonates a command verdict.
+        prepare = "( " + overflow_memory.batch_script("prepare", attempt, limit) + " ) >/dev/null; status=$?\n"
+        for_ready = json.dumps({'logging.googleapis.com/labels': {'agcoord-preparation': attempt},
+                               'agcoord_preparation': {'attempt': attempt, 'prepared': True}})
+        for_refusal = json.dumps({'logging.googleapis.com/labels': {'agcoord-preparation': attempt},
+                                 'agcoord_preparation': {'attempt': attempt, 'prepared': False}})
+        prepare += ("if [ \"$status\" = 0 ]; then printf '%s\\n' " + shlex.quote(for_ready)
+                    + "; else printf '%s\\n' " + shlex.quote(for_refusal) + '; fi\nexit "$status"')
+        read = overflow_memory.batch_script("read", attempt, limit)
+        remove = overflow_memory.batch_script("remove", attempt, limit)
+        final = ("value=$(" + read + "); read_status=$?\n" + remove + " || true\n"
+                 + "[ \"$read_status\" = 0 ] || exit 0\n"
+                 + "printf '%s%s%s\\n' '{\"logging.googleapis.com/labels\":{\"agcoord-reading\":\""
+                 + attempt + "\"},\"agcoord_memory\":' \"$value\" '}'")
+        task["runnables"] = [{"script": {"text": prepare}}, runnable,
+            {"alwaysRun": True, "labels": {"agcoord-reading": attempt}, "script": {"text": final}}]
     if compute:
         task["computeResource"] = compute
 
@@ -180,25 +206,32 @@ class BatchJob(CloudJobOutput):
         self.name = name
         self.path = f"projects/{gcloud.project}/locations/{region}/jobs/{name}"
         self.uid = ""
+        self.runtime_exceeded = False
 
     def submit(self, config: dict[str, object]) -> None:
-        job = self.gcloud.json(
-            "batch",
-            "jobs",
-            "submit",
-            self.name,
-            f"--location={self.region}",
-            "--config=-",
-            stdin=json.dumps(config),
-        )
+        try:
+            job = self.gcloud.json(
+                "batch",
+                "jobs",
+                "submit",
+                self.name,
+                f"--location={self.region}",
+                "--config=-",
+                stdin=json.dumps(config),
+            )
+        except ExecutorError as exc:
+            if "returned output that is not JSON" in str(exc):
+                raise ExecutorLostContact(str(exc)) from exc
+            raise
         if not isinstance(job, dict) or not job.get("uid"):
-            raise ExecutorError("Batch accepted the job without returning its identity")
+            raise ExecutorLostContact("Batch accepted the job without returning its identity")
         self.uid = str(job["uid"])
         self.output = LogRelay(
             self.gcloud,
             f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs")',
             str(job.get("createTime") or ""),
             log_token=self.log_token,
+            request_timeout=TELEMETRY_SECONDS,
         )
 
     def state(self, *, timeout: float | None = None) -> str:
@@ -209,8 +242,9 @@ class BatchJob(CloudJobOutput):
 
     def exit_status(self, *, started: bool = True) -> int:
         """Return the command's exit status, or report why Batch produced no verdict."""
+        self.runtime_exceeded = False
         task = self.gcloud.json(
-            "batch", "tasks", "describe", f"{self.path}/taskGroups/group0/tasks/0"
+            "batch", "tasks", "describe", f"{self.path}/taskGroups/group0/tasks/0", timeout=TELEMETRY_SECONDS
         )
         events = ((task or {}).get("status") or {}).get("statusEvents") or []
         codes = [
@@ -223,6 +257,7 @@ class BatchJob(CloudJobOutput):
             raise ExecutorError("the Batch job failed without running the command")
         code = codes[-1]
         if code == BATCH_RUNTIME_EXCEEDED:
+            self.runtime_exceeded = True
             if not started:
                 _say("the job reached the pool's runtime limit before starting")
                 return EXIT_NOT_STARTED
@@ -236,6 +271,42 @@ class BatchJob(CloudJobOutput):
         if code == 0:
             raise ExecutorLostContact("the Batch job failed although its command succeeded")
         return code
+
+    def preparation(self, *, timeout: float = TELEMETRY_SECONDS) -> bool | None:
+        attempt = os.environ['AGCOORD_OVERFLOW_ATTEMPT']
+        entries = self.gcloud.json('logging', 'read',
+            f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs") AND labels."agcoord-preparation"="{attempt}" AND jsonPayload.agcoord_preparation:*',
+            '--order=asc', timeout=timeout)
+        if entries is None:
+            return None
+        if not isinstance(entries, list):
+            raise ExecutorError('invalid Batch preparation results')
+        records = [e['jsonPayload']['agcoord_preparation'] for e in entries
+                   if isinstance(e, dict) and e.get('labels', {}).get('agcoord-preparation') == attempt
+                   and isinstance(e.get('jsonPayload'), dict) and 'agcoord_preparation' in e['jsonPayload']]
+        if not records:
+            return None
+        if len(records) != 1:
+            raise ExecutorError('ambiguous Batch preparation evidence')
+        return overflow_memory.preparation(records[0])
+
+    def memory_reading(self, limit: int, *, timeout: float = TELEMETRY_SECONDS) -> bool:
+        attempt = os.environ["AGCOORD_OVERFLOW_ATTEMPT"]
+        entries = self.gcloud.json("logging", "read",
+            f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs") AND labels."agcoord-reading"="{attempt}" AND jsonPayload.agcoord_memory:*', "--order=asc", timeout=timeout)
+        if entries is None:
+            return False
+        if not isinstance(entries, list):
+            raise ExecutorError("invalid Batch memory results")
+        readings = [e["jsonPayload"]["agcoord_memory"] for e in entries
+                    if isinstance(e, dict) and e.get("labels", {}).get("agcoord-reading") == attempt
+                    and isinstance(e.get("jsonPayload"), dict) and "agcoord_memory" in e["jsonPayload"]]
+        if not readings:
+            return False
+        if len(readings) != 1:
+            raise ExecutorError("duplicate Batch memory results")
+        overflow_memory.write(readings[0], limit)
+        return True
 
     def delete_command(self) -> list[str]:
         return self.gcloud.command("batch", "jobs", "delete", self.path)
@@ -313,6 +384,7 @@ def _parser() -> argparse.ArgumentParser:
         help="seconds between checks of the job's state and output (default: 5)",
     )
     add_build_cache_option(parser)
+    overflow_memory.add_declaration(parser)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     return parser
 
@@ -329,10 +401,15 @@ def main(arguments: Sequence[str] | None = None) -> int:
     job: BatchJob | None = None
     submitted = False
     started = False
+    declared = overflow_memory.protocol()
+    measured = False
     stops = stop_on_signals()
     try:
+        overflow_memory.clear()
+        overflow_memory.record_preparation(False)
         command = command_line(args.command)
         placed = placement(os.environ)
+        measured = overflow_memory.enabled() and placed.limits.memory is not None
         root = repository_root(Path.cwd())
         config = load_repository_config(root)
         tool = container_tool(args.runtime)
@@ -377,19 +454,62 @@ def main(arguments: Sequence[str] | None = None) -> int:
             )
         )
         submitted = True
+        overflow_memory.record_preparation(True)
         _say(f"submitted Batch job {job.name}; waiting for a machine")
         stages.submitted()
         # Batch pulls the job's image from the registry, so its local copy can go.
         images.tidy()
 
+        command_status = None
+        completion_accepted = False
+        refused = False
+        telemetry_deadline = None
+        preparation_ready = None if measured else True
+
         def note_state(observed: str) -> None:
-            nonlocal started
+            nonlocal started, command_status, completion_accepted, refused, telemetry_deadline, preparation_ready
             stages.submitted()
             if observed == "SCHEDULED":
                 stages.once("scheduled")
-            if observed in {"RUNNING", "SUCCEEDED"}:
+            if measured and observed == "RUNNING" and preparation_ready is None:
+                try:
+                    preparation_ready = job.preparation()
+                except (ExecutorError, OSError, ValueError):
+                    pass
+            if observed in {"RUNNING", "SUCCEEDED"} and (not measured or preparation_ready is True):
                 started = True
                 stages.running()
+            if declared and observed in {"SUCCEEDED", "FAILED"} and command_status is None:
+                telemetry_deadline = time.monotonic() + TELEMETRY_SECONDS
+                if measured:
+                    try:
+                        prepared = True if observed == "SUCCEEDED" else (preparation_ready if preparation_ready is not None else job.preparation(timeout=TELEMETRY_SECONDS))
+                    except (ExecutorError, OSError, ValueError) as error:
+                        _say(f"preparation evidence unavailable: {error}")
+                        prepared = None
+                    if prepared is False:
+                        overflow_memory.unavailable("Batch VM could not prepare memory measurement")
+                        refused = True
+                        command_status = EXIT_NOT_STARTED
+                        return
+                    if prepared is None:
+                        raise ExecutorLostContact("Batch ended without preparation evidence; no command verdict")
+                    # Missing evidence is never permission to repeat a command.
+                    started = True
+                    command_status = 0 if observed == "SUCCEEDED" else job.exit_status(started=True)
+                else:
+                    was_started = started
+                    command_status = 0 if observed == "SUCCEEDED" else job.exit_status(started=was_started)
+                    if getattr(job, "runtime_exceeded", False):
+                        if not was_started:
+                            overflow_memory.record_preparation(False)
+                            refused = True
+                        return
+                    started = True
+                if getattr(job, "runtime_exceeded", False):
+                    return
+                stages.running()
+                completion_accepted = report_stage("command-finished", _say, exit_status=command_status)
 
         state = follow_job(
             state=job.state,
@@ -401,13 +521,59 @@ def main(arguments: Sequence[str] | None = None) -> int:
             has_pending=job.has_pending_output,
             flush=job.flush_output,
             on_state=note_state,
+            drain_finished=not declared,
         )
-        if state == "SUCCEEDED":
+        if declared and command_status is None:
+            note_state(state)
+        if command_status is not None:
+            status = command_status
+        elif state == "SUCCEEDED":
             status = 0
         elif state == "FAILED":
             status = job.exit_status(started=started)
         else:
             raise ExecutorError(f"the Batch job ended as {state} without a verdict")
+        if declared and not refused and (completion_accepted or getattr(job, "runtime_exceeded", False)):
+            # The broker already knows the command verdict (or Batch stopped the job at
+            # its runtime limit). Logs and optional memory telemetry share five seconds,
+            # including requests, and cannot consume the job's runtime.
+            deadline = telemetry_deadline
+            collect_memory = measured and not getattr(job, "runtime_exceeded", False)
+            sampled = not collect_memory
+            for read_attempt in range(LOST_CONTACT_CHECKS):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                printed = 0
+                try:
+                    if not sampled:
+                        sampled = job.memory_reading(placed.limits.memory, timeout=remaining)
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0 and job.output is not None:
+                        printed = job.output.relay(timeout=remaining)
+                except (ExecutorError, OSError, ValueError) as error:
+                    _say(f"telemetry unavailable: {error}")
+                    break
+                if (
+                    sampled
+                    and read_attempt >= LOG_DRAIN_READS
+                    and printed == 0
+                    and not job.has_pending_output()
+                ) or read_attempt == LOST_CONTACT_CHECKS - 1:
+                    break
+                pause = min(options.poll_interval, 1.0)
+                if deadline - time.monotonic() <= pause:
+                    break
+                stops.sleep(pause)
+            if not sampled:
+                _say("Batch ended without its final parent memory reading; no sample recorded")
+            if job.flush_output():
+                _say("remote output had missing sequence numbers; remaining lines were written in sequence order")
+        elif declared and not refused:
+            _say("broker did not accept the command verdict; optional telemetry skipped")
+            if job.flush_output():
+                _say("remote output had missing sequence numbers; remaining lines were written in sequence order")
+
     except Stopped:
         ignore_stop_signals()
         # The job is deleted first: that is what stops the machine.
@@ -426,10 +592,19 @@ def main(arguments: Sequence[str] | None = None) -> int:
         if images is not None:
             images.tidy_detached()
         if confirmed_not_started:
+            overflow_memory.record_preparation(False)
             _say("stopped before the Batch job started")
-            return EXIT_NOT_STARTED
+            return EXIT_NOT_STARTED if overflow_memory.refused() or not overflow_memory.protocol() else EXIT_NO_VERDICT
         return 128 + signal.SIGTERM
-    except (PlacementRefused, ExecutorLostContact) as error:
+    except PlacementRefused as error:
+        _say(str(error))
+        run_detached(list(reversed(cleanup)))
+        if images is not None:
+            images.tidy()
+        return EXIT_NO_VERDICT
+    except ExecutorLostContact as error:
+        if declared:
+            overflow_memory.record_preparation(True)
         _say(str(error))
         run_detached(list(reversed(cleanup)))
         if images is not None:
@@ -440,6 +615,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
         run_detached(list(reversed(cleanup)))
         if images is not None:
             images.tidy()
+        if declared:
+            if not submitted or (not started and not measured):
+                overflow_memory.record_preparation(False)
+                return EXIT_NOT_STARTED
+            return EXIT_NOT_STARTED if not started and overflow_memory.refused() else EXIT_NO_VERDICT
         return EXIT_NO_VERDICT if started else EXIT_NOT_STARTED
     run_detached(list(reversed(cleanup)))
     return status

@@ -35,6 +35,7 @@ pub const USERNS_CAPABILITY: &str = "userns";
 /// The resource whose claim a budget counts.
 pub const BUDGET_RESOURCE: &str = "cpu";
 pub const RUNTIME_EXCEEDED: &str = "overflow-runtime-exceeded";
+pub const COLLECTION_EXCEEDED: &str = "overflow-collection-exceeded";
 pub const RUNTIME_EXCEEDED_EXIT: i64 = 124;
 /// The stop reason of a placed run whose command was not reported running within the pool's
 /// start wait.  An executor that then confirms nothing started requeues the run (with a
@@ -98,6 +99,30 @@ CREATE INDEX IF NOT EXISTS overflow_placements_budget
     ON overflow_placements(pool, budget_day);
 CREATE INDEX IF NOT EXISTS overflow_placements_live
     ON overflow_placements(settled);
+CREATE TABLE IF NOT EXISTS overflow_charge_history (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    budget_day TEXT NOT NULL,
+    cpu_seconds INTEGER NOT NULL CHECK (cpu_seconds >= 0),
+    placed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS overflow_charge_history_budget
+    ON overflow_charge_history(pool,budget_day);
+CREATE TABLE IF NOT EXISTS overflow_memory_backoff (
+    destination TEXT PRIMARY KEY, pool TEXT NOT NULL, identity TEXT NOT NULL,
+    failures INTEGER NOT NULL CHECK(failures BETWEEN 0 AND 2), reason TEXT NOT NULL,
+    retry_at TEXT, probe_run_id TEXT
+);
+CREATE TABLE IF NOT EXISTS overflow_memory_attempts (
+    run_id TEXT PRIMARY KEY, token TEXT NOT NULL, destination TEXT NOT NULL, identity TEXT NOT NULL,
+    measured INTEGER NOT NULL CHECK(measured IN (0,1)),
+    finished_at TEXT, exit_status INTEGER CHECK(exit_status BETWEEN 0 AND 255),
+    collector_pid INTEGER CHECK(collector_pid > 0), collector_token TEXT,
+    CHECK((finished_at IS NULL) = (exit_status IS NULL)),
+    CHECK((finished_at IS NULL) = (collector_pid IS NULL)),
+    CHECK((finished_at IS NULL) = (collector_token IS NULL))
+);
 CREATE TABLE IF NOT EXISTS overflow_attempts (
     run_id TEXT PRIMARY KEY,
     returns INTEGER NOT NULL DEFAULT 0 CHECK (returns >= 0),
@@ -1106,7 +1131,16 @@ pub fn executor_not_started(run: &RunRecord, exit_status: i64) -> bool {
 /// (`submitted` or `scheduled` reported) and before any `running` report.  No verdict can come
 /// from that attempt: a late `running` report is refused and the executor deletes the remote
 /// job, so the run is requeued with a capacity backoff whatever the executor's exit.
-pub fn stopped_waiting_for_capacity(connection: &Connection, run: &RunRecord) -> Result<bool> {
+pub fn stopped_waiting_for_capacity(
+    connection: &Connection,
+    run: &RunRecord,
+    logs: &Path,
+) -> Result<bool> {
+    if crate::overflow_memory::requires_refusal(connection, run)?
+        && !crate::overflow_memory::refusal_evidence(connection, run, logs)?
+    {
+        return Ok(false);
+    }
     if !run.cancel_requested
         || run.failure_reason.as_deref() != Some(START_WAIT_EXCEEDED)
         || !schema_present(connection)?
@@ -1143,6 +1177,81 @@ pub fn requested(environment: &BTreeMap<String, String>) -> bool {
 /// Create the overflow tables, and add the stage columns to a placements table written
 /// before they existed.  Its placements keep a null time for every stage.
 pub fn ensure_schema(connection: &Connection) -> Result<()> {
+    let columns = connection
+        .prepare("PRAGMA table_info(overflow_memory_backoff)")
+        .map_err(map_database_error)?
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(map_database_error)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(map_database_error)?;
+    if !columns.is_empty()
+        && columns
+            != [
+                "destination",
+                "pool",
+                "identity",
+                "failures",
+                "reason",
+                "retry_at",
+                "probe_run_id",
+            ]
+    {
+        return Err(AppError::new(
+            "broker-schema-invalid",
+            "overflow memory destination cache has an unsupported shape",
+        ));
+    }
+
+    let columns = connection
+        .prepare("PRAGMA table_info(overflow_memory_attempts)")
+        .map_err(map_database_error)?
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(map_database_error)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(map_database_error)?;
+    if !columns.is_empty()
+        && columns
+            != [
+                "run_id",
+                "token",
+                "destination",
+                "identity",
+                "measured",
+                "finished_at",
+                "exit_status",
+                "collector_pid",
+                "collector_token",
+            ]
+    {
+        return Err(AppError::new(
+            "broker-schema-invalid",
+            "overflow memory attempts have an unsupported shape",
+        ));
+    }
+    let columns = connection
+        .prepare("PRAGMA table_info(overflow_charge_history)")
+        .map_err(map_database_error)?
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(map_database_error)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(map_database_error)?;
+    if !columns.is_empty()
+        && columns
+            != [
+                "sequence",
+                "run_id",
+                "pool",
+                "budget_day",
+                "cpu_seconds",
+                "placed_at",
+            ]
+    {
+        return Err(AppError::new(
+            "broker-schema-invalid",
+            "overflow charge history has an unsupported shape",
+        ));
+    }
+
     connection
         .execute_batch(SCHEMA)
         .map_err(map_database_error)?;
@@ -1227,7 +1336,7 @@ pub fn clock(connection: &Connection, state_dir: &Path) -> Result<String> {
         .map_err(map_database_error)
 }
 
-fn table_present(connection: &Connection, table: &str) -> Result<bool> {
+pub(crate) fn table_present(connection: &Connection, table: &str) -> Result<bool> {
     connection
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -1410,7 +1519,12 @@ pub fn budget_used(connection: &Connection, pool: &Pool) -> Result<u64> {
             |row| row.get(0),
         )
         .map_err(map_database_error)?;
-    Ok(used.max(0) as u64)
+    let previous: i64 = if table_present(connection, "overflow_charge_history")? {
+        connection.query_row("SELECT COALESCE(SUM(cpu_seconds),0) FROM overflow_charge_history WHERE pool=?1 AND budget_day=?2",params![pool.name,day],|row| row.get(0)).map_err(map_database_error)?
+    } else {
+        0
+    };
+    Ok((used.max(0) as u64).saturating_add(previous.max(0) as u64))
 }
 
 /// Whether the pool's remaining daily budget covers this claim's worst case.
@@ -1595,7 +1709,14 @@ pub fn place(
     now: &str,
 ) -> Result<()> {
     ensure_schema(connection)?;
+    archive_settled_attempt(connection, &run.run_id)?;
     let day = budget_day(connection, pool.budget.as_ref())?;
+    connection
+        .execute(
+            "DELETE FROM overflow_charge_history WHERE julianday(placed_at)<julianday('now')-?1",
+            params![RETAINED_DAYS],
+        )
+        .map_err(map_database_error)?;
     connection
         .execute(
             "DELETE FROM overflow_placements
@@ -1644,6 +1765,20 @@ pub fn place(
                 SET probe_run_id = ?1
               WHERE pool = ?2 AND unavailable_since IS NOT NULL",
             params![run.run_id, pool.name],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
+/// Keep each attempt's settled charge independently of the current placement.
+/// The caller's admission/finish transaction makes archive-and-delete atomic.
+pub fn archive_settled_attempt(connection: &Connection, run_id: &str) -> Result<()> {
+    connection.execute("INSERT INTO overflow_charge_history(run_id,pool,budget_day,cpu_seconds,placed_at)
+        SELECT run_id,pool,budget_day,cpu_seconds,placed_at FROM overflow_placements WHERE run_id=?1 AND settled=1",params![run_id]).map_err(map_database_error)?;
+    connection
+        .execute(
+            "DELETE FROM overflow_placements WHERE run_id=?1 AND settled=1",
+            params![run_id],
         )
         .map_err(map_database_error)?;
     Ok(())
@@ -1864,6 +1999,10 @@ pub fn handle_unstarted_exit(
         return Ok(None);
     };
     let configured = pools.iter().find(|pool| pool.name == pool_name);
+    let measurement_refused = match configured {
+        Some(pool) => crate::overflow_memory::refusal(connection, run, pool, log_dir)?,
+        None => false,
+    };
     let threshold = configured.map_or(DEFAULT_FAILURE_THRESHOLD, |pool| pool.failure_threshold);
     let accepted: bool = connection
         .query_row(
@@ -1887,7 +2026,9 @@ pub fn handle_unstarted_exit(
         attempt.unwrap_or((0, None, None, 0));
     let returns = returns_raw.max(0) as u64;
     let log_offset = log_offset_raw.max(0) as u64;
-    let backoff = if capacity_timeout {
+    let backoff = if measurement_refused {
+        None
+    } else if capacity_timeout {
         let probe_after = configured.map_or(DEFAULT_PROBE_AFTER, |pool| pool.probe_after);
         Some(record_capacity_timeout(
             connection,
@@ -1917,6 +2058,20 @@ pub fn handle_unstarted_exit(
     };
     let excluded = excluded_pools(connection, &run.run_id)?;
     let local_resources = crate::claims::local_resources(connection, run)?;
+    let mut local_run = run.clone();
+    local_run.resources = local_resources.clone();
+    if let Some(raw) = &environment_json {
+        local_run.environment = serde_json::from_str(raw).unwrap_or_default();
+    }
+    let pool_envelopes = pools
+        .iter()
+        .map(|pool| {
+            Ok((
+                pool.name.clone(),
+                crate::overflow_memory::for_pool(connection, &local_run, pool)?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
     let runtime_left = backoff.is_some()
         || environment_json
             .as_deref()
@@ -1925,17 +2080,18 @@ pub fn handle_unstarted_exit(
                 runtime_remains(
                     &environment,
                     &local_resources,
-                    &run.resources,
+                    &pool_envelopes,
                     pools,
                     local_runtime,
                     &excluded,
                 )
             });
 
-    if (backoff.is_some() || (returns < MAX_UNSTARTED_RETURNS && runtime_left))
+    if runtime_left
+        && (measurement_refused || backoff.is_some() || returns < MAX_UNSTARTED_RETURNS)
         && let (Some(orig_checkout), Some(orig_env)) = (original_checkout, environment_json)
     {
-        let next_returns = if backoff.is_some() {
+        let next_returns = if measurement_refused || backoff.is_some() {
             returns
         } else {
             returns + 1
@@ -2039,7 +2195,7 @@ pub fn handle_unstarted_exit(
 pub fn runtime_remains(
     environment: &BTreeMap<String, String>,
     local_resources: &BTreeMap<String, u64>,
-    resources: &BTreeMap<String, u64>,
+    envelopes: &BTreeMap<String, BTreeMap<String, u64>>,
     pools: &[Pool],
     local_runtime: &Runtime,
     excluded: &BTreeSet<String>,
@@ -2054,6 +2210,7 @@ pub fn runtime_remains(
     };
     (may(LOCAL_RUNTIME) && local_runtime.satisfies(local_resources, &required))
         || pools.iter().any(|pool| {
+            let resources = &envelopes[&pool.name];
             may(&pool.name)
                 && !excluded.contains(&pool.name)
                 && required.is_subset(&pool.capabilities)
@@ -2341,6 +2498,15 @@ pub fn bound_exceeded(
     pool: &Pool,
     now: &str,
 ) -> Result<Option<&'static str>> {
+    crate::overflow_memory::clear_finished_land_collector(connection, run_id)?;
+    // Once the provider has returned a command verdict, optional collection gets
+    // its own short bound. A missing sample cannot erase the known verdict.
+    let collection: Option<i64> = connection.query_row(
+        "SELECT CAST(round((julianday(?2)-julianday(finished_at))*86400000.0) AS INTEGER) FROM overflow_memory_attempts WHERE run_id=?1 AND finished_at IS NOT NULL",
+        params![run_id, now], |r| r.get(0)).optional().map_err(map_database_error)?;
+    if let Some(elapsed) = collection {
+        return Ok((elapsed >= 30_000).then_some(COLLECTION_EXCEEDED));
+    }
     // Whole milliseconds, so a bound is reached exactly at its second.
     let placement: Option<(i64, Option<i64>)> = connection
         .query_row(
@@ -2377,6 +2543,12 @@ pub fn request_bound_stop(
                AND status = 'running'
                AND cancel_requested = 0
                AND NOT (kind = 'land' AND phase = 'publishing')
+               AND (?2 NOT IN ('overflow-runtime-exceeded','overflow-start-wait-exceeded') OR NOT EXISTS (
+                   SELECT 1 FROM overflow_memory_attempts WHERE run_id=?3 AND finished_at IS NOT NULL
+               ))
+               AND (?2 != 'overflow-collection-exceeded' OR EXISTS (
+                   SELECT 1 FROM overflow_memory_attempts WHERE run_id=?3 AND finished_at IS NOT NULL
+               ))
                AND (?2 != ?4 OR NOT EXISTS (
                    SELECT 1 FROM overflow_placements
                     WHERE run_id = ?3 AND settled = 0 AND running_at IS NOT NULL
@@ -2558,15 +2730,6 @@ pub fn public_pools(
     placed: &BTreeMap<String, String>,
     now: &str,
 ) -> Result<Value> {
-    // Waiting demand uses the same envelope as placement and pool max_claim.
-    let queued = queued
-        .iter()
-        .map(|run| {
-            let mut submitted = run.clone();
-            submitted.resources = crate::claims::submitted_resources(connection, run)?;
-            Ok(submitted)
-        })
-        .collect::<Result<Vec<_>>>()?;
     let has_state_table = table_present(connection, "overflow_pool_state")?;
     let exclusions = exclusions(connection)?;
     let mut selected = Vec::new();
@@ -2615,6 +2778,7 @@ pub fn public_pools(
             (0, None)
         };
         let mut value = pool.to_value();
+        value["memory_learning"] = crate::overflow_memory::state(connection, pool)?;
         let object = value.as_object_mut().unwrap();
         object.insert(
             "capacity_backoff".to_owned(),
@@ -2630,22 +2794,34 @@ pub fn public_pools(
         object.insert("allocations".to_owned(), json!(allocations));
         object.insert(
             "waiting".to_owned(),
-            json!(waiting_claims(&pool.capacities, &queued, |run| {
-                crate::store::overflow_candidate(&run.kind, &run.environment)
-                    && parse_placement_constraints(&run.environment).is_ok_and(
-                        |(allowed, required)| {
-                            allowed
-                                .as_ref()
-                                .is_none_or(|allowed| allowed.contains(&pool.name))
-                                && required.is_subset(&pool.capabilities)
-                        },
-                    )
-                    && !exclusions
-                        .get(&run.run_id)
-                        .is_some_and(|excluded| excluded.contains(&pool.name))
-                    && pool.can_ever_fit(&run.resources)
-                    && budget_never_covers(pool, &run.resources).is_none()
-            })),
+            json!(waiting_claims(
+                &pool.capacities,
+                &queued
+                    .iter()
+                    .map(|run| {
+                        let mut measured = run.clone();
+                        measured.resources =
+                            crate::overflow_memory::for_pool(connection, run, pool)?;
+                        Ok(measured)
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                |run| {
+                    crate::store::overflow_candidate(&run.kind, &run.environment)
+                        && parse_placement_constraints(&run.environment).is_ok_and(
+                            |(allowed, required)| {
+                                allowed
+                                    .as_ref()
+                                    .is_none_or(|allowed| allowed.contains(&pool.name))
+                                    && required.is_subset(&pool.capabilities)
+                            },
+                        )
+                        && !exclusions
+                            .get(&run.run_id)
+                            .is_some_and(|excluded| excluded.contains(&pool.name))
+                        && pool.can_ever_fit(&run.resources)
+                        && budget_never_covers(pool, &run.resources).is_none()
+                }
+            )),
         );
         let (probe_at, probe_run_id) = if has_state_table && unavailable_since.is_some() {
             // As in `unavailable_wait`: no probe is let through while one is out or while

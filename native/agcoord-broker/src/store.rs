@@ -741,6 +741,7 @@ pub struct ChildLeaseRequest {
 pub struct OverflowStageRequest {
     pub run_id: String,
     pub stage: String,
+    pub exit_status: Option<i64>,
     pub owner_pid: u32,
     pub owner_start_token: String,
 }
@@ -2707,7 +2708,7 @@ pub fn overflow_blockers(
     let excluded = crate::overflow::excluded_pools(connection, &run.run_id)?;
     let mut reasons = Vec::new();
     for pool in pools {
-        let resources = crate::claims::submitted_resources(connection, run)?;
+        let resources = crate::overflow_memory::for_pool(connection, run, pool)?;
         match crate::overflow::pool_offer(
             connection,
             pool,
@@ -3282,6 +3283,8 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &scopes[&run.run_id],
             crate::claims::decision(&connection, run)?,
         );
+        row["memory_learning"] =
+            crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
         active_public.push(row);
     }
@@ -3311,6 +3314,8 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &scopes[&run.run_id],
             crate::claims::decision(&connection, run)?,
         );
+        row["memory_learning"] =
+            crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
         row["not_batched"] = batch_wait::reason(&connection, run)?;
         queued_public.push(row);
@@ -3329,6 +3334,8 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             &scopes[&run.run_id],
             crate::claims::decision(&connection, run)?,
         );
+        row["memory_learning"] =
+            crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
         recent.push(row);
     }
@@ -3455,6 +3462,8 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
         &crate::overflow::placement_scopes(connection, [run.run_id.as_str()])?[&run.run_id],
         crate::claims::decision(connection, &run)?,
     );
+    result["memory_learning"] =
+        crate::overflow_memory::row_state(connection, &result, &overflow_pools)?;
     result["not_batched"] = batch_wait::reason(connection, &run)?;
     result["batch_slice"] = batch_slice(connection, &run.run_id)?;
     result["overflow_stages"] = crate::overflow::stages_of(connection, &run)?;
@@ -3897,7 +3906,17 @@ pub fn report_overflow_stage(paths: &Paths, request: &OverflowStageRequest) -> R
     let run = load_run(&connection, &request.run_id)?;
     let pool = verified_overflow_executor(&connection, &owner, &run, request)?;
     let now = crate::overflow::clock(&connection, &paths.state_dir)?;
-    let at = crate::overflow::record_stage(&connection, &run, &pool, &request.stage, &now)?;
+    let at = if request.stage == "command-finished" {
+        crate::overflow_memory::record_finished(&connection, &run, &pool, request, &now)?
+    } else {
+        if request.exit_status.is_some() {
+            return Err(AppError::new(
+                "broker-overflow-stage-invalid",
+                "exit status requires command-finished",
+            ));
+        }
+        crate::overflow::record_stage(&connection, &run, &pool, &request.stage, &now)?
+    };
     connection
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
@@ -4535,7 +4554,19 @@ fn validate_placement_claims(
                 .is_none_or(|allowed| allowed.contains(&pool.name))
             {
                 let runtime = pool.runtime();
-                let pool_resources = submitted.clone();
+                let pool_resources = crate::overflow_memory::envelope(
+                    resources,
+                    submitted,
+                    pool,
+                    environment,
+                    |name| {
+                        owner
+                            .resource_bindings
+                            .get(name)
+                            .map_or("generic", |b| b.kind.as_str())
+                            .to_owned()
+                    },
+                );
                 match crate::overflow::budget_never_covers(pool, &pool_resources) {
                     Some(refusal) => {
                         if runtime.satisfies(&pool_resources, &required_capabilities) {

@@ -202,6 +202,14 @@ def _pool_label(row: dict) -> str:
     return "—"
 
 
+def _memory_learning_text(pool: dict) -> str:
+    state = pool.get("memory_learning") or {}
+    if state.get("state") in {"cooldown", "incident"}:
+        return (f"learning unavailable on this pool, because {state.get('reason')}"
+                f" · {state['state']} · retry at {state.get('retry_at')}")
+    return ""
+
+
 def _overflow_pools_summary(snapshot: dict) -> str:
     """Summarize configured overflow pools, live allocations, and daily CPU-hour budgets."""
     pools = snapshot.get("overflow_pools")
@@ -225,6 +233,8 @@ def _overflow_pools_summary(snapshot: dict) -> str:
         backoff = pool.get("capacity_backoff")
         if isinstance(backoff, dict) and backoff.get("until"):
             items.insert(0, f"backing off until {backoff['until']}")
+        if _memory_learning_text(pool):
+            items.append(_memory_learning_text(pool))
         budget = pool.get("budget")
         if (
             isinstance(budget, dict)
@@ -682,8 +692,12 @@ def _breaker_text(runtime: dict) -> str:
         )
         if pool.get("last_error"):
             text += f" · last error: {pool['last_error']}"
+        if _memory_learning_text(pool):
+            text += " · " + _memory_learning_text(pool)
         return text
     text = f"closed · {failures} pre-start failures in a row (threshold {threshold})"
+    if _memory_learning_text(pool):
+        text += " · " + _memory_learning_text(pool)
     backoff = pool.get("capacity_backoff")
     if isinstance(backoff, dict) and backoff.get("until"):
         text += (

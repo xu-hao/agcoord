@@ -148,6 +148,18 @@ elif argv[:2] == ["logging", "read"]:
     import re
     from datetime import datetime, timezone
     query = argv[2] if len(argv) > 2 else ""
+    if 'jsonPayload.agcoord_preparation:*' in query:
+        doc = json.loads((state / "job.json").read_text())
+        token = doc["taskGroups"][0]["taskSpec"]["runnables"][-1]["labels"]["agcoord-reading"]
+        result = next_of("preparations", [{{"attempt": token, "prepared": True}}])
+        print(json.dumps([] if result is None else [{{"labels": {{"agcoord-preparation": token}}, "jsonPayload": {{"agcoord_preparation": result}}}}]))
+        raise SystemExit(0)
+    if 'jsonPayload.agcoord_memory:*' in query:
+        doc = json.loads((state / "job.json").read_text())
+        final = doc["taskGroups"][0]["taskSpec"]["runnables"][-1]
+        result = next_of("memory-readings", [None])
+        print(json.dumps([] if result is None else [{{"labels": final["labels"], "jsonPayload": {{"agcoord_memory": result}}}}]))
+        raise SystemExit(0)
 
     def stamp_key(raw):
         match = re.fullmatch(
@@ -213,13 +225,17 @@ elif argv[:4] == ["artifacts", "docker", "images", "delete"]:
         refuse(f"FAILED_PRECONDITION: image {{reference}} has other tags")
     for tag in holders:
         del current[tag]
-    registry.write_text(json.dumps(current))
+    temporary = registry.with_suffix(f".{{os.getpid()}}.tmp")
+    temporary.write_text(json.dumps(current))
+    temporary.replace(registry)
 elif argv[:4] == ["artifacts", "docker", "tags", "delete"]:
     current = tags()
     if argv[4] not in current:
         refuse(f"NOT_FOUND: tag {{argv[4]}} does not exist")
     del current[argv[4]]
-    registry.write_text(json.dumps(current))
+    temporary = registry.with_suffix(f".{{os.getpid()}}.tmp")
+    temporary.write_text(json.dumps(current))
+    temporary.replace(registry)
 
 # --- Batch
 elif verb == ["batch", "jobs", "submit"]:
@@ -231,7 +247,7 @@ elif verb == ["batch", "jobs", "submit"]:
     if (state / "simulate-chunked-logs.json").exists():
         cfg = json.loads((state / "simulate-chunked-logs.json").read_text())
         job_doc = json.loads(stdin)
-        container = job_doc["taskGroups"][0]["taskSpec"]["runnables"][0]["container"]
+        container = next(r["container"] for r in job_doc["taskGroups"][0]["taskSpec"]["runnables"] if "container" in r)
         cmd = [container["entrypoint"], *container["commands"]]
         rc, chunk_count = simulate_submitted_command(
             cmd,
@@ -473,7 +489,9 @@ elif argv[0] == "push":
     registry = state / "registry.json"
     tags = json.loads(registry.read_text()) if registry.exists() else {{}}
     tags[argv[-1]] = "sha256:" + "12" * 32
-    registry.write_text(json.dumps(tags))
+    temporary = registry.with_suffix(f".{{os.getpid()}}.tmp")
+    temporary.write_text(json.dumps(tags))
+    temporary.replace(registry)
 """
 
 PROJECT = "example-project"
@@ -762,6 +780,8 @@ class Cloud:
             "AGCOORD_OVERFLOW_CONTRACT": json.dumps(CONTRACT),
         }
         environment.update(overrides)
+        if environment.get('AGCOORD_OVERFLOW_READING') or os.environ.get('AGCOORD_OVERFLOW_READING'):
+            environment['AGCOORD_OVERFLOW_PREPARATION'] = str(self.state/'preparation')
         return environment
 
     def command(self, *command: str, options: tuple[str, ...] = ()) -> list[str]:

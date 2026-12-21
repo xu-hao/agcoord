@@ -287,11 +287,14 @@ repository, kind, and command, the broker may reserve and enforce less, using th
 can accommodate the command's largest expected use. Use `--no-learned-claims` when a
 submission must use that exact envelope.
 
-Every overflow pool runs at all submitted claims, including SSH, Batch, Cloud Run
-and custom executors, regardless of capabilities. Pool capacity, `max_claim`, budget
-reservations and waiting demand use that envelope. Learning applies to local
-admission and enforcement. Attested overflow learning is deferred to
-[overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
+The built-in SSH and Cloud Batch executors learn memory from a parent cgroup
+that survives the container. Other claims, including tmpfs, stay submitted, so
+learned memory is raised if necessary to contain submitted tmpfs. Cloud Run and
+custom executors use submitted claims. The broker recognizes supported executor
+commands, not capability advertisements, and uses that destination's envelope for
+placement, `max_claim`, budget reservations and waiting demand. Missing, malformed,
+stale or above-limit readings never train history; exit 137 alone proves nothing.
+See [overflow claims](coordinator.md#overflow-claims) for measurement and retry details.
 
 `agc show` and the TUI display the claim identity, submitted resources, learned
 resources, and basis for each byte resource. For the example with an 8 GiB ceiling
@@ -307,8 +310,9 @@ Claim learning: enabled · Memory retry: no
 JSON exposes `claim_identity`, `submitted_resources`, `learned_resources`,
 `claim_basis` (`samples` and `highest_peak` per resource), `claim_learning`,
 `memory_retry`, and `memory_retry_receipt`. `resources` and the receipt's `requested`
-are the effective envelope for the current attempt. They show the submitted envelope
-on every overflow destination and after a limit-hit retry; `learned_resources` retains the first recommendation
+are the effective envelope for the current attempt. They show the destination's learned memory
+envelope when measured SSH or Cloud Batch applies it, and the submitted envelope on Cloud Run,
+undeclared destinations, and after a limit-hit retry; `learned_resources` retains the first recommendation
 and `memory_retry_receipt` retains the hit attempt's receipt. Readable show and the
 TUI modal print this prior receipt under `Memory retry receipt`, including its
 applied limit, peak and hit events. A pre-start overflow refusal returns the row

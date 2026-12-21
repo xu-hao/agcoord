@@ -861,7 +861,11 @@ fn submit_in_worktree(
             "1".to_owned(),
         ]);
     }
-    if submission.kind == "land" {
+    if submission.kind == "land"
+        && !environment
+            .iter()
+            .any(|(name, _)| *name == "_AGCOORD_LAND_PYTHON")
+    {
         let passthrough = submission.checkout.join("agcoord-test-land-python");
         fs::write(
             &passthrough,
@@ -18943,4 +18947,1293 @@ fn learned_claims_pool_max_claim_refuses_the_submitted_ceiling() {
         !refused.status.success(),
         "a pool cannot accept a submitted ceiling above max_claim"
     );
+}
+
+// External executor doubles write a separate attempt result, never job output.
+fn memory_executor(fixture: &LearnedClaimsFixture, mode: &str) -> PathBuf {
+    let path = fixture._directory.path().join("agc");
+    fs::write(
+        &path,
+        format!(
+            r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+mode = {mode:?}
+if '--describe-memory' in sys.argv:
+    with open(__file__ + '.probes', 'a') as f: f.write(str(os.getppid()) + '\n')
+    if mode == 'undeclared' or (mode == 'environment' and os.environ.get('MEASUREMENT_DISABLED') == '1'): raise SystemExit(2)
+    print('{{"memory_readings":1}}')
+    raise SystemExit(0)
+limit = json.loads(os.environ['AGCOORD_OVERFLOW_RESOURCES'])['memory']
+with open(__file__ + '.seen', 'a') as f: f.write(str(limit) + '\n')
+if os.environ.get('LEGITIMATE_123') == '1': raise SystemExit(123)
+if mode == 'refuse' and not pathlib.Path(__file__ + '.repaired').exists() and 'AGCOORD_OVERFLOW_READING' in os.environ:
+    pathlib.Path(os.environ['AGCOORD_OVERFLOW_PREPARATION']).write_text(json.dumps(dict(attempt=os.environ['AGCOORD_OVERFLOW_ATTEMPT'], unavailable=True, reason="memory.peak unavailable")))
+    raise SystemExit(123)
+reading = dict(attempt=os.environ.get('AGCOORD_OVERFLOW_ATTEMPT', ''),
+               limit=limit, peak=limit if limit < 8589934592 else 1073741824,
+               oom_kill=1 if limit < 8589934592 else 0)
+if mode == 'oversized': reading['peak'] = limit + 1
+if mode == 'stale': reading['attempt'] = 'previous-attempt'
+print(json.dumps(reading), flush=True)
+if mode != 'output-only' and 'AGCOORD_OVERFLOW_READING' in os.environ:
+    pathlib.Path(os.environ['AGCOORD_OVERFLOW_READING']).write_text(json.dumps(reading))
+raise SystemExit(137 if reading['oom_kill'] else 0)
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+fn overflow_memory_hit_retries_at_ceiling_and_corrects_history() {
+    for kind in ["overflow-ssh", "overflow-gcp-batch"] {
+        let mut fixture = LearnedClaimsFixture::new();
+        fixture.seed();
+        let executor = memory_executor(&fixture, "valid");
+        restart_learned_overflow(
+            &mut fixture,
+            json!([{
+                "name":"measured", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+                "executor":[executor,kind], "wait_threshold":0,"max_runtime":600
+            }]),
+            GIB,
+        );
+        submit_measured_overflow(&fixture, "remote-hit");
+        let ended = wait_status(&fixture.state, "remote-hit", "passed");
+        assert_eq!(ended["memory_retry"], true, "{ended}");
+        assert_eq!(ended["resource_receipt"]["peak"]["memory"], GIB);
+        assert_eq!(
+            fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),
+            format!("{}\n{}\n", 2 * GIB, 8 * GIB)
+        );
+        let connection = Connection::open(fixture.state.join("queue.sqlite3")).unwrap();
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM claim_samples WHERE run_id='remote-hit'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        let archived: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM overflow_charge_history WHERE run_id='remote-hit'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(archived, 1);
+        restart_learned_overflow(&mut fixture, json!([]), 16 * GIB);
+        let next = fixture.submit("corrected", fixture.command(), 8 * GIB, &[]);
+        assert_eq!(next["resources"]["memory"], 3 * GIB);
+        fixture.finish("corrected", GIB);
+    }
+}
+
+#[test]
+fn overflow_memory_rejects_output_oversized_and_stale_readings() {
+    for mode in ["output-only", "oversized", "stale"] {
+        let mut fixture = LearnedClaimsFixture::new();
+        fixture.seed();
+        let executor = memory_executor(&fixture, mode);
+        restart_learned_overflow(
+            &mut fixture,
+            json!([{
+                "name":"measured", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+                "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
+            }]),
+            GIB,
+        );
+        submit_measured_overflow(&fixture, "invalid-reading");
+        let ended = wait_status(&fixture.state, "invalid-reading", "failed");
+        assert_eq!(ended["exit_status"], 137);
+        assert_eq!(ended["memory_retry"], false);
+        assert_eq!(ended["resource_receipt"]["peak"], json!({}));
+    }
+}
+
+#[test]
+fn overflow_memory_cloud_run_maximum_uses_submitted_claim() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "valid");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"cloud-run", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "max_claim":{"memory":2*GIB},"capabilities":["memory-receipts-v1"],
+            "executor":[executor,"overflow-gcp-run"], "wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    let refused = submit_with_resources_and_environment(
+        &fixture.state,
+        &Submission {
+            run_id: "too-large",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &fixture.checkout,
+            command: fixture.command(),
+            gate_run_id: None,
+        },
+        &[
+            ("cpu", 1),
+            ("memory", 8 * GIB),
+            ("tmpfs", 4 * GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_RUNTIMES", r#"["cloud-run"]"#),
+        ],
+    );
+    assert!(!refused.status.success());
+    assert!(!executor.with_file_name("agc.seen").exists());
+}
+
+fn submit_measured_overflow(fixture: &LearnedClaimsFixture, id: &str) {
+    let result = submit_with_resources_and_environment(
+        &fixture.state,
+        &Submission {
+            run_id: id,
+            kind: "check",
+            repository: "repo-a",
+            checkout: &fixture.checkout,
+            command: fixture.command(),
+            gate_run_id: None,
+        },
+        &[
+            ("cpu", 1),
+            ("memory", 8 * GIB),
+            ("tmpfs", GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &[("_AGCOORD_OVERFLOW", "1")],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn overflow_memory_waiting_and_maximum_follow_executor_measurements() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "valid");
+    let pools = [
+        ("ssh", "overflow-ssh"),
+        ("batch", "overflow-gcp-batch"),
+        ("run", "overflow-gcp-run"),
+    ]
+    .into_iter()
+    .map(|(name, kind)| {
+        json!({
+            "name":name,"executor":[executor,kind],"wait_threshold":86400,"max_runtime":600,
+            "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "max_claim":{"memory":2*GIB},"capabilities":["memory-receipts-v1"]
+        })
+    })
+    .collect::<Vec<_>>();
+    restart_learned_overflow(&mut fixture, json!(pools), GIB);
+    submit_measured_overflow(&fixture, "waiting-measured");
+    let view = snapshot(&fixture.state).unwrap();
+    assert_eq!(view["overflow_pools"][0]["waiting"]["memory"], 2 * GIB);
+    assert_eq!(view["overflow_pools"][1]["waiting"]["memory"], 2 * GIB);
+    assert_eq!(view["overflow_pools"][2]["waiting"]["memory"], 0);
+    assert!(!executor.with_file_name("agc.seen").exists());
+}
+
+#[test]
+fn overflow_memory_undeclared_executor_runs_submitted_claim() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "undeclared");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"old-client", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    submit_measured_overflow(&fixture, "old-client-row");
+    let ended = wait_status(&fixture.state, "old-client-row", "passed");
+    assert_eq!(ended["memory_retry"], false);
+    assert_eq!(
+        fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),
+        format!("{}\n", 8 * GIB)
+    );
+}
+
+#[test]
+fn overflow_memory_refusal_is_remembered_without_disabling_pool() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "refuse");
+    let pools = json!([{
+        "name":"unmeasurable", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+        "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600,"failure_threshold":1
+    }]);
+    restart_learned_overflow(&mut fixture, pools.clone(), GIB);
+    submit_measured_overflow(&fixture, "refused-measurement");
+    wait_status(&fixture.state, "refused-measurement", "passed");
+    restart_learned_overflow(&mut fixture, pools, GIB);
+    submit_measured_overflow(&fixture, "ordinary-row");
+    wait_status(&fixture.state, "ordinary-row", "passed");
+    assert_eq!(
+        fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),
+        format!("{}\n{}\n{}\n", 2 * GIB, 8 * GIB, 8 * GIB)
+    );
+}
+
+#[test]
+fn overflow_memory_declaration_uses_the_jobs_environment() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "environment");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"environment", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    let result = submit_with_resources_and_environment(
+        &fixture.state,
+        &Submission {
+            run_id: "environment-client",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &fixture.checkout,
+            command: fixture.command(),
+            gate_run_id: None,
+        },
+        &[
+            ("cpu", 1),
+            ("memory", 8 * GIB),
+            ("tmpfs", GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &[("_AGCOORD_OVERFLOW", "1"), ("MEASUREMENT_DISABLED", "1")],
+    );
+    assert!(result.status.success());
+    let ended = wait_status(&fixture.state, "environment-client", "passed");
+    assert_eq!(ended["memory_retry"], false);
+    assert_eq!(
+        fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),
+        format!("{}\n", 8 * GIB)
+    );
+}
+
+#[test]
+fn overflow_memory_refusal_retries_then_reports_incident_and_recovers() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "refuse");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"repairable", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    set_overflow_clock(&fixture.state, 0);
+    submit_measured_overflow(&fixture, "first-refusal");
+    wait_status(&fixture.state, "first-refusal", "passed");
+    let view = snapshot(&fixture.state).unwrap();
+    assert_eq!(
+        view["overflow_pools"][0]["memory_learning"]["state"],
+        "cooldown"
+    );
+    assert_eq!(
+        status(&fixture.state, "first-refusal")["memory_learning"]["state"],
+        "cooldown"
+    );
+    let first_deadline = view["overflow_pools"][0]["memory_learning"]["retry_at"].clone();
+    set_overflow_clock(&fixture.state, 300 - CLOCK_MARGIN);
+    submit_measured_overflow(&fixture, "before-cooldown-expiry");
+    wait_status(&fixture.state, "before-cooldown-expiry", "passed");
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen")).unwrap(),
+        format!("{}\n{}\n{}\n", 2 * GIB, 8 * GIB, 8 * GIB)
+    );
+    assert_eq!(
+        snapshot(&fixture.state).unwrap()["overflow_pools"][0]["memory_learning"]["retry_at"],
+        first_deadline
+    );
+    set_overflow_clock(&fixture.state, 301);
+    submit_measured_overflow(&fixture, "retry-refusal");
+    wait_status(&fixture.state, "retry-refusal", "passed");
+    let view = snapshot(&fixture.state).unwrap();
+    assert_eq!(
+        view["overflow_pools"][0]["memory_learning"]["state"],
+        "incident"
+    );
+    assert!(
+        view["overflow_pools"][0]["memory_learning"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("memory.peak")
+    );
+    let incident_deadline = view["overflow_pools"][0]["memory_learning"]["retry_at"].clone();
+    set_overflow_clock(&fixture.state, 301 + 1800 - CLOCK_MARGIN);
+    submit_measured_overflow(&fixture, "before-incident-expiry");
+    wait_status(&fixture.state, "before-incident-expiry", "passed");
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen")).unwrap(),
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            2 * GIB,
+            8 * GIB,
+            8 * GIB,
+            2 * GIB,
+            8 * GIB,
+            8 * GIB
+        )
+    );
+    assert_eq!(
+        snapshot(&fixture.state).unwrap()["overflow_pools"][0]["memory_learning"]["retry_at"],
+        incident_deadline
+    );
+    fs::write(executor.with_file_name("agc.repaired"), "repaired").unwrap();
+    set_overflow_clock(&fixture.state, 2102);
+    submit_measured_overflow(&fixture, "repaired");
+    wait_status(&fixture.state, "repaired", "passed");
+    assert_eq!(
+        snapshot(&fixture.state).unwrap()["overflow_pools"][0]["memory_learning"]["state"],
+        "available"
+    );
+    assert_eq!(
+        fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            2 * GIB,
+            8 * GIB,
+            8 * GIB,
+            2 * GIB,
+            8 * GIB,
+            8 * GIB,
+            2 * GIB,
+            8 * GIB
+        )
+    );
+}
+
+#[test]
+fn overflow_memory_declaration_cache_rechecks_replaced_executable() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "valid");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"cached", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    submit_measured_overflow(&fixture, "cached-one");
+    wait_status(&fixture.state, "cached-one", "passed");
+    submit_measured_overflow(&fixture, "cached-two");
+    wait_status(&fixture.state, "cached-two", "passed");
+    let probes = fs::read_to_string(executor.with_file_name("agc.probes"))
+        .unwrap()
+        .lines()
+        .filter(|pid| *pid == fixture.broker.child.as_ref().unwrap().id().to_string())
+        .count();
+    // Client-side admission can also probe once; the serving broker must reuse its
+    // declaration through placement, begin, finish, and repeated scheduler passes.
+    assert_eq!(probes, 1, "serving broker must cache its declaration");
+    let replacement = executor.with_file_name("replacement");
+    fs::rename(&executor, &replacement).unwrap();
+    memory_executor(&fixture, "undeclared");
+    submit_measured_overflow(&fixture, "new-client");
+    wait_status(&fixture.state, "new-client", "passed");
+    assert!(
+        fs::read_to_string(executor.with_file_name("agc.seen"))
+            .unwrap()
+            .ends_with(&format!("{}\n", 8 * GIB))
+    );
+}
+
+#[test]
+fn overflow_memory_refusal_rechecks_new_executor_or_destination() {
+    for change in ["executable", "destination"] {
+        let mut fixture = LearnedClaimsFixture::new();
+        fixture.seed();
+        let executor = memory_executor(&fixture, "refuse");
+        let mut pools = json!([{
+            "name":"repairable", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh","--destination","original"], "wait_threshold":0,"max_runtime":600
+        }]);
+        restart_learned_overflow(&mut fixture, pools.clone(), GIB);
+        submit_measured_overflow(&fixture, "before-change");
+        wait_status(&fixture.state, "before-change", "passed");
+        // Keep the cooldown well ahead of the live test clock. Replacement is the
+        // event permitting this retry, never elapsed wall time.
+        set_overflow_clock(&fixture.state, -CLOCK_MARGIN);
+        if change == "executable" {
+            fs::rename(&executor, executor.with_file_name("old-client")).unwrap();
+            memory_executor(&fixture, "valid");
+        } else {
+            fs::write(executor.with_file_name("agc.repaired"), "repaired").unwrap();
+            pools[0]["executor"][3] = json!("replacement");
+            restart_learned_overflow(&mut fixture, pools, GIB);
+        }
+        submit_measured_overflow(&fixture, "after-change");
+        let ended = wait_status(&fixture.state, "after-change", "passed");
+        assert_eq!(ended["memory_retry"], true, "{change}: {ended}");
+        assert_eq!(
+            snapshot(&fixture.state).unwrap()["overflow_pools"][0]["memory_learning"]["state"],
+            "available"
+        );
+        assert_eq!(
+            fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),
+            format!("{}\n{}\n{}\n{}\n", 2 * GIB, 8 * GIB, 2 * GIB, 8 * GIB)
+        );
+    }
+}
+
+#[test]
+fn overflow_memory_declaration_rechecks_python_package_changed_in_place() {
+    for module in ["overflow_ssh", "overflow_gcp_batch"] {
+        let mut fixture = LearnedClaimsFixture::new();
+        fixture.seed();
+        let search = fixture._directory.path().join("python-modules");
+        let package = search.join("agcoord");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("__init__.py"), "").unwrap();
+        let source = package.join(format!("{module}.py"));
+        let install = |mode: &str| {
+            fs::write(&source, fs::read(memory_executor(&fixture, mode)).unwrap()).unwrap();
+        };
+        install("undeclared");
+        restart_learned_overflow(
+            &mut fixture,
+            json!([{
+                "name":"python-package", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+                "executor":["/usr/bin/python3","-m",format!("agcoord.{module}")],"wait_threshold":0,"max_runtime":600
+            }]),
+            GIB,
+        );
+        let submit = |run_id: &str| {
+            let result = submit_with_resources_and_environment(
+                &fixture.state,
+                &Submission {
+                    run_id,
+                    kind: "check",
+                    repository: "repo-a",
+                    checkout: &fixture.checkout,
+                    command: fixture.command(),
+                    gate_run_id: None,
+                },
+                &[
+                    ("cpu", 1),
+                    ("memory", 8 * GIB),
+                    ("tmpfs", GIB),
+                    ("tmpfs_inodes", 128),
+                ],
+                &[
+                    ("_AGCOORD_OVERFLOW", "1"),
+                    ("PYTHONPATH", search.to_str().unwrap()),
+                ],
+            );
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            wait_status(&fixture.state, run_id, "passed")
+        };
+        assert_eq!(submit("before-upgrade")["memory_retry"], false);
+        // Same interpreter, argv, environment and package path; only loaded code changes.
+        fs::write(
+            &source,
+            fs::read(memory_executor(&fixture, "valid")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(submit("after-upgrade")["memory_retry"], true);
+        fs::write(
+            &source,
+            fs::read(memory_executor(&fixture, "undeclared")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(submit("after-support-removed")["memory_retry"], false);
+        let broker_pid = fixture.broker.child.as_ref().unwrap().id().to_string();
+        assert_eq!(
+            fs::read_to_string(source.with_extension("py.probes"))
+                .unwrap()
+                .lines()
+                .filter(|pid| *pid == broker_pid)
+                .count(),
+            3,
+            "one serving-broker declaration per installed package version"
+        );
+        assert_eq!(
+            fs::read_to_string(source.with_extension("py.seen")).unwrap(),
+            format!("{}\n{}\n{}\n{}\n", 8 * GIB, 2 * GIB, 8 * GIB, 8 * GIB)
+        );
+    }
+}
+
+#[test]
+fn overflow_memory_mixed_tmpfs_envelope_survives_admission_retry_and_restart() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "valid");
+    let pools = json!([{
+        "name":"mixed", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+        "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
+    }]);
+    restart_learned_overflow(&mut fixture, pools.clone(), GIB);
+    submit_learned_overflow(&fixture, "mixed-envelope");
+    wait_for(|| {
+        executor.with_extension("seen").exists()
+            || fixture
+                .broker
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_some()
+    });
+    if fixture
+        .broker
+        .child
+        .as_mut()
+        .unwrap()
+        .try_wait()
+        .unwrap()
+        .is_some()
+    {
+        let (exit, stderr) = fixture.broker.terminate_with_stderr();
+        panic!("valid mixed envelope terminated broker: {exit}: {stderr}");
+    }
+    let row = wait_status(&fixture.state, "mixed-envelope", "passed");
+    assert_eq!(row["memory_retry"], true);
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen")).unwrap(),
+        format!("{}\n{}\n", 4 * GIB, 8 * GIB)
+    );
+    assert_eq!(row["resources"]["tmpfs"], 4 * GIB);
+    restart_learned_overflow(&mut fixture, pools, GIB);
+    assert_eq!(status(&fixture.state, "mixed-envelope")["status"], "passed");
+}
+
+#[test]
+fn overflow_memory_page_rounding_never_exceeds_submitted_ceiling() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "valid");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"rounded", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":16*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh"], "wait_threshold":86400,"max_runtime":600
+        }]),
+        GIB,
+    );
+    let result = submit_with_resources_and_environment(
+        &fixture.state,
+        &Submission {
+            run_id: "page-rounded",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &fixture.checkout,
+            command: fixture.command(),
+            gate_run_id: None,
+        },
+        &[
+            ("cpu", 1),
+            ("memory", 8 * GIB),
+            ("tmpfs", 8 * GIB + 1),
+            ("tmpfs_inodes", 128),
+        ],
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_RUNTIMES", r#"["rounded"]"#),
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        snapshot(&fixture.state).unwrap()["overflow_pools"][0]["waiting"]["memory"],
+        8 * GIB
+    );
+}
+
+#[test]
+fn overflow_memory_refusal_without_fallback_finishes_as_no_runtime() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "refuse");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"small", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "max_claim":{"memory":2*GIB},"executor":[executor,"overflow-ssh"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    submit_measured_overflow(&fixture, "no-fallback");
+    wait_for(|| {
+        snapshot(&fixture.state).unwrap()["overflow_pools"][0]["memory_learning"]["state"]
+            == "cooldown"
+    });
+    wait_for(|| status(&fixture.state, "no-fallback")["status"] != "running");
+    let row = status(&fixture.state, "no-fallback");
+    assert_eq!(row["status"], "interrupted", "{row}");
+    assert_eq!(row["failure_reason"], "overflow-not-started");
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen")).unwrap(),
+        format!("{}\n", 2 * GIB)
+    );
+}
+
+#[test]
+fn overflow_memory_cooldown_survives_different_job_metadata() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "refuse");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"same-destination", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    for id in ["build-one", "build-two"] {
+        let result = submit_with_resources_and_environment(
+            &fixture.state,
+            &Submission {
+                run_id: id,
+                kind: "check",
+                repository: "repo-a",
+                checkout: &fixture.checkout,
+                command: fixture.command(),
+                gate_run_id: None,
+            },
+            &[
+                ("cpu", 1),
+                ("memory", 8 * GIB),
+                ("tmpfs", GIB),
+                ("tmpfs_inodes", 128),
+            ],
+            &[("_AGCOORD_OVERFLOW", "1"), ("CI_BUILD_ID", id)],
+        );
+        assert!(result.status.success());
+        wait_status(&fixture.state, id, "passed");
+        set_overflow_clock(&fixture.state, -CLOCK_MARGIN);
+    }
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen")).unwrap(),
+        format!("{}\n{}\n{}\n", 2 * GIB, 8 * GIB, 8 * GIB)
+    );
+}
+
+#[test]
+fn overflow_memory_finished_collector_does_not_expire_later_land_work() {
+    let mut fixture = LearnedClaimsFixture::new();
+    let executor = fixture._directory.path().join("agc");
+    let wrapper = fixture._directory.path().join("land-wrapper");
+    let between = fixture._directory.path().join("between-gates");
+    let proceed = fixture._directory.path().join("proceed");
+    let report = fixture._directory.path().join("report");
+    let _release = ReleaseFiles(vec![proceed.clone()]);
+    fs::write(&executor, format!(r#"#!/bin/sh
+if [ "$2" = --describe-memory ]; then echo '{{"memory_readings":1}}'; exit 0; fi
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+report() {{ '{BROKER}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" "$@"; }}
+report --stage running || exit 125
+report --stage command-finished --exit-status 0 || exit 125
+exit 0
+"#)).unwrap();
+    fs::write(&wrapper,format!(r#"#!/bin/sh
+while [ "$1" != -- ]; do shift; done
+shift
+"$@" || exit 125
+trap 'echo stopped > "{report}"; exit 143' TERM
+: > '{between}'
+while [ ! -e '{proceed}' ]; do {alive} || exit 125; sleep 0.02; done
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+'{BROKER}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" --stage scheduled
+code=$?; echo "$code" > '{report}'; exit "$code"
+"#,report=report.display(),between=between.display(),proceed=proceed.display(),alive=shell_test_alive())).unwrap();
+    for file in [&executor, &wrapper] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"collecting","capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-gcp-batch"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    set_overflow_clock(&fixture.state, 0);
+    let submitted = submit_with_resources_and_environment(
+        &fixture.state,
+        &Submission {
+            run_id: "land-after-collector",
+            kind: "land",
+            repository: "repo-a",
+            checkout: &fixture.checkout,
+            command: vec!["true".into()],
+            gate_run_id: None,
+        },
+        &[
+            ("cpu", 1),
+            ("memory", 8 * GIB),
+            ("tmpfs", GIB),
+            ("tmpfs_inodes", 128),
+        ],
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_LAND_PYTHON", wrapper.to_str().unwrap()),
+        ],
+    );
+    assert!(
+        submitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&submitted.stderr)
+    );
+    wait_for(|| between.exists());
+    // The collector has exited and been reaped by its land worker. A subsequent
+    // phase still has the original runtime budget, not the collector's grace.
+    set_overflow_clock(&fixture.state, 31 + CLOCK_MARGIN);
+    fs::write(&proceed, "go").unwrap();
+    assert_eq!(
+        String::from_utf8(wait_for_nonempty_file(&report))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    assert_eq!(
+        wait_status(&fixture.state, "land-after-collector", "passed")["exit_status"],
+        0
+    );
+}
+
+#[test]
+fn overflow_memory_support_cache_separates_row_environments() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "environment");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"same-destination", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    for (id, disabled) in [("enabled", "0"), ("disabled", "1"), ("enabled-again", "0")] {
+        let result = submit_with_resources_and_environment(
+            &fixture.state,
+            &Submission {
+                run_id: id,
+                kind: "check",
+                repository: "repo-a",
+                checkout: &fixture.checkout,
+                command: fixture.command(),
+                gate_run_id: None,
+            },
+            &[
+                ("cpu", 1),
+                ("memory", 8 * GIB),
+                ("tmpfs", GIB),
+                ("tmpfs_inodes", 128),
+            ],
+            &[
+                ("_AGCOORD_OVERFLOW", "1"),
+                ("MEASUREMENT_DISABLED", disabled),
+            ],
+        );
+        assert!(result.status.success());
+        wait_status(&fixture.state, id, "passed");
+        set_overflow_clock(&fixture.state, -CLOCK_MARGIN);
+    }
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen")).unwrap(),
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            2 * GIB,
+            8 * GIB,
+            8 * GIB,
+            3 * GIB,
+            8 * GIB
+        )
+    );
+}
+
+#[test]
+fn overflow_memory_cooldown_expiry_wakes_queued_row() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "refuse");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"small", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "max_claim":{"memory":2*GIB},"executor":[executor,"overflow-ssh"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    set_overflow_clock(&fixture.state, 0);
+    submit_measured_overflow(&fixture, "no-fallback");
+    wait_for(|| {
+        snapshot(&fixture.state).unwrap()["overflow_pools"][0]["memory_learning"]["state"]
+            == "cooldown"
+    });
+    wait_for(|| status(&fixture.state, "no-fallback")["status"] != "running");
+    let row = status(&fixture.state, "no-fallback");
+    assert_eq!(row["status"], "interrupted", "{row}");
+    assert_eq!(row["failure_reason"], "overflow-not-started");
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen")).unwrap(),
+        format!("{}\n", 2 * GIB)
+    );
+    set_overflow_clock(&fixture.state, -CLOCK_MARGIN);
+    submit_measured_overflow(&fixture, "during-cooldown");
+    wait_status(&fixture.state, "during-cooldown", "queued");
+    fs::write(fixture.state.join("test-observe-idle"), "observe").unwrap();
+    wait_for_nonempty_file(&fixture.state.join("test-admission-idle"));
+    set_overflow_clock(&fixture.state, 301 + CLOCK_MARGIN);
+    wait_status(&fixture.state, "during-cooldown", "interrupted");
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn overflow_memory_package_probe_does_not_wait_for_inherited_pipes() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let search = fixture._directory.path().join("modules");
+    fs::create_dir_all(search.join("agcoord")).unwrap();
+    fs::write(search.join("agcoord/__init__.py"), "").unwrap();
+    fs::write(
+        search.join("agcoord/overflow_ssh.py"),
+        fs::read(memory_executor(&fixture, "valid")).unwrap(),
+    )
+    .unwrap();
+    let release = fixture._directory.path().join("release-probe-child");
+    let _release = ReleaseFiles(vec![release.clone()]);
+    fs::write(search.join("sitecustomize.py"), format!(r#"import os, sys, subprocess
+if sys.argv[0] == '-c':
+    subprocess.Popen(['/bin/sh', '-c', 'while [ ! -e "$1" ]; do {alive} || exit; sleep 0.02; done', 'probe-child', {release:?}])
+"#,alive=shell_test_alive(),release=release.to_str().unwrap())).unwrap();
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"package", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":["/usr/bin/python3","-m","agcoord.overflow_ssh"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    let state = fixture.state.clone();
+    let checkout = fixture.checkout.clone();
+    let command = fixture.command();
+    let (send, receive) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let result = submit_with_resources_and_environment(
+            &state,
+            &Submission {
+                run_id: "bounded-probe",
+                kind: "check",
+                repository: "repo-a",
+                checkout: &checkout,
+                command,
+                gate_run_id: None,
+            },
+            &[
+                ("cpu", 1),
+                ("memory", 8 * GIB),
+                ("tmpfs", GIB),
+                ("tmpfs_inodes", 128),
+            ],
+            &[
+                ("_AGCOORD_OVERFLOW", "1"),
+                ("PYTHONPATH", search.to_str().unwrap()),
+            ],
+        );
+        let _ = send.send(result.status.success());
+    });
+    let finished = receive.recv_timeout(HANG_GUARD);
+    if finished.is_err() {
+        // Release a blocked baseline probe before joining its submission thread.
+        fs::write(&release, "release").unwrap();
+    }
+    thread.join().unwrap();
+    assert_eq!(
+        finished.ok(),
+        Some(true),
+        "package probe waited for a child's inherited pipe"
+    );
+    let row = wait_status(&fixture.state, "bounded-probe", "passed");
+    // Both submission and the serving broker must finish while pipes remain held.
+    fs::write(&release, "release").unwrap();
+    assert_eq!(row["resources"]["memory"], 8 * GIB);
+    assert_eq!(row["memory_retry"], false);
+}
+
+fn finished_command_case(mode: &str) {
+    let mut fixture = LearnedClaimsFixture::new();
+    let executor = fixture._directory.path().join("agc");
+    let reported = fixture._directory.path().join("command-result");
+    let release = fixture._directory.path().join("telemetry-release");
+    let duplicate = fixture._directory.path().join("duplicate-result");
+    let verdict = if mode == "exit123" { 123 } else { 0 };
+    let end = match mode {
+        "exit123" => "exit 123".to_owned(),
+        "error" => "exit 42".to_owned(),
+        "duplicate" => format!(
+            "report --stage running; report --stage command-finished --exit-status 42; echo $? > '{}'; exit 0",
+            duplicate.display()
+        ),
+        _ => "exit 0".to_owned(),
+    };
+    let _release = ReleaseFiles(vec![release.clone()]);
+    fs::write(&executor,format!(r#"#!/bin/sh
+if [ "$2" = --describe-memory ]; then echo '{{"memory_readings":1}}'; exit 0; fi
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+report() {{ '{broker}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" "$@"; }}
+report --stage running || exit 125
+report --stage command-finished --exit-status {verdict}
+status=$?
+echo "$status" > '{reported}'
+[ "$status" = 0 ] || exit 125
+trap 'exit 143' TERM
+while [ ! -e '{release}' ]; do {alive} || exit 125; sleep 0.02; done
+{end}
+"#,broker=BROKER,reported=reported.display(),release=release.display(),alive=shell_test_alive())).unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"collecting", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-gcp-batch"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    set_overflow_clock(&fixture.state, 0);
+    submit_measured_overflow(&fixture, "telemetry-after-success");
+    assert_eq!(
+        String::from_utf8(wait_for_nonempty_file(&reported))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    // Provider verdict is already recorded; collector expiry must preserve it.
+    if mode == "expiry" {
+        set_overflow_clock(&fixture.state, 601);
+    } else {
+        fs::write(&release, "release").unwrap();
+    }
+    let ended = wait_status(
+        &fixture.state,
+        "telemetry-after-success",
+        if verdict == 0 { "passed" } else { "failed" },
+    );
+    assert!(ended["failure_reason"].is_null(), "{ended}");
+    assert_eq!(ended["exit_status"], verdict);
+    assert_eq!(ended["attempts"], 1);
+    if mode == "duplicate" {
+        assert_ne!(
+            String::from_utf8(wait_for_nonempty_file(&duplicate))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+    }
+}
+
+#[test]
+fn overflow_memory_finished_command_survives_telemetry_past_runtime_bound() {
+    finished_command_case("expiry");
+}
+#[test]
+fn overflow_memory_finished_command_survives_collector_error() {
+    finished_command_case("error");
+}
+#[test]
+fn overflow_memory_duplicate_running_cannot_replace_completion() {
+    finished_command_case("duplicate");
+}
+
+fn console_package_upgrade(safe: bool) {
+    for module in ["overflow_ssh", "overflow_gcp_batch"] {
+        let mut fixture = LearnedClaimsFixture::new();
+        fixture.seed();
+        let search = fixture._directory.path().join("python-modules");
+        let package = search.join("agcoord");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("__init__.py"), "").unwrap();
+        let source = package.join(format!("{module}.py"));
+        let install = |mode: &str| {
+            fs::write(&source, fs::read(memory_executor(&fixture, mode)).unwrap()).unwrap();
+        };
+        install("undeclared");
+        let launch_dir = fixture._directory.path().join("launchers");
+        fs::create_dir(&launch_dir).unwrap();
+        if safe {
+            fs::create_dir(launch_dir.join("agcoord")).unwrap();
+            fs::write(launch_dir.join("agcoord/__init__.py"), "").unwrap();
+        }
+        let launcher = launch_dir.join("agc");
+        fs::write(
+            &launcher,
+            format!("#!/usr/bin/python3\nimport agcoord.{module}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        restart_learned_overflow(
+            &mut fixture,
+            json!([{
+                "name":"python-package", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+                "executor":[launcher, "overflow-ssh"],"wait_threshold":0,"max_runtime":600
+            }]),
+            GIB,
+        );
+        let submit = |run_id: &str| {
+            let result = submit_with_resources_and_environment(
+                &fixture.state,
+                &Submission {
+                    run_id,
+                    kind: "check",
+                    repository: "repo-a",
+                    checkout: &fixture.checkout,
+                    command: fixture.command(),
+                    gate_run_id: None,
+                },
+                &[
+                    ("cpu", 1),
+                    ("memory", 8 * GIB),
+                    ("tmpfs", GIB),
+                    ("tmpfs_inodes", 128),
+                ],
+                &[
+                    ("_AGCOORD_OVERFLOW", "1"),
+                    ("PYTHONPATH", search.to_str().unwrap()),
+                    ("PYTHONSAFEPATH", if safe { "1" } else { "" }),
+                ],
+            );
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            wait_status(&fixture.state, run_id, "passed")
+        };
+        assert_eq!(submit("before-upgrade")["memory_retry"], false);
+        // Same interpreter, argv, environment and package path; only loaded code changes.
+        fs::write(
+            &source,
+            fs::read(memory_executor(&fixture, "valid")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(submit("after-upgrade")["memory_retry"], true);
+        fs::write(
+            &source,
+            fs::read(memory_executor(&fixture, "undeclared")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(submit("after-support-removed")["memory_retry"], false);
+        let broker_pid = fixture.broker.child.as_ref().unwrap().id().to_string();
+        assert_eq!(
+            fs::read_to_string(source.with_extension("py.probes"))
+                .unwrap()
+                .lines()
+                .filter(|pid| *pid == broker_pid)
+                .count(),
+            3,
+            "one serving-broker declaration per installed package version"
+        );
+        assert_eq!(
+            fs::read_to_string(source.with_extension("py.seen")).unwrap(),
+            format!("{}\n{}\n{}\n{}\n", 8 * GIB, 2 * GIB, 8 * GIB, 8 * GIB)
+        );
+    }
+}
+
+#[test]
+fn overflow_memory_console_script_rechecks_package_changed_in_place() {
+    console_package_upgrade(false);
+}
+#[test]
+fn overflow_memory_console_safepath_fingerprints_actual_package() {
+    console_package_upgrade(true);
+}
+
+#[test]
+fn overflow_memory_carried_exit123_runs_once() {
+    finished_command_case("exit123");
+}
+
+#[test]
+fn overflow_memory_unmeasured_cooldown_command_exit123_runs_once() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "refuse");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"same-destination", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    for id in ["build-one", "build-two"] {
+        let result = submit_with_resources_and_environment(
+            &fixture.state,
+            &Submission {
+                run_id: id,
+                kind: "check",
+                repository: "repo-a",
+                checkout: &fixture.checkout,
+                command: fixture.command(),
+                gate_run_id: None,
+            },
+            &[
+                ("cpu", 1),
+                ("memory", 8 * GIB),
+                ("tmpfs", GIB),
+                ("tmpfs_inodes", 128),
+            ],
+            &[
+                ("_AGCOORD_OVERFLOW", "1"),
+                ("LEGITIMATE_123", if id == "build-two" { "1" } else { "0" }),
+            ],
+        );
+        assert!(result.status.success());
+        let ended = wait_status(
+            &fixture.state,
+            id,
+            if id == "build-two" {
+                "failed"
+            } else {
+                "passed"
+            },
+        );
+        if id == "build-two" {
+            assert_eq!(ended["exit_status"], 123);
+            assert_eq!(ended["attempts"], 1);
+        }
+        set_overflow_clock(&fixture.state, -CLOCK_MARGIN);
+    }
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen")).unwrap(),
+        format!("{}\n{}\n{}\n", 2 * GIB, 8 * GIB, 8 * GIB)
+    );
+}
+
+#[test]
+fn overflow_memory_local_retry_after_overflow_oom_uses_local_verdict() {
+    for (overflow_exit, local_fail, expected_status, expected_exit) in
+        [(137, false, "passed", 0), (0, true, "failed", 1)]
+    {
+        let mut fixture = LearnedClaimsFixture::new();
+        fixture.seed();
+        let executor = fixture._directory.path().join("agc");
+        let overflow_done = fixture._directory.path().join("overflow-done");
+        fs::write(
+            &executor,
+            format!(
+                r#"#!/bin/sh
+if [ "$2" = --describe-memory ]; then echo '{{"memory_readings":1}}'; exit 0; fi
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+report() {{ '{broker}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" "$@"; }}
+report --stage running || exit 125
+report --stage command-finished --exit-status {overflow_exit} || exit 125
+printf '{{"attempt":"%s","limit":%s,"peak":%s,"oom_kill":1}}' "$AGCOORD_OVERFLOW_ATTEMPT" "{limit}" "{limit}" > "$AGCOORD_OVERFLOW_READING"
+: > '{overflow_done}'
+exit {overflow_exit}
+"#,
+                broker = BROKER,
+                limit = 2 * GIB,
+                overflow_exit = overflow_exit,
+                overflow_done = overflow_done.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+        restart_learned_overflow(
+            &mut fixture,
+            json!([{
+                "name": "measured",
+                "capacities": {"jobs": 1, "cpu": 2, "memory": 16 * GIB, "tmpfs": 8 * GIB, "tmpfs_inodes": 128},
+                "max_claim": {"memory": 2 * GIB},
+                "executor": [executor, "overflow-ssh"],
+                "wait_threshold": 0,
+                "max_runtime": 600
+            }]),
+            16 * GIB,
+        );
+
+        let blocker_entered = fixture._directory.path().join("blocker-entered");
+        let blocker_release = fixture._directory.path().join("blocker-release");
+        let _release = ReleaseFiles(vec![blocker_release.clone(), fixture.release.clone()]);
+        let blocker = submit_with_resources_and_environment(
+            &fixture.state,
+            &Submission {
+                run_id: "local-blocker",
+                kind: "check",
+                repository: "repo-a",
+                checkout: &fixture.checkout,
+                command: blocking_command(&blocker_entered, &blocker_release, None),
+                gate_run_id: None,
+            },
+            &[
+                ("cpu", 1),
+                ("memory", 8 * GIB),
+                ("tmpfs", GIB),
+                ("tmpfs_inodes", 128),
+            ],
+            &[("_AGCOORD_RUNTIMES", r#"["local"]"#)],
+        );
+        assert!(blocker.status.success());
+        wait_for(|| blocker_entered.exists());
+
+        if local_fail {
+            fs::write(fixture._directory.path().join("fail-command"), "fail").unwrap();
+        }
+        submit_measured_overflow(&fixture, "local-retry");
+        wait_for(|| {
+            overflow_done.exists() && status(&fixture.state, "local-retry")["status"] == "queued"
+        });
+        fs::write(&blocker_release, "release").unwrap();
+        wait_status(&fixture.state, "local-blocker", "passed");
+
+        wait_for(|| fixture.entered.exists());
+        let leaf = only_cgroup_leaf(&fixture.root);
+        write_claim_metric(&leaf.join("memory.peak"), (4 * GIB).to_string());
+        fs::write(&fixture.release, "release").unwrap();
+        let ended = wait_status(&fixture.state, "local-retry", expected_status);
+        assert_eq!(ended["exit_status"], expected_exit, "{ended}");
+        assert_eq!(ended["memory_retry"], true, "{ended}");
+        let connection = Connection::open(fixture.state.join("queue.sqlite3")).unwrap();
+        let leftover: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM overflow_memory_attempts WHERE run_id = 'local-retry'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover, 0);
+    }
 }

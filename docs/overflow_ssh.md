@@ -17,10 +17,75 @@ destination; this machine keeps only the pool's current one and caps its build c
 [Images and build cache on this machine](coordinator.md#images-and-build-cache-on-this-machine)).
 Both machines must be able to run the image's architecture.
 
-SSH pools use all submitted claims, as do every other overflow destination.
-Learning remains local; the executor has no usage-receipt observer or telemetry
-capability. Attested overflow learning is deferred to
-[overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
+SSH learns memory from kernel counters in an attempt-specific parent cgroup,
+read after the container exits. Its stdin stays `/dev/null`; there is no observer
+beside the command. The parent is removed after reading. A systemd slice is held
+active explicitly until cleanup. Measurement requires the systemd cgroup driver;
+cgroupfs is refused before the carried command starts because its relative parent
+path depends on daemon configuration. The destination must expose cgroup v2 `memory.peak`, `memory.max` and `memory.events`.
+
+Rootful Docker management needs only the login's existing docker-group access; it
+never invokes sudo. Before and after the command, a short-lived helper invokes
+`chroot` from AGCoord's pinned official BusyBox 1.37.0-musl image:
+`docker.io/library/busybox@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d`.
+This is the multi-platform index digest. The helper mounts the destination root
+read-only, drops all capabilities except `SYS_CHROOT` and `SYS_ADMIN`, has no network or host
+namespaces, and is not privileged. Its static BusyBox enters the destination root;
+all subsequent shell, systemd and Docker commands are destination-owned binaries.
+`SYS_ADMIN` authorizes unit management through systemd's D-Bus API. The helper sets
+`DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket` and
+`SYSTEMCTL_FORCE_BUS=1` to use the destination's system bus rather than the private
+PID 1 transport, which does not work from its private PID namespace. It sets
+`SYSTEMD_OFFLINE=0`, `SYSTEMD_IGNORE_CHROOT=1` and `SYSTEMD_IN_CHROOT=0` so both older
+and newer systemctl versions execute start/stop inside the chroot. See systemd's
+[environment controls](https://systemd.io/ENVIRONMENT/). The read-only root bind
+includes the destination's existing `/run` sockets; no socket or service is created.
+When Docker reports AppArmor enabled, only this management helper uses
+`--security-opt=apparmor=unconfined`. Docker's default application profile can deny
+host D-Bus calls, including property reads, independently of UID and capabilities.
+This explicit helper exception avoids changing destination policies or provisioning;
+it does not change the carried job's AppArmor options. The helper retains its
+read-only root mount, private namespaces, capability allowlist and resource limits.
+See [Docker's AppArmor policy selection](https://docs.docker.com/engine/security/apparmor/).
+No management step executes code from the job image. The helper's own memory is
+bounded at 64 MiB and runs outside the measured parent, whose `MemoryMax` remains
+exactly the attempt limit. Rootless Docker and Podman use the login's existing user
+manager directly. No credentials, sudo rules or destination services change.
+
+An explicit transient slice retains the counters with `StopWhenUnneeded=false`.
+This avoids charging a sentinel container's memory to the job, and cleanup explicitly
+stops the slice: systemd does not generally drop an unused slice automatically.
+Measured containers use `--rm`, just like ordinary placements. The executor takes the
+verdict from `docker run` and the peak/OOM counters from the retained parent; it does
+not inspect an exited container. Attempt images have the ordinary SSH lifecycle.
+
+Preparation finishes before the executor reports `running`. If counters, the driver,
+helper image or existing authority are unavailable, a structured preparation record
+proves that the command never started. Only that evidence permits executor exit 123
+with an attempt-bound refusal and reason. A carried command that exits 123 runs once
+and retains that verdict. Missing evidence never permits a retry. The broker remembers the pool and executor/destination
+in its spool, including across restarts, and uses submitted claims for five minutes.
+The next eligible row retries; another refusal becomes a visible incident with
+thirty-minute retries. A changed executor identity or configured destination permits
+an immediate retry. A valid reading clears the incident. JSON pool status and
+`agc show` expose `memory_learning`; the TUI displays the reason and retry time.
+The row requeues without excluding the pool, charging it, or tripping its circuit
+breaker. If no allowed runtime fits the submitted fallback, the row ends through
+the normal `overflow-not-started` path. Ordinary placements without measurement do
+not invoke the helper.
+
+A failed post-exit read yields no sample; it does not change the command's verdict.
+Removal is always attempted, and only an empty parent is stopped. There is no
+recovery timer or destination inventory scan. The executor journals exact acquired
+attempt identities locally. A later measured connection retries removal of those
+exact slices after their start-wait, runtime and grace bound, using fractional uptime.
+An empty retained slice holds counters but no running process or reserved memory.
+If the executor dies, the destination runtime bound still ends the `--rm` container;
+an empty slice can remain until a later connection. Lost local journal state can
+leave an empty slice requiring operator cleanup. No unrelated container or image is
+selected by label or enumeration. Attempt-image cleanup has the same executor-loss
+gap as unmeasured SSH on main; this feature does not claim to recover those images.
+See [overflow claims](coordinator.md#overflow-claims).
 
 ## Step 1: Prepare the remote host
 

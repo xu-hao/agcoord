@@ -67,6 +67,21 @@ from pathlib import Path
 state = Path(os.environ["FAKE_STATE"])
 argv = sys.argv[1:]
 remote = os.environ.get("FAKE_REMOTE") == "1"
+# Management is unavailable in this general-purpose double; dedicated helper tests
+# execute the complete protocol against fake host counters and systemd commands.
+if remote and '--entrypoint=/bin/busybox' in argv:
+    with open(state / 'management.log', 'a') as log:
+        log.write(json.dumps(argv) + '\\n')
+    if (state / 'prepare-ok').exists():
+        action = argv[argv.index('agcoord-memory') + 1] if 'agcoord-memory' in argv else ''
+        if action == 'prepare':
+            print('{"prepared":true}')
+            raise SystemExit(0)
+        if action == 'remove' and (state / 'run-blocks').exists():
+            raise SystemExit(1)
+        raise SystemExit(0)
+    if 'prepare' in argv: print('{"prepared":false}')
+    raise SystemExit(1)
 with open(state / "docker.log", "a", encoding="utf-8") as log:
     log.write(json.dumps({"remote": remote, "argv": argv}) + "\\n")
 
@@ -192,6 +207,8 @@ elif remote and argv[0] == "rmi" and argv[1] != "-f":
     images = load("images.json", {})
     images.pop(argv[1], None)
     store("images.json", images)
+elif remote and argv[:2] == ["rm", "-f"] and (state / "prepare-ok").exists():
+    (state / "run-blocks").unlink(missing_ok=True)
 elif not remote and argv[0] == "tag":
     # This machine's own images: each tag and the image it names.
     images = load("local-images.json", {})
@@ -266,6 +283,12 @@ class Destination:
             path = self.bin / name
             path.write_text(body.replace("@PYTHON@", sys.executable), encoding="utf-8")
             path.chmod(0o755)
+        # A fake SSH executes its command locally. Every host-management command
+        # must therefore also be test-owned, including for ordinary cleanup probes.
+        for name in ("sudo", "systemctl", "busctl", "systemd-run"):
+            path = self.bin / name
+            path.write_text("#!/bin/sh\nexit 1\n")
+            path.chmod(0o755)
         self.repository = tmp_path / "repository"
         self.repository.mkdir()
         self._git("init", "-q", "-b", "main")
@@ -309,6 +332,8 @@ class Destination:
             "AGCOORD_OVERFLOW_CONTRACT": json.dumps(CONTRACT),
         }
         environment.update(overrides)
+        if environment.get('AGCOORD_OVERFLOW_READING') or os.environ.get('AGCOORD_OVERFLOW_READING'):
+            environment['AGCOORD_OVERFLOW_PREPARATION'] = str(self.state/'preparation')
         return environment
 
     def start(
@@ -1090,3 +1115,147 @@ def test_a_destination_on_the_containerd_image_store_pulls_the_toolchain(
     assert pauses == []
     assert [entry["bytes"] for entry in destination.pulled()] == [4000, 3000]
     assert toolchain in destination.state.joinpath("images.json").read_text()
+
+
+def test_memory_declaration_needs_no_destination_or_job():
+    completed = subprocess.run([sys.executable, '-m', 'agcoord.overflow_ssh', '--describe-memory'], capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == {'memory_readings':1}
+
+
+def test_measurement_preparation_refuses_before_running(destination: Destination):
+    completed = destination.run('true', AGCOORD_OVERFLOW_READING=str(destination.state / 'reading'), AGCOORD_OVERFLOW_ATTEMPT='attempt')
+    assert completed.returncode == 123, completed.stderr
+    assert not any(call[0] == 'run' for call in destination.calls(remote=True))
+    reading = json.loads((destination.state / 'preparation').read_text())
+    assert reading['attempt']=='attempt' and reading['unavailable'] is True
+    assert reading['reason']
+
+
+def test_released_client_executor_runs_submitted_claim(destination: Destination, tmp_path):
+    """Optional compatibility proof against an unmodified installed release, no network."""
+    from conftest import RunningCoordinator, write_broker_config, wait_for
+    executable = os.environ.get('AGCOORD_RELEASED_EXECUTOR')
+    if not executable:
+        pytest.skip('set AGCOORD_RELEASED_EXECUTOR to the unmodified 0.17.1 agc')
+    version = subprocess.run([executable, '--version'], capture_output=True, text=True, check=True)
+    assert '0.17.1' in version.stdout
+    state = tmp_path / 'owner'
+    root = tmp_path / 'cgroup'
+    root.mkdir()
+    write_broker_config(state, cgroup_root=str(root), bindings={
+        'cpu':{'backend':'cgroup-v2','kind':'cpu','mode':'required','unit':'logical-cpu'},
+        'memory':{'backend':'cgroup-v2','kind':'memory','mode':'required','unit':'bytes'},
+    }, overflow_pools=[{
+        'name':'released', 'capacities':{'jobs':1,'cpu':4,'memory':16*1024**3}, 'wait_threshold':0,
+        'max_runtime':60, 'executor':[executable,'overflow-ssh','builder@workstation'],
+    }])
+    running = RunningCoordinator(state, capacities={'jobs':1,'cpu':1,'memory':1024**3}, options=['--cgroup-fixture',str(root)])
+    client = running.start()
+    environment = destination.environment()
+    # Only stage reporting is doubled; imports resolve to the installed wheel.
+    environment['PYTHONPATH'] = str(Path(__file__).parent / 'stage_stand_in')
+    for key in list(environment):
+        if key.startswith('AGCOORD_'):
+            del environment[key]
+    def terminal_for(run_id):
+        def terminal():
+            row = client.status(run_id)
+            return row if row['status'] in {'passed','failed','interrupted'} else None
+        return wait_for(terminal, 'executor did not finish', timeout=60)
+    try:
+        # Establish three measured samples through normal admissions, never database edits.
+        running.stop()
+        config_path = state/'config.json'
+        config = json.loads(config_path.read_text())
+        seed = tmp_path/'agc'
+        seed.write_text(f'''#!{sys.executable}
+import json, os, pathlib, sys
+if '--describe-memory' in sys.argv:
+    print('{{"memory_readings":1}}'); raise SystemExit(0)
+limit=json.loads(os.environ['AGCOORD_OVERFLOW_RESOURCES'])['memory']
+pathlib.Path(os.environ['AGCOORD_OVERFLOW_READING']).write_text(json.dumps(dict(
+    attempt=os.environ['AGCOORD_OVERFLOW_ATTEMPT'], limit=limit, peak=1073741824, oom_kill=0)))
+''')
+        seed.chmod(0o755)
+        original_executor = config['overflow_pools'][0]['executor']
+        config['overflow_pools'][0]['executor'] = [str(seed),'overflow-ssh']
+        config_path.write_text(json.dumps(config))
+        client = running.start()
+        for index in range(3):
+            warmup = client.submit(['cat'], checkout=str(destination.repository),
+                label='measured compatibility history', resources={'cpu':2,'memory':8*1024**3},
+                environment=environment, overflow=True, runtimes=['released'])
+            assert terminal_for(warmup)['status'] == 'passed'
+        running.stop()
+        config['overflow_pools'][0]['executor'] = original_executor
+        config_path.write_text(json.dumps(config))
+        client = running.start()
+        request = tmp_path/'released-request.json'
+        request.write_text(json.dumps(dict(state=str(state), checkout=str(destination.repository), environment=environment)))
+        released = subprocess.run([str(Path(executable).with_name('python')), '-I', '-c',
+            "import agcoord,json,sys; from agcoord.queue import CoordinatorClient; "
+            "assert agcoord.__version__ == '0.17.1'; a=json.load(open(sys.argv[1])); "
+            "c=CoordinatorClient(state_dir=a['state'],autostart=False); "
+            "print(c.submit(['cat'],checkout=a['checkout'],label='released submitter and executor',"
+            "resources={'cpu':2,'memory':8589934592},environment=a['environment'],overflow=True,runtimes=['released']))",
+            str(request)], capture_output=True, text=True, check=True)
+        run_id = released.stdout.strip()
+        row = terminal_for(run_id)
+        assert row['learned_resources']['memory'] == 2*1024**3
+        assert row['claim_basis']['memory']['samples'] >= 3
+        # Both submission serialization and execution came from the installed wheel.
+        assert row['status'] == 'passed', (row, (state/'logs'/f'{run_id}.log').read_text())
+        runs = [call for call in destination.calls(remote=True) if call[0] == 'run']
+        assert len(runs) == 1
+        assert '--cpus=2' in runs[0]
+        assert '--memory=8589934592' in runs[0]
+        assert row['resources']['memory'] == 8*1024**3
+        print(version.stdout.strip())
+        print('Released 0.17.1 submitter and executor passed with three learned samples (2 GiB recommendation), --cpus=2 --memory=8589934592; stdin-reading command completed.')
+        print((state/'logs'/f'{run_id}.log').read_text())
+    finally:
+        running.stop()
+
+
+def test_unmeasured_ssh_uses_no_management_helper(destination: Destination):
+    completed = destination.run('true', options=('--remote-runtime', 'docker'))
+    assert completed.returncode == 0, completed.stderr
+    assert not (destination.state/'management.log').exists()
+
+
+def test_stopping_a_measured_ssh_executor_stops_and_removes_the_remote_container(
+    destination: Destination,
+):
+    destination.state.joinpath("prepare-ok").touch()
+    destination.state.joinpath("run-blocks").touch()
+    process = destination.start(
+        "sleep",
+        "600",
+        AGCOORD_OVERFLOW_READING=str(destination.state / "reading.json"),
+        AGCOORD_OVERFLOW_ATTEMPT="measured-cancel",
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not destination.state.joinpath("run-started").exists():
+            assert time.monotonic() < deadline, "the container never started"
+            assert process.poll() is None, process.stderr.read()
+            time.sleep(0.02)
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 128 + signal.SIGTERM
+        destination.wait_until(
+            lambda: ["rmi", "-f", "agcoord-run:measured-cancel"] in destination.calls(remote=True),
+            "remote job image cleanup",
+        )
+        remote = destination.calls(remote=True)
+        (run,) = [call for call in remote if call[0] == "run"]
+        container_name = next(arg.removeprefix("--name=") for arg in run if arg.startswith("--name="))
+        assert ["rm", "-f", container_name] in remote
+        assert ["rmi", "-f", "agcoord-run:measured-cancel"] in remote
+    finally:
+        destination.state.joinpath("run-blocks").unlink(missing_ok=True)
+        if process.poll() is None:
+            process.kill()
+        process.communicate()

@@ -5,6 +5,11 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Overflow learning keeps preparation evidence separate from command verdicts, so a
+  carried exit 123 never triggers measurement fallback. Optional telemetry errors preserve
+  completed verdicts. Declaration caches distinguish executor environments, destination
+  cooldowns wake waiting rows, and package probes have bounded process-group lifetimes.
+  Measured SSH containers auto-remove; exact recorded slices replace timer-based cleanup.
 - Fixed: the Python sdist and wheel are now built with `flit_core` instead of `setuptools`, so
   every file in them has mode `0644`, or `0755` for an executable script, whatever the umask.
   The sdist no longer contains `MANIFEST.in`, `setup.cfg`, or the `egg-info` directory, and the
@@ -68,9 +73,32 @@ versioning; dates use ISO 8601.
 - Added: memory and tmpfs claims learn from up to 20 recent enforced receipts within
   14 days, using the highest peak plus 25%, rounded up to a GiB and capped by the
   submitted claim. Local admission and enforcement use the learned envelope after three samples.
-  Every overflow pool uses all submitted claims for placement, `max_claim`, limits,
-  budget reservations and waiting demand, regardless of capabilities. Overflow learning
-  is deferred to [#615](https://github.com/xu-hao/agcoord/issues/615). Only verified repository object ids are removed from command identities;
+  SSH and Cloud Batch also learn memory from post-exit parent cgroup counters,
+  separately from command output, with attempt and limit validation and one capped OOM
+  retry. Cloud Run and custom executors retain submitted claims; capability strings do
+  not enable learning. Executors declare support locally before any reduced placement;
+  released clients keep submitted claims. SSH prepares before reporting running and
+  retries unmeasurable destinations after five minutes, then reports an incident with
+  thirty-minute retries without disabling ordinary work. Show, pool JSON and TUI expose
+  the reason and next retry; repair, executor replacement or destination changes allow
+  recovery. Declarations are cached by resolved executable, loaded Python package code
+  including console scripts, so in-place package upgrades recheck support without a broker restart.
+  Rootful Docker uses a pinned independent helper and destination-owned management
+  binaries through docker-group access, without sudo or job-image code. The helper
+  explicitly selects the host system bus, authorizes unit management and disables
+  systemctl's chroot no-op. On AppArmor-enabled Docker it also exempts only the pinned
+  management helper from the application profile so host D-Bus calls are permitted,
+  without changing destination policy or carried-job options. Failed
+  post-exit reads supply no sample without changing successful command status; measured
+  SSH containers auto-remove with `--rm`, and later measured SSH connections prune expired
+  exact recorded slices. Ordinary CI metadata does not
+  reset a destination cooldown. Unmeasured SSH placements skip the helper. Mixed
+  memory/tmpfs envelopes use one page-rounding rule and stay within submitted ceilings;
+  admission and retries preserve the exact vector. Refusals with no fallback runtime
+  terminate normally. Batch preparation failures return a measurement refusal, and
+  bounded post-completion telemetry preserves the command verdict. Batch always attempts final cleanup.
+  Batch uses a final always-run VM step, without changing machine
+  selection. Only verified repository object ids are removed from command identities;
   unrelated hexadecimal arguments remain distinct. A reduced-limit hit retries once at the submitted ceiling at the
   original queue position. `agc show`, JSON, and the TUI expose the identity,
   submitted and learned claims, sample basis, and retry receipt; `--no-learned-claims`

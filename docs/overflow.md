@@ -122,9 +122,15 @@ trusted for that code. A verified custom runtime may instead advertise explicit
 does not support privileged containers. See the
 [capability contract](coordinator.md#overflow-pools).
 
-Every overflow pool uses submitted memory and tmpfs claims. Local admission and
-enforcement keep learning; pool capabilities do not enable overflow learning.
-See [overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615) for the attestation work.
+The built-in SSH and Cloud Batch executors learn memory from a parent cgroup
+that survives the container. Other claims, including tmpfs, stay submitted, so
+learned memory is raised if necessary to contain page-rounded submitted tmpfs,
+and is capped at submitted memory. Cloud Run and
+custom executors use submitted claims. The broker requires a supported executor’s explicit measurement declaration,
+not a capability advertisement, and uses that destination's envelope for
+placement, `max_claim`, budget reservations and waiting demand. Missing, malformed,
+stale or above-limit readings never train history; exit 137 alone proves nothing.
+See [overflow claims](coordinator.md#overflow-claims) for measurement and retry details.
 
 Review `agc repo-config`. Remove `no_overflow = true` from the applicable table when
 portable jobs should overflow by default, or retain it and pass `--overflow` explicitly

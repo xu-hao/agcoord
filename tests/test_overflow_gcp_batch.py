@@ -925,3 +925,306 @@ def test_a_requeued_attempt_runs_while_the_cleanup_of_the_attempt_before_it_stil
                 if process.poll() is None:
                     process.kill()
                 process.communicate()
+
+
+@pytest.mark.parametrize("status", [0, 137])
+def test_batch_executor_collects_final_kernel_reading_after_container_exit(cloud: Cloud, status):
+    result = cloud.state / "memory-result"
+    cloud.answer("memory-readings", [{"limit": MEMORY, "peak": MEMORY // 2, "oom_kill": int(status == 137)}])
+    if status:
+        cloud.answer("states", ["RUNNING", "FAILED"])
+        (cloud.state / "exit-code").write_text(str(status))
+    completed = cloud.run("cat", AGCOORD_OVERFLOW_READING=str(result), AGCOORD_OVERFLOW_ATTEMPT="batch-attempt")
+    assert completed.returncode == status, completed.stderr
+    assert json.loads(result.read_text()) == {"attempt": "batch-attempt", "limit": MEMORY,
+                                              "peak": MEMORY // 2, "oom_kill": int(status == 137)}
+    steps = cloud.job()["taskGroups"][0]["taskSpec"]["runnables"]
+    assert len(steps) == 3 and steps[-1]["alwaysRun"]
+    assert "container" not in steps[-1]
+
+
+def test_batch_prepare_failure_is_refusal_not_command_verdict(cloud: Cloud, monkeypatch):
+    result = cloud.state / 'memory-refusal'
+    cloud.answer('states', ['RUNNING', 'FAILED'])
+    from agcoord import overflow_gcp_batch as batch, overflow_memory
+    from agcoord.overflow_image import ContainerLimits, Placement
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(result))
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'prepare-failed')
+    # Execute the produced VM runnable with a counter-preparation failure. Its
+    # actual exit code is what the provider returns, not a guessed legacy code.
+    with monkeypatch.context() as preparation:
+        preparation.setattr(overflow_memory, 'batch_script', lambda *args: 'exit 1')
+        config = batch.job_config(image='test-image', command=['true'],
+            placed=Placement('test-run', 60, 60, {'memory':MEMORY}, ContainerLimits(memory=MEMORY)),
+            options=batch.BatchOptions('region', None, None, False, [], 1))
+    script = config['taskGroups'][0]['taskSpec']['runnables'][0]['script']['text']
+    prepared = subprocess.run(['sh', '-c', script], capture_output=True)
+    cloud.answer('preparations', [json.loads(prepared.stdout)['agcoord_preparation']])
+    (cloud.state / 'exit-code').write_text(str(prepared.returncode))
+    completed = cloud.run('true', AGCOORD_OVERFLOW_READING=str(result),
+                          AGCOORD_OVERFLOW_ATTEMPT='prepare-failed')
+    assert completed.returncode == 123, completed.stderr
+    refusal = json.loads((cloud.state/'preparation').read_text())
+    assert refusal['attempt'] == 'prepare-failed'
+    assert refusal['unavailable'] is True
+    assert refusal['reason']
+
+
+def test_batch_missing_telemetry_has_bounded_requests_and_no_final_sleep(cloud: Cloud, monkeypatch):
+    from agcoord import overflow_gcp_batch as batch
+    from agcoord import overflow_image
+    clock = [0.0]
+    sleeps = []
+    calls = []
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(cloud.state/'reading'))
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'missing-telemetry')
+    # The provider has finished. Only the telemetry collection budget advances here.
+    monkeypatch.setattr(batch, 'report_stage', lambda *args, **kwargs: True)
+    monkeypatch.setattr(batch, 'follow_job', lambda **kwargs: 'SUCCEEDED')
+    monkeypatch.setattr(overflow_image.StopSignals, 'sleep', lambda self, seconds: (sleeps.append(seconds), clock.__setitem__(0, clock[0]+seconds)))
+    import time
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    original = batch.Gcloud.json
+    def read(self, *args, **kwargs):
+        if args[:2] == ('logging', 'read'):
+            timeout = kwargs.get('timeout')
+            calls.append(timeout)
+            clock[0] += min(2.0, timeout) if timeout is not None else 2.0
+            return []
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(batch.Gcloud, 'json', read)
+    assert cloud.run_in_process(monkeypatch, batch, 'true') == 0
+    assert calls and all(timeout is not None and 0 < timeout <= 5 for timeout in calls)
+    assert clock[0] <= 5
+    assert len(sleeps) < len(calls), 'no sleep after the final lookup'
+
+
+def test_batch_oom_before_first_poll_still_collects_its_hit(cloud: Cloud):
+    result = cloud.state / 'early-oom-reading'
+    cloud.answer('states', ['FAILED'])
+    cloud.answer('memory-readings', [{'limit': MEMORY, 'peak': MEMORY, 'oom_kill': 1}])
+    (cloud.state / 'exit-code').write_text('137')
+    completed = cloud.run('true', AGCOORD_OVERFLOW_READING=str(result),
+                          AGCOORD_OVERFLOW_ATTEMPT='early-oom')
+    assert completed.returncode == 137, completed.stderr
+    assert json.loads(result.read_text())['oom_kill'] == 1
+    stages = (cloud.state / 'stages.log').read_text().splitlines()
+    assert stages.index('running') < stages.index('command-finished')
+
+
+def test_measured_batch_command_exit123_is_not_preparation_refusal(cloud: Cloud):
+    result = cloud.state / 'memory-result'
+    cloud.answer('states', ['RUNNING', 'FAILED'])
+    (cloud.state / 'exit-code').write_text('123')
+    completed = cloud.run('sh', '-c', 'exit 123', AGCOORD_OVERFLOW_READING=str(result),
+                          AGCOORD_OVERFLOW_ATTEMPT='legitimate-123')
+    assert completed.returncode == 123, completed.stderr
+    assert not result.exists(), 'a command verdict is never a preparation refusal'
+    assert 'command-finished' in (cloud.state / 'stages.log').read_text().splitlines()
+
+
+def test_measured_batch_reading_write_error_keeps_success(cloud: Cloud, monkeypatch):
+    from agcoord import overflow_gcp_batch as batch, overflow_memory
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(cloud.state/'memory'))
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'write-error')
+    monkeypatch.setattr(batch, 'report_stage', lambda *args, **kwargs: True)
+    cloud.answer('memory-readings', [{'limit':MEMORY,'peak':200000000,'oom_kill':0}])
+    def fail(*args):
+        raise OSError('optional .memory.next write failed')
+    monkeypatch.setattr(overflow_memory, 'write', fail)
+    assert cloud.run_in_process(monkeypatch, batch, 'true') == 0
+
+
+def test_measured_batch_fast_task_lookup_failure_is_not_refusal(cloud: Cloud, monkeypatch):
+    from agcoord import overflow_gcp_batch as batch
+    from agcoord.overflow_image import ExecutorError
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(cloud.state/'memory'))
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'lookup-error')
+    cloud.answer('states', ['FAILED'])
+    def fail(*args, **kwargs):
+        raise ExecutorError('task lookup timed out')
+    monkeypatch.setattr(batch.BatchJob, 'exit_status', fail)
+    assert cloud.run_in_process(monkeypatch, batch, 'true') != 123
+
+
+def test_measured_batch_defers_flush_until_final_collection():
+    from agcoord.overflow_gcp import follow_job
+    events = []
+    states = iter(['RUNNING', 'SUCCEEDED'])
+    follow_job(state=lambda: next(states), relay=lambda: events.append('relay'),
+               finished={'SUCCEEDED'}, poll_interval=1, sleep=lambda _: None,
+               say=lambda _: None, has_pending=lambda: True,
+               flush=lambda: events.append('flush'), on_state=lambda _: None,
+               drain_finished=False)
+    assert 'relay' in events
+    assert 'flush' not in events, 'final collection must see earlier sequence numbers'
+
+
+def test_measured_batch_missing_preparation_never_guesses_command_verdict(cloud: Cloud):
+    result=cloud.state/'reading'
+    cloud.answer('states', ['FAILED'])
+    cloud.answer('preparations', [None])
+    (cloud.state/'exit-code').write_text('1')
+    completed=cloud.run('true', AGCOORD_OVERFLOW_READING=str(result), AGCOORD_OVERFLOW_ATTEMPT='missing-preparation')
+    assert completed.returncode == 125, completed.stderr
+    assert not result.exists(), 'missing preparation evidence never authorizes replay'
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_batch_submit_failure_with_preparation_returns_not_started(cloud: Cloud, measured: bool):
+    cloud.state.joinpath("gcloud-fails").write_text("submit")
+    overrides = {
+        "AGCOORD_OVERFLOW_PREPARATION": str(cloud.state / "preparation"),
+        "AGCOORD_OVERFLOW_ATTEMPT": "submit-failed",
+    }
+    if measured:
+        overrides["AGCOORD_OVERFLOW_READING"] = str(cloud.state / "reading")
+
+    completed = cloud.run("true", **overrides)
+
+    assert completed.returncode == 123, completed.stderr
+    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
+
+
+@pytest.mark.parametrize(
+    ("states", "exit_code"),
+    [
+        (["QUEUED", "CANCELLED"], None),
+        (["QUEUED", "FAILED"], None),
+        (["QUEUED", "FAILED"], 50001),
+        (["QUEUED", "FAILED"], 50005),
+    ],
+)
+def test_batch_unmeasured_prestart_end_with_preparation_returns_not_started(
+    cloud: Cloud,
+    states: list[str],
+    exit_code: int | None,
+):
+    cloud.answer("states", states)
+    if exit_code is not None:
+        cloud.state.joinpath("exit-code").write_text(str(exit_code))
+
+    completed = cloud.run(
+        "true",
+        AGCOORD_OVERFLOW_PREPARATION=str(cloud.state / "preparation"),
+        AGCOORD_OVERFLOW_ATTEMPT="cooldown-prestart",
+    )
+
+    assert completed.returncode == 123, completed.stderr
+
+
+def test_batch_preparation_none_entries_does_not_crash(cloud: Cloud, monkeypatch):
+    from agcoord import overflow_gcp_batch as batch
+
+    monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "none-prep")
+    monkeypatch.setenv("AGCOORD_OVERFLOW_PREPARATION", str(cloud.state / "preparation"))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(cloud.state / "reading"))
+
+    class NoneLogsGcloud:
+        project = "test-project"
+
+        def json(self, *args, **kwargs):
+            return None
+
+    job = batch.BatchJob(NoneLogsGcloud(), "us-central1", "job-name")
+    job.uid = "uid-1"
+    assert job.preparation() is None
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_batch_late_logs_relayed_when_preparation_set(cloud: Cloud, measured: bool):
+    cloud.answer("states", ["SUCCEEDED"])
+    cloud.answer("logs", [[], [], [entry("a1", "235 passed in 0.4s")], []])
+    overrides = {
+        "AGCOORD_OVERFLOW_PREPARATION": str(cloud.state / "preparation"),
+        "AGCOORD_OVERFLOW_ATTEMPT": "late-logs",
+    }
+    if measured:
+        cloud.answer("memory-readings", [{"limit": MEMORY, "peak": MEMORY // 2, "oom_kill": 0}])
+        overrides["AGCOORD_OVERFLOW_READING"] = str(cloud.state / "reading")
+
+    completed = cloud.run("pytest", "-q", **overrides)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "235 passed in 0.4s\n"
+
+
+@pytest.mark.parametrize(("declared", "measured"), [(False, False), (True, False), (True, True)])
+def test_batch_missing_uid_submit_fails_closed(cloud: Cloud, monkeypatch, declared: bool, measured: bool):
+    from agcoord import overflow_gcp_batch as batch, overflow_memory
+
+    prep_path = cloud.state / "preparation"
+    if declared:
+        monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "missing-uid")
+        monkeypatch.setenv("AGCOORD_OVERFLOW_PREPARATION", str(prep_path))
+        if measured:
+            monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(cloud.state / "reading"))
+
+    original_run = batch.Gcloud.run
+
+    def fake_run(self, *arguments, **kwargs):
+        if arguments[:3] == ("batch", "jobs", "submit"):
+            return json.dumps({"name": "projects/test/locations/us-central1/jobs/j"})
+        return original_run(self, *arguments, **kwargs)
+
+    monkeypatch.setattr(batch.Gcloud, "run", fake_run)
+    rc = cloud.run_in_process(monkeypatch, batch, "true")
+    assert rc == 125
+    if declared:
+        assert not overflow_memory.refused()
+
+
+def test_batch_none_memory_log_read_does_not_abort_telemetry(cloud: Cloud, monkeypatch, capsys):
+    from agcoord import overflow_gcp_batch as batch
+
+    reading = cloud.state / "reading"
+    monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "none-memory-read")
+    monkeypatch.setenv("AGCOORD_OVERFLOW_PREPARATION", str(cloud.state / "preparation"))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(reading))
+    monkeypatch.setattr(batch, "report_stage", lambda *args, **kwargs: True)
+    cloud.answer("states", ["RUNNING", "SUCCEEDED"])
+    cloud.answer("logs", [[], [], [entry("a1", "late output")], []])
+
+    original_json = batch.Gcloud.json
+    memory_calls = 0
+
+    def fake_json(self, *arguments, **kwargs):
+        nonlocal memory_calls
+        if arguments[:2] == ("logging", "read") and "jsonPayload.agcoord_memory:*" in arguments[2]:
+            memory_calls += 1
+            if memory_calls == 1:
+                return None
+            return [
+                {
+                    "labels": {"agcoord-reading": "none-memory-read"},
+                    "jsonPayload": {
+                        "agcoord_memory": {"limit": MEMORY, "peak": MEMORY // 2, "oom_kill": 0}
+                    },
+                }
+            ]
+        return original_json(self, *arguments, **kwargs)
+
+    monkeypatch.setattr(batch.Gcloud, "json", fake_json)
+    rc = cloud.run_in_process(monkeypatch, batch, "pytest", "-q")
+    assert rc == 0
+    assert json.loads(reading.read_text())["peak"] == MEMORY // 2
+    assert capsys.readouterr().out == "late output\n"
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_batch_runtime_exceeded_drains_late_logs_without_verdict_warning(cloud: Cloud, measured: bool):
+    cloud.answer("states", ["RUNNING", "FAILED"])
+    cloud.state.joinpath("exit-code").write_text("50005")
+    cloud.answer("logs", [[], [], [entry("a1", "output before timeout")], []])
+    overrides = {
+        "AGCOORD_OVERFLOW_PREPARATION": str(cloud.state / "preparation"),
+        "AGCOORD_OVERFLOW_ATTEMPT": "runtime-exceeded-drain",
+    }
+    if measured:
+        overrides["AGCOORD_OVERFLOW_READING"] = str(cloud.state / "reading")
+
+    completed = cloud.run("pytest", "-q", **overrides)
+
+    assert completed.returncode == 124, completed.stderr
+    assert completed.stdout == "output before timeout\n"
+    assert "broker did not accept the command verdict" not in completed.stderr

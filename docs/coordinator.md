@@ -922,17 +922,129 @@ serving broker, adds the stage columns to a placements table written before they
 
 #### Overflow claims
 
-Every pool uses all submitted claims. This applies to placement, capacity and
-`max_claim` checks, executor limits, budget reservations, and waiting demand,
-regardless of the pool's capabilities. Local admission and enforcement continue
-to use learned claims. A pre-start overflow refusal restores the local claim
-before considering whether the job has another allowed runtime, preserving its
-row and sequence; a row already retried at the ceiling stays at the ceiling.
+The broker asks direct `agc overflow-ssh` and `agc overflow-gcp-batch` entry points
+(including their `python -m` forms) for a local `--describe-memory` declaration.
+The declaration uses the row’s executor environment so executable and module resolution
+match the job invocation. It receives no destination or job arguments, is bounded by two seconds
+in its own process group, and must return exactly `{"memory_readings":1}`.
+Names only select the probe grammar; the declaration enables learning. No new option
+is added to the job invocation. Released 0.17.1 clients, wrappers, custom executors
+and Cloud Run retain submitted claims and run normally. Capability strings alone
+cannot enable learning. Probes use bounded nonblocking output and kill their process
+group on completion or timeout; an inherited pipe cannot block the serving broker.
+The broker caches declarations for its lifetime by pool, exact executor environment,
+executor command and resolved executable identity (canonical path, device, inode, size and
+modification/change timestamps). For `python -m` entry points and standard Python console-script launchers it also fingerprints the
+loaded AGCoord package's Python and extension files. It asks the selected interpreter
+for package locations once, watches import directories and `.pth` files for resolution
+changes, and stats package code before reusing a declaration. In-place package upgrades
+therefore recheck support without restarting the broker. Generated `__pycache__` files
+do not invalidate the declaration. An unresolved package keeps submitted claims;
+failed location probes are retried after one minute. Interpreter invocation preserves
+its virtual-environment path and the launcher’s `PYTHONSAFEPATH` import behavior. Replacing the executable rechecks support; destination
+arguments and changes to resolved package code also invalidate the decision.
+Import-location inputs such as PATH and PYTHONPATH are checked when resolving that
+code; ordinary row metadata such as CI build identifiers never resets the cooldown. Relative executable
+paths and relative PATH entries conservatively retain submitted claims.
 
-Overflow executors report stages, not enforced usage or limit hits. Their
-receipts therefore do not train history or trigger memory retries. Exit 137
-alone never proves a memory hit. Trusted attested overflow learning is deferred
-to [overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
+Local enforcement still learns memory and tmpfs. SSH and Batch learn memory only;
+all other claims stay submitted. Memory contains submitted tmpfs rounded down to the
+same whole-page size used for validation and never exceeds submitted memory.
+The exact mixed vector is valid through admission, receipts, retries and restart. Placement,
+pool `max_claim`, budget reservation and waiting demand use the destination envelope.
+An SSH preparation refusal is returned before `running`, remembers the pool and
+executor/destination across broker restarts, and requeues without penalizing ordinary
+rows. Placements there use submitted claims during a five-minute cooldown. The next
+eligible row retries measurement; the cooldown deadline wakes already queued rows
+without another submission. Another refusal creates a visible incident with
+thirty-minute retries. Only one retry is outstanding per destination. A changed executor
+identity or destination permits an immediate retry, and a valid reading clears the
+incident. `agc show --json` and pool status expose `memory_learning` with `state`,
+`reason`, `retry_at`, `failures` and, during a retry, `probe_run_id`; plain `show` and
+the TUI display the reason and next retry time. The incident does not disable ordinary
+work or open the pool circuit breaker. If no allowed runtime can run the refused row
+at its fallback claim, it takes the normal `overflow-not-started` terminal path
+instead of waiting indefinitely. Unmeasured SSH placements skip the helper entirely.
+
+The contract protects against accidents, not deliberately hostile jobs, executors or
+submission credentials. Kernel counters are read outside the carried container and
+separately from its output. SSH reads `memory.peak`, `memory.max` and the `oom_kill`
+counter in `memory.events` from an explicitly retained parent after container exit.
+It then attempts to remove that empty parent. Measured containers use `--rm` and
+retain no exited container metadata. Later measured connections remove only exact
+expired slice identities recorded after successful creation; no timer, object labels
+or destination inventory select cleanup targets. Empty retained slices hold counters,
+not processes or reserved memory. Attempt images keep the ordinary SSH lifecycle,
+including its existing executor-loss cleanup gap. Measurement requires the systemd
+cgroup v2 driver; other drivers are refused before the command. An OOM kill and
+child-cgroup deletion cannot remove the parent counters. Rootful Docker uses the pinned,
+short-lived [management helper](overflow_ssh.md) through existing docker-group access,
+without sudo or job-image code. No observer runs alongside the job, whose stdin remains `/dev/null`.
+
+Batch has three foreground runnables: prepare the parent on the VM, run the container
+with `--cgroup-parent`, and read/remove the parent on the VM. The final runnable uses
+[`alwaysRun`](https://docs.cloud.google.com/batch/docs/reference/rest/v1/projects.locations.jobs#Runnable),
+so a container failure or OOM still reaches it. VM loss and the provider's overall
+timeout can prevent it; these yield no usable reading. The final step attempts removal
+even when reading fails. Preparation writes a structured record bound to the placement token before the
+container can start. Only a record proving preparation failed permits refusal 123,
+even if Batch reported RUNNING during preparation. A carried exit 123 remains a
+command verdict and never causes another execution. A missing or failed task lookup
+does not prove that nothing ran. A missing post-exit reading supplies no sample and does not
+turn a successful command into a failed job. The final step emits a
+structured Cloud Logging result labelled with the placement token. The executor
+selects that result by the provider job UID and label. Carried command output stays
+sequence-framed and cannot accidentally become this structured result. No job-output
+text is parsed as a measurement. Every Batch log request has a finite timeout. After
+provider completion, logs and memory telemetry share a five-second budget including
+requests, with no sleep after the final lookup. Before collection the executor reports
+`command-finished` with the exit status through the existing descendant-checked stage
+API. Only a running measured attempt can report it before its runtime expires; any
+second completion verdict is refused, including after a duplicate running report. The broker then gives collection its own 30-second
+grace. If collection hangs, it drains the executor and preserves the known command
+verdict. Collection errors, including writing the optional result file, also preserve
+that verdict. Measured Batch output is flushed only after final collection, so late
+earlier sequence numbers remain in order. Explicit cancellation still cancels; a gate verdict never grants land
+publication authority. The receipt also binds the collector's PID and start token;
+after that process exits, the collection grace cannot expire later land work. A later
+gate gets a fresh collection phase after the previous collector exits.
+If the completion report is refused, optional collection is skipped.
+
+Every declaring executor receives a fresh placement token and preparation-file path,
+including unmeasured cooldown fallbacks. Before allowing a command to start, preparation
+records the token and its outcome. A generic confirmed non-start has exactly `attempt`
+and `prepared: false`; a measurement refusal has exactly `attempt`, `unavailable: true`
+and `reason`. Only matching evidence allows pre-start requeueing, and only a matching
+live attempt can start the measurement cooldown. A command’s exit 123,
+a failed task lookup or an uncertain start-wait timeout cannot provide that evidence.
+Released executors without the declaration retain the current-release protocol.
+
+Only measured attempts also receive a separate memory-result path. The broker records
+that permission with the attempt and rejects memory samples from unmeasured attempts.
+Executors atomically write exactly `attempt`, `limit`, `peak`, and `oom_kill`. The
+broker requires the current token, an exact applied limit, nonnegative integer counters
+and `peak <= limit`. Missing, malformed, stale and oversized readings never train history and do not
+change the carried command’s verdict. The ordinary stage callback remains separate; there is no
+resource-receipt callback. Each land gate clears its predecessor's result before
+starting, including before an exec failure. These files are accidental-mixup guards,
+not secrets or a security boundary against someone deliberately using executor access.
+
+A nonzero kernel `oom_kill` records a hit sample at the enforced limit and permits one
+retry at the submitted ceiling, retaining row and sequence and preserving both attempts'
+budget charges. Exit 137 alone is insufficient. For example, three 1 GiB SSH peaks with
+an 8 GiB submission and at most 1 GiB tmpfs yield a 2 GiB memory limit. An OOM at 2 GiB
+records a 2 GiB corrective sample and reruns once at 8 GiB; the next recommendation is
+3 GiB. Missing final evidence never supplies that corrective sample.
+
+Batch machine selection is unchanged: `computeResource.cpuMilli` is the CPU claim
+times 1000 and `memoryMib` is memory rounded up to MiB. `--machine-type` fixes the VM
+type; otherwise Batch chooses a type satisfying these requirements. Reduced memory
+can lower the request but does not guarantee a smaller or cheaper machine: CPU and
+available machine shapes may keep it unchanged. With a fixed machine type there is
+no machine-price saving from memory learning alone.
+
+A pre-start overflow refusal restores local learned claims before considering another
+runtime. A row already retried at the submitted ceiling retains that ceiling.
 
 #### Preparing jobs
 
@@ -1287,9 +1399,13 @@ terminal state before deleting it, and flushes any remaining lines in sequence o
 (reporting on standard error if a sequence gap remained). `agc overflow-ssh` also merges standard
 error into standard output inside the container before streaming. The executor
 exits with the command's status. Operational failures or stops before the Batch job enters
-`RUNNING` (such as registry login, image push, `gcloud` submission, pre-start Batch failure or
-cancellation, or the pool's start wait running out while the job is still `QUEUED`) exit 123 so the job is requeued and counts
-toward the pool's pre-start circuit breaker. After the job starts running, a task stopped by
+`RUNNING` (such as registry login, image push, `gcloud` submission, stops while `QUEUED` or
+`SCHEDULED`, and on unmeasured placements a pre-start Batch failure or cancellation) exit 123 so
+the job is requeued and counts toward the pool's pre-start circuit breaker. On measured
+placements, once Batch has accepted the job, a job that ends `FAILED` without preparation
+evidence or ends `CANCELLED` fails closed with exit 125 so the command cannot run twice; only
+an explicit preparation refusal from the VM preparation step exits 123 and enters destination
+cooldown. After the job starts running, a task stopped by
 Batch at the runtime limit exits 124, and any other failure that is Batch's rather than the
 command's, such as a preempted Spot machine or lost contact, exits 125 so the run ends without
 a verdict. When the job ends or is stopped, the Batch job and the attempt's tag of the job

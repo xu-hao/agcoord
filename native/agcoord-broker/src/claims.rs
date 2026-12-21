@@ -416,7 +416,17 @@ pub fn decision(connection: &Connection, run: &RunRecord) -> Result<Value> {
     let learned = resource_map(&value["learned"]).ok_or_else(invalid)?;
     if submitted.keys().ne(learned.keys())
         || learned.iter().any(|(name, units)| *units > submitted[name])
-        || (run.resources != submitted && (value["retried"] == true || run.resources != learned))
+    {
+        return Err(invalid());
+    }
+    let measured = crate::overflow_memory::measured_envelope(&learned, &submitted, |name| {
+        run.resource_contract[name]["kind"]
+            .as_str()
+            .unwrap_or("generic")
+            .to_owned()
+    });
+    if (run.resources != submitted
+        && (value["retried"] == true || (run.resources != learned && run.resources != measured)))
         || (value["enabled"] == false && submitted != learned)
         || !value["basis"].as_object().is_some_and(|basis| {
             basis.iter().all(|(name, basis)| {
@@ -428,7 +438,9 @@ pub fn decision(connection: &Connection, run: &RunRecord) -> Result<Value> {
                     && basis["highest_peak"].as_u64().is_some()
             })
         })
-        || (value["retried"] == true && !receipt_valid(&value["retry_receipt"], &learned))
+        || (value["retried"] == true
+            && (!receipt_valid(&value["retry_receipt"], &learned)
+                && !receipt_valid(&value["retry_receipt"], &measured)))
         || (value["retried"] == false && !value["retry_receipt"].is_null())
     {
         return Err(invalid());
@@ -835,9 +847,19 @@ pub fn recover(connection: &Connection) -> Result<()> {
 pub fn gate_checkpoint(connection: &Connection, run: &RunRecord) -> Result<()> {
     let decision = decision(connection, run)?;
     let remote = crate::overflow::live_placements(connection)?.contains_key(&run.run_id);
-    if remote {
-        return Ok(());
-    }
+    let measured;
+    let run = if remote {
+        let paths = crate::store::Paths::new(
+            std::path::Path::new(connection.path().ok_or_else(invalid)?)
+                .parent()
+                .ok_or_else(invalid)?,
+        );
+        crate::overflow_memory::collect(connection, run, &paths)?;
+        measured = crate::store::load_run(connection, &run.run_id)?;
+        &measured
+    } else {
+        run
+    };
     if decision["enabled"] != true
         || decision["retried"] == true
         || decision["submitted"] == decision["learned"]
@@ -845,7 +867,7 @@ pub fn gate_checkpoint(connection: &Connection, run: &RunRecord) -> Result<()> {
     {
         return Ok(());
     }
-    if run.resource_state.is_empty() {
+    if !remote && run.resource_state.is_empty() {
         return Ok(());
     }
     let state: i64 = connection
@@ -855,7 +877,7 @@ pub fn gate_checkpoint(connection: &Connection, run: &RunRecord) -> Result<()> {
             |row| row.get(0),
         )
         .map_err(map_database_error)?;
-    if state != 2 {
+    if !remote && state != 2 {
         connection
             .execute(
                 "UPDATE run_claims SET sample_state=1 WHERE run_id=?1",
