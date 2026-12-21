@@ -342,7 +342,7 @@ class SshExecutor:
             f"{shlex.join(remove)} >/dev/null 2>&1; exit $status",
         ]
 
-    def build_run_image(self, root: Path, toolchain: str, image: str, name: str | None = None) -> None:
+    def build_run_image(self, root: Path, toolchain: str, image: str) -> None:
         """Build the job's image on the destination from a streamed build context."""
         build = self.remote(
             [self.remote_tool, "build", "-q", "-t", image, "-"],
@@ -451,6 +451,8 @@ class SshExecutor:
         )
         status = process.wait()
         if measured:
+            if status != SSH_FAILED:
+                report_stage("command-finished", _say, exit_status=status)
             try:
                 measurement = self.remote(overflow_memory.parent_command("read", name, limits.memory, self.remote_tool), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
                 output, _ = measurement.communicate()
@@ -639,7 +641,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             except (OSError, ExecutorError):
                 pass
         executor.prepare_memory(name, placed.limits, placed.max_start_wait + placed.max_runtime + STOP_GRACE)
-        executor.build_run_image(root, toolchain, image, name)
+        executor.build_run_image(root, toolchain, image)
         report_stage("image-pushed", _say)
         # The broker counts the runtime from this report and the destination's own limit
         # from the container's start, which follows it, so the broker ends the job first.

@@ -19897,7 +19897,9 @@ fn finished_command_case(mode: &str) {
     let reported = fixture._directory.path().join("command-result");
     let release = fixture._directory.path().join("telemetry-release");
     let duplicate = fixture._directory.path().join("duplicate-result");
+    let verdict = if mode == "exit123" { 123 } else { 0 };
     let end = match mode {
+        "exit123" => "exit 123".to_owned(),
         "error" => "exit 42".to_owned(),
         "duplicate" => format!("report --stage running; report --stage command-finished --exit-status 42; echo $? > '{}'; exit 0",duplicate.display()),
         _ => "exit 0".to_owned(),
@@ -19908,7 +19910,7 @@ if [ "$2" = --describe-memory ]; then echo '{{"memory_readings":1}}'; exit 0; fi
 token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
 report() {{ '{broker}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" "$@"; }}
 report --stage running || exit 125
-report --stage command-finished --exit-status 0
+report --stage command-finished --exit-status {verdict}
 status=$?
 echo "$status" > '{reported}'
 [ "$status" = 0 ] || exit 125
@@ -19935,9 +19937,10 @@ while [ ! -e '{release}' ]; do {alive} || exit 125; sleep 0.02; done
     );
     // Provider verdict is already recorded; collector expiry must preserve it.
     if mode == "expiry" { set_overflow_clock(&fixture.state, 601); } else { fs::write(&release,"release").unwrap(); }
-    let ended = wait_status(&fixture.state, "telemetry-after-success", "passed");
+    let ended = wait_status(&fixture.state, "telemetry-after-success", if verdict == 0 { "passed" } else { "failed" });
     assert!(ended["failure_reason"].is_null(), "{ended}");
-    assert_eq!(ended["exit_status"], 0);
+    assert_eq!(ended["exit_status"], verdict);
+    assert_eq!(ended["attempts"],1);
     if mode == "duplicate" {
         assert_ne!(String::from_utf8(wait_for_nonempty_file(&duplicate)).unwrap().trim(),"0");
     }
@@ -20048,3 +20051,6 @@ fn console_package_upgrade(safe: bool) {
 fn overflow_memory_console_script_rechecks_package_changed_in_place() { console_package_upgrade(false); }
 #[test]
 fn overflow_memory_console_safepath_fingerprints_actual_package() { console_package_upgrade(true); }
+
+#[test]
+fn overflow_memory_carried_exit123_runs_once() { finished_command_case("exit123"); }
