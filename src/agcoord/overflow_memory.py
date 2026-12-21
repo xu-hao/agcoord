@@ -195,6 +195,11 @@ exec "$tool" run --rm --network=none --cgroupns=private --read-only \
 
 
 def batch_script(action: str, attempt: str, limit: int) -> str:
+    if action == 'remove':
+        # Batch owns the VM and its container metadata. The final runnable removes
+        # only our parent; SSH's labelled Docker-object recovery does not apply.
+        script = 'set -eu; user=; if [ "$(id -u)" != 0 ]; then user=--user; fi; systemctl $user stop "$1"'
+        return shlex.join(['sh', '-c', script, 'agcoord-parent', unit(attempt)])
     return shlex.join(['sh', '-c', PARENT_SCRIPT, 'agcoord-parent', action, unit(attempt), str(limit), 'docker', '0'])
 
 
