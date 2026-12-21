@@ -326,7 +326,12 @@ elif args[0] in ['rm','rmi']:
 else: raise SystemExit(1)
 ''',
         'busctl': f'''#!{sys.executable}
+import json,sys
 from pathlib import Path
+args=sys.argv[1:]
+if args[args.index('StartTransientUnit')+2].endswith('.timer'):
+ Path({str(scheduled)!r}).write_text(json.dumps(args))
+ raise SystemExit(0)
 p=Path({str(group)!r}); p.mkdir()
 for name,value in [('memory.max','1024'),('memory.peak','0'),('memory.events','oom_kill 0\\n')]: (p/name).write_text(value)
 ''',
@@ -352,8 +357,10 @@ Path({str(scheduled)!r}).write_text(json.dumps(sys.argv[1:]))
     assert result.returncode == 0, result.stderr
     assert scheduled.exists(), 'preparation must arm destination-side cleanup'
     args = json.loads(scheduled.read_text())
-    assert '--on-active=90s' in args and '--collect' in args
-    action = args[args.index('/bin/sh'):]
+    assert args[args.index('TimersMonotonic')+1:args.index('TimersMonotonic')+5] == ['a(st)', '1', 'OnActiveSec', '90000000']
+    assert args.count('inactive-or-failed') == 2 and args[-2:] == ['1', 'no-env-expand']
+    begin = args.index('ExecStartEx') + 5
+    action = args[begin:begin+7]
     assert 'expire' in action
     # The executor is gone. Only the timer's fixed destination program executes.
     uptime.write_text('89.00 0.00\n')
