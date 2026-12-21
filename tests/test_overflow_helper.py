@@ -69,7 +69,11 @@ if os.environ['DOUBLE_RESTRICTION']=='manager-permission' and os.environ.get('DO
  print('Call failed: Access denied',file=sys.stderr);raise SystemExit(1)
 if os.environ['DOUBLE_RESTRICTION']=='bus-policy' and os.environ.get('DOUBLE_BUS_ALLOWED')!='True':
  print('Call failed: Access denied',file=sys.stderr);raise SystemExit(1)
-args=sys.argv;unit=next(a for a in args if a.startswith('agcoord') and a.endswith('.slice'))
+args=sys.argv
+if args[args.index('StartTransientUnit')+2].endswith('.timer'):
+ assert 'ExecStartEx' in args and 'no-env-expand' in args
+ raise SystemExit(0)
+unit=next(a for a in args if a.startswith('agcoord') and a.endswith('.slice'))
 limit=args[args.index('MemoryMax')+2]
 p=Path(os.environ['DOUBLE_CGROUP'])/unit;p.mkdir()
 for name,value in [('memory.max',limit),('memory.peak','0'),('memory.events','oom_kill 0\\n')]: (p/name).write_text(value)
