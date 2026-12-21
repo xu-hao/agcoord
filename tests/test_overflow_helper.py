@@ -12,7 +12,7 @@ from agcoord.overflow_image import ContainerLimits
 
 
 @pytest.mark.parametrize('status', [0, 137])
-@pytest.mark.parametrize('restriction', ['none', 'manager-permission', 'private-bus', 'chroot'])
+@pytest.mark.parametrize('restriction', ['none', 'manager-permission', 'private-bus', 'chroot', 'bus-policy', 'properties-policy'])
 def test_docker_group_helper_retains_bounded_peak_without_sudo(tmp_path, monkeypatch, status, restriction):
     binary=tmp_path/'bin'; binary.mkdir()
     root=tmp_path/'cgroups'; root.mkdir()
@@ -21,7 +21,8 @@ def test_docker_group_helper_retains_bounded_peak_without_sudo(tmp_path, monkeyp
 import json, os, subprocess, sys
 from pathlib import Path
 args=sys.argv[1:]; root=Path(os.environ['DOUBLE_CGROUP'])
-if args[0]=='info': print('[]' if 'SecurityOptions' in args[-1] else 'systemd')
+if args[0]=='info':
+ print(json.dumps(['name=apparmor']) if 'SecurityOptions' in args[-1] and os.environ['DOUBLE_RESTRICTION'].endswith('-policy') else '[]' if 'SecurityOptions' in args[-1] else 'systemd')
 elif args[0]=='run' and any('@sha256:' in a for a in args):
  assert '--privileged' not in args and '--network=none' in args and '--cgroupns=private' in args
  assert '--cap-drop=ALL' in args and '--cap-add=SYS_CHROOT' in args
@@ -33,6 +34,7 @@ elif args[0]=='run' and any('@sha256:' in a for a in args):
  with open(os.environ['DOUBLE_EVENTS'],'a') as f:f.write(action+'\\n')
  os.environ['DOUBLE_HELPER']='1'
  os.environ['DOUBLE_SYS_ADMIN']=str('--cap-add=SYS_ADMIN' in args)
+ os.environ['DOUBLE_BUS_ALLOWED']=str('--security-opt=apparmor=unconfined' in args)
  for name in ['SYSTEMD_IGNORE_CHROOT','SYSTEMD_IN_CHROOT','SYSTEMD_OFFLINE','SYSTEMCTL_FORCE_BUS','DBUS_SYSTEM_BUS_ADDRESS']: os.environ.pop(name,None)
  for option in args:
   if option.startswith('--env='):
@@ -40,6 +42,7 @@ elif args[0]=='run' and any('@sha256:' in a for a in args):
  os.execvp('sh',['sh','-c',script,*args[i+5:]])
 elif args[0]=='run':
  assert '--rm' not in args
+ assert '--security-opt=apparmor=unconfined' not in args
  parent=next(a.split('=',1)[1] for a in args if a.startswith('--cgroup-parent='))
  limit=int(next(a.split('=',1)[1] for a in args if a.startswith('--memory=')))
  group=root/parent; assert (group/'memory.max').read_text()==str(limit)
@@ -62,6 +65,8 @@ import os,sys
 from pathlib import Path
 if os.environ['DOUBLE_RESTRICTION']=='manager-permission' and os.environ.get('DOUBLE_SYS_ADMIN')!='True':
  print('Call failed: Access denied',file=sys.stderr);raise SystemExit(1)
+if os.environ['DOUBLE_RESTRICTION']=='bus-policy' and os.environ.get('DOUBLE_BUS_ALLOWED')!='True':
+ print('Call failed: Access denied',file=sys.stderr);raise SystemExit(1)
 args=sys.argv;unit=next(a for a in args if a.startswith('agcoord') and a.endswith('.slice'))
 limit=args[args.index('MemoryMax')+2]
 p=Path(os.environ['DOUBLE_CGROUP'])/unit;p.mkdir()
@@ -71,6 +76,8 @@ for name,value in [('memory.max',limit),('memory.peak','0'),('memory.events','oo
 import os,sys,shutil
 from pathlib import Path
 args=sys.argv[1:]
+if os.environ['DOUBLE_RESTRICTION']=='properties-policy' and os.environ.get('DOUBLE_BUS_ALLOWED')!='True':
+ print('Failed to get properties: Access denied',file=sys.stderr);raise SystemExit(1)
 if os.environ['DOUBLE_RESTRICTION']=='private-bus' and (os.environ.get('SYSTEMCTL_FORCE_BUS')!='1' or os.environ.get('DBUS_SYSTEM_BUS_ADDRESS')!='unix:path=/run/dbus/system_bus_socket'):
  print('Failed to connect to system scope bus via local transport: No data available',file=sys.stderr);raise SystemExit(1)
 if os.environ['DOUBLE_RESTRICTION']=='chroot' and args[0] in ['start','stop'] and os.environ.get('SYSTEMD_IGNORE_CHROOT')!='1' and os.environ.get('SYSTEMD_IN_CHROOT')!='0':
