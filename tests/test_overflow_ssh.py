@@ -1199,7 +1199,7 @@ pathlib.Path(os.environ['AGCOORD_OVERFLOW_READING']).write_text(json.dumps(dict(
         assert '--memory=8589934592' in runs[0]
         assert row['resources']['memory'] == 8*1024**3
         print(version.stdout.strip())
-        print('Released executor passed with --cpus=2 --memory=8589934592; stdin-reading command completed.')
+        print('Released 0.17.1 submitter and executor passed with three learned samples (2 GiB recommendation), --cpus=2 --memory=8589934592; stdin-reading command completed.')
         print((state/'logs'/f'{run_id}.log').read_text())
     finally:
         running.stop()

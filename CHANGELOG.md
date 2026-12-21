@@ -43,7 +43,7 @@ versioning; dates use ISO 8601.
   thirty-minute retries without disabling ordinary work. Show, pool JSON and TUI expose
   the reason and next retry; repair, executor replacement or destination changes allow
   recovery. Declarations are cached by resolved executable, loaded Python package code
-  and environment, so in-place package upgrades recheck support without a broker restart.
+  including console scripts, so in-place package upgrades recheck support without a broker restart.
   Rootful Docker uses a pinned independent helper and destination-owned management
   binaries through docker-group access, without sudo or job-image code. The helper
   explicitly selects the host system bus, authorizes unit management and disables
@@ -51,7 +51,13 @@ versioning; dates use ISO 8601.
   management helper from the application profile so host D-Bus calls are permitted,
   without changing destination policy or carried-job options. Failed
   post-exit reads supply no sample without changing successful command status; later
-  SSH connections reap expired slices. Batch always attempts final cleanup.
+  SSH connections and a transient destination timer reap expired owned containers,
+  images and slices, including after an executor crash. Ordinary CI metadata does not
+  reset a destination cooldown. Unmeasured SSH placements skip the helper. Mixed
+  memory/tmpfs envelopes use one page-rounding rule and stay within submitted ceilings;
+  admission and retries preserve the exact vector. Refusals with no fallback runtime
+  terminate normally. Batch preparation failures return a measurement refusal, and
+  bounded post-completion telemetry preserves the command verdict. Batch always attempts final cleanup.
   Batch uses a final always-run VM step, without changing machine
   selection. Only verified repository object ids are removed from command identities;
   unrelated hexadecimal arguments remain distinct. A reduced-limit hit retries once at the submitted ceiling at the

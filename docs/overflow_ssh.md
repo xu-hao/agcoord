@@ -68,14 +68,21 @@ thirty-minute retries. A changed executor identity or configured destination per
 an immediate retry. A valid reading clears the incident. JSON pool status and
 `agc show` expose `memory_learning`; the TUI displays the reason and retry time.
 The row requeues without excluding the pool, charging it, or tripping its circuit
-breaker. A pool that cannot fit the submitted ceiling leaves the row queued for
-another runtime.
+breaker. If no allowed runtime fits the submitted fallback, the row ends through
+the normal `overflow-not-started` path. Ordinary placements without measurement do
+not invoke the helper.
 
 A failed post-exit read yields no sample; it does not change the command's verdict.
 Removal is always attempted. Each slice records a monotonic expiry covering the
-start-wait bound, runtime and termination grace. On later SSH connections, the executor
-removes only its tagged slices whose expiry has passed. Until another connection can
-perform cleanup, a dropped connection can leave an empty retained slice behind.
+start-wait bound, runtime and termination grace. Preparation first arms a transient
+systemd timer through the same explicit system bus. At expiry a short, bounded service
+runs AGCoord's fixed cleanup using destination binaries; no observer stays beside the
+job. The timer and service collect themselves afterwards. Later measured connections
+also retry expired cleanup. Recovery includes exited containers and attempt images,
+checked by ownership labels and the matching parent slice; a foreign container in the
+same slice prevents stopping that slice. A failed ownership lookup prevents removal.
+The timer's command disables systemd environment expansion so the fixed shell program
+reaches the shell unchanged. No persistent service or destination policy is installed.
 See [overflow claims](coordinator.md#overflow-claims).
 
 ## Step 1: Prepare the remote host

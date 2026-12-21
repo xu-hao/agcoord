@@ -432,6 +432,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
             if measured and observed in {"SUCCEEDED", "FAILED"} and command_status is None:
                 command_status = 0 if observed == "SUCCEEDED" else job.exit_status(started=started)
                 if command_status != EXIT_NOT_STARTED:
+                    # A fast failure can finish between polls. A task exit verdict
+                    # proves command start even when RUNNING was never observed.
+                    started = True
+                    stages.running()
                     completion_accepted = report_stage("command-finished", _say, exit_status=command_status)
 
         state = follow_job(
