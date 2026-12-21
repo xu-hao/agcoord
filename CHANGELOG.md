@@ -13,9 +13,10 @@ versioning; dates use ISO 8601.
   (executable files and directories) with no setuid, setgid, or sticky bit, refuses tracked files
   whose executable bit disagrees with git (`git ls-files -s`), refuses files others cannot read,
   refuses symlinks unless git tracks that path as `120000` with the same target, requires the
-  sdist top-level member to be a `0755` directory, and refuses untracked sdist members and wheel
-  members outside `agcoord/` and `agcoord-<version>.dist-info/` (generated metadata such as
-  `PKG-INFO` and the matching `.dist-info/` excepted). It reads `entry_points.txt` with `=` as the sole delimiter per the
+  sdist top-level member to be a `0755` directory, and refuses untracked sdist members, untracked
+  wheel members inside `agcoord/`, and wheel members outside `agcoord/` and
+  `agcoord-<version>.dist-info/` (generated metadata such as `PKG-INFO` and the matching
+  `.dist-info/` excepted). It reads `entry_points.txt` with `=` as the sole delimiter per the sole delimiter per the
   entry points specification. #624 — Build the sdist and wheel with the same file modes whatever
   the umask.
 

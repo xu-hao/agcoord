@@ -247,6 +247,21 @@ def _expected_file_mode(
     return None
 
 
+def _zip_member_kind(info: zipfile.ZipInfo) -> str:
+    file_type = stat.S_IFMT(info.external_attr >> 16)
+    if file_type == stat.S_IFLNK:
+        return "symlink"
+    if file_type == stat.S_IFIFO:
+        return "FIFO"
+    if file_type == stat.S_IFCHR:
+        return "character device"
+    if file_type == stat.S_IFBLK:
+        return "block device"
+    if file_type == stat.S_IFSOCK:
+        return "socket"
+    return "unsupported entry"
+
+
 def _wheel_metadata(wheel: Path, version: str) -> None:
     tracked = _git_tracked_entries()
     tracked_dirs = _tracked_directories(tracked)
@@ -256,9 +271,10 @@ def _wheel_metadata(wheel: Path, version: str) -> None:
         mode_checks: list[tuple[str, int, bool, int | None]] = []
         for info in infos:
             raw_mode = info.external_attr >> 16
-            if stat.S_ISLNK(raw_mode):
+            file_type = stat.S_IFMT(raw_mode)
+            if file_type == stat.S_IFLNK or file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
                 continue
-            is_dir = info.is_dir() or stat.S_ISDIR(raw_mode)
+            is_dir = info.is_dir() or file_type == stat.S_IFDIR
             mode = stat.S_IMODE(raw_mode)
             if is_dir:
                 expected: int | None = 0o755
@@ -284,7 +300,13 @@ def _wheel_metadata(wheel: Path, version: str) -> None:
         untracked: list[str] = []
         for info in infos:
             raw_mode = info.external_attr >> 16
-            if stat.S_ISLNK(raw_mode):
+            file_type = stat.S_IFMT(raw_mode)
+            if file_type not in (0, stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK):
+                raise CandidateError(
+                    f"wheel contains an unsupported member: "
+                    f"{info.filename} ({_zip_member_kind(info)})"
+                )
+            if file_type == stat.S_IFLNK:
                 repo_rel = f"src/{info.filename}" if info.filename.startswith("agcoord/") else None
                 entry = tracked.get(repo_rel) if repo_rel else None
                 target = archive.read(info).decode("utf-8", errors="replace")
@@ -875,7 +897,13 @@ def main() -> int:
             arguments.tag,
             **kwargs,
         )
-    except (CandidateError, OSError, tarfile.TarError, zipfile.BadZipFile) as exc:
+    except (
+        CandidateError,
+        configparser.Error,
+        OSError,
+        tarfile.TarError,
+        zipfile.BadZipFile,
+    ) as exc:
         print(f"release candidate refused: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(receipt, indent=2, sort_keys=True))
