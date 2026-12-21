@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tomllib
 import zipfile
 
 import pytest
@@ -75,11 +77,13 @@ def test_release_sources_declare_one_stable_version_and_ship_the_gate():
     assert len(set(versions)) == 1
     assert RELEASE["VERSION_PATTERN"].fullmatch(versions[0])
     assert SCRIPT.stat().st_mode & 0o111
-    manifest = (ROOT / "MANIFEST.in").read_text(encoding="utf-8")
-    assert "include scripts/verify-release-candidate" in manifest
-    assert "include scripts/*native*" in manifest
-    assert "include plugin.json" in manifest
-    assert "recursive-include skills *.md" in manifest
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    includes = set(pyproject["tool"]["flit"]["sdist"]["include"])
+    assert "scripts/verify-release-candidate" in includes
+    assert "scripts/*native*" in includes
+    assert "plugin.json" in includes
+    assert "skills/**/*.md" in includes
+    assert not (ROOT / "MANIFEST.in").exists()
 
     help_result = subprocess.run(
         [SCRIPT, "--help"],
@@ -318,6 +322,7 @@ def _write_wheel(
     include_skill: bool = False,
     member_modes: dict[str, int] | None = None,
     directories: dict[str, int] | None = None,
+    extra_files: dict[str, tuple[bytes, int]] | None = None,
 ) -> None:
     modes = member_modes or {}
     console = "agc = agcoord.cli:main\n"
@@ -348,6 +353,8 @@ def _write_wheel(
             if source.is_file() and "__pycache__" not in source.parts:
                 name = f"agcoord/{source.relative_to(source_root).as_posix()}"
                 _zip_bytes(archive, name, source.read_bytes(), modes.get(name, 0o644))
+        for name, (data, mode) in (extra_files or {}).items():
+            _zip_bytes(archive, name, data, mode)
         if include_skill:
             name = "agcoord/skills/agcoord/SKILL.md"
             _zip_bytes(archive, name, b"packaging error", modes.get(name, 0o644))
@@ -376,8 +383,8 @@ def test_wheel_contract_refuses_members_others_cannot_read_first(tmp_path: Path)
         member_modes={"agcoord/__init__.py": 0o600},
     )
     expected = (
-        "Files in agcoord-0.3.0-py3-none-any.whl that others cannot read: "
-        "agcoord/ (0700), agcoord/__init__.py (0600)"
+        "Members in agcoord-0.3.0-py3-none-any.whl with unexpected modes: "
+        "agcoord/ (0700, expected 0755), agcoord/__init__.py (0600, expected 0644)"
     )
     with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
         RELEASE["_wheel_metadata"](wheel, "0.3.0")
@@ -385,8 +392,8 @@ def test_wheel_contract_refuses_members_others_cannot_read_first(tmp_path: Path)
 
     _write_wheel(wheel, member_modes={"agcoord-0.3.0.dist-info/METADATA": 0o640})
     expected = (
-        "Files in agcoord-0.3.0-py3-none-any.whl that others cannot read: "
-        "agcoord-0.3.0.dist-info/METADATA (0640)"
+        "Members in agcoord-0.3.0-py3-none-any.whl with unexpected modes: "
+        "agcoord-0.3.0.dist-info/METADATA (0640, expected 0644)"
     )
     with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
         RELEASE["_wheel_metadata"](wheel, "0.3.0")
@@ -394,8 +401,53 @@ def test_wheel_contract_refuses_members_others_cannot_read_first(tmp_path: Path)
 
     _write_wheel(wheel, directories={"agcoord/": 0o744})
     expected = (
-        "Files in agcoord-0.3.0-py3-none-any.whl that others cannot read: "
-        "agcoord/ (0744)"
+        "Members in agcoord-0.3.0-py3-none-any.whl with unexpected modes: "
+        "agcoord/ (0744, expected 0755)"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+    assert str(exc_info.value) == expected
+
+
+def test_wheel_contract_refuses_special_bits_and_wrong_exec_bit(tmp_path: Path):
+    wheel = tmp_path / "agcoord-0.3.0-py3-none-any.whl"
+
+    _write_wheel(wheel, member_modes={"agcoord/__init__.py": 0o2644})
+    expected = (
+        "Members in agcoord-0.3.0-py3-none-any.whl with unexpected modes: "
+        "agcoord/__init__.py (2644, expected 0644)"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+    assert str(exc_info.value) == expected
+
+    _write_wheel(wheel, member_modes={"agcoord/__init__.py": 0o755})
+    expected = (
+        "Members in agcoord-0.3.0-py3-none-any.whl with unexpected modes: "
+        "agcoord/__init__.py (0755, expected 0644)"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+    assert str(exc_info.value) == expected
+
+    _write_wheel(
+        wheel,
+        extra_files={"agcoord-0.3.0.dist-info/RECORD": (b"", 0o664)},
+    )
+    expected = (
+        "Members in agcoord-0.3.0-py3-none-any.whl with unexpected modes: "
+        "agcoord-0.3.0.dist-info/RECORD (0664, expected 0644)"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+    assert str(exc_info.value) == expected
+
+
+def test_wheel_contract_refuses_untracked_package_members(tmp_path: Path):
+    wheel = tmp_path / "agcoord-0.3.0-py3-none-any.whl"
+    _write_wheel(wheel, extra_files={"agcoord/stray.pyc": (b"pyc", 0o644)})
+    expected = (
+        "Untracked members in agcoord-0.3.0-py3-none-any.whl: agcoord/stray.pyc"
     )
     with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
         RELEASE["_wheel_metadata"](wheel, "0.3.0")
@@ -416,6 +468,14 @@ def _tar_dir(archive: tarfile.TarFile, name: str, mode: int) -> None:
     archive.addfile(member)
 
 
+def _tar_symlink(archive: tarfile.TarFile, name: str, target: str) -> None:
+    member = tarfile.TarInfo(name)
+    member.type = tarfile.SYMTYPE
+    member.linkname = target
+    member.mode = 0o777
+    archive.addfile(member)
+
+
 def _write_sdist(
     path: Path,
     *,
@@ -425,6 +485,8 @@ def _write_sdist(
     root_mode: int = 0o755,
     directories: dict[str, int] | None = None,
     member_modes: dict[str, int] | None = None,
+    extra_files: dict[str, tuple[bytes, int]] | None = None,
+    symlinks: dict[str, str] | None = None,
 ) -> None:
     modes = member_modes or {}
     prefix = f"agcoord-{version}/"
@@ -470,6 +532,10 @@ def _write_sdist(
         ):
             contents = (ROOT / relative).read_bytes()
             _tar_file(archive, f"{prefix}{relative}", contents, modes.get(relative, 0o644))
+        for relative, (data, mode) in (extra_files or {}).items():
+            _tar_file(archive, f"{prefix}{relative}", data, mode)
+        for relative, target in (symlinks or {}).items():
+            _tar_symlink(archive, f"{prefix}{relative}", target)
 
 
 def test_sdist_contract_requires_executable_release_procedures(tmp_path: Path):
@@ -479,8 +545,13 @@ def test_sdist_contract_requires_executable_release_procedures(tmp_path: Path):
     RELEASE["_sdist_metadata"](sdist, version)
 
     _write_sdist(sdist, version=version, executable=False)
-    with pytest.raises(CandidateError, match="not executable"):
+    expected = (
+        f"Members in {sdist.name} with unexpected modes: "
+        f"agcoord-{version}/scripts/verify-release-candidate (0644, expected 0755)"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
         RELEASE["_sdist_metadata"](sdist, version)
+    assert str(exc_info.value) == expected
 
 
 def test_sdist_contract_refuses_members_others_cannot_read_first(tmp_path: Path):
@@ -494,8 +565,8 @@ def test_sdist_contract_refuses_members_others_cannot_read_first(tmp_path: Path)
         member_modes={"PKG-INFO": 0o600},
     )
     expected = (
-        f"Files in {sdist.name} that others cannot read: "
-        f"agcoord-{version}/PKG-INFO (0600)"
+        f"Members in {sdist.name} with unexpected modes: "
+        f"agcoord-{version}/PKG-INFO (0600, expected 0644)"
     )
     with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
         RELEASE["_sdist_metadata"](sdist, version)
@@ -509,15 +580,170 @@ def test_sdist_contract_refuses_members_others_cannot_read_first(tmp_path: Path)
         member_modes={"docs/native_migration.md": 0o640},
     )
     expected = (
-        f"Files in {sdist.name} that others cannot read: "
-        f"agcoord-{version} (0700), "
-        f"agcoord-{version}/docs (0744), "
-        f"agcoord-{version}/scripts (0711), "
-        f"agcoord-{version}/docs/native_migration.md (0640)"
+        f"Members in {sdist.name} with unexpected modes: "
+        f"agcoord-{version} (0700, expected 0755), "
+        f"agcoord-{version}/docs (0744, expected 0755), "
+        f"agcoord-{version}/scripts (0711, expected 0755), "
+        f"agcoord-{version}/docs/native_migration.md (0640, expected 0644)"
     )
     with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
         RELEASE["_sdist_metadata"](sdist, version)
     assert str(exc_info.value) == expected
+
+
+def test_sdist_contract_refuses_special_bits_and_wrong_exec_bit(tmp_path: Path):
+    version = RELEASE["source_versions"]()[0]
+    sdist = tmp_path / f"agcoord-{version}.tar.gz"
+
+    _write_sdist(
+        sdist,
+        version=version,
+        member_modes={"docs/native_migration.md": 0o2644},
+    )
+    expected = (
+        f"Members in {sdist.name} with unexpected modes: "
+        f"agcoord-{version}/docs/native_migration.md (2644, expected 0644)"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_sdist_metadata"](sdist, version)
+    assert str(exc_info.value) == expected
+
+    _write_sdist(
+        sdist,
+        version=version,
+        member_modes={"docs/native_migration.md": 0o755},
+    )
+    expected = (
+        f"Members in {sdist.name} with unexpected modes: "
+        f"agcoord-{version}/docs/native_migration.md (0755, expected 0644)"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_sdist_metadata"](sdist, version)
+    assert str(exc_info.value) == expected
+
+
+def test_sdist_contract_refuses_untracked_members_and_bad_symlinks(tmp_path: Path):
+    version = RELEASE["source_versions"]()[0]
+    sdist = tmp_path / f"agcoord-{version}.tar.gz"
+
+    _write_sdist(
+        sdist,
+        version=version,
+        extra_files={"backup~": (b"backup", 0o644)},
+    )
+    expected = f"Untracked members in {sdist.name}: agcoord-{version}/backup~"
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_sdist_metadata"](sdist, version)
+    assert str(exc_info.value) == expected
+
+    _write_sdist(
+        sdist,
+        version=version,
+        symlinks={"untracked-link": "AGENTS.md"},
+    )
+    with pytest.raises(CandidateError, match="symlink"):
+        RELEASE["_sdist_metadata"](sdist, version)
+
+    _write_sdist(
+        sdist,
+        version=version,
+        symlinks={"CLAUDE.md": "WRONG.md"},
+    )
+    with pytest.raises(CandidateError, match="symlink"):
+        RELEASE["_sdist_metadata"](sdist, version)
+
+    _write_sdist(
+        sdist,
+        version=version,
+        symlinks={"CLAUDE.md": "AGENTS.md"},
+    )
+    RELEASE["_sdist_metadata"](sdist, version)
+
+
+def test_flit_core_build_under_umask_077_matches_git_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    def set_umask_077() -> None:
+        os.umask(0o077)
+
+    clone = tmp_path / "clone"
+    cloned = subprocess.run(
+        ["git", "clone", "--no-hardlinks", str(ROOT), str(clone)],
+        preexec_fn=set_umask_077,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cloned.returncode == 0, cloned.stdout + cloned.stderr
+    assert stat.S_IMODE((clone / "src/agcoord/__init__.py").stat().st_mode) == 0o600
+    assert (
+        stat.S_IMODE((clone / "scripts/verify-release-candidate").stat().st_mode)
+        == 0o700
+    )
+
+    outdir = tmp_path / "dist"
+    built = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "build",
+            "--no-isolation",
+            "--outdir",
+            str(outdir),
+            str(clone),
+        ],
+        cwd=tmp_path,
+        preexec_fn=set_umask_077,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    assert built.returncode == 0, built.stdout + built.stderr
+
+    (wheel,) = outdir.glob("agcoord-*.whl")
+    (sdist,) = outdir.glob("agcoord-*.tar.gz")
+
+    monkeypatch.setitem(RELEASE["_wheel_metadata"].__globals__, "ROOT", clone)
+    version = RELEASE["source_versions"]()[0]
+    RELEASE["_wheel_metadata"](wheel, version)
+    RELEASE["_sdist_metadata"](sdist, version)
+
+    tracked = RELEASE["_git_tracked_entries"]()
+    with zipfile.ZipFile(wheel) as archive:
+        names = set(archive.namelist())
+        assert "agcoord/py.typed" in names
+        assert "agcoord/native_host_pin.json" in names
+        assert not any(name.endswith(".dist-info/top_level.txt") for name in names)
+        for info in archive.infolist():
+            mode = stat.S_IMODE(info.external_attr >> 16)
+            expected = 0o755 if info.is_dir() else 0o644
+            if info.filename.startswith("agcoord/") and not info.is_dir():
+                git_mode, _target = tracked[f"src/{info.filename}"]
+                expected = 0o755 if git_mode == "100755" else 0o644
+            assert mode == expected, f"{info.filename}: {mode:04o} != {expected:04o}"
+
+    prefix = f"agcoord-{version}/"
+    with tarfile.open(sdist, "r:gz") as archive:
+        names = {member.name for member in archive.getmembers()}
+        assert f"{prefix}MANIFEST.in" not in names
+        assert f"{prefix}setup.cfg" not in names
+        assert not any("egg-info" in name for name in names)
+        for member in archive.getmembers():
+            relative = member.name.removeprefix(prefix)
+            mode = stat.S_IMODE(member.mode)
+            if member.isdir():
+                assert mode == 0o755, f"{member.name}: {mode:04o} != 0755"
+            elif relative == "PKG-INFO":
+                assert mode == 0o644, f"{member.name}: {mode:04o} != 0644"
+            else:
+                git_mode, _target = tracked[relative]
+                expected = 0o755 if git_mode == "100755" else 0o644
+                assert mode == expected, f"{member.name}: {mode:04o} != {expected:04o}"
+        assert (
+            stat.S_IMODE(archive.getmember(f"{prefix}scripts/verify-release-candidate").mode)
+            == 0o755
+        )
 
 
 def test_sdist_must_carry_the_declared_native_build_toolchain(tmp_path: Path):
