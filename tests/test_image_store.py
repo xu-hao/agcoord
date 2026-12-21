@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import io
 import json
@@ -13,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -218,6 +220,8 @@ class Host:
                     break
             yield holder
         finally:
+            if holder.stdin is not None and holder.stdin.closed:
+                holder.stdin = None
             output, errors = holder.communicate(timeout=HANG_GUARD)
             assert holder.returncode == 0, output + errors
 
@@ -1503,3 +1507,221 @@ def test_remove_maps_concurrent_eviction_to_image_unknown(host: Host):
     _out, err = removing.communicate(timeout=HANG_GUARD)
     assert removing.returncode == 2
     assert json.loads(err)["code"] == "image-unknown"
+
+
+@pytest.mark.parametrize("timing", ["vanished-temp", "ctime-twice"])
+@pytest.mark.parametrize("command", ["list", "prepare"])
+def test_concurrent_note_use_does_not_break_admission_or_list(
+    host: Host,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd,
+    command: str,
+    timing: str,
+):
+    healthy = host.image("a")
+    size = int(host.prepared()["bytes"])
+    copy = host.store / healthy
+    other = host.image("b") if command == "prepare" else None
+
+    real_scandir = os.scandir
+    real_replace = Path.replace
+    phase = 0
+    completed_cycles = 0
+    created: threading.Event | None = None
+    allow_replace: threading.Event | None = None
+    worker: threading.Thread | None = None
+    worker_errors: list[BaseException] = []
+
+    def hooked_replace(self: Path, target: Path) -> Path:
+        if self == copy / "use.json.new" and created is not None and allow_replace is not None:
+            created.set()
+            assert allow_replace.wait(timeout=HANG_GUARD)
+        return real_replace(self, target)
+
+    def run_note_use() -> None:
+        try:
+            image_store._note_use(copy)
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            worker_errors.append(exc)
+
+    def finish_replace() -> None:
+        nonlocal completed_cycles, created, allow_replace, worker
+        assert allow_replace is not None and worker is not None
+        allow_replace.set()
+        worker.join(timeout=HANG_GUARD)
+        assert not worker.is_alive()
+        worker = None
+        created = None
+        allow_replace = None
+        completed_cycles += 1
+
+    def interleaved_scandir(path):
+        nonlocal phase, created, allow_replace, worker
+        if not isinstance(path, int) and os.fsdecode(path) == str(copy):
+            phase += 1
+            if phase % 2 == 1:
+                with real_scandir(path) as scan:
+                    entries = list(scan)
+
+                def step_create():
+                    nonlocal created, allow_replace, worker
+                    created = threading.Event()
+                    allow_replace = threading.Event()
+                    worker = threading.Thread(target=run_note_use)
+                    worker.start()
+                    assert created.wait(timeout=HANG_GUARD)
+                    yield from entries
+
+                return contextlib.nullcontext(step_create())
+
+            with real_scandir(path) as scan:
+                entries = list(scan)
+            assert any(entry.name == "use.json.new" for entry in entries)
+            if timing == "vanished-temp":
+                finish_replace()
+                return contextlib.nullcontext(iter(entries))
+
+            def step_replace_after_entries():
+                yield from entries
+                finish_replace()
+
+            return contextlib.nullcontext(step_replace_after_entries())
+        return real_scandir(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "replace", hooked_replace)
+        patched.setattr(image_store.os, "scandir", interleaved_scandir)
+        try:
+            if command == "list":
+                assert cli.main(host.arguments("list")) == 0
+                captured = capfd.readouterr()
+                [listed] = json.loads(captured.out)["images"]
+                assert listed["image"] == healthy
+                assert listed["bytes"] == size
+                assert "size_source" not in listed
+            else:
+                assert cli.main(host.prepare_arguments()) == 0
+                captured = capfd.readouterr()
+                assert json.loads(captured.out)["image"] == other
+                assert "cannot measure copy" not in captured.err
+                assert "attempt 1 of 3 failed" not in captured.err
+                assert host.copies() == [healthy, other]
+                assert host.calls("export") == 2
+        finally:
+            if allow_replace is not None:
+                allow_replace.set()
+            if worker is not None:
+                worker.join(timeout=HANG_GUARD)
+                assert not worker.is_alive()
+
+    assert worker_errors == []
+    assert completed_cycles >= 1
+
+
+def test_concurrent_reuse_stress_never_breaks_admission_or_list(host: Host):
+    healthy = host.image("a")
+    size = int(host.prepared()["bytes"])
+    copy = host.store / healthy
+    stop_flag = host.state / "stop-reuse-stress"
+    reuse_loop = """
+import sys
+from pathlib import Path
+from agcoord import image_store
+
+state_dir = Path(sys.argv[1])
+image_id = sys.argv[2]
+stop_flag = Path(sys.argv[3])
+store = image_store.ImageStore(state_dir, limit=None, say=lambda _line: None)
+copy = store.root / image_id
+deadline = image_store._Deadline(120.0)
+print("READY", flush=True)
+count = 0
+while not stop_flag.exists():
+    with store._locked(image_id, deadline):
+        image_store._note_use(copy)
+    count += 1
+print(count, flush=True)
+"""
+    hammer = host.start(["-c", reuse_loop], [str(host.state), healthy, str(stop_flag)])
+    assert hammer.stdout is not None
+    try:
+        assert hammer.stdout.readline() == "READY\n"
+        for _ in range(1000):
+            assert image_store._copy_size(copy) == size
+            listed = image_store._listed_copy(copy, healthy)
+            assert listed.bytes == size and listed.size_source == "measured"
+        other = host.image("b")
+        done = host.prepare()
+        assert done.returncode == 0, done.stderr
+        assert "cannot measure copy" not in done.stderr
+        assert "attempt 1 of 3 failed" not in done.stderr
+        assert json.loads(done.stdout)["image"] == other
+        assert host.copies() == [healthy, other]
+    finally:
+        stop_flag.touch()
+        out, err = hammer.communicate(timeout=HANG_GUARD)
+    assert hammer.returncode == 0, err
+    assert int(out.strip()) > 0
+
+
+def test_stray_file_added_to_copy_root_during_last_scan_cannot_slip_past_limit(
+    host: Host, clock: Clock, monkeypatch: pytest.MonkeyPatch, capfd
+):
+    old = host.image("a")
+    with host.in_use():
+        size = int(host.listed()[old]["bytes"])
+        host.set_limit(2 * size)
+        new = host.image("b", size=size)
+        incoming = host.store / f".incoming-{new}"
+        copy = host.store / old
+        scandir = os.scandir
+        changed = False
+
+        def add_stray_during_scan(path):
+            if (
+                not changed
+                and incoming.exists()
+                and not isinstance(path, int)
+                and os.fsdecode(path) == str(copy)
+            ):
+                with scandir(path) as scan:
+                    entries = list(scan)
+
+                def children():
+                    nonlocal changed
+                    yield entries[0]
+                    changed = True
+                    (copy / "stray").write_bytes(b"x" * size)
+                    os.utime(copy, (1, 1))
+                    yield from entries[1:]
+
+                return contextlib.nullcontext(children())
+            return scandir(path)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(image_store.os, "scandir", add_stray_during_scan)
+            assert cli.main(host.prepare_arguments()) == 125
+        assert "step room failed" in incident(capfd.readouterr().err)
+        assert changed and host.copies() == [old]
+
+
+def test_listed_copy_generation_check_does_not_follow_symlink(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+):
+    image_id = host.image("a")
+    host.prepared()
+    path = host.store / image_id
+    relocated = host.state / "relocated-copy"
+    read_use = image_store._read_use
+
+    def replace_with_symlink(copy: Path):
+        if copy == path and not relocated.exists():
+            path.rename(relocated)
+            path.symlink_to(relocated)
+        return read_use(copy)
+
+    monkeypatch.setattr(image_store, "_read_use", replace_with_symlink)
+    with pytest.raises(OSError) as error:
+        image_store._listed_copy(path, image_id)
+    assert error.value.errno in (errno.ENOTDIR, errno.ELOOP)
