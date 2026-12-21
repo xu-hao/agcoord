@@ -19571,7 +19571,6 @@ fn overflow_memory_page_rounding_never_exceeds_submitted_ceiling() {
     );
 }
 
-
 #[test]
 fn overflow_memory_refusal_without_fallback_finishes_as_no_runtime() {
     let mut fixture = LearnedClaimsFixture::new();
@@ -19641,7 +19640,6 @@ fn overflow_memory_cooldown_survives_different_job_metadata() {
         format!("{}\n{}\n{}\n", 2 * GIB, 8 * GIB, 8 * GIB)
     );
 }
-
 
 #[test]
 fn overflow_memory_finished_collector_does_not_expire_later_land_work() {
@@ -19778,9 +19776,6 @@ fn overflow_memory_support_cache_separates_row_environments() {
     );
 }
 
-
-
-
 #[test]
 fn overflow_memory_cooldown_expiry_wakes_queued_row() {
     let mut fixture = LearnedClaimsFixture::new();
@@ -19901,7 +19896,10 @@ fn finished_command_case(mode: &str) {
     let end = match mode {
         "exit123" => "exit 123".to_owned(),
         "error" => "exit 42".to_owned(),
-        "duplicate" => format!("report --stage running; report --stage command-finished --exit-status 42; echo $? > '{}'; exit 0",duplicate.display()),
+        "duplicate" => format!(
+            "report --stage running; report --stage command-finished --exit-status 42; echo $? > '{}'; exit 0",
+            duplicate.display()
+        ),
         _ => "exit 0".to_owned(),
     };
     let _release = ReleaseFiles(vec![release.clone()]);
@@ -19936,23 +19934,41 @@ while [ ! -e '{release}' ]; do {alive} || exit 125; sleep 0.02; done
         "0"
     );
     // Provider verdict is already recorded; collector expiry must preserve it.
-    if mode == "expiry" { set_overflow_clock(&fixture.state, 601); } else { fs::write(&release,"release").unwrap(); }
-    let ended = wait_status(&fixture.state, "telemetry-after-success", if verdict == 0 { "passed" } else { "failed" });
+    if mode == "expiry" {
+        set_overflow_clock(&fixture.state, 601);
+    } else {
+        fs::write(&release, "release").unwrap();
+    }
+    let ended = wait_status(
+        &fixture.state,
+        "telemetry-after-success",
+        if verdict == 0 { "passed" } else { "failed" },
+    );
     assert!(ended["failure_reason"].is_null(), "{ended}");
     assert_eq!(ended["exit_status"], verdict);
-    assert_eq!(ended["attempts"],1);
+    assert_eq!(ended["attempts"], 1);
     if mode == "duplicate" {
-        assert_ne!(String::from_utf8(wait_for_nonempty_file(&duplicate)).unwrap().trim(),"0");
+        assert_ne!(
+            String::from_utf8(wait_for_nonempty_file(&duplicate))
+                .unwrap()
+                .trim(),
+            "0"
+        );
     }
-
 }
 
 #[test]
-fn overflow_memory_finished_command_survives_telemetry_past_runtime_bound() { finished_command_case("expiry"); }
+fn overflow_memory_finished_command_survives_telemetry_past_runtime_bound() {
+    finished_command_case("expiry");
+}
 #[test]
-fn overflow_memory_finished_command_survives_collector_error() { finished_command_case("error"); }
+fn overflow_memory_finished_command_survives_collector_error() {
+    finished_command_case("error");
+}
 #[test]
-fn overflow_memory_duplicate_running_cannot_replace_completion() { finished_command_case("duplicate"); }
+fn overflow_memory_duplicate_running_cannot_replace_completion() {
+    finished_command_case("duplicate");
+}
 
 fn console_package_upgrade(safe: bool) {
     for module in ["overflow_ssh", "overflow_gcp_batch"] {
@@ -19969,8 +19985,10 @@ fn console_package_upgrade(safe: bool) {
         install("undeclared");
         let launch_dir = fixture._directory.path().join("launchers");
         fs::create_dir(&launch_dir).unwrap();
-        if safe { fs::create_dir(launch_dir.join("agcoord")).unwrap();
-        fs::write(launch_dir.join("agcoord/__init__.py"), "").unwrap(); }
+        if safe {
+            fs::create_dir(launch_dir.join("agcoord")).unwrap();
+            fs::write(launch_dir.join("agcoord/__init__.py"), "").unwrap();
+        }
         let launcher = launch_dir.join("agc");
         fs::write(
             &launcher,
@@ -20048,9 +20066,15 @@ fn console_package_upgrade(safe: bool) {
 }
 
 #[test]
-fn overflow_memory_console_script_rechecks_package_changed_in_place() { console_package_upgrade(false); }
+fn overflow_memory_console_script_rechecks_package_changed_in_place() {
+    console_package_upgrade(false);
+}
 #[test]
-fn overflow_memory_console_safepath_fingerprints_actual_package() { console_package_upgrade(true); }
+fn overflow_memory_console_safepath_fingerprints_actual_package() {
+    console_package_upgrade(true);
+}
 
 #[test]
-fn overflow_memory_carried_exit123_runs_once() { finished_command_case("exit123"); }
+fn overflow_memory_carried_exit123_runs_once() {
+    finished_command_case("exit123");
+}
