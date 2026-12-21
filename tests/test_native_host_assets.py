@@ -344,6 +344,31 @@ def test_native_apparmor_transitions_are_safe_after_no_new_privileges():
     )
 
 
+def test_bwrap_profile_limits_executable_mapping_to_system_paths():
+    # The mapping boundary depends on these exact paths and on admitted jobs having no write
+    # access anywhere within them. Read, write, lock and link stay broad for bind mounts.
+    policy = PROFILE.read_text(encoding="utf-8")
+    bwrap = policy.split("profile agcoord-bwrap ", 1)[1].split("\n}", 1)[0]
+    assert "allow file rwlk /{,**}," in bwrap
+    mapped = {
+        match.group(2)
+        for line in bwrap.splitlines()
+        if (match := re.fullmatch(r"\s*allow file ([a-z]+) (/\S+),", line))
+        and "m" in match.group(1)
+    }
+    assert mapped == {"/usr/{,**}", "/{,usr/}lib{,32,64}/{,**}"}
+
+
+def test_enforcement_probe_refuses_a_bwrap_preload_injection():
+    # The normal job exec must run the constructor. Bubblewrap must report a mapping failure
+    # from its loader and then successfully run the sandbox command.
+    probe = PROBE.read_text(encoding="utf-8")
+    assert 'LD_PRELOAD="$preload" /usr/bin/true || preload_status=$?' in probe
+    assert '--unsetenv LD_PRELOAD /usr/bin/true' in probe
+    assert "failed to map segment from shared object" in probe
+    assert "printf 'bubblewrap preload injection refused\\n'" in probe
+
+
 def test_host_enforcement_startup_probe_is_bounded_and_retains_diagnostics():
     workflow = CI_WORKFLOW.read_text(encoding="utf-8")
 
@@ -388,9 +413,10 @@ def test_ci_installs_bubblewrap_and_requires_the_exercised_sandbox_widening():
     workflow = CI_WORKFLOW.read_text(encoding="utf-8")
     enforcement = workflow.split("native-host-enforcement:", 1)[1].split("\n  test:", 1)[0]
 
-    assert "apparmor jq bubblewrap" in enforcement
+    assert "apparmor jq bubblewrap gcc" in enforcement
     assert "test -x /usr/bin/bwrap" in enforcement
     assert "grep -qx 'bubblewrap sandbox widening verified'" in enforcement
+    assert "grep -qx 'bubblewrap preload injection refused'" in enforcement
 
 
 def test_native_user_service_protects_broker_from_host_oom():

@@ -61,8 +61,10 @@ jobs:
           sudo apt-get update
           # bubblewrap is an optional host package; CI installs it so the enforcement probe always
           # exercises the admitted Bubblewrap sandbox widening.
-          sudo apt-get install --yes --no-install-recommends apparmor jq bubblewrap
+          # gcc builds the tiny preload library the probe maps-as-code attempt needs.
+          sudo apt-get install --yes --no-install-recommends apparmor jq bubblewrap gcc
           test -x /usr/bin/bwrap
+          command -v cc >/dev/null || command -v gcc >/dev/null
       - uses: actions/download-artifact@v4
         with:
           name: agcoord-native-host-x86_64-linux
@@ -184,6 +186,7 @@ jobs:
           # than reporting it as not installed.
           run_id=$(jq -er '.run_id' native-host-receipt.json)
           agc log "$run_id" | grep -qx 'bubblewrap sandbox widening verified'
+          agc log "$run_id" | grep -qx 'bubblewrap preload injection refused'
           {
             cat /etc/os-release
             uname -a

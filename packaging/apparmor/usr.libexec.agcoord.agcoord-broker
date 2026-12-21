@@ -118,7 +118,16 @@ profile agcoord-bwrap flags=(enforce,attach_disconnected,mediate_deleted) {
   allow network,
   allow signal,
   allow dbus,
-  allow file rwlkm /{,**},
+  # Keep the job environment, including broker-provided scratch variables when present. Keep
+  # read, write, lock and link broad for bind mounts, and limit executable mappings to the system
+  # trees that hold bwrap and its libraries. Blocking job-controlled code this way requires that
+  # admitted jobs have no write access anywhere in those trees, including /usr/local. System
+  # libraries there can still be mapped if named in LD_PRELOAD or LD_AUDIT. A stacked label grants
+  # only what every profile grants, so withholding m here denies it for the whole
+  # agcoord-admitted//&agcoord-bwrap label.
+  allow file rwlk /{,**},
+  allow file m /usr/{,**},
+  allow file m /{,usr/}lib{,32,64}/{,**},
   allow unix,
   allow mqueue,
   allow mount,
