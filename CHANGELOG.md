@@ -9,11 +9,11 @@ versioning; dates use ISO 8601.
   `.agcoord/overflow.json` and unpacks it once on this machine, below `images/` in the state
   directory. Every use checks the copy, and a damaged one is unpacked again. A failing step is tried
   at most three times within 15 minutes and then ends in one `AGCoord: incident:` line that names
-  it, with exit status 125. `agc image list` shows size, last use and whether a process uses each
-  image, and `agc image remove` deletes one that is not in use. Together the copies stay within the
-  new configuration key `image_store_limit` (20 GiB by default); the images used least recently go
-  first. Earlier clients and brokers refuse a `config.json` with this key, so upgrade all of them
-  before you set it. No job runs in an unpacked image yet. See
+  it, with exit status 125. `agc image list` shows size, last use, and which processes use each
+  image (including in-use replaced copies), and `agc image remove` deletes one that is not in use.
+  Together the copies stay within `image_store_limit` (20 GiB by default) in the optional owner-only
+  `images.json` beside `config.json`, leaving `config.json` and broker compatibility/rollback
+  untouched; the images used least recently go first. No job runs in an unpacked image yet. See
   [Unpacked repository images](docs/coordinator.md#unpacked-repository-images).
 - Commit startup placement-scope backfills atomically in one transaction. Brokers publish
   their own `starting` identity before opening the spool, and clients retry startup without

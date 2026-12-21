@@ -3061,8 +3061,6 @@ fn native_owner_refuses_invalid_sections_in_the_shared_broker_config() {
         r#"{"cgroup_io":{"paths":["relative"]}}"#,
         r#"{"preempt_after":-1}"#,
         r#"{"preempt_after":"120"}"#,
-        r#"{"image_store_limit":0}"#,
-        r#"{"image_store_limit":"20GiB"}"#,
     ]
     .into_iter()
     .enumerate()
@@ -3089,15 +3087,6 @@ fn native_owner_refuses_invalid_sections_in_the_shared_broker_config() {
         );
         assert!(!state.join("queue.sqlite3").exists());
     }
-}
-
-#[test]
-fn broker_serves_with_the_image_store_limit_in_the_shared_config() {
-    let temporary = TestDirectory::new("image-store-limit");
-    let state = temporary.path().join("state");
-    write_broker_config(&state, json!({"image_store_limit": 1}));
-    let _broker = RunningBroker::start(&state, &[("jobs", 1)]);
-    assert_eq!(snapshot(&state).unwrap()["capacities"]["jobs"], 1);
 }
 
 #[test]

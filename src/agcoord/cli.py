@@ -728,7 +728,7 @@ def _image(
     emit: Callable[[object], None] | None,
     out: TextIO,
 ) -> int:
-    from .image_store import ImageStore, ImageUnavailable, size_text
+    from .image_store import ImageStore, ImageUnavailable, load_image_store_limit, size_text
     from .overflow_image import (
         EXIT_NO_VERDICT,
         PlacementRefused,
@@ -739,7 +739,7 @@ def _image(
     state_dir = queue_paths(state_dir=args.state_dir).state_dir
     store = ImageStore(
         state_dir,
-        limit=broker_config(state_dir).image_store_limit,
+        limit=load_image_store_limit(state_dir),
         say=lambda line: print(f"AGCoord: {line}", file=sys.stderr, flush=True),
     )
     if args.image_command == "prepare":
@@ -768,7 +768,7 @@ def _image(
         else:
             print(f"AGCoord: removed image {removed}", file=out)
         return 0
-    copies = store.published()
+    copies = store.listed()
     if emit:
         emit({"images": [copy.as_dict() for copy in copies]})
     elif not copies:
@@ -776,9 +776,14 @@ def _image(
     else:
         print(f"{'IMAGE':<12}  {'SIZE':>10}  {'LAST USED':<25}  IN USE", file=out)
         for copy in copies:
+            pids = ", ".join(str(pid) for pid in copy.processes)
+            if copy.processes:
+                in_use = f"yes ({pids})" if copy.published else f"yes, removing ({pids})"
+            else:
+                in_use = "no"
             print(
                 f"{copy.image_id[:12]}  {size_text(copy.bytes):>10}  "
-                f"{copy.as_dict()['last_used']}  {'yes' if copy.processes else 'no'}",
+                f"{copy.as_dict()['last_used']}  {in_use}",
                 file=out,
             )
     return 0

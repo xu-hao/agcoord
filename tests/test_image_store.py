@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -18,9 +19,9 @@ from typing import Iterator
 
 import pytest
 
-from agcoord import cli, image_store
+from agcoord import cli, config as broker_config_module, image_store, overflow_image
 
-from conftest import HANG_GUARD, caller_environment, write_broker_config
+from conftest import HANG_GUARD, caller_environment
 
 #: Stands in for Docker. ``images/KEY`` holds one image, where KEY is the first 24 digits of its
 #: content ID and the tag of every reference to it; ``remote/KEY`` holds one only a pull can get.
@@ -89,6 +90,28 @@ class Host:
         self.checkout = root / "checkout"
         (self.checkout / ".agcoord").mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(self.checkout)], check=True)
+        self._started: list[subprocess.Popen[str]] = []
+
+    def set_limit(self, limit: int) -> Path:
+        """Write the owner-only image-store limit in ``images.json`` beside ``config.json``."""
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = self.state / "images.json"
+        path.write_text(json.dumps({"image_store_limit": limit}), encoding="utf-8")
+        return path
+
+    def close(self) -> None:
+        """Kill and reap every process group started by this fixture."""
+        for process in self._started:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+        for process in self._started:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                process.wait(timeout=HANG_GUARD)
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+        self._started.clear()
 
     def image(self, digit: str, *, size: int = 10000, where: str = "images") -> str:
         """Add an image to the container tool, have the repository build it, return its ID."""
@@ -143,7 +166,7 @@ class Host:
         return self.arguments("prepare", "--checkout", str(self.checkout))
 
     def start(self, program: list[str], arguments: list[str]) -> subprocess.Popen[str]:
-        return subprocess.Popen(
+        process = subprocess.Popen(
             [sys.executable, *program, *arguments],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -152,6 +175,8 @@ class Host:
             start_new_session=True,
             env=caller_environment(),
         )
+        self._started.append(process)
+        return process
 
     def start_prepare(self) -> subprocess.Popen[str]:
         return self.start(["-m", "agcoord"], self.prepare_arguments())
@@ -254,10 +279,13 @@ class Clock:
 def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Host]:
     selected = Host(tmp_path)
     monkeypatch.setenv("PATH", f"{selected.tool}{os.pathsep}{os.environ['PATH']}")
-    yield selected
-    # The images hold directories their owner may not change.
-    for directory, _names, _files in os.walk(tmp_path):
-        os.chmod(directory, 0o700)
+    try:
+        yield selected
+    finally:
+        selected.close()
+        # The images hold directories their owner may not change.
+        for directory, _names, _files in os.walk(tmp_path):
+            os.chmod(directory, 0o700)
 
 
 @pytest.fixture
@@ -540,7 +568,7 @@ def test_the_least_recently_used_image_goes_first_when_the_store_is_full(host: H
     first = host.image("a")
     size = int(host.prepared()["bytes"])
     second = host.image("b")
-    write_broker_config(host.state, image_store_limit=2 * size)
+    host.set_limit(2 * size)
     host.prepared()
     host.declare(first)
     assert host.prepared()["unpacked"] is False
@@ -556,7 +584,7 @@ def test_an_image_in_use_is_neither_evicted_nor_removed(host: Host):
     with host.in_use() as holder:
         size = int(host.listed()[used]["bytes"])
         assert host.listed()[used]["processes"] == [holder.pid]
-        write_broker_config(host.state, image_store_limit=2 * size)
+        host.set_limit(2 * size)
         second = host.image("b")
         host.prepared()
         third = host.image("c")
@@ -583,7 +611,7 @@ def test_an_unpack_that_can_never_fit_writes_and_evicts_nothing(
     for digit, limit, reason in (("b", None, "image_store_limit"), ("c", 2**62, "disk")):
         host.image(digit, size=10**17)
         if limit is not None:
-            write_broker_config(host.state, image_store_limit=limit)
+            host.set_limit(limit)
         capfd.readouterr()
         assert cli.main(host.prepare_arguments()) == 125
         line = incident(capfd.readouterr().err)
@@ -594,7 +622,7 @@ def test_an_unpack_that_can_never_fit_writes_and_evicts_nothing(
 
 def test_an_image_larger_than_its_tool_reported_is_not_kept(host: Host, clock: Clock, capfd):
     host.image("a", size=0)
-    write_broker_config(host.state, image_store_limit=4096)
+    host.set_limit(4096)
     assert cli.main(host.prepare_arguments()) == 125
     assert "step room" in incident(capfd.readouterr().err)
     assert host.copies() == []
@@ -643,13 +671,14 @@ def test_list_shows_size_last_use_and_whether_a_process_uses_each_image(
             "bytes": size,
             "last_used": "1970-01-02T00:00:00+00:00",
             "processes": [os.getpid()],
+            "published": True,
         }
     }
     assert cli.main(text) == 0
     header, row = capsys.readouterr().out.splitlines()
     assert header.split() == ["IMAGE", "SIZE", "LAST", "USED", "IN", "USE"]
     assert row.split()[0] == image_id[:12] and "1970-01-02T00:00:00+00:00" in row
-    assert row.endswith("yes")
+    assert row.endswith(f"yes ({os.getpid()})")
 
 
 def test_remove_needs_the_start_of_exactly_one_unpacked_image(host: Host):
@@ -669,3 +698,308 @@ def test_remove_needs_the_start_of_exactly_one_unpacked_image(host: Host):
     done = host.run("remove", renamed)
     assert done.returncode == 0 and json.loads(done.stdout) == {"image": renamed, "removed": True}
     assert host.copies() == ["a" * 64, "b" * 64]
+
+
+# Regression tests for review findings 1-11
+
+
+def test_make_room_evicts_idle_set_aside_copy_of_same_image_without_self_contention(host: Host):
+    # Finding 1a: _prepare holds ID.lock, so _make_room must not self-contend on ID.lock
+    # when evicting an idle .removed-<ID>-* copy of the same image.
+    image_id = host.image("a", size=0)
+    with host.in_use() as holder:
+        size = int(host.listed()[image_id]["bytes"])
+        host.set_limit(size)
+        (host.store / image_id / "rootfs/bin/extra").touch()
+        host.gate_exports()
+        repair = host.start_prepare()
+        try:
+            host.wait_halfway()
+            # End the holder while export is in flight (after _sweep, before post-unpack _make_room).
+            assert holder.stdin is not None
+            holder.stdin.close()
+            holder.wait(timeout=HANG_GUARD)
+            host.open_gate()
+            assert repair.stdout is not None and repair.stderr is not None
+            errors = repair.stderr.read()
+            output = repair.stdout.read()
+            assert repair.wait(timeout=HANG_GUARD) == 0, errors
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(repair.pid, signal.SIGKILL)
+    assert "attempt 1 of 3 failed" not in errors, errors
+    assert host.calls("export") == 2  # 1 initial prepare + 1 single-attempt repair
+    assert json.loads(output)["unpacked"] is True
+    assert host.copies() == [image_id]
+    host.assert_complete(image_id)
+
+
+def test_make_room_evicts_duplicate_id_set_aside_copy_without_double_prefix(
+    host: Host, clock: Clock, capfd
+):
+    # Finding 1b: two copies with the same image ID (an older in-use .removed-* and a newer
+    # idle published copy) must not self-contend on ID.lock in _make_room, and evicting a
+    # .removed-* copy must keep a _COPY_NAME-matchable name instead of double-prefixing.
+    first = host.image("a")
+    with host.in_use():
+        size = int(host.listed()[first]["bytes"])
+        (host.store / first / "rootfs/bin/extra").touch()
+        assert host.prepared()["unpacked"] is True
+        assert len(host.copies()) == 2
+        second = host.image("b", size=size)
+        host.set_limit(2 * size)
+        capfd.readouterr()
+        assert cli.main(host.prepare_arguments()) == 0, capfd.readouterr().err
+        captured = capfd.readouterr()
+        assert json.loads(captured.out)["image"] == second
+        assert first not in host.copies()
+        assert second in host.copies()
+
+    # Also verify _set_aside never produces a double-prefixed name outside _COPY_NAME.
+    aside_name = f".removed-{second}-deadbeef"
+    aside = host.store / aside_name
+    aside.mkdir()
+    store = image_store.ImageStore(host.state, limit=size, say=lambda _line: None)
+    with store._locked("store", image_store._Deadline(10.0)):
+        renamed = store._set_aside(aside)
+    assert image_store._COPY_NAME.fullmatch(renamed.name) is not None
+    assert not renamed.name.startswith(".removed-.removed-")
+
+
+def test_damaged_copy_waits_for_store_lock_before_set_aside(host: Host):
+    # Finding 2: _check must not rename a damaged copy without holding store.lock.
+    damaged = host.image("a")
+    host.prepared()
+    (host.store / damaged / "rootfs/bin/extra").touch()
+
+    other = host.image("b")
+    host.gate_exports()
+    unpacking = host.start_prepare()
+    repair: subprocess.Popen[str] | None = None
+    try:
+        host.wait_halfway()
+        host.declare(damaged)
+        repair = host.start_prepare()
+        wait_for_line(repair, "waiting")
+        # While store.lock is held by the other unpack, damaged must NOT have been renamed aside.
+        assert (host.store / damaged).exists()
+        assert not any(name.startswith(".removed-") for name in host.copies())
+
+        host.open_gate()
+        assert finish(unpacking)["image"] == other
+        assert finish(repair)["unpacked"] is True
+    finally:
+        for proc in (unpacking, repair):
+            if proc is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=HANG_GUARD)
+    assert host.copies() == [damaged, other]
+    host.assert_complete(damaged)
+
+
+def test_image_store_limit_lives_in_images_json_and_rejects_null(host: Host):
+    # Findings 3 & 8: image_store_limit belongs in images.json beside config.json,
+    # config.json stays strict without image_store_limit, and null is rejected.
+    first = host.image("a")
+    size = int(host.prepared()["bytes"])
+    (host.state / "images.json").write_text(
+        json.dumps({"image_store_limit": 2 * size}), encoding="utf-8"
+    )
+    second = host.image("b")
+    host.prepared()
+    third = host.image("c")
+    host.prepared()
+    assert host.copies() == [second, third]
+
+    with pytest.raises(broker_config_module.BrokerConfigError, match="unknown"):
+        broker_config_module.parse_broker_config(json.dumps({"image_store_limit": 1024}))
+
+    for raw in (
+        json.dumps({"image_store_limit": None}),
+        json.dumps({"image_store_limit": 0}),
+        json.dumps({"image_store_limit": -1}),
+        json.dumps({"image_store_limit": 2**63}),
+        json.dumps({"image_store_limit": 1.5}),
+        json.dumps({"image_store_limit": "20GiB"}),
+        json.dumps({"image_store_limit": True}),
+        json.dumps({"other": 1}),
+        "[]",
+        "{",
+    ):
+        (host.state / "images.json").write_text(raw, encoding="utf-8")
+        refused = host.run("list")
+        assert refused.returncode == 2, raw
+        assert json.loads(refused.stderr)["code"] == "image-config-invalid", raw
+
+
+def test_use_json_is_written_before_publish_and_missing_use_json_uses_mtime(
+    host: Host, clock: Clock, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    # Finding 4: use.json must exist before incoming.rename publishes ID/, and a missing
+    # use.json must fall back to directory mtime instead of epoch 0.0.
+    image_id = host.image("a")
+    clock.now = 86400.0
+    use_existed_at_rename: list[bool] = []
+    real_rename = Path.rename
+
+    def check_rename(self: Path, target: Path) -> Path:
+        if self.name == f".incoming-{image_id}" and target.name == image_id:
+            use_existed_at_rename.append((self / "use.json").exists())
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", check_rename)
+    assert cli.main(host.prepare_arguments()) == 0
+    capsys.readouterr()
+    assert use_existed_at_rename == [True]
+
+    (host.store / image_id / "use.json").unlink()
+    listed = host.listed()[image_id]
+    assert listed["last_used"] != "1970-01-01T00:00:00+00:00"
+
+
+def test_remove_refuses_empty_or_blank_prefix_even_with_one_image(host: Host):
+    # Finding 5: empty/blank prefix must not match via startswith("").
+    image_id = host.image("a")
+    host.prepared()
+    for blank in ("", "   "):
+        refused = host.run("remove", blank)
+        assert refused.returncode == 2
+        assert json.loads(refused.stderr)["code"] == "image-unknown"
+    assert host.copies() == [image_id]
+
+
+def test_export_reports_unpack_on_epipe_nonzero_and_captures_export_stderr(
+    host: Host, clock: Clock, capfd
+):
+    # Finding 6: EPIPE-catching CLI exiting non-zero must not hide step unpack / tar stderr,
+    # and export stderr must be folded into step export failure detail.
+    image_id = host.image("a")
+    host.break_steps("export", "export", "export")
+    assert cli.main(host.prepare_arguments()) == 125
+    err = incident(capfd.readouterr().err)
+    assert "step export failed on attempt 3 of 3" in err
+    assert "the stand-in broke export" in err
+
+    # Now make the container CLI trap SIGPIPE and exit 1 on EPIPE while streaming garbage.
+    epipe_tool = TOOL.replace(
+        '    exec cat "$files" ;;',
+        '    trap "" PIPE; cat "$files" || { echo "write /dev/stdout: broken pipe" >&2; exit 1; } ;;',
+    )
+    (host.tool / "docker").write_text(epipe_tool, encoding="utf-8")
+    (host.tool / "docker").chmod(0o755)
+    (host.tool / "images" / image_id[:24] / "rootfs.tar").write_bytes(b"not an archive" * 50000)
+    capfd.readouterr()
+    assert cli.main(host.prepare_arguments()) == 125
+    err = incident(capfd.readouterr().err)
+    assert "step unpack failed on attempt 3 of 3" in err
+    assert "tar" in err.lower()
+
+
+def test_host_fixture_close_kills_and_reaps_gated_process_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Finding 7: Host teardown must kill and reap any started process groups.
+    isolated = Host(tmp_path / "isolated")
+    monkeypatch.setenv("PATH", f"{isolated.tool}{os.pathsep}{os.environ['PATH']}")
+    isolated.image("a")
+    isolated.gate_exports()
+    process = isolated.start_prepare()
+    isolated.wait_halfway()
+    try:
+        assert hasattr(isolated, "close"), "Host must provide close() teardown"
+        isolated.close()
+        assert process.poll() is not None
+        with pytest.raises(ProcessLookupError):
+            os.killpg(process.pid, 0)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            process.wait(timeout=HANG_GUARD)
+        for directory, _names, _files in os.walk(tmp_path / "isolated"):
+            os.chmod(directory, 0o700)
+
+
+def test_list_surfaces_in_use_set_aside_copies_and_pids(host: Host):
+    # Finding 9: live .removed-* copies count against the limit and must appear in list.
+    image_id = host.image("a")
+    with host.in_use() as holder:
+        (host.store / image_id / "rootfs/bin/extra").touch()
+        assert host.prepared()["unpacked"] is True
+        done_json = host.run("list")
+        assert done_json.returncode == 0, done_json.stderr
+        entries = json.loads(done_json.stdout)["images"]
+        assert len(entries) == 2
+        retiring = [e for e in entries if not e.get("published", True)]
+        assert len(retiring) == 1
+        assert retiring[0]["image"] == image_id
+        assert retiring[0]["processes"] == [holder.pid]
+
+        # Text output also surfaces the set-aside copy and its holding PID.
+        text_proc = host.start(
+            ["-m", "agcoord"], ["--state-dir", str(host.state), "image", "list"]
+        )
+        out, err = text_proc.communicate(timeout=HANG_GUARD)
+        assert text_proc.returncode == 0, err
+        assert str(holder.pid) in out and "removing" in out
+
+
+def test_build_toolchain_applies_remaining_timeout_and_captures_stderr_on_tag(
+    tmp_path: Path,
+):
+    # Finding 10: build_toolchain(timeout=...) must enforce remaining timeout on tag
+    # and capture tag stderr.
+    checkout = tmp_path / "repo"
+    (checkout / ".agcoord").mkdir(parents=True)
+    (checkout / ".agcoord/Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    cfg = overflow_image.RepositoryOverflow(
+        dockerfile=checkout / ".agcoord/Dockerfile",
+        context=checkout / ".agcoord",
+        image=None,
+    )
+    slow_tag = tmp_path / "docker-slow-tag"
+    slow_tag.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = build ]; then echo "sha256:' + "a" * 64 + '"; exit 0; fi\n'
+        'if [ "$1" = tag ]; then sleep 2; exit 0; fi\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    slow_tag.chmod(0o755)
+    with pytest.raises(subprocess.TimeoutExpired):
+        overflow_image.build_toolchain(str(slow_tag), checkout, cfg, timeout=0.1)
+
+    fail_tag = tmp_path / "docker-fail-tag"
+    fail_tag.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = build ]; then echo "sha256:' + "a" * 64 + '"; exit 0; fi\n'
+        'if [ "$1" = tag ]; then echo "daemon tag refused" >&2; exit 1; fi\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fail_tag.chmod(0o755)
+    with pytest.raises(overflow_image.ExecutorError, match="daemon tag refused"):
+        overflow_image.build_toolchain(str(fail_tag), checkout, cfg, timeout=5.0)
+
+
+def test_remove_maps_concurrent_eviction_to_image_unknown(host: Host):
+    # Finding 11: TOCTOU between unlocked published() and locked _set_aside() must return
+    # image-unknown instead of image-remove-failed.
+    image_id = host.image("a")
+    host.prepared()
+    lock_fd = os.open(host.store / "store.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        removing = host.start(["-m", "agcoord"], host.arguments("remove", image_id[:12]))
+        wait_for_line(removing, "waiting")
+        # Simulate another process evicting the image while holding store.lock.
+        for directory, _names, _files in os.walk(host.store / image_id):
+            os.chmod(directory, 0o700)
+        shutil.rmtree(host.store / image_id)
+    finally:
+        os.close(lock_fd)
+    _out, err = removing.communicate(timeout=HANG_GUARD)
+    assert removing.returncode == 2
+    assert json.loads(err)["code"] == "image-unknown"

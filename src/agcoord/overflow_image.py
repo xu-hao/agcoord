@@ -654,8 +654,10 @@ def build_toolchain(
         return config.image
     assert config.dockerfile is not None
     context = config.context if config.context is not None else config.dockerfile.parent
+    deadline = None if timeout is None else time.monotonic() + timeout
     completed = subprocess.run(
         [tool, "build", "-q", "-f", str(config.dockerfile), str(context)],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         text=True,
         timeout=timeout,
@@ -664,8 +666,26 @@ def build_toolchain(
     if completed.returncode != 0 or not image_id:
         raise ExecutorError(f"cannot build the toolchain image from {config.dockerfile}")
     reference = f"agcoord-toolchain:{image_id[:24]}"
-    if subprocess.run([tool, "tag", image_id, reference]).returncode != 0:
-        raise ExecutorError("cannot tag the toolchain image")
+    tag_command = [tool, "tag", image_id, reference]
+    remaining: float | None = None
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise subprocess.TimeoutExpired(tag_command, timeout if timeout is not None else 0.0)
+    tagged = subprocess.run(
+        tag_command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        timeout=remaining,
+    )
+    if tagged.returncode != 0:
+        detail = tagged.stderr.strip()
+        raise ExecutorError(
+            f"cannot tag the toolchain image: {detail}" if detail else "cannot tag the toolchain image"
+        )
     return reference
 
 

@@ -34,6 +34,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import tempfile
 import time
 from typing import Callable, Iterator, Mapping, Sequence
 
@@ -41,7 +42,9 @@ from .overflow_image import ExecutorError, RepositoryOverflow, build_toolchain, 
 from .queue import CoordinatorError, _process_start_token, _same_process
 
 DIRECTORY = "images"
-#: The most the store holds unless the configuration says otherwise, as for gate trees.
+#: Owner-only configuration file beside ``config.json``, read only by ``agc image``.
+CONFIG_FILENAME = "images.json"
+#: The most the store holds unless ``images.json`` says otherwise, as for gate trees.
 DEFAULT_LIMIT = 20 * 1024**3
 #: An unpack leaves the disk at most this full, so that ``df``, which rounds up, stays below 90%.
 MAX_DISK_PERCENT = 89
@@ -117,6 +120,53 @@ def size_text(count: int) -> str:
     return f"{count / 1024**3:.2f} GiB"
 
 
+def image_config_path(state_dir: str | os.PathLike[str]) -> Path:
+    """Return the optional owner-only image-store configuration beside ``config.json``."""
+    return Path(state_dir) / CONFIG_FILENAME
+
+
+def load_image_store_limit(state_dir: str | os.PathLike[str]) -> int:
+    """Read ``image_store_limit`` from ``images.json``, or return :data:`DEFAULT_LIMIT`."""
+    path = image_config_path(state_dir)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return DEFAULT_LIMIT
+    except OSError as error:
+        raise CoordinatorError(
+            f"cannot read image store configuration {path}: {error}",
+            code="image-config-invalid",
+        ) from error
+    try:
+        document = json.loads(raw_text)
+    except json.JSONDecodeError as error:
+        raise CoordinatorError(
+            f"image store configuration {path} is not valid JSON: {error}",
+            code="image-config-invalid",
+        ) from error
+    if not isinstance(document, dict):
+        raise CoordinatorError(
+            f"image store configuration {path} must be one JSON object",
+            code="image-config-invalid",
+        )
+    unknown = sorted(set(document) - {"image_store_limit"})
+    if unknown:
+        raise CoordinatorError(
+            f"image store configuration {path} has unknown keys: {', '.join(unknown)}",
+            code="image-config-invalid",
+        )
+    if "image_store_limit" not in document:
+        return DEFAULT_LIMIT
+    value = document["image_store_limit"]
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value < 2**63:
+        raise CoordinatorError(
+            f"image store configuration {path} image_store_limit must be "
+            "a positive whole number of bytes",
+            code="image-config-invalid",
+        )
+    return value
+
+
 @dataclass(frozen=True)
 class _Image:
     """What the container tool says about an image."""
@@ -148,6 +198,7 @@ class Copy:
             "bytes": self.bytes,
             "last_used": moment.isoformat(timespec="seconds"),
             "processes": self.processes,
+            "published": self.published,
         }
 
 
@@ -161,6 +212,7 @@ class ImageStore:
         self.root = state_dir / DIRECTORY
         self.limit = DEFAULT_LIMIT if limit is None else limit
         self.say = say
+        self._held_locks: set[str] = set()
 
     # What ``agc image`` does
 
@@ -196,8 +248,22 @@ class ImageStore:
             ) from error
         return sorted(copies, key=lambda copy: copy.last_used, reverse=True)
 
+    def listed(self) -> list[Copy]:
+        """Return published images and any set-aside copies still held by live processes."""
+        try:
+            copies = [copy for copy in self._copies() if copy.published or copy.processes]
+        except OSError as error:
+            raise CoordinatorError(
+                f"cannot read {self.root}: {error}", code="image-store-unreadable"
+            ) from error
+        return sorted(copies, key=lambda copy: copy.last_used, reverse=True)
+
     def remove(self, prefix: str) -> str:
         """Delete the one image whose ID starts with the prefix, unless a process uses it."""
+        if not prefix.strip():
+            raise CoordinatorError(
+                f"no unpacked image starts with {prefix!r}", code="image-unknown"
+            )
         matches = [
             copy.image_id for copy in self.published() if copy.image_id.startswith(prefix)
         ]
@@ -216,6 +282,10 @@ class ImageStore:
             with self._locked("store", _Deadline(TIME_LIMIT)), _step("remove"):
                 lock = self._try_lock(image_id)
                 try:
+                    if not path.exists():
+                        raise CoordinatorError(
+                            f"no unpacked image starts with {prefix!r}", code="image-unknown"
+                        )
                     processes = _read_use(path)[1]
                     if lock is None or processes:
                         users = ", ".join(str(pid) for pid, _start in processes)
@@ -224,7 +294,13 @@ class ImageStore:
                             + (f" by process {users}" if users else ", being checked or unpacked"),
                             code="image-in-use",
                         )
-                    _delete_tree(self._set_aside(path))
+                    try:
+                        aside = self._set_aside(path)
+                    except FileNotFoundError as error:
+                        raise CoordinatorError(
+                            f"no unpacked image starts with {prefix!r}", code="image-unknown"
+                        ) from error
+                    _delete_tree(aside)
                 finally:
                     if lock is not None:
                         os.close(lock)
@@ -258,9 +334,16 @@ class ImageStore:
             unpacked = record is None
             if record is None:
                 with self._locked("store", deadline) as lock:
+                    if path.exists():
+                        with _step("check"):
+                            self.say(
+                                f"the copy of image {image.id[:12]} is damaged and will be unpacked again"
+                            )
+                            self._set_aside(path)
                     record = self._unpack(tool, image, lock, deadline)
-            with _step("check"):
-                _note_use(path)
+            else:
+                with _step("check"):
+                    _note_use(path)
         return {
             "image": image.id,
             "path": str(path / "rootfs"),
@@ -270,15 +353,13 @@ class ImageStore:
         }
 
     def _check(self, path: Path) -> dict[str, object] | None:
-        """Return the record of a copy whose files still match it, or None when there is none."""
+        """Return the record of a copy whose files still match it, or None when absent/damaged."""
         if not path.exists():
             return None
         record = _read_record(path)
         with contextlib.suppress(OSError):
             if record is not None and _listing(path / "rootfs")[0] == record["listing"]:
                 return record
-        self.say(f"the copy of image {path.name[:12]} is damaged and will be unpacked again")
-        self._set_aside(path)
         return None
 
     def _unpack(
@@ -307,6 +388,7 @@ class ImageStore:
                     "bytes": size,
                 }
                 (incoming / "image.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
+                _note_use(incoming)
                 # A rename can reach the disk before the files it publishes, so flush them first.
                 _run(["sync", "--file-system", str(incoming)], deadline.left())
                 incoming.rename(self.root / image.id)
@@ -324,56 +406,81 @@ class ImageStore:
         """
         container = self._container(image_id)
         _remove_container(tool, container)
-        processes: list[subprocess.Popen[str]] = []
-        try:
-            with _step("export"):
-                create = [tool, "create", "--name", container, "--network", "none"]
-                _run([*create, image_id, "true"], deadline.left())
-                export = subprocess.Popen(
-                    [tool, "export", container],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    text=True,
-                )
-                processes.append(export)
-            assert export.stdout is not None
-            unpack = subprocess.Popen(
-                # Without root nobody can create devices, and a sandbox brings its own.
-                ["tar", "-x", "-p", "--no-same-owner", "--anchored", "--exclude=dev/*",
-                 "--exclude=./dev/*", "-C", str(root)],
-                stdin=export.stdout,
-                stderr=subprocess.PIPE,
-                text=True,
-                errors="replace",
-                # While tar lives it holds the store's lock, even when this process is killed.
-                pass_fds=(lock,),
-            )  # fmt: skip
-            processes.append(unpack)
-            export.stdout.close()
-            while True:
-                try:
-                    errors = unpack.communicate(timeout=min(WATCH_INTERVAL, deadline.left()))[1]
-                    break
-                except subprocess.TimeoutExpired:
-                    if not deadline.left():
-                        raise
-                    # A tool may report less than it writes.
-                    if self._disk_room() < 0:
+        processes: list[subprocess.Popen[bytes]] = []
+        with tempfile.TemporaryFile() as export_stderr:
+            try:
+                with _step("export"):
+                    create = [tool, "create", "--name", container, "--network", "none"]
+                    _run([*create, image_id, "true"], deadline.left())
+                    export = subprocess.Popen(
+                        [tool, "export", container],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=export_stderr,
+                    )
+                    processes.append(export)
+                assert export.stdout is not None
+                unpack = subprocess.Popen(
+                    # Without root nobody can create devices, and a sandbox brings its own.
+                    ["tar", "-x", "-p", "--no-same-owner", "--anchored", "--exclude=dev/*",
+                     "--exclude=./dev/*", "-C", str(root)],
+                    stdin=export.stdout,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    # While tar lives it holds the store's lock, even when this process is killed.
+                    pass_fds=(lock,),
+                )  # fmt: skip
+                processes.append(unpack)
+                export.stdout.close()
+                while True:
+                    try:
+                        raw_errors = unpack.communicate(
+                            timeout=min(WATCH_INTERVAL, deadline.left())
+                        )[1]
+                        break
+                    except subprocess.TimeoutExpired:
+                        if not deadline.left():
+                            raise
+                        # A tool may report less than it writes.
+                        if self._disk_room() < 0:
+                            raise StepFailed(
+                                "unpack", f"the disk became more than {MAX_DISK_PERCENT}% full"
+                            ) from None
+                tar_errors = (raw_errors or b"").decode("utf-8", errors="replace").strip()
+
+                def read_export_errors() -> str:
+                    export_stderr.seek(0)
+                    return export_stderr.read().decode("utf-8", errors="replace").strip()
+
+                if unpack.returncode != 0:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        export.wait(timeout=min(1.0, deadline.left()))
+                    export_errors = read_export_errors()
+                    if (
+                        export.returncode not in (None, 0, -signal.SIGPIPE)
+                        and export_errors
+                        and "broken pipe" not in export_errors.lower()
+                        and "epipe" not in export_errors.lower()
+                    ):
                         raise StepFailed(
-                            "unpack", f"the disk became more than {MAX_DISK_PERCENT}% full"
-                        ) from None
-            with _step("export"):
-                status = export.wait(timeout=deadline.left())
-                # A broken pipe means that tar gave up first, so its own reason counts.
-                if status not in (0, -signal.SIGPIPE):
-                    raise ExecutorError(f"{tool} export exited {status}")
-            if unpack.returncode != 0:
-                raise StepFailed("unpack", errors.strip() or f"tar exited {unpack.returncode}")
-        finally:
-            for process in processes:
-                process.kill()
-                process.wait()
-            _remove_container(tool, container)
+                            "export", f"{tool} export exited {export.returncode}: {export_errors}"
+                        )
+                    raise StepFailed("unpack", tar_errors or f"tar exited {unpack.returncode}")
+                with _step("export"):
+                    status = export.wait(timeout=deadline.left())
+                    if status != 0:
+                        export_errors = read_export_errors()
+                        detail = (
+                            f"{tool} export exited {status}: {export_errors}"
+                            if export_errors
+                            else f"{tool} export exited {status}"
+                        )
+                        raise ExecutorError(detail)
+            finally:
+                for process in processes:
+                    process.kill()
+                    process.wait()
+                _remove_container(tool, container)
 
     def _container(self, image_id: str) -> str:
         """Name the container an unpack uses, so that the next caller can remove a leftover."""
@@ -407,13 +514,16 @@ class ImageStore:
             over_limit = sum(copy.bytes for copy in copies) + size - self.limit
             over_disk = (0 if unpacked else size) - self._disk_room()
             evicted = []
+            locked = set(self._held_locks)
             for copy in copies:
                 if max(over_limit, over_disk) <= 0:
                     break
-                lock = self._try_lock(copy.image_id)
-                if lock is None:
-                    continue  # Another process is about to use it.
-                held.callback(os.close, lock)
+                if copy.published and copy.image_id not in locked:
+                    lock = self._try_lock(copy.image_id)
+                    if lock is None:
+                        continue  # Another process is about to use it.
+                    held.callback(os.close, lock)
+                    locked.add(copy.image_id)
                 if _read_use(copy.path)[1]:
                     continue
                 evicted.append(copy)
@@ -433,7 +543,7 @@ class ImageStore:
                 )
             for copy in evicted:
                 self.say(f"removing image {copy.image_id[:12]}, the least recently used")
-                _delete_tree(self._set_aside(copy.path))
+                _delete_tree(self._set_aside(copy.path) if copy.published else copy.path)
 
     def _disk_room(self) -> int:
         """Return how many bytes may be written before the disk is too full."""
@@ -453,6 +563,8 @@ class ImageStore:
 
     def _set_aside(self, path: Path) -> Path:
         """Take a copy's name away. A process that already uses the copy keeps its files."""
+        if path.name.startswith(".removed-"):
+            return path
         aside = self.root / f".removed-{path.name}-{secrets.token_hex(4)}"
         path.rename(aside)
         # Otherwise a power loss could bring the name back after some files are gone.
@@ -490,9 +602,11 @@ class ImageStore:
                     raise StepFailed("wait", f"another process still holds {self.root / name}.lock")
                 time.sleep(LOCK_INTERVAL)
                 descriptor = self._try_lock(name)
+        self._held_locks.add(name)
         try:
             yield descriptor
         finally:
+            self._held_locks.discard(name)
             os.close(descriptor)
 
 
@@ -620,6 +734,8 @@ def _read_use(copy: Path) -> tuple[float, list[tuple[int, str]]]:
         users = [(int(pid), str(start)) for pid, start in document["processes"]]
         last_used = float(document["last_used"])
     except (OSError, ValueError, LookupError, TypeError):
+        with contextlib.suppress(OSError):
+            return copy.stat().st_mtime, []
         return 0.0, []
     return last_used, [(pid, start) for pid, start in users if _same_process(pid, start)]
 

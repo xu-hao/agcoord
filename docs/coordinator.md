@@ -231,8 +231,8 @@ its ordinary admitted profile.
 One JSON file, `config.json` in the state directory, configures the broker that owns that
 directory. It holds at most `capacities`, `bindings`, `cgroup_root`, `cgroup_io`,
 `database_timeout`, `land_gate_reuse_max_age`, `land_max_batch_size`, `stop_grace`,
-`preempt_after`, `native_broker`, `overflow_pools`, and `image_store_limit`; invalid JSON, a
-top-level value that is not an object,
+`preempt_after`, `native_broker`, and `overflow_pools`; invalid JSON, a top-level
+value that is not an object,
 an unknown key, a section that is not an object, or an empty `cgroup_root` is refused when the
 client or broker loads its configuration. When present, `cgroup_io` contains exactly one
 nonempty `paths` list of unique absolute strings. `database_timeout` is a positive finite number
@@ -247,13 +247,16 @@ broker lets running jobs finish before it interrupts them; `0` interrupts them a
 `preempt_after` is a finite number of seconds from `0` to `2147483.647` and is how long the
 oldest queued job that lacks only local capacity waits, counted from when it last entered the
 queue, before it may [preempt later checks](#first-fit-admission-and-preemption); it defaults
-to `300` seconds, independent of any overflow pool's `wait_threshold`. A `land` does not wait for it.
-`image_store_limit` is a positive whole number of bytes, defaults to `21474836480` (20 GiB), and
-bounds the disk that [unpacked repository images](#unpacked-repository-images) use together. Only
-the client uses it, but a client or broker from before this key refuses a file that contains it,
-so upgrade every client and the broker that share the state directory before you set it. An
+to `300` seconds, independent of any overflow pool's `wait_threshold`. A `land` does not wait for it. An
 absent file uses `/usr/libexec/agcoord/agcoord-broker`, requires its release trust policy, and
 defaults capacity to `jobs=2`.
+
+Only `agc image` reads the optional owner-only **`images.json`** beside `config.json`. Keeping it
+separate leaves `config.json` untouched for older clients, older brokers, and broker rollbacks.
+Use a JSON object with at most one key, `image_store_limit`: a positive whole number of bytes
+(default `21474836480`, 20 GiB) that bounds the disk that
+[unpacked repository images](#unpacked-repository-images) use together. Unknown keys, `null`, and
+non-positive or non-integer values are refused with `image-config-invalid`.
 
 `agc host config` prints the configuration this host would be given, and writes it with
 `--write`; it refuses to replace an existing file without `--force`, because a live owner keeps
@@ -1342,21 +1345,26 @@ minutes in total, waiting for other processes included. Then `prepare` prints on
 `AGCoord: incident:` line that names the step, and exits with status 125. It offers nothing in place
 of the image. A missing or invalid declaration is refused at once with exit status 2.
 
-**The limit.** All copies together stay within `image_store_limit` bytes (20 GiB by default) of the
-[configuration file](#coordinator-owned-gate-trees). When a new image does not fit, the images used
-least recently are deleted first. An image that a live process uses is never deleted. An unpack also
-has to leave the disk at most 89% full, so that `df` shows less than 90%. Both bounds are checked
-before anything is written, with the size that the container tool reports. The unpacked files can
-take more space than that, so the disk is watched during the unpack and both bounds are checked
-again before the copy is published.
+**The limit.** All copies together stay within `image_store_limit` bytes (20 GiB by default),
+configured in the optional owner-only `images.json` beside `config.json`
+([host configuration](#coordinator-owned-gate-trees)). When a new image does not fit, the images
+used least recently are deleted first. An image that a live process uses is never deleted. An unpack
+also has to leave the disk at most 89% full, so that `df` shows less than 90%. Both bounds are
+checked before anything is written, with the size that the container tool reports. The unpacked
+files can take more space than that, so the disk is watched during the unpack and both bounds are
+checked again before the copy is published.
 
 A process uses a copy from the moment it has prepared it until it ends. For `agc image prepare` at
 a shell that is the command itself, so nothing protects a copy that you go on to use by hand, except
 that it is the most recently used one.
 
-**`list`** shows each image with its size on disk, its last use, and whether a process uses it.
-With `--json` it prints `images`, a list of objects with `image` (the content ID), `bytes`,
-`last_used` and `processes` (the PIDs of the live processes that use it).
+**`list`** shows each published image with its size on disk, its last use, and whether a process
+uses it (along with the holding PIDs). It also shows set-aside copies (for example a damaged copy
+that was replaced) while live processes still hold them, marked as `yes, removing (<pids>)` so
+operators can see every copy that counts against the limit. With `--json` it prints `images`, a
+list of objects with `image` (the content ID), `bytes`, `last_used`, `processes` (the PIDs of the
+live processes that use it), and `published` (`true` for published copies, `false` for in-use
+set-aside copies).
 
 **`remove`** deletes one image, given its content ID or the start of it. It refuses an image in use.
 
