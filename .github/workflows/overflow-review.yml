@@ -12,3 +12,19 @@ jobs:
       - run: cargo fetch --locked
       - name: Reproduce overflow regressions before producer changes
         run: cargo test --locked -j 2 -p agcoord-broker --test scheduler overflow_memory_ -- --test-threads=1
+  executor-regressions:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[test]'
+      - name: Reproduce executor regressions before producer changes
+        run: >-
+          python -m pytest -q
+          tests/test_overflow_ssh.py::test_unmeasured_ssh_uses_no_management_helper
+          tests/test_overflow_gcp_batch.py::test_batch_prepare_failure_is_refusal_not_command_verdict
+          tests/test_overflow_gcp_batch.py::test_batch_missing_telemetry_has_bounded_requests_and_no_final_sleep
+          tests/test_overflow_memory.py::test_expired_attempt_recovery_removes_owned_container_even_after_exit
+          tests/test_overflow_memory.py::test_prepared_parent_schedules_destination_expiry_without_an_observer
