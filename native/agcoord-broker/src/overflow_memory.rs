@@ -100,7 +100,11 @@ fn identity(pool: &Pool, environment: &BTreeMap<String, String>) -> (String, boo
             let module = pool.executor.get(1).is_some_and(|s| s == "-m");
             // Standard console scripts keep their shebang/launcher across an in-place
             // package upgrade. Inspect their imported AGCoord code as for python -m.
-            let source = std::fs::read_to_string(&path).unwrap_or_default();
+            let mut source = String::new();
+            if !module && let Ok(file) = std::fs::File::open(&path) {
+                use std::io::Read;
+                let _ = file.take(16384).read_to_string(&mut source);
+            }
             let console =
                 !module && (source.contains("from agcoord") || source.contains("import agcoord"));
             let interpreter = if module {
