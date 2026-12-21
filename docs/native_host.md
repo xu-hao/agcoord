@@ -529,19 +529,26 @@ renders a stacked label with its profiles in sorted order, so a sandboxed proces
 `agcoord-admitted//&agcoord-bwrap-child//&agcoord-job (enforce)`. Only the fixed `/usr/bin/bwrap`
 path is widened: a program of that name reached through another mount namespace is named under a
 distinct disconnected prefix and never matches the rule, and submitted code that is not
-`/usr/bin/bwrap` still cannot create a user namespace at all. The `/usr/bin/bwrap` transition keeps
-the environment (matching the upstream profile), so the sandbox sees the job's variables such as
-`TMPDIR` unless Bubblewrap is told otherwise. All seven profiles use explicit enforce mode and broad
-enumerated host permissions; `default_allow` is not accepted because Ubuntu 24.04 implements it as
-an unconfined profile that does not apply these denials. Activation fails closed unless every one of
-the seven domains is loaded in enforce mode.
+`/usr/bin/bwrap` still cannot create a user namespace at all. The `/usr/bin/bwrap` transition
+preserves the job environment, including `TMPDIR` when the broker provisions managed scratch.
+Bubblewrap can change the environment it passes to the sandbox.
+
+The `agcoord-bwrap` profile permits executable file mappings only under `/usr`, `/lib`, `/lib32`,
+and `/lib64` (GHSA-2q67-5qq7-735h). To block mappings from job-controlled paths, the host must
+ensure that admitted jobs have no write access anywhere in these trees, including `/usr/local`.
+`LD_PRELOAD` and `LD_AUDIT` can still name system libraries that are mappable within the allowed
+trees. All seven profiles use explicit enforce mode and broad enumerated host permissions.
+Activation fails closed unless all seven are loaded in enforce mode. Ubuntu 24.04 implements
+`default_allow` as an unconfined profile, which cannot enforce these restrictions.
 
 Bubblewrap itself is an optional host package. AGCoord neither requires nor installs it; without
 `/usr/bin/bwrap` the `agcoord-bwrap` domains are inert and every other boundary is unchanged.
 Install it (`sudo apt-get install bubblewrap`) only on hosts whose admitted jobs build sandboxes.
 The enforced-host probe exercises the widening when `/usr/bin/bwrap` is present and prints
 `bubblewrap sandbox widening verified`; otherwise it prints that the widening was not exercised
-and still proves the user-namespace denial.
+and still proves the user-namespace denial. When a C compiler is also available, the probe checks
+that a benign preload library runs under the ordinary job profile, that the Bubblewrap loader
+reports a mapping failure for the same library, and that Bubblewrap still runs the sandbox command.
 
 Within the admitted user namespace, `stat(2)` reports the host-root-owned installed binary with
 the overflow UID because host root is intentionally absent from the one-entry identity map. The

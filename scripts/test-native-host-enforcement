@@ -46,6 +46,62 @@ else
     printf 'bubblewrap is not installed; sandbox widening not exercised\n'
 fi
 
+# The preload constructor exits with a distinctive status as soon as it runs. An ordinary exec
+# under the job profile proves the fixture works on this filesystem. Under the bwrap profile
+# the loader must report a mapping failure and Bubblewrap must still build the sandbox.
+compiler=$(command -v cc || command -v gcc || true)
+if [[ -x "$bwrap" && -n "$compiler" ]]; then
+    preload_dir=$(mktemp -d)
+    trap 'rm -rf -- "$preload_dir"' EXIT
+    cat >"$preload_dir/preload.c" <<'PRELOAD'
+#include <unistd.h>
+__attribute__((constructor)) static void probe(void) {
+    _exit(42);
+}
+PRELOAD
+    preload="$preload_dir/preload.so"
+    if ! "$compiler" -shared -fPIC -o "$preload" "$preload_dir/preload.c"; then
+        printf 'could not build the bubblewrap preload probe library\n' >&2
+        exit 1
+    fi
+
+    preload_status=0
+    LD_PRELOAD="$preload" /usr/bin/true || preload_status=$?
+    if [[ "$preload_status" != 42 ]]; then
+        printf 'preload positive control returned %s, expected 42 from the constructor\n' \
+            "$preload_status" >&2
+        exit 1
+    fi
+
+    # Exercise the loader on bwrap itself and keep LD_PRELOAD out of the sandbox payload.
+    # Glibc continues after rejecting the mapping. Require its diagnostic so a loader that
+    # silently ignored LD_PRELOAD could never pass the probe.
+    bwrap_status=0
+    LC_ALL=C LD_PRELOAD="$preload" "$bwrap" --unshare-user --ro-bind / / \
+        --unsetenv LD_PRELOAD /usr/bin/true 2>"$preload_dir/bwrap.stderr" || bwrap_status=$?
+    if [[ "$bwrap_status" == 42 ]]; then
+        printf 'the preload probe constructor ran in the bwrap profile\n' >&2
+        exit 1
+    elif [[ "$bwrap_status" != 0 ]]; then
+        cat "$preload_dir/bwrap.stderr" >&2
+        printf 'bubblewrap failed during the preload probe with status %s\n' "$bwrap_status" >&2
+        exit 1
+    fi
+    mapping_error='failed to map segment from shared object'
+    if ! grep -Fq -- "object '$preload' from LD_PRELOAD cannot be preloaded ($mapping_error)" \
+        "$preload_dir/bwrap.stderr"; then
+        cat "$preload_dir/bwrap.stderr" >&2
+        printf 'the loader did not report an executable-mapping failure for the probe library\n' >&2
+        exit 1
+    fi
+
+    rm -rf -- "$preload_dir"
+    trap - EXIT
+    printf 'bubblewrap preload injection refused\n'
+elif [[ -x "$bwrap" ]]; then
+    printf 'no C compiler available; bubblewrap preload injection not exercised\n'
+fi
+
 if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) != 1 ]]; then
     printf 'Ubuntu unprivileged-user-namespace restriction is disabled\n' >&2
     exit 1
