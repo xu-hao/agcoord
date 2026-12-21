@@ -1,0 +1,14 @@
+name: Overflow review regression proof
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  native-regressions:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: ./scripts/install-rust-toolchain
+      - run: cargo fetch --locked
+      - name: Reproduce overflow regressions before producer changes
+        run: cargo test --locked -j 2 -p agcoord-broker --test scheduler overflow_memory_ -- --test-threads=1
