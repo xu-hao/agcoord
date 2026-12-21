@@ -996,3 +996,16 @@ def test_batch_missing_telemetry_has_bounded_requests_and_no_final_sleep(cloud: 
     assert calls and all(timeout is not None and 0 < timeout <= 5 for timeout in calls)
     assert clock[0] <= 5
     assert len(sleeps) < len(calls), 'no sleep after the final lookup'
+
+
+def test_batch_oom_before_first_poll_still_collects_its_hit(cloud: Cloud):
+    result = cloud.state / 'early-oom-reading'
+    cloud.answer('states', ['FAILED'])
+    cloud.answer('memory-readings', [{'limit': MEMORY, 'peak': MEMORY, 'oom_kill': 1}])
+    (cloud.state / 'exit-code').write_text('137')
+    completed = cloud.run('true', AGCOORD_OVERFLOW_READING=str(result),
+                          AGCOORD_OVERFLOW_ATTEMPT='early-oom')
+    assert completed.returncode == 137, completed.stderr
+    assert json.loads(result.read_text())['oom_kill'] == 1
+    stages = (cloud.state / 'stages.log').read_text().splitlines()
+    assert stages.index('running') < stages.index('command-finished')
