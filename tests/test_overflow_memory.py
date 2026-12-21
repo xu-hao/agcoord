@@ -247,3 +247,50 @@ def test_pool_learning_incident_is_visible_in_tui(available):
         assert 'learning unavailable' in text
         assert 'memory.peak unavailable' in text
         assert '2030-01-01T00:30:00Z' in text
+
+
+@pytest.mark.parametrize('exited', [False, True])
+def test_expired_attempt_recovery_removes_owned_container_even_after_exit(tmp_path, monkeypatch, exited):
+    """An executor crash leaves Docker metadata after the child cgroup disappears."""
+    import sys
+    from agcoord.overflow_memory import PARENT_SCRIPT
+    binary = tmp_path / 'bin'; binary.mkdir()
+    removed = tmp_path / 'removed'
+    programs = {
+        'id': '#!/bin/sh\necho 0\n',
+        'systemctl': '''#!/bin/sh
+case "$1" in
+list-units) printf '%s\\n' agcoordold.slice agcoordlive.slice agcoordother.slice;;
+show) case "$2" in
+agcoordold.slice) echo agcoord-memory-expiry=100;;
+agcoordlive.slice) echo agcoord-memory-expiry=300;;
+agcoordother.slice) echo unrelated;; esac;;
+stop) echo "$2" >> "$REMOVED";;
+esac
+''',
+        'docker': f'''#!{sys.executable}
+import json,os,sys
+args=sys.argv[1:]
+if args[0]=='info': print('systemd')
+elif args[0]=='ps':
+ assert '-a' in args or '--all' in args, 'recovery must include exited containers'
+ print('owned\\nlive\\nforeign')
+elif args[0]=='inspect':
+ name=args[-1]
+ unit='agcoordold.slice' if name in ['owned','foreign'] else 'agcoordlive.slice'
+ labels={{'agcoord.memory-owner':'v1','agcoord.memory-unit':unit}} if name!='foreign' else {{}}
+ print(json.dumps([{{'Id':name,'Config':{{'Labels':labels}},'HostConfig':{{'CgroupParent':unit}},'State':{{'Running':{not exited!r}}}}}]))
+elif args[0]=='rm':
+ with open(os.environ['REMOVED'],'a') as f: f.write(args[-1]+'\\n')
+else: raise SystemExit(1)
+''',
+    }
+    for name, body in programs.items():
+        (binary/name).write_text(body); (binary/name).chmod(0o755)
+    uptime=tmp_path/'uptime'; uptime.write_text('200.00 0.00\n')
+    monkeypatch.setenv('PATH',str(binary)+os.pathsep+os.environ['PATH'])
+    monkeypatch.setenv('REMOVED',str(removed))
+    result=subprocess.run(['sh','-c',PARENT_SCRIPT.replace('/proc/uptime',str(uptime)),
+                           'test','prune','agcoordtest.slice','0','docker'], capture_output=True)
+    assert result.returncode==0, result.stderr
+    assert set(removed.read_text().splitlines())=={'owned','agcoordold.slice'}
