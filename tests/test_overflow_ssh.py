@@ -207,7 +207,7 @@ elif remote and argv[0] == "rmi" and argv[1] != "-f":
     images = load("images.json", {})
     images.pop(argv[1], None)
     store("images.json", images)
-elif remote and argv[:2] == ["rm", "-f"]:
+elif remote and argv[:2] == ["rm", "-f"] and (state / "prepare-ok").exists():
     (state / "run-blocks").unlink(missing_ok=True)
 elif not remote and argv[0] == "tag":
     # This machine's own images: each tag and the image it names.
