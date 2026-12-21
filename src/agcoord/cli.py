@@ -6,30 +6,32 @@ import argparse
 import importlib
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import shutil
 import sys
-from typing import Callable, Iterable, TextIO
+from collections.abc import Callable, Iterable
+from pathlib import Path
+from typing import TextIO
 
 from . import __version__
+from .claims import format_claims
 from .config import config_path
 from .native_host import (
     compare_versions,
     host_config,
     install_native_host,
     install_user_broker,
-    upgrade_native_host,
     recover_native_host,
+    upgrade_native_host,
 )
 from .queue import (
+    EXIT_COORDINATOR_UNREACHABLE,
+    EXIT_INTERRUPTED,
     RUN_ID_ENV,
     CoordinatorClient,
     CoordinatorError,
     CoordinatorUnreachable,
-    EXIT_COORDINATOR_UNREACHABLE,
-    EXIT_INTERRUPTED,
     LogText,
     TmpfsClaimError,
     _report_interruption,
@@ -45,14 +47,12 @@ from .queue import (
     wait,
 )
 from .repo_config import REFUSED_CODE, RepoConfig, load_repo_config
-from .claims import format_claims
 from .resources import (
     ResourceContractError,
     placement_summary,
     resource_enforcement_summary,
     validate_resource_bindings,
 )
-
 
 #: Overflow executors: subcommand -> (module with ``main``, help text).  The broker starts
 #: one as a placed job's worker; each is an optional adapter loaded only when used.
@@ -231,15 +231,21 @@ def _format_run_show(row: dict) -> str:
     exit_code = row["exit_status"] if row.get("exit_status") is not None else "—"
     lines.extend(
         [
-            f"Gate exit: {gate_exit} · Exit: {exit_code} · "
-            f"Failure reason: {row.get('failure_reason') or '—'}",
+            (
+                f"Gate exit: {gate_exit} · Exit: {exit_code} · "
+                f"Failure reason: {row.get('failure_reason') or '—'}"
+            ),
             f"Checkout: {row['checkout']}",
-            f"Caller PID: {row['caller_pid']} · "
-            f"Worker PID: {row['worker_pid'] if row.get('worker_pid') is not None else '—'} · "
-            f"Log: {row['log_bytes']} bytes",
-            f"Created: {row['created_at']} · "
-            f"Started: {row.get('started_at') or '—'} · "
-            f"Finished: {row.get('finished_at') or '—'}",
+            (
+                f"Caller PID: {row['caller_pid']} · "
+                f"Worker PID: {row['worker_pid'] if row.get('worker_pid') is not None else '—'} · "
+                f"Log: {row['log_bytes']} bytes"
+            ),
+            (
+                f"Created: {row['created_at']} · "
+                f"Started: {row.get('started_at') or '—'} · "
+                f"Finished: {row.get('finished_at') or '—'}"
+            ),
             f"Command: {shlex.join(row['command'])}",
         ]
     )
@@ -740,7 +746,12 @@ def _image(
     emit: Callable[[object], None] | None,
     out: TextIO,
 ) -> int:
-    from .image_store import ImageStore, ImageUnavailable, load_image_store_limit, size_text
+    from .image_store import (
+        ImageStore,
+        ImageUnavailable,
+        load_image_store_limit,
+        size_text,
+    )
     from .overflow_image import (
         EXIT_NO_VERDICT,
         PlacementRefused,
@@ -789,12 +800,15 @@ def _image(
         print(f"{'IMAGE':<12}  {'SIZE':>10}  {'LAST USED':<25}  IN USE", file=out)
         for copy in copies:
             pids = ", ".join(str(pid) for pid in copy.processes)
+            size = size_text(copy.bytes) if copy.bytes is not None else "unknown"
+            if copy.size_source == "recorded":
+                size += " (recorded)"
             if copy.processes:
                 in_use = f"yes ({pids})" if copy.published else f"yes, removing ({pids})"
             else:
                 in_use = "no"
             print(
-                f"{copy.image_id[:12]}  {size_text(copy.bytes):>10}  "
+                f"{copy.image_id[:12]}  {size:>10}  "
                 f"{copy.as_dict()['last_used']}  {in_use}",
                 file=out,
             )

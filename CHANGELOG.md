@@ -21,6 +21,9 @@ versioning; dates use ISO 8601.
 - Fixed: image store size checks use allocated blocks and keep damaged copies visible and
   eligible for removal. A file disappearing during the scan no longer drops the copy from limit
   accounting. A silent shell-wrapped SIGPIPE is reported as an unpack failure when extraction fails.
+- Fixed: `agc image prepare` stops with an incident naming any copy it cannot measure for
+  admission, counts hard links once and checks actual disk space after eviction. `agc image list`
+  labels recorded or unknown sizes and shows the current users when an image is replaced.
 - Fixed: harden how an admitted job starts Bubblewrap. The `agcoord-bwrap` AppArmor profile
   now permits executable file mappings only under `/usr`, `/lib`, `/lib32`, and `/lib64`. To
   prevent job-controlled libraries from running with the sandbox builder's namespace and capability

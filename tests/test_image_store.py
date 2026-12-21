@@ -7,21 +7,21 @@ import fcntl
 import io
 import json
 import os
-from pathlib import Path
 import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tarfile
+from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Iterator
 
 import pytest
-
-from agcoord import cli, config as broker_config_module, image_store, overflow_image
-
 from conftest import HANG_GUARD, caller_environment
+
+from agcoord import cli, image_store, overflow_image
+from agcoord import config as broker_config_module
 
 #: Stands in for Docker. ``images/KEY`` holds one image, where KEY is the first 24 digits of its
 #: content ID and the tag of every reference to it; ``remote/KEY`` holds one only a pull can get.
@@ -763,14 +763,224 @@ def test_prepare_can_evict_a_copy_with_missing_rootfs(host: Host):
     assert host.copies() == [next_image]
 
 
+@pytest.mark.parametrize("during_unpack", [False, True])
+def test_incomplete_scan_of_grown_copy_stops_admission(
+    host: Host, clock: Clock, monkeypatch: pytest.MonkeyPatch, capfd, during_unpack: bool
+):
+    damaged = host.image("a")
+    with host.in_use() as holder:
+        size = int(host.listed()[damaged]["bytes"])
+        root = host.store / damaged / "rootfs"
+        (root / "bin/visible").write_bytes(b"x" * size)
+        hidden = root / "private"
+        hidden.chmod(0o700)
+        (hidden / "extra").write_bytes(b"x" * (2 * size))
+        # Neither the record nor the visible files reveal that this copy fills the store.
+        host.set_limit(int(host.listed()[damaged]["bytes"]))
+        # A tool reporting zero leaves the first check exactly at the limit.
+        new = host.image("b", size=0 if during_unpack else size)
+        incoming = host.store / f".incoming-{new}"
+        scandir = os.scandir
+
+        def deny_subtree(path):
+            if (
+                not isinstance(path, int)
+                and os.fsdecode(path) == str(hidden)
+                and (not during_unpack or incoming.exists())
+            ):
+                raise PermissionError("cannot read subtree")
+            return scandir(path)
+
+        monkeypatch.setattr(image_store.os, "scandir", deny_subtree)
+        assert cli.main(host.prepare_arguments()) == 125
+        error = incident(capfd.readouterr().err)
+        assert "step room failed on attempt 3 of 3" in error
+        assert damaged[:12] in error and "remove" in error and "retry" in error
+        assert host.calls("export") == (4 if during_unpack else 1)
+        assert host.copies() == [damaged]
+        assert cli.main(host.arguments("list")) == 0
+        [copy] = json.loads(capfd.readouterr().out)["images"]
+        assert copy["image"] == damaged and copy["processes"] == [holder.pid]
+    assert cli.main(host.arguments("remove", damaged)) == 0
+    assert host.prepared()["image"] == new
+
+
+@pytest.mark.parametrize("record", [True, False])
+def test_failed_measurement_is_identified_in_list_and_does_not_block_removal(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capfd, record: bool
+):
+    damaged = host.image("a")
+    size = host.prepared()["bytes"]
+    path = host.store / damaged
+    if not record:
+        (path / "image.json").unlink()
+    scandir = os.scandir
+
+    def fail_scan(directory):
+        if not isinstance(directory, int) and os.fsdecode(directory) == str(path / "rootfs"):
+            raise OSError("read failed")
+        return scandir(directory)
+
+    monkeypatch.setattr(image_store.os, "scandir", fail_scan)
+    assert cli.main(host.arguments("list")) == 0
+    [copy] = json.loads(capfd.readouterr().out)["images"]
+    assert copy["image"] == damaged and copy["bytes"] == (size if record else None)
+    assert copy.get("size_source") == ("recorded" if record else "unknown")
+    assert cli.main(["--state-dir", str(host.state), "image", "list"]) == 0
+    assert copy["size_source"] in capfd.readouterr().out
+    assert cli.main(host.arguments("remove", damaged)) == 0
+    assert host.copies() == []
+
+
+def test_reuse_needs_no_measurement_of_another_unreadable_copy(
+    host: Host, clock: Clock, monkeypatch: pytest.MonkeyPatch, capfd
+):
+    other = host.image("a")
+    host.prepared()
+    wanted = host.image("b")
+    host.prepared()
+    root = host.store / other / "rootfs"
+    scandir = os.scandir
+
+    def deny_other(path):
+        if not isinstance(path, int) and os.fsdecode(path) == str(root):
+            raise PermissionError("cannot read other copy")
+        return scandir(path)
+
+    monkeypatch.setattr(image_store.os, "scandir", deny_other)
+    assert cli.main(host.prepare_arguments()) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["image"] == wanted and result["unpacked"] is False
+    assert host.calls("export") == 2
+
+
+@pytest.mark.parametrize("damage", ["missing", "shrunken", "linked", "open"])
+def test_disk_pressure_cannot_be_paid_with_unreleased_blocks(
+    host: Host, clock: Clock, monkeypatch: pytest.MonkeyPatch, capfd, damage: str
+):
+    with monkeypatch.context() as large:
+        large.setitem(FILES, "data/large", b"x" * (512 * 1024))
+        old = host.image("a")
+    assert int(host.prepared()["bytes"]) >= 512 * 1024
+    root = host.store / old / "rootfs"
+    data = root / "data/large"
+    new = host.image("b")
+    incoming = host.store / f".incoming-{new}"
+
+    # Only the unpack puts the disk 40 blocks past the threshold. Even if evicted,
+    # the old copy can release at most 16 blocks while the large file stays allocated.
+    def disk(_path):
+        free = 70 if incoming.exists() else 900
+        if not (host.store / old).exists():
+            free += 16
+        return SimpleNamespace(f_frsize=4096, f_blocks=1000, f_bfree=free, f_bavail=free)
+
+    with data.open("rb") if damage == "open" else contextlib.nullcontext():
+        if damage == "missing":
+            root.rename(host.state / "elsewhere")
+        elif damage == "shrunken":
+            data.write_bytes(b"")
+        elif damage == "linked":
+            os.link(data, host.state / "other-link")
+        monkeypatch.setattr(image_store.os, "statvfs", disk)
+        assert cli.main(host.prepare_arguments()) == 125
+        error = incident(capfd.readouterr().err)
+        assert "step room failed" in error and "89%" in error
+        assert new not in host.copies() and not incoming.exists()
+        if damage != "open":
+            assert host.copies() == [old]
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_disk_room_after_eviction_must_be_confirmed_before_export(
+    host: Host, clock: Clock, monkeypatch: pytest.MonkeyPatch, capfd, released: bool
+):
+    old = host.image("a")
+    host.prepared()
+    new = host.image("b", size=8192)
+
+    def disk(_path):
+        # Exactly 89% full until the filesystem actually returns the blocks.
+        free = 120 if released and not (host.store / old).exists() else 110
+        return SimpleNamespace(f_frsize=4096, f_blocks=1000, f_bfree=free, f_bavail=free)
+
+    monkeypatch.setattr(image_store.os, "statvfs", disk)
+    if released:
+        assert cli.main(host.prepare_arguments()) == 0
+        assert host.copies() == [new]
+        assert host.calls("export") == 2
+    else:
+        assert cli.main(host.prepare_arguments()) == 125
+        assert "89%" in incident(capfd.readouterr().err)
+        assert host.calls("export") == 1
+        assert new not in host.copies()
+
+
+def test_disk_room_at_publication_includes_the_copy_records(
+    host: Host, clock: Clock, monkeypatch: pytest.MonkeyPatch, capfd
+):
+    image_id = host.image("a")
+    incoming = host.store / f".incoming-{image_id}"
+
+    def disk(_path):
+        free = 109 if (incoming / "use.json").exists() else 900
+        return SimpleNamespace(f_frsize=4096, f_blocks=1000, f_bfree=free, f_bavail=free)
+
+    monkeypatch.setattr(image_store.os, "statvfs", disk)
+    assert cli.main(host.prepare_arguments()) == 125
+    assert "89%" in incident(capfd.readouterr().err)
+    assert host.copies() == []
+
+
+@pytest.mark.parametrize("command", ["list", "prepare"])
+def test_last_hard_link_is_not_charged_again_after_unlink(
+    host: Host, clock: Clock, monkeypatch: pytest.MonkeyPatch, capfd, command: str
+):
+    old = host.image("a")
+    size = int(host.prepared()["bytes"])
+    directory = host.store / old / "rootfs/bin"
+    first, second = directory / "first", directory / "second"
+    first.write_bytes(b"x" * 65536)
+    os.link(first, second)
+    expected = size + first.stat().st_blocks * 512
+    scandir = os.scandir
+
+    def unlink_between_links(path):
+        if not isinstance(path, int) and os.fsdecode(path) == str(directory) and first.exists():
+            with scandir(path) as scan:
+                entries = {entry.name: entry for entry in scan}
+
+            def children():
+                yield entries["first"]
+                first.unlink()
+                yield entries["second"]
+                yield entries["tool"]
+
+            return contextlib.nullcontext(children())
+        return scandir(path)
+
+    monkeypatch.setattr(image_store.os, "scandir", unlink_between_links)
+    if command == "list":
+        assert cli.main(host.arguments("list")) == 0
+        assert json.loads(capfd.readouterr().out)["images"][0]["bytes"] == expected
+    else:
+        host.set_limit(expected + size)
+        new = host.image("b", size=size)
+        assert cli.main(host.prepare_arguments()) == 0
+        assert host.copies() == [old, new]
+    assert not first.exists() and second.stat().st_nlink == 1
+
+
 @pytest.mark.parametrize("command", ["list", "prepare"])
 def test_a_mid_scan_unlink_counts_the_remaining_live_copy(
     host: Host, clock: Clock, monkeypatch: pytest.MonkeyPatch, capfd, command: str
 ):
     image_id = host.image("a")
     with host.in_use():
-        size = int(host.listed()[image_id]["bytes"])
         directory = host.store / image_id / "rootfs/bin"
+        # The remaining tree is larger than the unpack record.
+        (directory / "extra").write_bytes(b"x" * 65536)
+        size = int(host.listed()[image_id]["bytes"])
         transient = directory / "transient"
         scandir = os.scandir
 
@@ -800,6 +1010,52 @@ def test_a_mid_scan_unlink_counts_the_remaining_live_copy(
         assert "step room failed" in incident(capfd.readouterr().err)
         assert host.calls("export") == 1
         assert host.copies() == [image_id]
+
+
+@pytest.mark.parametrize("change", ["new-entry", "growing-link", "growing-file"])
+def test_growth_during_the_last_scan_cannot_slip_past_the_limit(
+    host: Host, clock: Clock, monkeypatch: pytest.MonkeyPatch, capfd, change: str
+):
+    old = host.image("a")
+    with host.in_use():
+        directory = host.store / old / "rootfs/bin"
+        if change == "growing-link":
+            os.link(directory / "tool", directory / "second")
+        size = int(host.listed()[old]["bytes"])
+        host.set_limit(2 * size)
+        new = host.image("b", size=size)
+        incoming = host.store / f".incoming-{new}"
+        scandir = os.scandir
+        changed = False
+
+        def grow_after_first_entry(path):
+            if (
+                not changed
+                and incoming.exists()
+                and not isinstance(path, int)
+                and os.fsdecode(path) == str(directory)
+            ):
+                with scandir(path) as scan:
+                    entries = list(scan)
+
+                def children():
+                    nonlocal changed
+                    yield entries[0]
+                    changed = True
+                    if change == "new-entry":
+                        (directory / "extra").write_bytes(b"x" * size)
+                        os.utime(directory, (1, 1))
+                    else:
+                        (directory / "tool").write_bytes(b"x" * size)
+                    yield from entries[1:]
+
+                return contextlib.nullcontext(children())
+            return scandir(path)
+
+        monkeypatch.setattr(image_store.os, "scandir", grow_after_first_entry)
+        assert cli.main(host.prepare_arguments()) == 125
+        assert "step room failed" in incident(capfd.readouterr().err)
+        assert changed and host.copies() == [old]
 
 
 def test_only_the_new_copy_is_hashed_during_unpack_and_list_does_not_hash(
@@ -871,6 +1127,36 @@ def test_copy_that_disappears_after_sizing_is_not_listed(
     monkeypatch.setattr(image_store, "_read_use", remove_before_reading_use)
     store = image_store.ImageStore(host.state, limit=None, say=print)
     assert getattr(store, method)() == []
+
+
+@pytest.mark.parametrize("method", ["listed", "published"])
+def test_same_id_republication_lists_the_replacement_and_its_user(
+    host: Host, monkeypatch: pytest.MonkeyPatch, method: str
+):
+    image_id = host.image("a")
+    host.prepared()
+    path = host.store / image_id
+    (path / "rootfs/bin/extra").write_bytes(b"x" * 65536)
+    old = path.rename(host.state / "old")
+    with host.in_use() as holder:
+        expected = host.listed()[image_id]
+        assert expected["processes"] == [holder.pid]
+        replacement = path.rename(host.state / "replacement")
+        old.rename(path)
+        read_use = image_store._read_use
+
+        def publish_after_gap(copy):
+            if copy == path and replacement.exists():
+                path.rename(old)
+                use = read_use(copy)
+                replacement.rename(path)
+                return use
+            return read_use(copy)
+
+        monkeypatch.setattr(image_store, "_read_use", publish_after_gap)
+        store = image_store.ImageStore(host.state, limit=None, say=print)
+        assert [copy.as_dict() for copy in getattr(store, method)()] == [expected]
+        assert not replacement.exists()
 
 
 # Regression tests for review findings 1-11
@@ -975,7 +1261,7 @@ def test_damaged_copy_waits_for_store_lock_before_set_aside(host: Host):
 def test_image_store_limit_lives_in_images_json_and_rejects_null(host: Host):
     # Findings 3 & 8: image_store_limit belongs in images.json beside config.json,
     # config.json stays strict without image_store_limit, and null is rejected.
-    first = host.image("a")
+    host.image("a")
     size = int(host.prepared()["bytes"])
     (host.state / "images.json").write_text(
         json.dumps({"image_store_limit": 2 * size}), encoding="utf-8"
