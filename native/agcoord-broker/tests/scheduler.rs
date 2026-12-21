@@ -19487,3 +19487,48 @@ fn overflow_memory_mixed_tmpfs_envelope_survives_admission_retry_and_restart() {
     restart_learned_overflow(&mut fixture, pools, GIB);
     assert_eq!(status(&fixture.state, "mixed-envelope")["status"], "passed");
 }
+
+#[test]
+fn overflow_memory_page_rounding_never_exceeds_submitted_ceiling() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "valid");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"rounded", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":16*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh"], "wait_threshold":86400,"max_runtime":600
+        }]),
+        GIB,
+    );
+    let result = submit_with_resources_and_environment(
+        &fixture.state,
+        &Submission {
+            run_id: "page-rounded",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &fixture.checkout,
+            command: fixture.command(),
+            gate_run_id: None,
+        },
+        &[
+            ("cpu", 1),
+            ("memory", 8 * GIB),
+            ("tmpfs", 8 * GIB + 1),
+            ("tmpfs_inodes", 128),
+        ],
+        &[
+            ("_AGCOORD_OVERFLOW", "1"),
+            ("_AGCOORD_RUNTIMES", r#"["rounded"]"#),
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        snapshot(&fixture.state).unwrap()["overflow_pools"][0]["waiting"]["memory"],
+        8 * GIB
+    );
+}
