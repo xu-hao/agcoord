@@ -1149,8 +1149,7 @@ def test_batch_late_logs_relayed_when_preparation_set(cloud: Cloud, measured: bo
     assert completed.stdout == "235 passed in 0.4s\n"
 
 
-@pytest.mark.parametrize("declared", [False, True])
-@pytest.mark.parametrize("measured", [False, True])
+@pytest.mark.parametrize(("declared", "measured"), [(False, False), (True, False), (True, True)])
 def test_batch_missing_uid_submit_fails_closed(cloud: Cloud, monkeypatch, declared: bool, measured: bool):
     from agcoord import overflow_gcp_batch as batch, overflow_memory
 
@@ -1160,8 +1159,6 @@ def test_batch_missing_uid_submit_fails_closed(cloud: Cloud, monkeypatch, declar
         monkeypatch.setenv("AGCOORD_OVERFLOW_PREPARATION", str(prep_path))
         if measured:
             monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(cloud.state / "reading"))
-    elif measured:
-        return
 
     original_run = batch.Gcloud.run
 
