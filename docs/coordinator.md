@@ -1426,8 +1426,10 @@ also has to leave the disk at most 89% full, so that `df` shows less than 90%. B
 checked before anything is written, with the size that the container tool reports. The unpacked
 files can take more space than that, so the disk is watched during the unpack and both bounds are
 checked again before the copy is published.
-Sizes used for the limit and `list` come from the files currently on disk, including a damaged
-copy held by a process after it is set aside. A grown held copy can prevent a replacement from
+Sizes used for the limit and `list` come from the blocks currently allocated to each copy, with
+hard links within a copy counted once. A file that disappears during the scan is skipped. If a
+copy's root filesystem is missing or cannot be fully read, the store uses the bytes it could count,
+with the recorded size as a lower bound when available. A grown held copy can prevent a replacement from
 being published until the holding process exits.
 
 A process uses a copy from the moment it has prepared it until it ends. For `agc image prepare` at

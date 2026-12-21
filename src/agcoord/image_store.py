@@ -251,7 +251,9 @@ class ImageStore:
     def listed(self) -> list[Copy]:
         """Return published images and any set-aside copies still held by live processes."""
         try:
-            copies = [copy for copy in self._copies() if copy.published or copy.processes]
+            copies = [
+                copy for copy in self._copies(include_idle=False) if copy.published or copy.processes
+            ]
         except OSError as error:
             raise CoordinatorError(
                 f"cannot read {self.root}: {error}", code="image-store-unreadable"
@@ -264,9 +266,16 @@ class ImageStore:
             raise CoordinatorError(
                 f"no unpacked image starts with {prefix!r}", code="image-unknown"
             )
-        matches = [
-            copy.image_id for copy in self.published() if copy.image_id.startswith(prefix)
-        ]
+        try:
+            matches = [
+                image_id
+                for path, image_id in self._copy_paths()
+                if path.name == image_id and image_id.startswith(prefix) and path.is_dir()
+            ]
+        except OSError as error:
+            raise CoordinatorError(
+                f"cannot read {self.root}: {error}", code="image-store-unreadable"
+            ) from error
         if not matches:
             raise CoordinatorError(
                 f"no unpacked image starts with {prefix!r}", code="image-unknown"
@@ -458,6 +467,7 @@ class ImageStore:
                     export_errors = read_export_errors()
                     if (
                         export.returncode not in (None, 0, -signal.SIGPIPE)
+                        and not (export.returncode == 128 + signal.SIGPIPE and not export_errors)
                         and "broken pipe" not in export_errors.lower()
                         and "epipe" not in export_errors.lower()
                     ):
@@ -489,18 +499,23 @@ class ImageStore:
 
     # What the store holds
 
-    def _copies(self) -> list[Copy]:
-        copies = []
+    def _copy_paths(self) -> Iterator[tuple[Path, str]]:
         for path in self.root.iterdir() if self.root.exists() else ():
             name = _COPY_NAME.fullmatch(path.name)
-            if name is None:
+            if name is not None:
+                yield path, name[1]
+
+    def _copies(self, *, include_idle: bool = True) -> list[Copy]:
+        copies = []
+        for path, image_id in self._copy_paths():
+            if not include_idle and path.name != image_id and not _read_use(path)[1]:
                 continue
-            with contextlib.suppress(FileNotFoundError):  # Removed since it was listed.
-                size = _listing(path / "rootfs")[2]
-                assert isinstance(size, int)
-                last_used, processes = _read_use(path)
+            size = _copy_size(path)
+            last_used, processes = _read_use(path)
+            # An unlocked reader may race with a rename or deletion during the scan.
+            if path.is_dir():
                 users = [pid for pid, _start in processes]
-                copies.append(Copy(path, name[1], size, last_used, users))
+                copies.append(Copy(path, image_id, size, last_used, users))
         return copies
 
     def _make_room(self, size: int, *, unpacked: bool) -> None:
@@ -687,6 +702,43 @@ def _listing(root: Path) -> tuple[str, int, int]:
                 linked.add(details.st_ino)
             blocks += details.st_blocks
     return digest.hexdigest(), entries, blocks * 512
+
+
+def _copy_size(copy: Path) -> int:
+    """Count allocated bytes, falling back to the unpack record for an incomplete tree."""
+    root = os.fspath(copy / "rootfs")
+    pending = [root]
+    linked = set()
+    blocks = 0
+    incomplete = False
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as scan:
+                for entry in scan:
+                    try:
+                        details = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(details.st_mode):
+                        pending.append(entry.path)
+                    elif details.st_nlink > 1:
+                        inode = (details.st_dev, details.st_ino)
+                        if inode in linked:
+                            continue
+                        linked.add(inode)
+                    blocks += details.st_blocks
+        except FileNotFoundError:
+            if directory == root:
+                incomplete = True
+        except (PermissionError, NotADirectoryError):
+            incomplete = True
+    size = blocks * 512
+    if incomplete and (record := _read_record(copy)) is not None:
+        recorded_bytes = record["bytes"]
+        assert isinstance(recorded_bytes, int)
+        return max(size, recorded_bytes)
+    return size
 
 
 def _open_directories(root: Path, mode: int) -> None:
