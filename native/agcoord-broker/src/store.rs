@@ -3907,13 +3907,7 @@ pub fn report_overflow_stage(paths: &Paths, request: &OverflowStageRequest) -> R
     let pool = verified_overflow_executor(&connection, &owner, &run, request)?;
     let now = crate::overflow::clock(&connection, &paths.state_dir)?;
     let at = if request.stage == "command-finished" {
-        crate::overflow_memory::record_finished(
-            &connection,
-            &run,
-            &pool,
-            request.exit_status,
-            &now,
-        )?
+        crate::overflow_memory::record_finished(&connection, &run, &pool, request, &now)?
     } else {
         if request.exit_status.is_some() {
             return Err(AppError::new(

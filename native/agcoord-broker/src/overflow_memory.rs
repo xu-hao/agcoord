@@ -470,11 +470,12 @@ pub fn record_finished(
     connection: &Connection,
     run: &RunRecord,
     pool: &Pool,
-    exit_status: Option<i64>,
+    request: &crate::store::OverflowStageRequest,
     now: &str,
 ) -> Result<Option<String>> {
     use crate::error::AppError;
-    let code = exit_status
+    let code = request
+        .exit_status
         .filter(|code| (0..=255).contains(code))
         .ok_or_else(|| {
             AppError::new(
@@ -488,7 +489,7 @@ pub fn record_finished(
             "command finished after its bound",
         ));
     }
-    let changed=connection.execute("UPDATE overflow_memory_attempts SET finished_at=COALESCE(finished_at,?2),exit_status=COALESCE(exit_status,?3) WHERE run_id=?1 AND (exit_status IS NULL OR exit_status=?3) AND EXISTS (SELECT 1 FROM overflow_placements WHERE run_id=?1 AND settled=0 AND running_at IS NOT NULL)",params![run.run_id,now,code]).map_err(map_database_error)?;
+    let changed=connection.execute("UPDATE overflow_memory_attempts SET finished_at=COALESCE(finished_at,?2),exit_status=COALESCE(exit_status,?3),collector_pid=COALESCE(collector_pid,?4),collector_token=COALESCE(collector_token,?5) WHERE run_id=?1 AND (exit_status IS NULL OR exit_status=?3) AND EXISTS (SELECT 1 FROM overflow_placements WHERE run_id=?1 AND settled=0 AND running_at IS NOT NULL)",params![run.run_id,now,code,request.owner_pid,request.owner_start_token]).map_err(map_database_error)?;
     if changed != 1 {
         return Err(AppError::new(
             "broker-overflow-stage-invalid",
@@ -524,4 +525,18 @@ pub fn finish_collection(connection: &Connection, run: &RunRecord) -> Result<Opt
     }
     connection.execute("UPDATE runs SET cancel_requested=0,cancel_requested_at=NULL,failure_reason=NULL WHERE run_id=?1 AND failure_reason=?2",params![run.run_id,crate::overflow::COLLECTION_EXCEEDED]).map_err(map_database_error)?;
     Ok(code)
+}
+
+/// A land worker can continue preflight or run another gate after its executor
+/// exits. The collector's grace belongs to that process, not the enclosing land.
+pub fn clear_finished_land_collector(connection: &Connection, run_id: &str) -> Result<()> {
+    let collector: Option<(u32,String)> = connection.query_row(
+        "SELECT collector_pid,collector_token FROM overflow_memory_attempts JOIN runs USING(run_id) WHERE run_id=?1 AND kind='land' AND finished_at IS NOT NULL",
+        params![run_id], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(map_database_error)?;
+    if let Some((pid, token)) = collector
+        && !crate::platform::same_process(pid, &token)
+    {
+        connection.execute("UPDATE overflow_memory_attempts SET finished_at=NULL,exit_status=NULL,collector_pid=NULL,collector_token=NULL WHERE run_id=?1 AND collector_pid=?2 AND collector_token=?3",params![run_id,pid,token]).map_err(map_database_error)?;
+    }
+    Ok(())
 }
