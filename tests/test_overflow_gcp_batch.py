@@ -1009,3 +1009,51 @@ def test_batch_oom_before_first_poll_still_collects_its_hit(cloud: Cloud):
     assert json.loads(result.read_text())['oom_kill'] == 1
     stages = (cloud.state / 'stages.log').read_text().splitlines()
     assert stages.index('running') < stages.index('command-finished')
+
+
+def test_measured_batch_command_exit123_is_not_preparation_refusal(cloud: Cloud):
+    result = cloud.state / 'memory-result'
+    cloud.answer('states', ['RUNNING', 'FAILED'])
+    (cloud.state / 'exit-code').write_text('123')
+    completed = cloud.run('sh', '-c', 'exit 123', AGCOORD_OVERFLOW_READING=str(result),
+                          AGCOORD_OVERFLOW_ATTEMPT='legitimate-123')
+    assert completed.returncode == 123, completed.stderr
+    assert not result.exists(), 'a command verdict is never a preparation refusal'
+    assert 'command-finished' in (cloud.state / 'stages.log').read_text().splitlines()
+
+
+def test_measured_batch_reading_write_error_keeps_success(cloud: Cloud, monkeypatch):
+    from agcoord import overflow_gcp_batch as batch, overflow_memory
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(cloud.state/'memory'))
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'write-error')
+    monkeypatch.setattr(batch, 'report_stage', lambda *args, **kwargs: True)
+    cloud.answer('memory-readings', [{'limit':MEMORY,'peak':200000000,'oom_kill':0}])
+    def fail(*args):
+        raise OSError('optional .memory.next write failed')
+    monkeypatch.setattr(overflow_memory, 'write', fail)
+    assert cloud.run_in_process(monkeypatch, batch, 'true') == 0
+
+
+def test_measured_batch_fast_task_lookup_failure_is_not_refusal(cloud: Cloud, monkeypatch):
+    from agcoord import overflow_gcp_batch as batch
+    from agcoord.overflow_image import ExecutorError
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(cloud.state/'memory'))
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'lookup-error')
+    cloud.answer('states', ['FAILED'])
+    def fail(*args, **kwargs):
+        raise ExecutorError('task lookup timed out')
+    monkeypatch.setattr(batch.BatchJob, 'exit_status', fail)
+    assert cloud.run_in_process(monkeypatch, batch, 'true') != 123
+
+
+def test_measured_batch_defers_flush_until_final_collection():
+    from agcoord.overflow_gcp import follow_job
+    events = []
+    states = iter(['RUNNING', 'SUCCEEDED'])
+    follow_job(state=lambda: next(states), relay=lambda: events.append('relay'),
+               finished={'SUCCEEDED'}, poll_interval=1, sleep=lambda _: None,
+               say=lambda _: None, has_pending=lambda: True,
+               flush=lambda: events.append('flush'), on_state=lambda _: None,
+               drain_finished=False)
+    assert 'relay' in events
+    assert 'flush' not in events, 'final collection must see earlier sequence numbers'
