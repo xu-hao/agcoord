@@ -351,6 +351,7 @@ pub struct OwnerInfo {
     pub resource_bindings: BTreeMap<String, Binding>,
     pub resource_capabilities: Value,
     pub local_runtime: crate::overflow::Runtime,
+    pub local_image: bool,
     pub overflow_pools: Vec<Pool>,
 }
 
@@ -373,6 +374,7 @@ pub struct SubmitRequest {
     pub caller_pid: u32,
     pub command: Vec<String>,
     pub environment: BTreeMap<String, String>,
+    pub local_image: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2137,6 +2139,7 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
         Some(value) => crate::overflow::parse_local_runtime_json(value, &capacities)?,
         None => crate::overflow::Runtime::local(capacities.clone(), BTreeSet::new()),
     };
+    let local_image = fields.get("local_image").is_some_and(|value| *value == "1");
     // An owner without overflow pools, or one that predates them, publishes none.
     let overflow_pools = fields
         .get("overflow_pools")
@@ -2165,6 +2168,7 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
         resource_bindings,
         resource_capabilities,
         local_runtime,
+        local_image,
         overflow_pools,
     })
 }
@@ -2197,6 +2201,7 @@ pub fn inspect(paths: &Paths, include_starting: bool) -> Result<Value> {
                 "privileged": owner.local_runtime.privileged,
                 "capabilities": owner.local_runtime.capabilities,
             },
+            "local_image": owner.local_image,
             "overflow_pools": owner.overflow_pools.iter().map(Pool::to_value).collect::<Vec<_>>(),
         })
     });
@@ -2931,6 +2936,7 @@ pub fn public_run(
     attempts: Option<&crate::preempt::Attempts>,
     scope: &crate::overflow::PlacementScope,
     claims: Value,
+    local_image: Option<&crate::local_image::RunLocalImage>,
 ) -> Value {
     let publication = run.publication_adapter.as_ref().map(|adapter| {
         json!({
@@ -2987,6 +2993,8 @@ pub fn public_run(
     result["claim_learning"] = claims["enabled"].clone();
     result["memory_retry"] = claims["retried"].clone();
     result["memory_retry_receipt"] = claims["retry_receipt"].clone();
+    result["local_image"] = json!(local_image.is_some());
+    result["local_image_id"] = json!(local_image.and_then(|record| record.image_id.as_deref()));
     result
 }
 
@@ -3268,6 +3276,14 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             .chain(recent_runs.iter().copied())
             .map(|run| run.run_id.as_str()),
     )?;
+    let local_images = crate::local_image::load_many(
+        &connection,
+        active
+            .iter()
+            .chain(&queued)
+            .chain(recent_runs.iter().copied())
+            .map(|run| run.run_id.as_str()),
+    )?;
     let mut batch_cache: BTreeMap<i64, (String, Value)> = BTreeMap::new();
     let mut active_public = Vec::with_capacity(active.len());
     for run in &active {
@@ -3282,6 +3298,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
             crate::claims::decision(&connection, run)?,
+            local_images.get(&run.run_id),
         );
         row["memory_learning"] =
             crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
@@ -3313,6 +3330,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
             crate::claims::decision(&connection, run)?,
+            local_images.get(&run.run_id),
         );
         row["memory_learning"] =
             crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
@@ -3333,6 +3351,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
             crate::claims::decision(&connection, run)?,
+            local_images.get(&run.run_id),
         );
         row["memory_learning"] =
             crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
@@ -3440,6 +3459,7 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
     let mut batch_cache = BTreeMap::new();
     let batch = batch_for_run_cached(connection, &run, &mut batch_cache)?;
     let overflow_clock = crate::overflow::clock(connection, &paths.state_dir)?;
+    let local_image = crate::local_image::load(connection, &run.run_id)?;
     let mut result = public_run(
         paths,
         &run,
@@ -3461,6 +3481,7 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
         Some(&attempts),
         &crate::overflow::placement_scopes(connection, [run.run_id.as_str()])?[&run.run_id],
         crate::claims::decision(connection, &run)?,
+        local_image.as_ref(),
     );
     result["memory_learning"] =
         crate::overflow_memory::row_state(connection, &result, &overflow_pools)?;
@@ -3958,6 +3979,48 @@ fn verified_overflow_executor(
     Ok(pool.unwrap())
 }
 
+/// Record a local-image executor's stage report (`enter` or `unavailable`) for the run it carries.
+pub fn report_local_image_stage(
+    paths: &Paths,
+    request: &crate::local_image::LocalImageStageRequest,
+) -> Result<Value> {
+    let _owner = owner_info(paths)?;
+    let connection = open_protocol5(paths)?;
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(map_database_error)?;
+    let run = load_run(&connection, &request.run_id)?;
+    let local_image = crate::local_image::load(&connection, &run.run_id)?;
+    let admitted = run.status == "running"
+        && !run.cancel_requested
+        && local_image.is_some()
+        && run.worker_pid.is_some()
+        && run.worker_start_token.is_some()
+        && same_worker_process(run.worker_pid, run.worker_start_token.as_deref())
+        && same_process(request.owner_pid, &request.owner_start_token)
+        && is_descendant_process(
+            request.owner_pid,
+            &request.owner_start_token,
+            run.worker_pid.unwrap(),
+            run.worker_start_token.as_deref().unwrap(),
+        );
+    if !admitted {
+        return Err(AppError::new(
+            "broker-local-image-stage-refused",
+            format!(
+                "caller is not a live descendant of local-image run {} while it runs",
+                request.run_id
+            ),
+        ));
+    }
+    let timestamp = now(&connection)?;
+    let at = crate::local_image::record_stage(&connection, &run.run_id, request, &timestamp)?;
+    connection
+        .execute_batch("COMMIT")
+        .map_err(map_database_error)?;
+    Ok(json!({"run_id": run.run_id, "stage": request.stage, "at": at}))
+}
+
 pub fn request_child_cpu_lease(paths: &Paths, request: &ChildLeaseRequest) -> Result<Value> {
     let _owner = owner_info(paths)?;
     if !identifier_valid(&request.lease_id)
@@ -4421,6 +4484,30 @@ fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<(
             ));
         }
     }
+    if request.local_image {
+        if request.kind != "check" {
+            return Err(AppError::new(
+                "broker-submission-invalid",
+                "--local-image is currently supported only for check submissions",
+            ));
+        }
+        let executor_python = request.environment.get(crate::local_image::PYTHON_ENV);
+        if executor_python
+            .is_none_or(|path| !Path::new(path).is_absolute() || !Path::new(path).is_file())
+        {
+            return Err(AppError::new(
+                "broker-submission-invalid",
+                "local-image submission requires an absolute existing Python executor",
+            ));
+        }
+        let contract = resource_contract(&request.resources, &owner.resource_bindings)?;
+        if !contract_has_scratch(&contract) {
+            return Err(AppError::new(
+                "local-image-scratch-required",
+                "--local-image requires a bounded scratch claim (tmpfs or project-quota) for /tmp",
+            ));
+        }
+    }
     if !request.checkout.is_absolute() || !request.checkout.is_dir() {
         return Err(AppError::new(
             "broker-submission-invalid",
@@ -4672,6 +4759,9 @@ fn insert_request(
             ],
         )
         .map_err(map_database_error)?;
+    if request.local_image {
+        crate::local_image::record_requested(connection, &request.run_id)?;
+    }
     crate::overflow::record_placement_scope(
         connection,
         &request.run_id,
@@ -5104,6 +5194,7 @@ pub fn clear(paths: &Paths) -> Result<Value> {
         .map_err(map_database_error)?;
     crate::preempt::forget_cleared(&connection)?;
     crate::overflow::forget_cleared(&connection)?;
+    crate::local_image::forget_cleared(&connection)?;
     set_metadata(&connection, "last_activity", &now(&connection)?)?;
     connection
         .execute_batch("COMMIT")
@@ -5167,16 +5258,22 @@ pub fn reset_pool(paths: &Paths, pool_name: &str) -> Result<Value> {
     }
 }
 
+/// Whether a resource contract declares a bounded tmpfs or project-quota scratch provider.
+fn contract_has_scratch(contract: &Value) -> bool {
+    contract.as_object().is_some_and(|entries| {
+        entries.values().any(|entry| {
+            entry.get("mode").and_then(Value::as_str) != Some("admission-only")
+                && (entry.get("kind").and_then(Value::as_str) == Some("tmpfs")
+                    || entry.get("backend").and_then(Value::as_str)
+                        == Some(crate::project_quota::PROJECT_QUOTA_BACKEND))
+        })
+    })
+}
+
 /// Whether the run declared a tmpfs or project-quota scratch provider, in which case the
 /// recorded worker is the coordinator's launcher and the command is its direct child.
 fn scratch_policy_declared(run: &RunRecord) -> bool {
-    run.resource_contract.as_object().is_some_and(|entries| {
-        entries.values().any(|entry| {
-            entry.get("kind").and_then(Value::as_str) == Some("tmpfs")
-                || entry.get("backend").and_then(Value::as_str)
-                    == Some(crate::project_quota::PROJECT_QUOTA_BACKEND)
-        })
-    })
+    contract_has_scratch(&run.resource_contract)
 }
 
 /// Whether `pid`, proven by `token`, is this run's admitted worker as the command sees it:

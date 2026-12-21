@@ -59,6 +59,8 @@ ROW_KEYS = {
     "claim_learning",
     "memory_retry",
     "memory_retry_receipt",
+    "local_image",
+    "local_image_id",
     "resource_contract",
     "resource_receipt",
     "blocked_by",

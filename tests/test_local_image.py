@@ -1,0 +1,782 @@
+"""Behavioral tests for `agc run --local-image` (#627)."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+
+import pytest
+
+from agcoord import cli, image_store, local_image, tui
+from agcoord.queue import CoordinatorClient, CoordinatorError, wait
+from conftest import RunningCoordinator, wait_for, write_broker_config
+
+IMAGE_ID = "ab" * 32
+GIT = shutil.which("git") or "git"
+
+
+def _git(repo: Path, *args: str) -> str:
+    completed = subprocess.run(
+        [GIT, "-C", str(repo), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout.strip()
+
+
+def _init_repo(path: Path, overflow_config: dict | None = None) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-b", "main")
+    _git(path, "config", "user.name", "AGCoord test")
+    _git(path, "config", "user.email", "agcoord@example.invalid")
+    (path / "tracked.txt").write_text("hello\n", encoding="utf-8")
+    if overflow_config is not None:
+        (path / ".agcoord").mkdir(exist_ok=True)
+        (path / ".agcoord/overflow.json").write_text(
+            json.dumps(overflow_config), encoding="utf-8"
+        )
+    _git(path, "add", ".")
+    _git(path, "commit", "-m", "initial")
+    return path
+
+
+def _shared_libraries(binary: Path) -> list[Path]:
+    """Return absolute shared-library paths needed by ``binary`` via ldd."""
+    completed = subprocess.run(
+        ["ldd", str(binary)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        return []
+    libs: list[Path] = []
+    for line in completed.stdout.splitlines():
+        parts = line.strip().split()
+        for token in parts:
+            if token.startswith("/") and Path(token).is_file():
+                libs.append(Path(token))
+                break
+    return libs
+
+
+def _build_minimal_rootfs_tar(
+    dest: Path,
+    *,
+    uid: int = 1000,
+    gid: int = 1000,
+    user_name: str = "builder",
+    home: str = "/home/builder",
+) -> None:
+    """Create a real runnable rootfs tar using busybox (or /bin/sh) and its shared libs."""
+    busybox = shutil.which("busybox")
+    shell_bin = Path(busybox) if busybox else Path("/bin/sh")
+    assert shell_bin.is_file(), "need busybox or /bin/sh to build test rootfs"
+
+    added_dirs: set[str] = set()
+    added_files: set[str] = set()
+
+    def add_dir(archive: tarfile.TarFile, rel: str, mode: int = 0o755) -> None:
+        rel = rel.strip("/")
+        if not rel or rel in added_dirs:
+            return
+        parent = str(Path(rel).parent)
+        if parent not in ("", "."):
+            add_dir(archive, parent)
+        info = tarfile.TarInfo(rel)
+        info.type = tarfile.DIRTYPE
+        info.mode = mode
+        archive.addfile(info)
+        added_dirs.add(rel)
+
+    def add_bytes(archive: tarfile.TarFile, rel: str, data: bytes, mode: int = 0o644) -> None:
+        rel = rel.lstrip("/")
+        if rel in added_files:
+            return
+        parent = str(Path(rel).parent)
+        if parent not in ("", "."):
+            add_dir(archive, parent)
+        info = tarfile.TarInfo(rel)
+        info.size = len(data)
+        info.mode = mode
+        archive.addfile(info, io.BytesIO(data))
+        added_files.add(rel)
+
+    def add_symlink(archive: tarfile.TarFile, rel: str, target: str) -> None:
+        rel = rel.lstrip("/")
+        if rel in added_files:
+            return
+        parent = str(Path(rel).parent)
+        if parent not in ("", "."):
+            add_dir(archive, parent)
+        info = tarfile.TarInfo(rel)
+        info.type = tarfile.SYMTYPE
+        info.linkname = target
+        info.mode = 0o777
+        archive.addfile(info)
+        added_files.add(rel)
+
+    def add_host_file(archive: tarfile.TarFile, host_path: Path, rel: str) -> None:
+        resolved = host_path.resolve()
+        data = resolved.read_bytes()
+        mode = 0o755 if os.access(resolved, os.X_OK) else 0o644
+        add_bytes(archive, rel, data, mode=mode)
+
+    with tarfile.open(dest, "w") as archive:
+        for d in ("bin", "usr/bin", "etc", "tmp", "workspace", "proc", "dev", "sys", home.lstrip("/")):
+            add_dir(archive, d)
+
+        if busybox:
+            add_host_file(archive, shell_bin, "bin/busybox")
+            for lib in _shared_libraries(shell_bin):
+                add_host_file(archive, lib, str(lib).lstrip("/"))
+            for applet in (
+                "sh", "env", "id", "pwd", "ls", "cat", "touch", "sleep", "mkdir",
+                "rm", "cp", "dd", "head", "tr", "true", "false", "echo", "printf",
+                "grep", "sort", "wc", "test", "[",
+            ):
+                add_symlink(archive, f"bin/{applet}", "busybox")
+        else:
+            for tool_name in ("sh", "env", "id", "pwd", "ls", "cat", "touch", "sleep", "mkdir", "rm", "dd", "true", "false"):
+                found = shutil.which(tool_name)
+                if found:
+                    p = Path(found)
+                    add_host_file(archive, p, f"bin/{tool_name}")
+                    for lib in _shared_libraries(p):
+                        add_host_file(archive, lib, str(lib).lstrip("/"))
+
+        # Provide a custom tool in /image/bin to prove PATH comes from the image.
+        add_bytes(
+            archive,
+            "image/bin/imgtool",
+            b"#!/bin/sh\necho imgtool-1.2.3\n",
+            mode=0o755,
+        )
+        add_bytes(
+            archive,
+            "etc/passwd",
+            (
+                f"root:x:0:0:root:/root:/bin/sh\n"
+                f"{user_name}:x:{uid}:{gid}:{user_name}:{home}:/bin/sh\n"
+            ).encode("utf-8"),
+            mode=0o644,
+        )
+        add_bytes(
+            archive,
+            "etc/group",
+            f"root:x:0:\n{user_name}:x:{gid}:\n".encode("utf-8"),
+            mode=0o644,
+        )
+        add_bytes(archive, "etc/resolv.conf", b"", mode=0o644)
+        add_bytes(archive, "etc/hosts", b"", mode=0o644)
+
+
+FAKE_DOCKER = """#!/bin/sh
+here=$(dirname "$0")
+printf '%s\\n' "$1" >>"$here/calls"
+case "$1" in
+image)
+    cat "$here/image.json"
+    ;;
+create)
+    exit 0
+    ;;
+rm)
+    exit 0
+    ;;
+export)
+    if [ -e "$here/fail-export" ]; then
+        echo "simulated export failure" >&2
+        exit 1
+    fi
+    cat "$here/rootfs.tar"
+    ;;
+*)
+    exit 0
+    ;;
+esac
+"""
+
+
+def _make_fake_docker(
+    root: Path,
+    *,
+    image_id: str = IMAGE_ID,
+    env: list[str] | None = None,
+    user: str = "builder",
+    working_dir: str = "/",
+    fail_export: bool = False,
+) -> Path:
+    tool_dir = root / "fake-docker"
+    tool_dir.mkdir(parents=True, exist_ok=True)
+    docker = tool_dir / "docker"
+    docker.write_text(FAKE_DOCKER, encoding="utf-8")
+    docker.chmod(0o755)
+    _build_minimal_rootfs_tar(tool_dir / "rootfs.tar")
+    image_doc = [
+        {
+            "Id": f"sha256:{image_id}",
+            "Size": (tool_dir / "rootfs.tar").stat().st_size,
+            "Config": {
+                "Env": env if env is not None else ["PATH=/image/bin:/bin", "FROM_IMAGE=yes"],
+                "User": user,
+                "WorkingDir": working_dir,
+            },
+        }
+    ]
+    (tool_dir / "image.json").write_text(json.dumps(image_doc), encoding="utf-8")
+    if fail_export:
+        (tool_dir / "fail-export").write_text("1\n", encoding="utf-8")
+    return tool_dir
+
+
+def _bwrap_available() -> bool:
+    if not os.access(local_image.BWRAP, os.X_OK):
+        return False
+    probe = subprocess.run(
+        [local_image.BWRAP, "--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return probe.returncode == 0
+
+
+def _start_scratch_broker(
+    tmp_path: Path,
+    *,
+    capacities: dict[str, int] | None = None,
+) -> tuple[RunningCoordinator, CoordinatorClient, Path, Path]:
+    fixture = tmp_path / "quota-fs"
+    state = fixture / "state"
+    state.mkdir(parents=True)
+    write_broker_config(
+        state,
+        bindings={
+            "disk": {
+                "backend": "project-quota",
+                "kind": "storage",
+                "mode": "required",
+                "unit": "bytes",
+            },
+            "disk_inodes": {
+                "backend": "project-quota",
+                "kind": "inodes",
+                "mode": "required",
+                "unit": "inodes",
+            },
+        },
+    )
+    running = RunningCoordinator(
+        state,
+        capacities=capacities
+        or {"jobs": 2, "cpu": 2, "disk": 64 * 1024 * 1024, "disk_inodes": 4096},
+        options=["--project-quota-fixture", str(fixture)],
+    )
+    client = running.start()
+    return running, client, state, fixture
+
+
+def _log_text(client: CoordinatorClient, run_id: str) -> str:
+    return base64.b64decode(client.log(run_id)["data"]).decode("utf-8", errors="replace")
+
+
+def _submit_env(tool_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {
+        "PATH": f"{tool_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": "/submitter/home/should/not/leak",
+        "SUBMITTER_SECRET": "do-not-expose",
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
+def test_local_image_refuses_missing_scratch_and_invalid_declaration(tmp_path: Path):
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        # 1. Missing .agcoord/overflow.json
+        no_decl = _init_repo(tmp_path / "no-decl")
+        with pytest.raises(CoordinatorError) as exc_info:
+            client.submit(
+                ["/bin/true"],
+                checkout=str(no_decl),
+                label="missing declaration",
+                resources={"cpu": 1, "disk": 1024 * 1024, "disk_inodes": 64},
+                local_image=True,
+            )
+        assert exc_info.value.code == "image-declaration-invalid"
+
+        # 2. Invalid .agcoord/overflow.json
+        bad_decl = _init_repo(tmp_path / "bad-decl", overflow_config={"bogus": 1})
+        with pytest.raises(CoordinatorError) as exc_info:
+            client.submit(
+                ["/bin/true"],
+                checkout=str(bad_decl),
+                label="invalid declaration",
+                resources={"cpu": 1, "disk": 1024 * 1024, "disk_inodes": 64},
+                local_image=True,
+            )
+        assert exc_info.value.code == "image-declaration-invalid"
+
+        # 3. Missing scratch claim clearly names what to claim
+        valid_repo = _init_repo(tmp_path / "valid", overflow_config={"image": "toolchain:test"})
+        with pytest.raises(CoordinatorError) as exc_info:
+            client.submit(
+                ["/bin/true"],
+                checkout=str(valid_repo),
+                label="missing scratch",
+                resources={"cpu": 1},
+                local_image=True,
+            )
+        assert exc_info.value.code == "local-image-scratch-required"
+        assert "--resource disk=<bytes>" in str(exc_info.value)
+    finally:
+        running.stop()
+
+
+def test_local_image_refuses_broker_without_local_image_support(tmp_path: Path, monkeypatch):
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        original_ensure = client._ensure_broker
+
+        def older_owner(*args, **kwargs):
+            owner = dict(original_ensure(*args, **kwargs))
+            owner.pop("local_image", None)
+            return owner
+
+        monkeypatch.setattr(client, "_ensure_broker", older_owner)
+        with pytest.raises(CoordinatorError) as exc_info:
+            client.submit(
+                ["/bin/true"],
+                checkout=str(repo),
+                label="older broker refusal",
+                resources={"cpu": 1, "disk": 1024 * 1024, "disk_inodes": 64},
+                local_image=True,
+            )
+        assert exc_info.value.code == "broker-local-image-unsupported"
+        assert "upgrade the broker" in str(exc_info.value)
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_process_contract_hides_git_and_matches_container(tmp_path: Path):
+    running, client, state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        probe_script = (
+            "printf 'UID=%s\\nGID=%s\\nPWD=%s\\nUMASK=%s\\nPATH=%s\\nHOME=%s\\n"
+            "FROM_IMAGE=%s\\nTMPDIR=%s\\nTMP=%s\\nTEMP=%s\\nSECRET=%s\\nTOOL=%s\\n' "
+            "\"$(id -u)\" \"$(id -g)\" \"$(pwd)\" \"$(umask)\" \"$PATH\" \"$HOME\" "
+            "\"$FROM_IMAGE\" \"$TMPDIR\" \"$TMP\" \"$TEMP\" \"${SUBMITTER_SECRET:-unset}\" "
+            "\"$(imgtool)\" && "
+            "env | grep '^AGCOORD_' || echo NO_AGCOORD_ENV; "
+            "grep '^NoNewPrivs:' /proc/self/status; "
+            "test -z \"$(ls -A /workspace/.git)\" && echo GIT_HIDDEN; "
+            "(touch /readonly-check 2>/dev/null && echo ROOT_WRITABLE || echo ROOT_RO); "
+            "touch /tmp/scratch-ok && echo TMP_OK; "
+            "touch /workspace/ws-ok && echo WS_OK; "
+            f"test ! -e {state}/broker.sock && echo NO_SOCKET"
+        )
+        run_id = client.submit(
+            ["/bin/sh", "-c", probe_script],
+            checkout=str(repo),
+            label="local image contract check",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        final = wait(client, run_id)
+        log = _log_text(client, run_id)
+        assert final["status"] == "passed", log
+        assert final["exit_status"] == 0, log
+        assert final["local_image"] is True
+        assert final["local_image_id"] == IMAGE_ID
+        assert "UID=1000\n" in log
+        assert "GID=1000\n" in log
+        assert "PWD=/workspace\n" in log
+        assert "UMASK=0077\n" in log
+        assert "PATH=/image/bin:/bin\n" in log
+        assert "HOME=/home/builder\n" in log
+        assert "FROM_IMAGE=yes\n" in log
+        assert "TMPDIR=/tmp\n" in log
+        assert "TMP=/tmp\n" in log
+        assert "TEMP=/tmp\n" in log
+        assert "SECRET=unset\n" in log
+        assert "TOOL=imgtool-1.2.3\n" in log
+        assert "NO_AGCOORD_ENV\n" in log
+        assert "NoNewPrivs:\t1\n" in log
+        assert "GIT_HIDDEN\n" in log
+        assert "ROOT_RO\n" in log
+        assert "TMP_OK\n" in log
+        assert "WS_OK\n" in log
+        assert "NO_SOCKET\n" in log
+        assert (repo / "ws-ok").is_file()
+
+        # Worktree with .git as a regular file also hides .git cleanly.
+        worktree = tmp_path / "wt"
+        _git(repo, "worktree", "add", str(worktree), "-b", "wt-branch")
+        assert (worktree / ".git").is_file()
+        wt_run = client.submit(
+            ["/bin/sh", "-c", "test ! -s /workspace/.git && echo WT_GIT_EMPTY"],
+            checkout=str(worktree),
+            label="worktree git file hidden",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        wt_final = wait(client, wt_run)
+        wt_log = _log_text(client, wt_run)
+        assert wt_final["status"] == "passed", wt_log
+        assert "WT_GIT_EMPTY\n" in wt_log
+
+        # Optional live container parity check when a real Docker daemon is reachable.
+        docker_bin = shutil.which("docker")
+        if docker_bin and subprocess.run(
+            [docker_bin, "info"], capture_output=True, check=False
+        ).returncode == 0:
+            ctx = tmp_path / "docker-parity"
+            ctx.mkdir()
+            shutil.copyfile(tool_dir / "rootfs.tar", ctx / "rootfs.tar")
+            (ctx / "Dockerfile").write_text(
+                "FROM scratch\n"
+                "ADD rootfs.tar /\n"
+                "ENV PATH=/image/bin:/bin FROM_IMAGE=yes\n"
+                "USER builder\n"
+                "WORKDIR /workspace\n",
+                encoding="utf-8",
+            )
+            tag = f"agcoord-test-parity-{os.getpid()}"
+            build = subprocess.run(
+                [docker_bin, "build", "-q", "-t", tag, str(ctx)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if build.returncode == 0:
+                try:
+                    parity_cmd = (
+                        "printf 'UID=%s\\nGID=%s\\nPWD=%s\\nUMASK=%s\\nPATH=%s\\nHOME=%s\\n"
+                        "FROM_IMAGE=%s\\nTMPDIR=%s\\nTMP=%s\\nTEMP=%s\\nTOOL=%s\\n' "
+                        "\"$(id -u)\" \"$(id -g)\" \"$(pwd)\" \"$(umask)\" \"$PATH\" \"$HOME\" "
+                        "\"$FROM_IMAGE\" \"$TMPDIR\" \"$TMP\" \"$TEMP\" \"$(imgtool)\""
+                    )
+                    container = subprocess.run(
+                        [
+                            docker_bin, "run", "--rm", "--network=none",
+                            "--security-opt=no-new-privileges",
+                            "--tmpfs", "/tmp:rw,size=8m",
+                            "-e", "TMPDIR=/tmp", "-e", "TMP=/tmp", "-e", "TEMP=/tmp",
+                            tag,
+                            "/bin/sh", "-c", f"umask 0077 && {parity_cmd}",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    local_run = client.submit(
+                        ["/bin/sh", "-c", parity_cmd],
+                        checkout=str(repo),
+                        label="local image parity output",
+                        resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+                        environment=_submit_env(tool_dir),
+                        local_image=True,
+                    )
+                    local_final = wait(client, local_run)
+                    assert local_final["status"] == "passed"
+                    assert _log_text(client, local_run) == container.stdout
+                finally:
+                    subprocess.run([docker_bin, "rmi", "-f", tag], capture_output=True, check=False)
+    finally:
+        running.stop()
+
+
+def test_local_image_unavailable_reports_incident_and_never_runs_natively(tmp_path: Path):
+    running, client, state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path, fail_export=True)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:broken"})
+        marker = repo / "ran-natively"
+        run_id = client.submit(
+            ["/bin/sh", "-c", f"touch {marker}"],
+            checkout=str(repo),
+            label="broken image export",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        final = wait(client, run_id)
+        log = _log_text(client, run_id)
+        assert final["status"] == "failed", log
+        assert final["exit_status"] == 125
+        assert final["failure_reason"] == "local-image-unavailable"
+        assert final["local_image"] is True
+        assert final["local_image_id"] is None
+        assert "attempt 3 of 3 failed" in log
+        assert "AGCoord: incident:" in log
+        assert "step export" in log
+        assert not marker.exists(), "command must never fall back to native execution"
+        # Broker stderr/journal must also contain the incident line naming the step.
+        broker_log = running.stderr_path.read_text(encoding="utf-8", errors="replace")
+        assert "AGCoord: incident:" in broker_log
+        assert run_id in broker_log
+        assert "step export" in broker_log
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_job_own_exit_125_inside_image_is_not_local_image_unavailable(tmp_path: Path):
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        run_id = client.submit(
+            ["/bin/sh", "-c", "exit 125"],
+            checkout=str(repo),
+            label="command exits 125",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        final = wait(client, run_id)
+        assert final["status"] == "failed"
+        assert final["exit_status"] == 125
+        assert final["failure_reason"] is None
+        assert final["local_image"] is True
+        assert final["local_image_id"] == IMAGE_ID
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_cancellation_cleans_up_processes_scratch_and_in_use(tmp_path: Path):
+    running, client, state, fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        pidfile = repo / "child.pid"
+        run_id = client.submit(
+            [
+                "/bin/sh",
+                "-c",
+                "touch /tmp/cancel-scratch && sleep 60 & echo $! > /workspace/child.pid; wait",
+            ],
+            checkout=str(repo),
+            label="cancellable local image job",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        wait_for(lambda: pidfile.exists() and pidfile.read_text().strip(), "child did not start")
+        # While running, the image copy must be marked in-use.
+        store = image_store.ImageStore(state, limit=None, say=lambda _m: None)
+        copies = store.published()
+        assert len(copies) == 1
+        assert copies[0].image_id == IMAGE_ID
+        assert copies[0].processes, "running local-image job must mark image in-use"
+
+        client.cancel(run_id, reason="stop test")
+        final = wait(client, run_id)
+        assert final["status"] == "cancelled"
+
+        # Wait briefly for process exit and verify no process or scratch remains.
+        child_pid = int(pidfile.read_text().strip())
+        def child_gone() -> bool:
+            try:
+                os.kill(child_pid, 0)
+                return False
+            except ProcessLookupError:
+                return True
+        wait_for(child_gone, "sandboxed child survived cancellation")
+
+        # Image is no longer marked in-use.
+        copies_after = store.published()
+        assert copies_after[0].processes == []
+
+        # No scratch directory left behind in the project-quota fixture.
+        scratch_root = fixture / "scratch"
+        if scratch_root.exists():
+            assert list(scratch_root.iterdir()) == []
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_show_json_and_tui_surface_native_vs_local_image_and_image_id(tmp_path: Path):
+    running, client, state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+
+        native_id = client.submit(
+            ["/bin/true"],
+            checkout=str(repo),
+            label="native check",
+            resources={"cpu": 1},
+        )
+        native_row = wait(client, native_id)
+        assert native_row["local_image"] is False
+        assert native_row["local_image_id"] is None
+
+        image_run_id = client.submit(
+            ["/bin/true"],
+            checkout=str(repo),
+            label="image check",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        image_row = wait(client, image_run_id)
+        assert image_row["local_image"] is True
+        assert image_row["local_image_id"] == IMAGE_ID
+
+        # agc show text output
+        native_show = cli._format_run_show(native_row)
+        assert "Execution: native" in native_show
+        image_show = cli._format_run_show(image_row)
+        assert f"Execution: local image · Image: {IMAGE_ID}" in image_show
+
+        # agc --json show via CLI
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli.main(["--state-dir", str(state), "--json", "show", image_run_id])
+        assert rc == 0
+        parsed = json.loads(out.getvalue())
+        assert parsed["local_image"] is True
+        assert parsed["local_image_id"] == IMAGE_ID
+
+        # TUI compact detail (must remain 10 lines) and modal detail
+        native_detail = tui._detail(native_row)
+        assert len(native_detail.splitlines()) == 10
+        assert "execution: native" in native_detail
+        image_detail = tui._detail(image_row)
+        assert len(image_detail.splitlines()) == 10
+        assert f"execution: local image ({IMAGE_ID[:12]})" in image_detail
+
+        native_modal = tui._modal_detail(native_row)
+        assert "Execution: native" in native_modal
+        image_modal = tui._modal_detail(image_row)
+        assert f"Execution: local image ({IMAGE_ID})" in image_modal
+        assert f"Image: {IMAGE_ID}" in image_modal
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_cli_flag_and_enforced_claims_receipt(tmp_path: Path):
+    fixture = tmp_path / "quota-fs"
+    state = fixture / "state"
+    cgroup_root = tmp_path / "cgroup"
+    state.mkdir(parents=True)
+    cgroup_root.mkdir()
+    write_broker_config(
+        state,
+        cgroup_root=str(cgroup_root),
+        bindings={
+            "cpu": {"backend": "cgroup-v2", "kind": "cpu", "mode": "required", "unit": "logical-cpu"},
+            "memory": {"backend": "cgroup-v2", "kind": "memory", "mode": "required", "unit": "bytes"},
+            "pids": {"backend": "cgroup-v2", "kind": "processes", "mode": "required", "unit": "processes"},
+            "disk": {"backend": "project-quota", "kind": "storage", "mode": "required", "unit": "bytes"},
+            "disk_inodes": {"backend": "project-quota", "kind": "inodes", "mode": "required", "unit": "inodes"},
+        },
+    )
+    running = RunningCoordinator(
+        state,
+        capacities={
+            "jobs": 2,
+            "cpu": 2,
+            "memory": 256 * 1024 * 1024,
+            "pids": 64,
+            "disk": 64 * 1024 * 1024,
+            "disk_inodes": 4096,
+        },
+        options=[
+            "--cgroup-fixture", str(cgroup_root),
+            "--project-quota-fixture", str(fixture),
+        ],
+    )
+    client = running.start()
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{tool_dir}:{old_path}"
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli.main(
+                    [
+                        "--state-dir", str(state),
+                        "--json",
+                        "run",
+                        "--checkout", str(repo),
+                        "--label", "cli local image enforced claims",
+                        "--local-image",
+                        "--no-learned-claims",
+                        "--resource", "cpu=1",
+                        "--resource", f"memory={64 * 1024 * 1024}",
+                        "--resource", "pids=32",
+                        "--resource", f"disk={8 * 1024 * 1024}",
+                        "--resource", "disk_inodes=256",
+                        "--",
+                        "/bin/sh", "-c", "imgtool",
+                    ]
+                )
+        finally:
+            os.environ["PATH"] = old_path
+        assert rc == 0, out.getvalue()
+        row = json.loads(out.getvalue())
+        assert row["status"] == "passed"
+        assert row["local_image"] is True
+        assert row["local_image_id"] == IMAGE_ID
+        receipt = row["resource_receipt"]
+        for name in ("cpu", "memory", "pids", "disk", "disk_inodes"):
+            assert name in receipt["applied"], receipt
+        assert "imgtool-1.2.3" in _log_text(client, row["run_id"])
+    finally:
+        running.stop()
+
+
+def test_enter_step_failure_unknown_user_reports_local_image_unavailable(tmp_path: Path):
+    running, client, state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path, user="nonexistent-user")
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:bad-user"})
+        marker = repo / "should-not-run"
+        run_id = client.submit(
+            ["/bin/sh", "-c", f"touch {marker}"],
+            checkout=str(repo),
+            label="unknown image user",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        final = wait(client, run_id)
+        log = _log_text(client, run_id)
+        assert final["status"] == "failed", log
+        assert final["exit_status"] == 125
+        assert final["failure_reason"] == "local-image-unavailable"
+        assert "AGCoord: incident:" in log
+        assert "step enter" in log
+        assert not marker.exists()
+        broker_log = running.stderr_path.read_text(encoding="utf-8", errors="replace")
+        assert "AGCoord: incident:" in broker_log
+        assert "step enter" in broker_log
+    finally:
+        running.stop()
+

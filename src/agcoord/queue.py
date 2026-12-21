@@ -1307,6 +1307,70 @@ def _validated_maintenance_receipt(
     return value
 
 
+def _validate_local_image_scratch(
+    selected: Mapping[str, int],
+    bindings: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Refuse a local-image submission that claims no bounded scratch for /tmp."""
+    for name in selected:
+        entry = bindings.get(name)
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("mode", "admission-only") == "admission-only":
+            continue
+        if entry.get("kind") == "tmpfs" or entry.get("backend") == "project-quota":
+            return
+    tmpfs_names = sorted(
+        name
+        for name, entry in bindings.items()
+        if isinstance(entry, Mapping)
+        and entry.get("mode", "admission-only") != "admission-only"
+        and entry.get("kind") == "tmpfs"
+    )
+    inode_names = sorted(
+        name
+        for name, entry in bindings.items()
+        if isinstance(entry, Mapping)
+        and entry.get("mode", "admission-only") != "admission-only"
+        and entry.get("kind") == "inodes"
+    )
+    memory_names = sorted(
+        name
+        for name, entry in bindings.items()
+        if isinstance(entry, Mapping)
+        and entry.get("mode", "admission-only") == "required"
+        and entry.get("kind") == "memory"
+    )
+    quota_names = sorted(
+        name
+        for name, entry in bindings.items()
+        if isinstance(entry, Mapping)
+        and entry.get("mode", "admission-only") != "admission-only"
+        and entry.get("backend") == "project-quota"
+    )
+    suggestions: list[str] = []
+    if tmpfs_names:
+        parts = [f"--resource {tmpfs_names[0]}=<bytes>"]
+        if inode_names:
+            parts.append(f"--resource {inode_names[0]}=<count>")
+        if memory_names:
+            parts.append(f"--resource {memory_names[0]}=<bytes>")
+        suggestions.append(" ".join(parts))
+    for name in quota_names:
+        suggestions.append(f"--resource {name}=<bytes>")
+    if suggestions:
+        hint = " or ".join(suggestions)
+        raise CoordinatorError(
+            f"--local-image requires a bounded scratch claim for /tmp; pass {hint}",
+            code="local-image-scratch-required",
+        )
+    raise CoordinatorError(
+        "--local-image requires a bounded scratch claim for /tmp "
+        "(a tmpfs or project-quota binding), which this broker does not configure",
+        code="local-image-scratch-required",
+    )
+
+
 def _validate_command(command: Any) -> list[str]:
     if not isinstance(command, (list, tuple)) or not command:
         raise CoordinatorError("gate command must be a non-empty list")
@@ -1486,6 +1550,7 @@ class CoordinatorClient:
                 "local_runtime",
                 {"privileged": False, "capabilities": []},
             ),
+            "local_image": bool(owner.get("local_image", False)),
             "overflow_pools": owner.get("overflow_pools", []),
             "resource_bindings": owner["resource_bindings"],
             "resource_capabilities": owner["resource_capabilities"],
@@ -1787,6 +1852,7 @@ class CoordinatorClient:
         learned_claims: bool = True,
         preempt: bool = True,
         gate_environment: Sequence[str] | None = None,
+        local_image: bool = False,
     ) -> str:
         """Submit a check or a full gate and return its run ID.
 
@@ -1797,6 +1863,9 @@ class CoordinatorClient:
 
         ``gate_environment`` names the only variables of ``environment`` that a full gate
         run on this machine receives; ``None`` gives it the whole environment.
+
+        ``local_image=True`` runs a local check inside the repository's unpacked toolchain
+        image declared in ``.agcoord/overflow.json``.
         """
         selected_command = _validate_command(command)
         selected_gate_environment = validate_gate_environment(gate_environment)
@@ -1804,6 +1873,12 @@ class CoordinatorClient:
             raise CoordinatorError("only a full or land gate takes a gate environment")
         if not isinstance(preempt, bool):
             raise CoordinatorError("preempt must be boolean")
+        if not isinstance(local_image, bool):
+            raise CoordinatorError("local_image must be boolean")
+        if local_image and kind != "check":
+            raise CoordinatorError(
+                "--local-image is currently supported only for check submissions"
+            )
         if kind not in RUN_KINDS:
             raise CoordinatorError(
                 "kind must be exactly 'check', 'full', 'merge', or 'land'"
@@ -1834,6 +1909,15 @@ class CoordinatorClient:
             environment=environment,
             exact_head=kind == "full",
         )
+        if local_image:
+            try:
+                root = repository_root(prepared.identity.checkout)
+                load_repository_config(root)
+            except ExecutorError as exc:
+                raise CoordinatorError(
+                    f"--local-image needs a valid {REPOSITORY_CONFIG} in the checkout: {exc}",
+                    code="image-declaration-invalid",
+                ) from exc
         owner = self._ensure_broker(for_submission=True)
         return self._native_submit(
             selected_command,
@@ -1849,6 +1933,7 @@ class CoordinatorClient:
             learned_claims=learned_claims,
             preempt=preempt,
             gate_environment=selected_gate_environment,
+            local_image=local_image,
         )
 
     def _prepare_submission(
@@ -1912,7 +1997,13 @@ class CoordinatorClient:
         learned_claims: bool = True,
         preempt: bool = True,
         gate_environment: tuple[str, ...] | None = None,
+        local_image: bool = False,
     ) -> str:
+        if local_image and not owner.get("local_image", False):
+            raise CoordinatorError(
+                "the running broker does not support --local-image; upgrade the broker first",
+                code="broker-local-image-unsupported",
+            )
         environment, effective_overflow = _placement_environment(
             prepared.environment,
             overflow=overflow,
@@ -1927,6 +2018,26 @@ class CoordinatorClient:
             raise CoordinatorError(f"gate environment uses the reserved {NO_PREEMPT_ENV} name")
         if kind == "check" and not preempt:
             environment[NO_PREEMPT_ENV] = "1"
+        selected_resources = _validate_resources(
+            resources,
+            owner["capacities"],
+            owner.get("overflow_pools", ()) if effective_overflow else (),
+            bindings=owner["resource_bindings"],
+            local_capabilities=owner.get("local_runtime", {}).get("capabilities", ()),
+            require_capabilities=require_capabilities,
+            runtimes=runtimes,
+            defer_memory=learned_claims,
+        )
+        if local_image:
+            _validate_local_image_scratch(selected_resources, owner["resource_bindings"])
+            if "_AGCOORD_LOCAL_IMAGE_PYTHON" in environment:
+                raise CoordinatorError(
+                    "gate environment uses the reserved _AGCOORD_LOCAL_IMAGE_PYTHON name"
+                )
+            executable = str(Path(sys.executable).expanduser().absolute())
+            if not Path(executable).is_file():
+                raise CoordinatorError("local-image executor Python executable is unavailable")
+            environment["_AGCOORD_LOCAL_IMAGE_PYTHON"] = executable
         run_id = f"{kind}-{uuid4().hex[:12]}"
         arguments = self._native_submission_arguments(
             run_id=run_id,
@@ -1935,20 +2046,12 @@ class CoordinatorClient:
             identity=prepared.identity,
             branch=prepared.branch,
             head_sha=prepared.head_sha,
-            resources=_validate_resources(
-                resources,
-                owner["capacities"],
-                owner.get("overflow_pools", ()) if effective_overflow else (),
-                bindings=owner["resource_bindings"],
-                local_capabilities=owner.get("local_runtime", {}).get("capabilities", ()),
-                require_capabilities=require_capabilities,
-                runtimes=runtimes,
-                defer_memory=learned_claims,
-            ),
+            resources=selected_resources,
             agent=_agent_identity(agent),
             caller_pid=prepared.caller_pid,
             environment=environment,
             command=command,
+            local_image=local_image,
         )
         result = self._native_invoke("submit", arguments)
         if not isinstance(result, dict) or result != {"run_id": run_id}:
@@ -1971,6 +2074,7 @@ class CoordinatorClient:
         command: Sequence[str],
         publication: tuple[str, object] | None = None,
         gate_run_id: str | None = None,
+        local_image: bool = False,
     ) -> list[str]:
         arguments = [
             "--run-id",
@@ -1994,6 +2098,8 @@ class CoordinatorClient:
             "--caller-pid",
             str(caller_pid),
         ]
+        if local_image:
+            arguments.append("--local-image")
         if head_sha is not None:
             arguments.extend(("--head", head_sha))
         if gate_run_id is not None:
@@ -2790,6 +2896,46 @@ class CoordinatorClient:
             or not isinstance(result.get("at"), (str, type(None)))
         ):
             raise CoordinatorError("native broker returned an invalid overflow stage receipt")
+        return result["at"]
+
+    def report_local_image_stage(
+        self,
+        stage: str,
+        *,
+        image_id: str | None = None,
+        step: str | None = None,
+        detail: str | None = None,
+    ) -> str | None:
+        """Report that a local-image executor reached ``enter`` or ``unavailable``."""
+        run_id = self._admitted_callback_run_id()
+        self._ensure_broker(admitted_callback=True)
+        owner_pid = os.getpid()
+        owner_token = _process_start_token(owner_pid)
+        if owner_token is None:
+            raise CoordinatorError("cannot identify local-image executor process")
+        arguments = [
+            "--run-id",
+            run_id,
+            "--stage",
+            stage,
+            "--owner-pid",
+            str(owner_pid),
+            "--owner-start-token",
+            owner_token,
+        ]
+        if image_id is not None:
+            arguments.extend(("--image-id", image_id))
+        if step is not None:
+            arguments.extend(("--step", step))
+        if detail is not None:
+            arguments.extend(("--detail", detail))
+        result = self._native_callback_invoke("local-image-stage", arguments)
+        if (
+            not isinstance(result, dict)
+            or result.get("run_id") != run_id
+            or not isinstance(result.get("at"), (str, type(None)))
+        ):
+            raise CoordinatorError("native broker returned an invalid local-image stage receipt")
         return result["at"]
 
     def release_child_cpu_lease(self, lease_id: str) -> dict[str, Any]:

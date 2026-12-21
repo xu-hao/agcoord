@@ -123,6 +123,9 @@ error.
 | `image-unknown`, `image-ambiguous` | No image, or more than one, starts with the given text. | Copy more of the content ID from `agc --json image list`. |
 | `image-store-unreadable` | `<state-dir>/images/` or something in it cannot be read. | Check the owner and the mode of the path in the message. |
 | `image-remove-failed` | The store's lock was held for 15 minutes, or the files could not be deleted. | Follow the reason in the message, then repeat the command. |
+| status `failed`, exit 125, reason `local-image-unavailable` | A local-image job could not prepare or enter its unpacked image after 3 attempts within 15 minutes; an `AGCoord: incident:` line naming the failing step appears in both the job log and broker journal, and the command never ran natively. | Read `agc log <id>` and the broker journal to fix the failing step (`build`, `fetch`, `check`, `room`, `export`, `unpack`, or `enter`), then resubmit. |
+| `local-image-scratch-required` | `agc run --local-image` was submitted without a bounded scratch claim (`tmpfs` or `project-quota`) for `/tmp`. | Add the scratch `--resource` claim named in the refusal message. |
+| `broker-local-image-unsupported` | The running broker predates `--local-image` support; the client refused instead of running natively. | Upgrade the broker before submitting with `--local-image`. |
 
 ## Maintenance
 

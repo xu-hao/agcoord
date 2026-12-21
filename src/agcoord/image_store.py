@@ -67,6 +67,10 @@ CLEANUP_TIMEOUT = 10.0
 _INCOMING = ".incoming-"
 _IMAGE_ID = re.compile(r"[0-9a-f]{64}")
 _COPY_NAME = re.compile(r"(?:\.removed-)?([0-9a-f]{64})(?:-[0-9a-f]+)?")
+#: Directories the local-image sandbox mounts over, which the read-only rootfs must contain.
+MOUNT_POINTS = ("workspace", "tmp", "proc", "dev", "sys", "etc")
+#: Files the local-image sandbox mounts over, so host name resolution works in the image.
+MOUNT_FILES = ("etc/resolv.conf", "etc/hosts")
 _RECORD_KEYS = {
     "id", "environment", "user", "working_directory", "listing", "entries", "bytes"
 }  # fmt: skip
@@ -84,6 +88,17 @@ class StepFailed(Exception):
 
 class ImageUnavailable(RuntimeError):
     """No attempt to prepare the image succeeded; nothing can be used in its place."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        step: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.step = step
+        self.detail = detail
 
 
 @contextlib.contextmanager
@@ -233,10 +248,17 @@ class ImageStore:
         The calling process is recorded as a user of the copy, which keeps it from being
         removed until that process has ended.
         """
+        summary, _record = self.prepare_record(checkout, config)
+        return summary
+
+    def prepare_record(
+        self, checkout: Path, config: RepositoryOverflow
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        """Return ``(summary, record)`` for a complete, checked copy of the image."""
         deadline = _Deadline(TIME_LIMIT)
         for attempt in range(1, ATTEMPTS + 1):
             try:
-                return self._prepare(checkout, config, deadline)
+                return self.prepare_once(checkout, config, deadline)
             except StepFailed as failure:
                 self.say(f"attempt {attempt} of {ATTEMPTS} failed: {failure}")
                 pause = RETRY_PAUSE * attempt
@@ -244,10 +266,18 @@ class ImageStore:
                     raise ImageUnavailable(
                         "cannot prepare the repository's image: "
                         f"step {failure.step} failed on attempt {attempt} of {ATTEMPTS}: "
-                        f"{failure.detail}"
+                        f"{failure.detail}",
+                        step=failure.step,
+                        detail=failure.detail,
                     ) from failure
                 time.sleep(pause)
         raise AssertionError("unreachable")
+
+    def prepare_once(
+        self, checkout: Path, config: RepositoryOverflow, deadline: _Deadline
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        """Run one attempt to prepare and verify the image within ``deadline``."""
+        return self._prepare(checkout, config, deadline)
 
     def published(self) -> list[Copy]:
         """Return all published copies, including damaged ones, most recently used first."""
@@ -320,7 +350,7 @@ class ImageStore:
 
     def _prepare(
         self, checkout: Path, config: RepositoryOverflow, deadline: _Deadline
-    ) -> dict[str, object]:
+    ) -> tuple[dict[str, object], dict[str, object]]:
         with _step("build" if config.image is None else "fetch"):
             tool = container_tool()
             image = _obtain(tool, checkout, config, deadline)
@@ -350,21 +380,27 @@ class ImageStore:
             else:
                 with _step("check"):
                     _note_use(path)
-        return {
+        summary: dict[str, object] = {
             "image": image.id,
             "path": str(path / "rootfs"),
             "entries": record["entries"],
             "bytes": record["bytes"],
             "unpacked": unpacked,
         }
+        return summary, record
 
     def _check(self, path: Path) -> dict[str, object] | None:
         """Return the record of a copy whose files still match it, or None when absent/damaged."""
         if not path.exists():
             return None
         record = _read_record(path)
+        rootfs = path / "rootfs"
         with contextlib.suppress(OSError):
-            if record is not None and _listing(path / "rootfs")[0] == record["listing"]:
+            if (
+                record is not None
+                and _has_mount_points(rootfs)
+                and _listing(rootfs)[0] == record["listing"]
+            ):
                 return record
         return None
 
@@ -382,6 +418,8 @@ class ImageStore:
                 root.mkdir(mode=0o700, parents=True)
                 root.chmod(0o755)
                 self._export(tool, image.id, root, lock, deadline)
+                # Ensure the read-only rootfs carries every mount point bwrap binds over.
+                _ensure_mount_points(root)
                 # Nobody could check a directory that its own owner may not read.
                 _open_directories(root, 0o500)
                 listing, entries, size = _listing(root)
@@ -902,6 +940,37 @@ def _listed_copy(path: Path, image_id: str) -> Copy:
                 return Copy(path, image_id, size, last_used, users, source)
         finally:
             os.close(descriptor)
+
+
+def _has_mount_points(root: Path) -> bool:
+    """Return whether ``root`` already has every mount point the local-image sandbox binds."""
+    for name in MOUNT_POINTS:
+        if not (root / name).is_dir():
+            return False
+    for name in MOUNT_FILES:
+        if not os.path.lexists(root / name):
+            return False
+    return True
+
+
+def _ensure_mount_points(root: Path) -> None:
+    """Create missing sandbox mount points on ``root`` before it is hashed and published."""
+    root_mode = stat.S_IMODE(os.lstat(root).st_mode)
+    if root_mode & 0o700 != 0o700:
+        os.chmod(root, root_mode | 0o700)
+    for name in MOUNT_POINTS:
+        target = root / name
+        if not os.path.lexists(target):
+            target.mkdir(mode=0o755)
+    etc = root / "etc"
+    if etc.is_dir():
+        etc_mode = stat.S_IMODE(os.lstat(etc).st_mode)
+        if etc_mode & 0o700 != 0o700:
+            os.chmod(etc, etc_mode | 0o700)
+        for name in MOUNT_FILES:
+            target = root / name
+            if not os.path.lexists(target):
+                target.touch(mode=0o644)
 
 
 def _open_directories(root: Path, mode: int) -> None:

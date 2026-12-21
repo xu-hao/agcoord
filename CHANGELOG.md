@@ -5,6 +5,21 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: `agc run --local-image` runs a local check on this machine inside the unpacked copy of the
+  repository's declared toolchain image (`.agcoord/overflow.json`) using `/usr/bin/bwrap`,
+  reusing the image store with in-use tracking for the job's lifetime. The unpacked rootfs is
+  mounted read-only at `/` (outside `/workspace` and `/tmp`), the checkout is writable at
+  `/workspace` with `.git` hidden, the job's bounded scratch is bound at `/tmp`
+  (`TMPDIR`/`TMP`/`TEMP=/tmp`), `PATH` and `HOME` always come from the image, and no `AGCOORD_*`
+  variables or broker control socket are exposed inside the image. Missing scratch claims,
+  missing/invalid `.agcoord/overflow.json`, and older brokers without local-image support are
+  refused cleanly. Failed image preparation or entry retries up to 3 times within 15 minutes and
+  then ends `failed` with exit 125, `failure_reason=local-image-unavailable`, and an
+  `AGCoord: incident:` line naming the failing step in both the job log and broker journal without
+  falling back to native execution (while a job's own exit 125 inside the image is not
+  misclassified). `agc show`, `--json`, and `agc tui` report native vs local-image execution and
+  the image content ID. See
+  [Running local jobs in an unpacked image](docs/coordinator.md#running-local-jobs-in-an-unpacked-image-agc-run---local-image).
 - Overflow learning keeps preparation evidence separate from command verdicts, so a
   carried exit 123 never triggers measurement fallback. Optional telemetry errors preserve
   completed verdicts. Declaration caches distinguish executor environments, destination

@@ -201,10 +201,18 @@ def _format_run_show(row: dict) -> str:
         )
     else:
         pub_text = "—"
+    if row.get("local_image"):
+        image_id = row.get("local_image_id") or "—"
+        execution_line = f"Execution: local image · Image: {image_id}"
+    elif isinstance(pool_val, str) and pool_val:
+        execution_line = f"Execution: overflow ({pool_val})"
+    else:
+        execution_line = "Execution: native"
     lines = [
         f"Run: {row['run_id']}",
         f"Status: {status_line}{_cancellation_reason_suffix(row)}",
         f"Kind: {row['kind']} · Phase: {row['phase']} · Pool: {pool}",
+        execution_line,
         f"Label: {row['label']}",
         f"Agent: {row['agent']}",
         f"Repository: {row['repository']} ({row['repository_id']})",
@@ -530,6 +538,14 @@ def build_parser() -> argparse.ArgumentParser:
                 help=(
                     "never stop this check to let an older starving job start "
                     "(by default it may be stopped and requeued, at most twice)"
+                ),
+            )
+            command.add_argument(
+                "--local-image",
+                action="store_true",
+                help=(
+                    "run this local check inside the unpacked toolchain image declared in "
+                    ".agcoord/overflow.json using Bubblewrap"
                 ),
             )
         command.add_argument(
@@ -1286,6 +1302,7 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 require_capabilities=selected_capabilities,
                 runtimes=selected_runtimes,
                 preempt=getattr(args, "preempt", True),
+                local_image=getattr(args, "local_image", False),
                 **(
                     {"gate_environment": repository_config.gate.environment}
                     if args.command == "full"

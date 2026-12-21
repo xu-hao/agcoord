@@ -198,6 +198,32 @@ impl Broker {
                 command.extend(run.command.clone());
                 command
             }
+            None if crate::local_image::load(connection, &run.run_id)?.is_some() => {
+                let python = run
+                    .environment
+                    .get(crate::local_image::PYTHON_ENV)
+                    .filter(|path| Path::new(path).is_absolute())
+                    .ok_or_else(|| {
+                        AppError::new(
+                            "broker-worker-start-failed",
+                            "local-image executor Python is missing or no longer an absolute file",
+                        )
+                    })?;
+                let mut command = vec![
+                    python.clone(),
+                    "-m".to_owned(),
+                    "agcoord.local_image".to_owned(),
+                    "--run-id".to_owned(),
+                    run.run_id.clone(),
+                    "--state-dir".to_owned(),
+                    self.paths.state_dir.to_string_lossy().into_owned(),
+                    "--checkout".to_owned(),
+                    run.checkout.to_string_lossy().into_owned(),
+                    "--".to_owned(),
+                ];
+                command.extend(run.command.clone());
+                command
+            }
             None => run.command.clone(),
         };
         if run.kind != "land" {
@@ -401,7 +427,7 @@ impl Broker {
                 )
             })?;
         let owner_metadata = format!(
-            "pid={}\nprocess_start_token={}\nprotocol=5\nimplementation=rust-native\nversion={}\nbuild={}\ncapacities={}\nresource_bindings={}\nresource_capabilities={}\nlocal_runtime={}\noverflow_pools={}\n",
+            "pid={}\nprocess_start_token={}\nprotocol=5\nimplementation=rust-native\nversion={}\nbuild={}\ncapacities={}\nresource_bindings={}\nresource_capabilities={}\nlocal_runtime={}\nlocal_image=1\noverflow_pools={}\n",
             std::process::id(),
             process_start_token,
             env!("CARGO_PKG_VERSION"),
@@ -1248,6 +1274,12 @@ impl Broker {
                     || overflow::stopped_waiting_for_capacity(connection, &run, &self.paths.logs)?);
             let executor_failed =
                 placed && completed.is_none() && overflow::executor_failed(&run, exit_status);
+            let local_image_failed = if !placed && completed.is_none() {
+                crate::local_image::load(connection, &run.run_id)?
+                    .filter(|record| record.failed_step.is_some())
+            } else {
+                None
+            };
             let (status, selected_exit, failure_reason) = if executor_not_started {
                 (
                     "not-started",
@@ -1261,6 +1293,18 @@ impl Broker {
                     "interrupted",
                     overflow::EXECUTOR_FAILED_EXIT,
                     Some(overflow::EXECUTOR_FAILED),
+                )
+            } else if let Some(record) = &local_image_failed {
+                let step = record.failed_step.as_deref().unwrap_or("unknown");
+                let detail = record.failed_detail.as_deref().unwrap_or("no detail");
+                eprintln!(
+                    "AGCoord: incident: run {} did not start, because its image is not usable (step {step}): {detail}",
+                    run.run_id
+                );
+                (
+                    "failed",
+                    crate::local_image::UNAVAILABLE_EXIT,
+                    Some(crate::local_image::FAILURE_REASON),
                 )
             } else if observed_exit == 0 {
                 ("passed", 0, None)
@@ -1321,6 +1365,12 @@ impl Broker {
         let completed = crate::overflow_memory::finish_collection(connection, run)?;
         let run = load_run(connection, &run.run_id)?;
         let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
+        let local_image_failed = if !placed && completed.is_none() {
+            crate::local_image::load(connection, &run.run_id)?
+                .filter(|record| record.failed_step.is_some())
+        } else {
+            None
+        };
         let (status, exit_status, failure_reason) = if let Some(code) = completed {
             (if code == 0 { "passed" } else { "failed" }, code, None)
         } else if placed
@@ -1347,6 +1397,18 @@ impl Broker {
                 "interrupted",
                 overflow::EXECUTOR_FAILED_EXIT,
                 Some(overflow::EXECUTOR_FAILED),
+            )
+        } else if let Some(record) = &local_image_failed {
+            let step = record.failed_step.as_deref().unwrap_or("unknown");
+            let detail = record.failed_detail.as_deref().unwrap_or("no detail");
+            eprintln!(
+                "AGCoord: incident: run {} did not start, because its image is not usable (step {step}): {detail}",
+                run.run_id
+            );
+            (
+                "failed",
+                crate::local_image::UNAVAILABLE_EXIT,
+                Some(crate::local_image::FAILURE_REASON),
             )
         } else if run.kind == "land" && run.reported_exit_status == Some(0) {
             ("passed", 0, None)
@@ -3195,6 +3257,7 @@ impl Broker {
         if matches!(current.kind.as_str(), "full" | "land") {
             record_gate_environment(&connection, &current, local_gate_path)?;
         }
+        crate::local_image::reset_attempt(&connection, &current.run_id)?;
         let worker_command = self.worker_command(&connection, &current, pool)?;
         let mut pending = match PendingWorker::spawn(
             &worker_command,
