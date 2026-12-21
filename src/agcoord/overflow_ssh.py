@@ -115,6 +115,7 @@ class SshExecutor:
         self.privileged = privileged
         self.destination_files = list(destination_files)
         self.memory_attempts: set[str] = set()
+        self.containers: set[str] = set()
         self.built_images: set[str] = set()
 
     def remote(
@@ -453,8 +454,11 @@ class SshExecutor:
             ],
             stdin=subprocess.DEVNULL,
         )
+        self.containers.add(name)
         status = process.wait()
         if overflow_memory.protocol() and status != SSH_FAILED:
+            if overflow_memory.enabled():
+                self.containers.discard(name)
             report_stage("command-finished", _say, exit_status=status)
         if measured:
             try:
@@ -474,6 +478,7 @@ class SshExecutor:
                     removal = self.remote(overflow_memory.parent_command("remove", name, limits.memory, self.remote_tool), stdin=subprocess.DEVNULL)
                     if removal.wait() != 0:
                         raise ExecutorError("cannot remove the destination parent memory cgroup")
+                    self.memory_attempts.discard(name)
                     self.memory_journal(name, remove=True)
                 except (ExecutorError, OSError) as error:
                     _say(f"{error}; a later connection will retry cleanup")
@@ -482,7 +487,10 @@ class SshExecutor:
     def cleanup_command(self, name: str, image: str) -> list[str]:
         parent_cleanup = (shlex.join(overflow_memory.parent_command("remove", name, 0, self.remote_tool)) + " >/dev/null 2>&1; ") if name in self.memory_attempts else ""
         if overflow_memory.enabled():
-            script = parent_cleanup
+            script = ""
+            if name in self.containers:
+                script += f"{shlex.quote(self.remote_tool)} rm -f {shlex.quote(name)} >/dev/null 2>&1; "
+            script += parent_cleanup
             if image in self.built_images:
                 script += f"{shlex.quote(self.remote_tool)} rmi -f {shlex.quote(image)} >/dev/null 2>&1; "
             script += "true"
