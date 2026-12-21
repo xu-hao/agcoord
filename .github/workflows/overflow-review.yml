@@ -1,0 +1,31 @@
+name: Overflow simplification baseline
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[test]'
+      - run: ./scripts/install-rust-toolchain
+      - name: Restore reviewed producers and run committed regressions
+        shell: bash
+        run: |
+          git restore --source=692cd92e -- native/agcoord-broker/src src/agcoord
+          export PATH="$HOME/.cargo/bin:$PATH"
+          set +e
+          python -m pytest -q tests/test_overflow_memory.py -k 'name_collision or fractional_uptime'
+          ownership=$?
+          python -m pytest -q tests/test_overflow_gcp_batch.py -k missing_preparation
+          preparation=$?
+          cargo test -p agcoord-broker --test scheduler overflow_memory_unmeasured_cooldown_command_exit123 -- --nocapture
+          fallback=$?
+          echo "Baseline statuses: ownership=$ownership preparation=$preparation fallback=$fallback"
+          exit 1
