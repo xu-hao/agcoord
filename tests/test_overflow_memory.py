@@ -185,7 +185,7 @@ def test_success_survives_missing_reading_or_failed_removal(tmp_path, monkeypatc
 
 def test_rootful_management_never_uses_the_job_image():
     from agcoord.overflow_memory import parent_command, MANAGEMENT_IMAGE
-    command = parent_command('prepare', 'attempt', 1024, 'docker', 'image-with-broken-chroot')
+    command = parent_command('prepare', 'attempt', 1024, 'docker')
     assert MANAGEMENT_IMAGE in command
     assert 'image-with-broken-chroot' not in ' '.join(command)
     assert 'sudo' not in ' '.join(command)

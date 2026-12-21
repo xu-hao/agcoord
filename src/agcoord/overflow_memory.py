@@ -106,7 +106,7 @@ esac
 MANAGEMENT_IMAGE = "docker.io/library/busybox@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d"
 
 
-def parent_command(action: str, attempt: str, limit: int, tool: str, image: str, lifetime: int = 600) -> list[str]:
+def parent_command(action: str, attempt: str, limit: int, tool: str, lifetime: int = 600) -> list[str]:
     """Use docker-group authority without sudo or code from the carried image."""
     script = r'''
 set -eu

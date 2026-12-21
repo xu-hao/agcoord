@@ -114,6 +114,7 @@ class SshExecutor:
         self.passed_environment = list(passed_environment)
         self.privileged = privileged
         self.destination_files = list(destination_files)
+        self.memory_attempts: set[str] = set()
 
     def remote(
         self,
@@ -357,10 +358,11 @@ class SshExecutor:
             raise ExecutorError("cannot build the job's image on the destination")
         _say(f"built {image} from {count} source files")
 
-    def prepare_memory(self, name: str, image: str, limits: ContainerLimits, lifetime: int = 600) -> None:
+    def prepare_memory(self, name: str, limits: ContainerLimits, lifetime: int = 600) -> None:
         if overflow_memory.enabled() and limits.memory is not None:
+            self.memory_attempts.add(name)
             overflow_memory.clear()
-            prepared = self.remote(overflow_memory.parent_command("prepare", name, limits.memory, self.remote_tool, image, lifetime), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            prepared = self.remote(overflow_memory.parent_command("prepare", name, limits.memory, self.remote_tool, lifetime), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             _, error = prepared.communicate()
             if prepared.returncode != 0:
                 reason = _last_line(error.decode(errors="replace"))[:512] or "destination could not prepare memory measurement"
@@ -413,7 +415,7 @@ class SshExecutor:
         status = process.wait()
         if measured:
             try:
-                measurement = self.remote(overflow_memory.parent_command("read", name, limits.memory, self.remote_tool, image), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+                measurement = self.remote(overflow_memory.parent_command("read", name, limits.memory, self.remote_tool), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
                 output, _ = measurement.communicate()
                 if measurement.returncode != 0:
                     raise ExecutorError("cannot read the destination parent memory cgroup")
@@ -431,7 +433,7 @@ class SshExecutor:
                 _say(f"memory reading unavailable: {error}")
             finally:
                 try:
-                    removal = self.remote(overflow_memory.parent_command("remove", name, limits.memory, self.remote_tool, image), stdin=subprocess.DEVNULL)
+                    removal = self.remote(overflow_memory.parent_command("remove", name, limits.memory, self.remote_tool), stdin=subprocess.DEVNULL)
                     if removal.wait() != 0:
                         raise ExecutorError("cannot remove the destination parent memory cgroup")
                 except (ExecutorError, OSError) as error:
@@ -443,7 +445,7 @@ class SshExecutor:
         return status
 
     def cleanup_command(self, name: str, image: str) -> list[str]:
-        parent_cleanup = (shlex.join(overflow_memory.parent_command("remove", name, 0, self.remote_tool, image)) + " >/dev/null 2>&1; ") if overflow_memory.enabled() else ""
+        parent_cleanup = (shlex.join(overflow_memory.parent_command("remove", name, 0, self.remote_tool)) + " >/dev/null 2>&1; ") if name in self.memory_attempts else ""
         script = (
             f"{shlex.quote(self.remote_tool)} rm -f {shlex.quote(name)} >/dev/null 2>&1; "
             + parent_cleanup
@@ -596,13 +598,14 @@ def main(arguments: Sequence[str] | None = None) -> int:
         image = f"agcoord-run:{attempt}"
         executor.build_run_image(root, toolchain, image)
         report_stage("image-pushed", _say)
-        # Retry cleanup of this executor's expired, explicitly tagged slices. Failure
-        # affects neither ordinary work nor the measurement preparation verdict.
-        try:
-            executor.remote(overflow_memory.parent_command("prune", name, 0, executor.remote_tool, image), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait()
-        except OSError:
-            pass
-        executor.prepare_memory(name, image, placed.limits, placed.max_start_wait + placed.max_runtime + STOP_GRACE)
+        if overflow_memory.enabled() and placed.limits.memory is not None:
+            # Retry cleanup of this executor's expired, explicitly tagged slices. Failure
+            # affects neither ordinary work nor the measurement preparation verdict.
+            try:
+                executor.remote(overflow_memory.parent_command("prune", name, 0, executor.remote_tool), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait()
+            except OSError:
+                pass
+        executor.prepare_memory(name, placed.limits, placed.max_start_wait + placed.max_runtime + STOP_GRACE)
         # The broker counts the runtime from this report and the destination's own limit
         # from the container's start, which follows it, so the broker ends the job first.
         # Nothing has run yet, so a report the broker never accepts ends as not started.

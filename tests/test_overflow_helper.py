@@ -99,7 +99,7 @@ elif args[0]=='stop':shutil.rmtree(Path(os.environ['DOUBLE_CGROUP'])/args[1])
     monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT','attempt')
     executor=SshExecutor(destination='double',ssh_options=[],local_tool='docker',remote_tool='docker',passed_environment=[])
     monkeypatch.setattr(executor,'remote',lambda argv,**kwargs:subprocess.Popen(argv,**kwargs))
-    executor.prepare_memory('agcoord-test','job-image',ContainerLimits(memory=1024))
+    executor.prepare_memory('agcoord-test',ContainerLimits(memory=1024))
     assert executor.run(name='agcoord-test',image='job-image',limits=ContainerLimits(memory=1024),max_runtime=60,command=['cat'])==status
     assert json.loads(result.read_text())==dict(attempt='attempt',limit=1024,peak=924,oom_kill=int(status==137))
     assert events.read_text().splitlines()==['prepare','job-exit','read','remove']
