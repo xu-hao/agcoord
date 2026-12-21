@@ -20141,3 +20141,100 @@ fn overflow_memory_unmeasured_cooldown_command_exit123_runs_once() {
         format!("{}\n{}\n{}\n", 2 * GIB, 8 * GIB, 8 * GIB)
     );
 }
+
+#[test]
+fn overflow_memory_local_retry_after_overflow_oom_uses_local_verdict() {
+    for (overflow_exit, local_fail, expected_status, expected_exit) in [
+        (137, false, "passed", 0),
+        (0, true, "failed", 1),
+    ] {
+        let mut fixture = LearnedClaimsFixture::new();
+        fixture.seed();
+        let executor = fixture._directory.path().join("agc");
+        let overflow_done = fixture._directory.path().join("overflow-done");
+        fs::write(
+            &executor,
+            format!(
+                r#"#!/bin/sh
+if [ "$2" = --describe-memory ]; then echo '{{"memory_readings":1}}'; exit 0; fi
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+report() {{ '{broker}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" "$@"; }}
+report --stage running || exit 125
+report --stage command-finished --exit-status {overflow_exit} || exit 125
+printf '{{"attempt":"%s","limit":%s,"peak":%s,"oom_kill":1}}' "$AGCOORD_OVERFLOW_ATTEMPT" "{limit}" "{limit}" > "$AGCOORD_OVERFLOW_READING"
+: > '{overflow_done}'
+exit {overflow_exit}
+"#,
+                broker = BROKER,
+                limit = 2 * GIB,
+                overflow_exit = overflow_exit,
+                overflow_done = overflow_done.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+        restart_learned_overflow(
+            &mut fixture,
+            json!([{
+                "name": "measured",
+                "capacities": {"jobs": 1, "cpu": 2, "memory": 16 * GIB, "tmpfs": 8 * GIB, "tmpfs_inodes": 128},
+                "max_claim": {"memory": 2 * GIB},
+                "executor": [executor, "overflow-ssh"],
+                "wait_threshold": 0,
+                "max_runtime": 600
+            }]),
+            16 * GIB,
+        );
+
+        let blocker_entered = fixture._directory.path().join("blocker-entered");
+        let blocker_release = fixture._directory.path().join("blocker-release");
+        let _release = ReleaseFiles(vec![blocker_release.clone(), fixture.release.clone()]);
+        let blocker = submit_with_resources_and_environment(
+            &fixture.state,
+            &Submission {
+                run_id: "local-blocker",
+                kind: "check",
+                repository: "repo-a",
+                checkout: &fixture.checkout,
+                command: blocking_command(&blocker_entered, &blocker_release, None),
+                gate_run_id: None,
+            },
+            &[
+                ("cpu", 1),
+                ("memory", 8 * GIB),
+                ("tmpfs", GIB),
+                ("tmpfs_inodes", 128),
+            ],
+            &[("_AGCOORD_RUNTIMES", r#"["local"]"#)],
+        );
+        assert!(blocker.status.success());
+        wait_for(|| blocker_entered.exists());
+
+        if local_fail {
+            fs::write(fixture._directory.path().join("fail-command"), "fail").unwrap();
+        }
+        submit_measured_overflow(&fixture, "local-retry");
+        wait_for(|| {
+            overflow_done.exists() && status(&fixture.state, "local-retry")["status"] == "queued"
+        });
+        fs::write(&blocker_release, "release").unwrap();
+        wait_status(&fixture.state, "local-blocker", "passed");
+
+        wait_for(|| fixture.entered.exists());
+        let leaf = only_cgroup_leaf(&fixture.root);
+        write_claim_metric(&leaf.join("memory.peak"), (4 * GIB).to_string());
+        fs::write(&fixture.release, "release").unwrap();
+        let ended = wait_status(&fixture.state, "local-retry", expected_status);
+        assert_eq!(ended["exit_status"], expected_exit, "{ended}");
+        assert_eq!(ended["memory_retry"], true, "{ended}");
+        let connection = Connection::open(fixture.state.join("queue.sqlite3")).unwrap();
+        let leftover: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM overflow_memory_attempts WHERE run_id = 'local-retry'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover, 0);
+    }
+}

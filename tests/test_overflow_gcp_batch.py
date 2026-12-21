@@ -1068,3 +1068,82 @@ def test_measured_batch_missing_preparation_never_guesses_command_verdict(cloud:
     completed=cloud.run('true', AGCOORD_OVERFLOW_READING=str(result), AGCOORD_OVERFLOW_ATTEMPT='missing-preparation')
     assert completed.returncode == 125, completed.stderr
     assert not result.exists(), 'missing preparation evidence never authorizes replay'
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_batch_submit_failure_with_preparation_returns_not_started(cloud: Cloud, measured: bool):
+    cloud.state.joinpath("gcloud-fails").write_text("submit")
+    overrides = {
+        "AGCOORD_OVERFLOW_PREPARATION": str(cloud.state / "preparation"),
+        "AGCOORD_OVERFLOW_ATTEMPT": "submit-failed",
+    }
+    if measured:
+        overrides["AGCOORD_OVERFLOW_READING"] = str(cloud.state / "reading")
+
+    completed = cloud.run("true", **overrides)
+
+    assert completed.returncode == 123, completed.stderr
+    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
+
+
+@pytest.mark.parametrize(
+    ("states", "exit_code"),
+    [
+        (["QUEUED", "CANCELLED"], None),
+        (["QUEUED", "FAILED"], None),
+        (["QUEUED", "FAILED"], 50001),
+        (["QUEUED", "FAILED"], 50005),
+    ],
+)
+def test_batch_unmeasured_prestart_end_with_preparation_returns_not_started(
+    cloud: Cloud,
+    states: list[str],
+    exit_code: int | None,
+):
+    cloud.answer("states", states)
+    if exit_code is not None:
+        cloud.state.joinpath("exit-code").write_text(str(exit_code))
+
+    completed = cloud.run(
+        "true",
+        AGCOORD_OVERFLOW_PREPARATION=str(cloud.state / "preparation"),
+        AGCOORD_OVERFLOW_ATTEMPT="cooldown-prestart",
+    )
+
+    assert completed.returncode == 123, completed.stderr
+
+
+def test_batch_preparation_none_entries_does_not_crash(cloud: Cloud, monkeypatch):
+    from agcoord import overflow_gcp_batch as batch
+
+    monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "none-prep")
+    monkeypatch.setenv("AGCOORD_OVERFLOW_PREPARATION", str(cloud.state / "preparation"))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(cloud.state / "reading"))
+
+    class NoneLogsGcloud:
+        project = "test-project"
+
+        def json(self, *args, **kwargs):
+            return None
+
+    job = batch.BatchJob(NoneLogsGcloud(), "us-central1", "job-name")
+    job.uid = "uid-1"
+    assert job.preparation() is None
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_batch_late_logs_relayed_when_preparation_set(cloud: Cloud, measured: bool):
+    cloud.answer("states", ["SUCCEEDED"])
+    cloud.answer("logs", [[], [], [entry("a1", "235 passed in 0.4s")], []])
+    overrides = {
+        "AGCOORD_OVERFLOW_PREPARATION": str(cloud.state / "preparation"),
+        "AGCOORD_OVERFLOW_ATTEMPT": "late-logs",
+    }
+    if measured:
+        cloud.answer("memory-readings", [{"limit": MEMORY, "peak": MEMORY // 2, "oom_kill": 0}])
+        overrides["AGCOORD_OVERFLOW_READING"] = str(cloud.state / "reading")
+
+    completed = cloud.run("pytest", "-q", **overrides)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "235 passed in 0.4s\n"

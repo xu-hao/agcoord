@@ -72,6 +72,14 @@ remote = os.environ.get("FAKE_REMOTE") == "1"
 if remote and '--entrypoint=/bin/busybox' in argv:
     with open(state / 'management.log', 'a') as log:
         log.write(json.dumps(argv) + '\\n')
+    if (state / 'prepare-ok').exists():
+        action = argv[argv.index('agcoord-memory') + 1] if 'agcoord-memory' in argv else ''
+        if action == 'prepare':
+            print('{"prepared":true}')
+            raise SystemExit(0)
+        if action == 'remove' and (state / 'run-blocks').exists():
+            raise SystemExit(1)
+        raise SystemExit(0)
     if 'prepare' in argv: print('{"prepared":false}')
     raise SystemExit(1)
 with open(state / "docker.log", "a", encoding="utf-8") as log:
@@ -199,6 +207,8 @@ elif remote and argv[0] == "rmi" and argv[1] != "-f":
     images = load("images.json", {})
     images.pop(argv[1], None)
     store("images.json", images)
+elif remote and argv[:2] == ["rm", "-f"]:
+    (state / "run-blocks").unlink(missing_ok=True)
 elif not remote and argv[0] == "tag":
     # This machine's own images: each tag and the image it names.
     images = load("local-images.json", {})
@@ -1212,3 +1222,37 @@ def test_unmeasured_ssh_uses_no_management_helper(destination: Destination):
     completed = destination.run('true', options=('--remote-runtime', 'docker'))
     assert completed.returncode == 0, completed.stderr
     assert not (destination.state/'management.log').exists()
+
+
+def test_stopping_a_measured_ssh_executor_stops_and_removes_the_remote_container(
+    destination: Destination,
+):
+    destination.state.joinpath("prepare-ok").touch()
+    destination.state.joinpath("run-blocks").touch()
+    process = destination.start(
+        "sleep",
+        "600",
+        AGCOORD_OVERFLOW_READING=str(destination.state / "reading.json"),
+        AGCOORD_OVERFLOW_ATTEMPT="measured-cancel",
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not destination.state.joinpath("run-started").exists():
+            assert time.monotonic() < deadline, "the container never started"
+            assert process.poll() is None, process.stderr.read()
+            time.sleep(0.02)
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 128 + signal.SIGTERM
+        destination.wait_for_call("rm")
+        remote = destination.calls(remote=True)
+        (run,) = [call for call in remote if call[0] == "run"]
+        container_name = next(arg.removeprefix("--name=") for arg in run if arg.startswith("--name="))
+        assert ["rm", "-f", container_name] in remote
+        assert ["rmi", "-f", "agcoord-run:measured-cancel"] in remote
+    finally:
+        destination.state.joinpath("run-blocks").unlink(missing_ok=True)
+        if process.poll() is None:
+            process.kill()
+        process.communicate()

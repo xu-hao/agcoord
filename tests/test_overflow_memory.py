@@ -312,3 +312,47 @@ elif 'stop' in a:
     uptime.write_text('90.99 0.00\n')
     assert run('prune').returncode == 0
     assert not group.exists() and removed.exists()
+
+
+def test_prune_memory_retires_already_stopped_slice(tmp_path, monkeypatch):
+    import sys
+    binary = tmp_path / 'bin'
+    binary.mkdir()
+    root = tmp_path / 'groups'
+    root.mkdir()
+    reading = tmp_path / 'reading'
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(reading))
+    active_unit = __import__('agcoord.overflow_memory', fromlist=['unit']).unit('still-active')
+    active_group = root / active_unit
+    active_group.mkdir()
+    for n, v in [('cgroup.events', 'populated 0\n')]:
+        (active_group / n).write_text(v)
+    programs = {
+        'id': '#!/bin/sh\necho 0\n',
+        'docker': '#!/bin/sh\ncase "$1" in info) echo \'[]\';; esac\n',
+        'systemctl': f'''#!{sys.executable}
+import sys
+args = sys.argv[1:]
+unit = args[1]
+if '--property=ControlGroup' in args:
+    print('/{active_unit}' if unit == '{active_unit}' else '')
+elif '--property=ActiveState' in args:
+    print('active' if unit == '{active_unit}' else 'inactive')
+elif '--property=Description' in args:
+    print('agcoord-memory-expiry=999999')
+''',
+    }
+    for name, content in programs.items():
+        path = binary / name
+        path.write_text(content)
+        path.chmod(0o755)
+    monkeypatch.setenv('PATH', str(binary) + os.pathsep + os.environ['PATH'])
+    executor = SshExecutor(destination='double', ssh_options=[], local_tool='docker', remote_tool='docker', passed_environment=[])
+    monkeypatch.setattr(executor, 'remote', lambda argv, **kwargs: subprocess.Popen(
+        [argv[0], argv[1], argv[2].replace('/sys/fs/cgroup', str(root))],
+        **kwargs,
+    ))
+    executor.memory_journal('already-gone')
+    executor.memory_journal('still-active')
+    executor.prune_memory()
+    assert executor.memory_journal() == ['still-active']
