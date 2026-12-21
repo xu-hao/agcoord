@@ -282,7 +282,7 @@ def _start_scratch_broker(
         state,
         capacities=capacities
         or {"jobs": 2, "cpu": 2, "disk": 64 * 1024 * 1024, "disk_inodes": 4096},
-        options=["--project-quota-fixture", str(fixture)],
+        options=["--project-quota-fixture", str(fixture), "--local-userns", "available"],
     )
     client = running.start()
     return running, client, state, fixture
