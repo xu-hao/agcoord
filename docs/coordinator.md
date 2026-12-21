@@ -1393,9 +1393,13 @@ terminal state before deleting it, and flushes any remaining lines in sequence o
 (reporting on standard error if a sequence gap remained). `agc overflow-ssh` also merges standard
 error into standard output inside the container before streaming. The executor
 exits with the command's status. Operational failures or stops before the Batch job enters
-`RUNNING` (such as registry login, image push, `gcloud` submission, pre-start Batch failure or
-cancellation, or the pool's start wait running out while the job is still `QUEUED`) exit 123 so the job is requeued and counts
-toward the pool's pre-start circuit breaker. After the job starts running, a task stopped by
+`RUNNING` (such as registry login, image push, `gcloud` submission, stops while `QUEUED` or
+`SCHEDULED`, and on unmeasured placements a pre-start Batch failure or cancellation) exit 123 so
+the job is requeued and counts toward the pool's pre-start circuit breaker. On measured
+placements, once Batch has accepted the job, a job that ends `FAILED` without preparation
+evidence or ends `CANCELLED` fails closed with exit 125 so the command cannot run twice; only
+an explicit preparation refusal from the VM preparation step exits 123 and enters destination
+cooldown. After the job starts running, a task stopped by
 Batch at the runtime limit exits 124, and any other failure that is Batch's rather than the
 command's, such as a preempted Spot machine or lost contact, exits 125 so the run ends without
 a verdict. When the job ends or is stopped, the Batch job and the attempt's tag of the job
