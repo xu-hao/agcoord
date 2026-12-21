@@ -16,7 +16,7 @@ versioning; dates use ISO 8601.
   sdist top-level member to be a `0755` directory, and refuses untracked sdist members, untracked
   wheel members inside `agcoord/`, and wheel members outside `agcoord/` and
   `agcoord-<version>.dist-info/` (generated metadata such as `PKG-INFO` and the matching
-  `.dist-info/` excepted). It reads `entry_points.txt` with `=` as the sole delimiter per the sole delimiter per the
+  `.dist-info/` excepted). It reads `entry_points.txt` with `=` as the sole delimiter per the
   entry points specification. #624 — Build the sdist and wheel with the same file modes whatever
   the umask.
 

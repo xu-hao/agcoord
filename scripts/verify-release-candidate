@@ -249,8 +249,6 @@ def _expected_file_mode(
 
 def _zip_member_kind(info: zipfile.ZipInfo) -> str:
     file_type = stat.S_IFMT(info.external_attr >> 16)
-    if file_type == stat.S_IFLNK:
-        return "symlink"
     if file_type == stat.S_IFIFO:
         return "FIFO"
     if file_type == stat.S_IFCHR:
@@ -320,7 +318,7 @@ def _wheel_metadata(wheel: Path, version: str) -> None:
             if not info.filename.startswith("agcoord/"):
                 untracked.append(info.filename)
                 continue
-            is_dir = info.is_dir() or stat.S_ISDIR(raw_mode)
+            is_dir = info.is_dir() or file_type == stat.S_IFDIR
             repo_rel = f"src/{info.filename.rstrip('/')}"
             if is_dir:
                 if repo_rel not in tracked_dirs:
@@ -899,6 +897,7 @@ def main() -> int:
         )
     except (
         CandidateError,
+        UnicodeDecodeError,
         configparser.Error,
         OSError,
         tarfile.TarError,

@@ -336,6 +336,7 @@ def _write_wheel(
     legacy_console: bool = False,
     include_skill: bool = False,
     entry_points_text: str | None = None,
+    entry_points_bytes: bytes | None = None,
     member_modes: dict[str, int] | None = None,
     directories: dict[str, int] | None = None,
     extra_files: dict[str, tuple[bytes, int]] | None = None,
@@ -347,11 +348,14 @@ def _write_wheel(
     console = "agc = agcoord.cli:main\n"
     if legacy_console:
         console += "agcoord = agcoord.cli:main\n"
-    entry_body = (
-        entry_points_text
-        if entry_points_text is not None
-        else f"[console_scripts]\n{console}\n[pytest11]\nagcoord-xdist = agcoord.pytest_xdist\n"
-    )
+    if entry_points_bytes is not None:
+        entry_raw = entry_points_bytes
+    elif entry_points_text is not None:
+        entry_raw = entry_points_text.encode("utf-8")
+    else:
+        entry_raw = (
+            f"[console_scripts]\n{console}\n[pytest11]\nagcoord-xdist = agcoord.pytest_xdist\n"
+        ).encode("utf-8")
     with zipfile.ZipFile(path, "w") as archive:
         for name, mode in (directories or {}).items():
             _zip_bytes(archive, name, b"", mode)
@@ -366,7 +370,7 @@ def _write_wheel(
         _zip_bytes(
             archive,
             entry_name,
-            entry_body.encode("utf-8"),
+            entry_raw,
             modes.get(entry_name, 0o644),
         )
         source_root = ROOT / "src/agcoord"
@@ -565,6 +569,43 @@ def test_cli_refuses_malformed_entry_points_without_traceback(
 ):
     wheel = tmp_path / "agcoord-0.3.0-py3-none-any.whl"
     _write_wheel(wheel, entry_points_text="[console_scripts]\nagc: agcoord.cli:main\n")
+
+    def fake_verify_candidate(*_args, **_kwargs):
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+        return {"version": "0.3.0"}
+
+    monkeypatch.setitem(
+        RELEASE["main"].__globals__, "verify_candidate", fake_verify_candidate
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT),
+            "--python-dir",
+            str(tmp_path / "python"),
+            "--native-dir",
+            str(tmp_path / "native"),
+            "--host-dir",
+            str(tmp_path / "host"),
+            "--output-dir",
+            str(tmp_path / "output"),
+        ],
+    )
+
+    assert RELEASE["main"]() == 1
+    captured = capsys.readouterr()
+    assert captured.err.startswith("release candidate refused: ")
+    assert "Traceback" not in captured.err
+
+
+def test_cli_refuses_non_utf8_entry_points_without_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    wheel = tmp_path / "agcoord-0.3.0-py3-none-any.whl"
+    _write_wheel(wheel, entry_points_bytes=b"[console_scripts]\nagc = \xff\n")
 
     def fake_verify_candidate(*_args, **_kwargs):
         RELEASE["_wheel_metadata"](wheel, "0.3.0")
