@@ -2295,18 +2295,6 @@ class CoordinatorClient:
             raise CoordinatorError(
                 "selecting only overflow runtimes conflicts with --no-overflow"
             )
-        if local_image:
-            if overflow is True:
-                raise CoordinatorError(
-                    "--local-image conflicts with --overflow",
-                    code="local-image-placement-conflict",
-                )
-            if selected_runtimes and selected_runtimes != (LOCAL_RUNTIME,):
-                raise CoordinatorError(
-                    "--local-image runs on this machine and cannot select overflow runtimes",
-                    code="local-image-placement-conflict",
-                )
-            overflow = False
         prepared = self._prepare_submission(
             checkout=checkout,
             repository=repository,
