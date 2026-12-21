@@ -231,7 +231,8 @@ version set in step 1; there is no separate setting to move.
    ```
 
    The verifier requires exactly two Python files, five native files, and eight host files. It
-   rejects symlinks, extras, missing helpers, unsafe archive paths/modes, dirty source, unstable
+   rejects symlinks, extras, missing helpers, unsafe archive paths/modes, Python archive members
+   that others cannot read (files require `o+r`; directories require `o+r` and `o+x`), dirty source, unstable
    or unequal versions, a wrong wheel name/entry point, a copied broker in the wheel, changed
    sidecars, non-static ELF, unreviewed dependencies, differing raw/host identities, and differing
    raw vs. packaged host broker executables. With `--require-pin` (or `--tag` in the `Release`

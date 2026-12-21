@@ -5,6 +5,12 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: `scripts/verify-release-candidate` now refuses a Python wheel or source distribution
+  containing any member that others cannot read (files require `o+r`; directories require `o+r`
+  and `o+x`). The check runs first on each archive and lists every offending member with its
+  four-digit octal mode. #624 — Build the sdist and wheel with the same file modes whatever the
+  umask.
+
 - Fixed: harden how an admitted job starts Bubblewrap. The `agcoord-bwrap` AppArmor profile
   now permits executable file mappings only under `/usr`, `/lib`, `/lib32`, and `/lib64`. To
   prevent job-controlled libraries from running with the sandbox builder's namespace and capability

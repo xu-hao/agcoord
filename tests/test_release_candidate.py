@@ -6,7 +6,9 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import runpy
+import stat
 import subprocess
 import sys
 import tarfile
@@ -300,31 +302,55 @@ def test_release_artifact_modes_are_exact_not_umask_dependent(tmp_path: Path):
         RELEASE["_require_mode"](artifact, 0o644)
 
 
-def _write_wheel(
-    path: Path, *, legacy_console: bool = False, include_skill: bool = False
+def _zip_bytes(
+    archive: zipfile.ZipFile, name: str, data: bytes, mode: int
 ) -> None:
+    info = zipfile.ZipInfo(name)
+    file_type = stat.S_IFDIR if name.endswith("/") else stat.S_IFREG
+    info.external_attr = (file_type | mode) << 16
+    archive.writestr(info, data)
+
+
+def _write_wheel(
+    path: Path,
+    *,
+    legacy_console: bool = False,
+    include_skill: bool = False,
+    member_modes: dict[str, int] | None = None,
+    directories: dict[str, int] | None = None,
+) -> None:
+    modes = member_modes or {}
     console = "agc = agcoord.cli:main\n"
     if legacy_console:
         console += "agcoord = agcoord.cli:main\n"
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr(
-            "agcoord-0.3.0.dist-info/METADATA",
-            "Metadata-Version: 2.4\nName: agcoord\nVersion: 0.3.0\n\n",
+        for name, mode in (directories or {}).items():
+            _zip_bytes(archive, name, b"", mode)
+        metadata_name = "agcoord-0.3.0.dist-info/METADATA"
+        _zip_bytes(
+            archive,
+            metadata_name,
+            b"Metadata-Version: 2.4\nName: agcoord\nVersion: 0.3.0\n\n",
+            modes.get(metadata_name, 0o644),
         )
-        archive.writestr(
-            "agcoord-0.3.0.dist-info/entry_points.txt",
-            f"[console_scripts]\n{console}\n"
-            "[pytest11]\nagcoord-xdist = agcoord.pytest_xdist\n",
+        entry_name = "agcoord-0.3.0.dist-info/entry_points.txt"
+        _zip_bytes(
+            archive,
+            entry_name,
+            (
+                f"[console_scripts]\n{console}\n"
+                "[pytest11]\nagcoord-xdist = agcoord.pytest_xdist\n"
+            ).encode("utf-8"),
+            modes.get(entry_name, 0o644),
         )
         source_root = ROOT / "src/agcoord"
-        for source in source_root.rglob("*"):
+        for source in sorted(source_root.rglob("*")):
             if source.is_file() and "__pycache__" not in source.parts:
-                archive.write(
-                    source,
-                    f"agcoord/{source.relative_to(source_root).as_posix()}",
-                )
+                name = f"agcoord/{source.relative_to(source_root).as_posix()}"
+                _zip_bytes(archive, name, source.read_bytes(), modes.get(name, 0o644))
         if include_skill:
-            archive.writestr("agcoord/skills/agcoord/SKILL.md", "packaging error")
+            name = "agcoord/skills/agcoord/SKILL.md"
+            _zip_bytes(archive, name, b"packaging error", modes.get(name, 0o644))
 
 
 def test_wheel_contract_rejects_the_removed_console_name(tmp_path: Path):
@@ -341,11 +367,53 @@ def test_wheel_contract_rejects_the_removed_console_name(tmp_path: Path):
         RELEASE["_wheel_metadata"](wheel, "0.3.0")
 
 
+def test_wheel_contract_refuses_members_others_cannot_read_first(tmp_path: Path):
+    wheel = tmp_path / "agcoord-0.3.0-py3-none-any.whl"
+    _write_wheel(
+        wheel,
+        include_skill=True,
+        directories={"agcoord/": 0o700},
+        member_modes={"agcoord/__init__.py": 0o600},
+    )
+    expected = (
+        "Files in agcoord-0.3.0-py3-none-any.whl that others cannot read: "
+        "agcoord/ (0700), agcoord/__init__.py (0600)"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+    assert str(exc_info.value) == expected
+
+    _write_wheel(wheel, member_modes={"agcoord-0.3.0.dist-info/METADATA": 0o640})
+    expected = (
+        "Files in agcoord-0.3.0-py3-none-any.whl that others cannot read: "
+        "agcoord-0.3.0.dist-info/METADATA (0640)"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+    assert str(exc_info.value) == expected
+
+    _write_wheel(wheel, directories={"agcoord/": 0o744})
+    expected = (
+        "Files in agcoord-0.3.0-py3-none-any.whl that others cannot read: "
+        "agcoord/ (0744)"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+    assert str(exc_info.value) == expected
+
+
 def _tar_file(archive: tarfile.TarFile, name: str, data: bytes, mode: int) -> None:
     member = tarfile.TarInfo(name)
     member.size = len(data)
     member.mode = mode
     archive.addfile(member, io.BytesIO(data))
+
+
+def _tar_dir(archive: tarfile.TarFile, name: str, mode: int) -> None:
+    member = tarfile.TarInfo(name)
+    member.type = tarfile.DIRTYPE
+    member.mode = mode
+    archive.addfile(member)
 
 
 def _write_sdist(
@@ -354,38 +422,43 @@ def _write_sdist(
     version: str,
     executable: bool = True,
     toolchain_declaration: bool = True,
+    root_mode: int = 0o755,
+    directories: dict[str, int] | None = None,
+    member_modes: dict[str, int] | None = None,
 ) -> None:
+    modes = member_modes or {}
     prefix = f"agcoord-{version}/"
     with tarfile.open(path, "w:gz") as archive:
-        root = tarfile.TarInfo(prefix.rstrip("/"))
-        root.type = tarfile.DIRTYPE
-        root.mode = 0o755
-        archive.addfile(root)
+        _tar_dir(archive, prefix.rstrip("/"), root_mode)
+        for relative, mode in (directories or {}).items():
+            _tar_dir(archive, f"{prefix}{relative}", mode)
         _tar_file(
             archive,
             f"{prefix}PKG-INFO",
             f"Metadata-Version: 2.4\nName: agcoord\nVersion: {version}\n\n".encode(),
-            0o644,
+            modes.get("PKG-INFO", 0o644),
         )
         _tar_file(
             archive,
             f"{prefix}docs/native_migration.md",
             (ROOT / "docs/native_migration.md").read_bytes(),
-            0o644,
+            modes.get("docs/native_migration.md", 0o644),
         )
         if toolchain_declaration:
             _tar_file(
                 archive,
                 f"{prefix}native/build-toolchain.json",
                 (ROOT / "native/build-toolchain.json").read_bytes(),
-                0o644,
+                modes.get("native/build-toolchain.json", 0o644),
             )
         for script in ("verify-release-candidate",):
+            relative = f"scripts/{script}"
+            default_mode = 0o755 if executable else 0o644
             _tar_file(
                 archive,
-                f"{prefix}scripts/{script}",
-                (ROOT / f"scripts/{script}").read_bytes(),
-                0o755 if executable else 0o644,
+                f"{prefix}{relative}",
+                (ROOT / relative).read_bytes(),
+                modes.get(relative, default_mode),
             )
         for relative in (
             "plugin.json",
@@ -396,7 +469,7 @@ def _write_sdist(
             "skills/agcoord/SKILL.md",
         ):
             contents = (ROOT / relative).read_bytes()
-            _tar_file(archive, f"{prefix}{relative}", contents, 0o644)
+            _tar_file(archive, f"{prefix}{relative}", contents, modes.get(relative, 0o644))
 
 
 def test_sdist_contract_requires_executable_release_procedures(tmp_path: Path):
@@ -408,6 +481,43 @@ def test_sdist_contract_requires_executable_release_procedures(tmp_path: Path):
     _write_sdist(sdist, version=version, executable=False)
     with pytest.raises(CandidateError, match="not executable"):
         RELEASE["_sdist_metadata"](sdist, version)
+
+
+def test_sdist_contract_refuses_members_others_cannot_read_first(tmp_path: Path):
+    version = RELEASE["source_versions"]()[0]
+    sdist = tmp_path / f"agcoord-{version}.tar.gz"
+
+    _write_sdist(
+        sdist,
+        version=version,
+        toolchain_declaration=False,
+        member_modes={"PKG-INFO": 0o600},
+    )
+    expected = (
+        f"Files in {sdist.name} that others cannot read: "
+        f"agcoord-{version}/PKG-INFO (0600)"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_sdist_metadata"](sdist, version)
+    assert str(exc_info.value) == expected
+
+    _write_sdist(
+        sdist,
+        version=version,
+        root_mode=0o700,
+        directories={"docs": 0o744, "scripts": 0o711},
+        member_modes={"docs/native_migration.md": 0o640},
+    )
+    expected = (
+        f"Files in {sdist.name} that others cannot read: "
+        f"agcoord-{version} (0700), "
+        f"agcoord-{version}/docs (0744), "
+        f"agcoord-{version}/scripts (0711), "
+        f"agcoord-{version}/docs/native_migration.md (0640)"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_sdist_metadata"](sdist, version)
+    assert str(exc_info.value) == expected
 
 
 def test_sdist_must_carry_the_declared_native_build_toolchain(tmp_path: Path):
