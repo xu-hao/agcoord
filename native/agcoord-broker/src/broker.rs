@@ -649,6 +649,7 @@ impl Broker {
         crate::claims::recover(&connection)?;
         crate::store::recover_land_batch_environments(&connection)?;
         overflow::recover(&connection)?;
+        crate::overflow_memory::recover(&connection)?;
         validate_child_cpu_leases(&connection)?;
         maintain_child_cpu_leases(&connection)?;
         Ok((connection, runs))
@@ -1527,6 +1528,7 @@ impl Broker {
                 overflow::settle(connection, &current, true, &at)?;
                 overflow::archive_settled_attempt(connection, &current.run_id)?;
             }
+            crate::overflow_memory::clear_attempt(connection, &current.run_id)?;
             preempt::release(connection, &run.run_id)?;
             if current.kind == "land" {
                 reconcile_batch_on_leader_exit(
@@ -1542,6 +1544,7 @@ impl Broker {
             connection
                 .execute_batch("COMMIT")
                 .map_err(map_database_error)?;
+            crate::overflow_memory::remove_file(&self.paths, &current);
             self.stop_at("finish-commit");
             return Ok(());
         }
@@ -1553,6 +1556,7 @@ impl Broker {
             // The victim's process group is gone and its resources are reclaimed, exactly
             // as for a cancellation; only the outcome differs.  It waits again at its
             // original sequence, and its caller keeps waiting for the final attempt.
+            crate::overflow_memory::clear_attempt(connection, &current.run_id)?;
             preempt::requeue(connection, &current, stop)?;
             // A cancel that stopped waiting before the attempt's group emptied did not leave
             // anything behind, but it is an incident.
@@ -1582,6 +1586,7 @@ impl Broker {
             connection
                 .execute_batch("COMMIT")
                 .map_err(map_database_error)?;
+            crate::overflow_memory::remove_file(&self.paths, &current);
             self.stop_at("finish-commit");
             if let Some(incident) = incident {
                 eprintln!("{incident}");
@@ -1601,6 +1606,7 @@ impl Broker {
                 &overflow::clock(connection, &self.paths.state_dir)?,
             )?
         {
+            crate::overflow_memory::clear_attempt(connection, &current.run_id)?;
             match outcome {
                 overflow::UnstartedOutcome::BackedOff {
                     pool,
@@ -1631,6 +1637,7 @@ impl Broker {
                     connection
                         .execute_batch("COMMIT")
                         .map_err(map_database_error)?;
+                    crate::overflow_memory::remove_file(&self.paths, &current);
                     self.stop_at("finish-commit");
                     return Ok(());
                 }
@@ -1658,6 +1665,7 @@ impl Broker {
                     connection
                         .execute_batch("COMMIT")
                         .map_err(map_database_error)?;
+                    crate::overflow_memory::remove_file(&self.paths, &current);
                     self.stop_at("finish-commit");
                     return Ok(());
                 }
@@ -1708,6 +1716,7 @@ impl Broker {
                     connection
                         .execute_batch("COMMIT")
                         .map_err(map_database_error)?;
+                    crate::overflow_memory::remove_file(&self.paths, &current);
                     self.stop_at("finish-commit");
                     return Ok(());
                 }
