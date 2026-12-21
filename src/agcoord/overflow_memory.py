@@ -95,6 +95,11 @@ if [ "$action" = prepare ]; then
     systemctl $user start "$unit"
 fi
 group=/sys/fs/cgroup$(systemctl $user show "$unit" --property=ControlGroup --value)
+if [ "$action" = prune ] && [ "$group" = /sys/fs/cgroup ]; then
+    active=$(systemctl $user show "$unit" --property=ActiveState --value)
+    [ "$active" = inactive ] || [ "$active" = failed ]
+    exit 0
+fi
 test "$group" != /sys/fs/cgroup
 case "$action" in
 prepare)
