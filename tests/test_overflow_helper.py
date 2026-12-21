@@ -12,7 +12,7 @@ from agcoord.overflow_image import ContainerLimits
 
 
 @pytest.mark.parametrize('status', [0, 137])
-@pytest.mark.parametrize('restriction', ['none', 'manager-permission', 'private-bus', 'chroot', 'bus-policy', 'properties-policy'])
+@pytest.mark.parametrize('restriction', ['none', 'manager-permission', 'private-bus', 'chroot', 'bus-policy', 'properties-policy', 'timer-private-bus'])
 def test_docker_group_helper_retains_bounded_peak_without_sudo(tmp_path, monkeypatch, status, restriction):
     binary=tmp_path/'bin'; binary.mkdir()
     root=tmp_path/'cgroups'; root.mkdir()
@@ -59,7 +59,7 @@ else:raise SystemExit(1)
     (binary/'docker').write_text(f'#!{sys.executable}\n'+program)
     (binary/'docker').chmod(0o755)
     programs={
-        'systemd-run':'#!/bin/sh\nexit 0\n',
+        'systemd-run':'#!/bin/sh\nif [ "$DOUBLE_RESTRICTION" = timer-private-bus ]; then echo "Failed to connect to system scope bus via local transport: No data available" >&2; exit 1; fi\nexit 0\n',
         'id':'#!/bin/sh\nif [ "$DOUBLE_HELPER" = 1 ]; then echo 0; else echo 1000; fi\n',
         'sudo':'#!/bin/sh\necho forbidden-sudo >&2\nexit 99\n',
         'busctl':f'''#!{sys.executable}
