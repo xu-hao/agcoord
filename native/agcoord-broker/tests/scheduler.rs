@@ -20144,10 +20144,9 @@ fn overflow_memory_unmeasured_cooldown_command_exit123_runs_once() {
 
 #[test]
 fn overflow_memory_local_retry_after_overflow_oom_uses_local_verdict() {
-    for (overflow_exit, local_fail, expected_status, expected_exit) in [
-        (137, false, "passed", 0),
-        (0, true, "failed", 1),
-    ] {
+    for (overflow_exit, local_fail, expected_status, expected_exit) in
+        [(137, false, "passed", 0), (0, true, "failed", 1)]
+    {
         let mut fixture = LearnedClaimsFixture::new();
         fixture.seed();
         let executor = fixture._directory.path().join("agc");
