@@ -1312,6 +1312,8 @@ impl Broker {
                     crate::local_image::UNAVAILABLE_EXIT,
                     Some(crate::local_image::FAILURE_REASON),
                 )
+            } else if observed_exit == 0 && local_image_failed.is_none() {
+                ("passed", 0, None)
             } else if Self::has_resource_observation(&run, "memory-oom") {
                 ("failed", observed_exit, Some("memory-oom"))
             } else if Self::has_resource_observation(&run, "host-oom") {
@@ -1331,8 +1333,6 @@ impl Broker {
                     crate::local_image::UNAVAILABLE_EXIT,
                     Some(crate::local_image::FAILURE_REASON),
                 )
-            } else if observed_exit == 0 {
-                ("passed", 0, None)
             } else {
                 (
                     "failed",
