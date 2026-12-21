@@ -416,7 +416,17 @@ pub fn decision(connection: &Connection, run: &RunRecord) -> Result<Value> {
     let learned = resource_map(&value["learned"]).ok_or_else(invalid)?;
     if submitted.keys().ne(learned.keys())
         || learned.iter().any(|(name, units)| *units > submitted[name])
-        || (run.resources != submitted && (value["retried"] == true || run.resources != learned))
+    {
+        return Err(invalid());
+    }
+    let measured = crate::overflow_memory::measured_envelope(&learned, &submitted, |name| {
+        run.resource_contract[name]["kind"]
+            .as_str()
+            .unwrap_or("generic")
+            .to_owned()
+    });
+    if (run.resources != submitted
+        && (value["retried"] == true || (run.resources != learned && run.resources != measured)))
         || (value["enabled"] == false && submitted != learned)
         || !value["basis"].as_object().is_some_and(|basis| {
             basis.iter().all(|(name, basis)| {
@@ -428,7 +438,9 @@ pub fn decision(connection: &Connection, run: &RunRecord) -> Result<Value> {
                     && basis["highest_peak"].as_u64().is_some()
             })
         })
-        || (value["retried"] == true && !receipt_valid(&value["retry_receipt"], &learned))
+        || (value["retried"] == true
+            && (!receipt_valid(&value["retry_receipt"], &learned)
+                && !receipt_valid(&value["retry_receipt"], &measured)))
         || (value["retried"] == false && !value["retry_receipt"].is_null())
     {
         return Err(invalid());

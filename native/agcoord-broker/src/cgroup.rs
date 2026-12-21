@@ -2209,16 +2209,12 @@ impl CgroupBackend {
                 ),
             ));
         };
-        // SAFETY: sysconf with _SC_PAGESIZE has no pointer arguments or side effects.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page_size <= 0 {
-            return Err(AppError::new(
+        let (size, page_size) = crate::resources::whole_pages(requested).ok_or_else(|| {
+            AppError::new(
                 "tmpfs-size-impossible",
                 "cannot determine the tmpfs page size",
-            ));
-        }
-        let page_size = page_size as u64;
-        let size = requested - requested % page_size;
+            )
+        })?;
         if size == 0 {
             return Err(AppError::new(
                 "tmpfs-size-impossible",

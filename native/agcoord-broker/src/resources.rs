@@ -8,6 +8,16 @@ pub const CGROUP_BACKEND: &str = "cgroup-v2";
 pub const RESOURCE_OPERATIONS: [&str; 6] =
     ["prepare", "attach", "usage", "finish", "cancel", "cleanup"];
 
+/// The page rounding used by tmpfs enforcement and every memory floor derived from it.
+pub fn whole_pages(bytes: u64) -> Option<(u64, u64)> {
+    // SAFETY: sysconf has no pointer arguments or side effects for _SC_PAGESIZE.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    (page > 0).then(|| {
+        let page = page as u64;
+        (bytes - bytes % page, page)
+    })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Binding {
     pub backend: Option<String>,
