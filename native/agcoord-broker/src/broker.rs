@@ -1218,7 +1218,9 @@ impl Broker {
                 let refreshed = load_run(connection, &run.run_id)?;
                 self.finish_and_cleanup_resources(connection, &refreshed)?;
             }
+            let completed = crate::overflow_memory::finish_collection(connection, run)?;
             let run = load_run(connection, &run.run_id)?;
+            let exit_status = completed.unwrap_or(exit_status);
             let observed_exit = if run.kind == "land" {
                 run.reported_exit_status.unwrap_or(exit_status)
             } else {
@@ -1301,9 +1303,12 @@ impl Broker {
             let refreshed = load_run(connection, &run.run_id)?;
             self.finish_and_cleanup_resources(connection, &refreshed)?;
         }
+        let completed = crate::overflow_memory::finish_collection(connection, run)?;
         let run = load_run(connection, &run.run_id)?;
         let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
-        let (status, exit_status, failure_reason) = if placed
+        let (status, exit_status, failure_reason) = if let Some(code) = completed {
+            (if code == 0 { "passed" } else { "failed" }, code, None)
+        } else if placed
             && ((overflow::executor_not_started(&run, -1)
                 && (!run.cancel_requested
                     || overflow::stopped_at_bound(run.failure_reason.as_deref())))
@@ -3612,6 +3617,8 @@ impl Broker {
                 overflow::RUNTIME_EXCEEDED_EXIT,
                 Some(overflow::RUNTIME_EXCEEDED),
             )
+        } else if run.failure_reason.as_deref() == Some(overflow::COLLECTION_EXCEEDED) {
+            ("interrupted", 125, Some(overflow::COLLECTION_EXCEEDED))
         } else if run.failure_reason.as_deref() == Some(overflow::START_WAIT_EXCEEDED) {
             // The executor did not confirm that nothing ran, so there is no verdict.
             (

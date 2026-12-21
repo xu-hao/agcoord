@@ -41,7 +41,7 @@ def _handle_sigterm_off_the_main_thread():
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 
 
-def _accept(stage, say):
+def _accept(stage, say, *, exit_status=None):
     state = os.environ["FAKE_STATE"]
     if stage == "submitted" and os.path.exists(os.path.join(state, "stop-signal-off-main-thread")):
         _handle_sigterm_off_the_main_thread()
