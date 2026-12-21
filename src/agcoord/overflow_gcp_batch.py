@@ -263,11 +263,11 @@ class BatchJob(CloudJobOutput):
             raise ExecutorLostContact("the Batch job failed although its command succeeded")
         return code
 
-    def preparation(self) -> bool | None:
+    def preparation(self, *, timeout: float = TELEMETRY_SECONDS) -> bool | None:
         attempt = os.environ['AGCOORD_OVERFLOW_ATTEMPT']
         entries = self.gcloud.json('logging', 'read',
             f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs") AND labels."agcoord-preparation"="{attempt}" AND jsonPayload.agcoord_preparation:*',
-            '--order=asc', timeout=TELEMETRY_SECONDS)
+            '--order=asc', timeout=timeout)
         records = [e['jsonPayload']['agcoord_preparation'] for e in entries
                    if isinstance(e, dict) and e.get('labels', {}).get('agcoord-preparation') == attempt
                    and isinstance(e.get('jsonPayload'), dict) and 'agcoord_preparation' in e['jsonPayload']]
@@ -444,9 +444,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
         command_status = None
         completion_accepted = False
         refused = False
+        telemetry_deadline = None
 
         def note_state(observed: str) -> None:
-            nonlocal started, command_status, completion_accepted, refused
+            nonlocal started, command_status, completion_accepted, refused, telemetry_deadline
             stages.submitted()
             if observed == "SCHEDULED":
                 stages.once("scheduled")
@@ -454,8 +455,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 started = True
                 stages.running()
             if measured and observed in {"SUCCEEDED", "FAILED"} and command_status is None:
+                telemetry_deadline = time.monotonic() + TELEMETRY_SECONDS
                 try:
-                    prepared = job.preparation()
+                    prepared = True if observed == "SUCCEEDED" else job.preparation(timeout=TELEMETRY_SECONDS)
                 except (ExecutorError, OSError, ValueError) as error:
                     _say(f"preparation evidence unavailable: {error}")
                     prepared = None
@@ -495,7 +497,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         if measured and not refused and completion_accepted:
             # The broker already knows the command verdict. Logs and memory telemetry
             # share five seconds, including requests, and cannot consume its runtime.
-            deadline = time.monotonic() + TELEMETRY_SECONDS
+            deadline = telemetry_deadline
             sampled = False
             for read_attempt in range(LOST_CONTACT_CHECKS):
                 remaining = deadline - time.monotonic()
