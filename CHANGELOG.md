@@ -18,6 +18,9 @@ versioning; dates use ISO 8601.
 - Fixed: image store accounting now includes the current size of grown damaged copies, an
   exporter failure without diagnostics is reported as an export failure, and invalid UTF-8 in
   `images.json` produces a configuration refusal rather than a traceback.
+- Fixed: image store size checks use allocated blocks and keep damaged copies visible and
+  eligible for removal. A file disappearing during the scan no longer drops the copy from limit
+  accounting. A silent shell-wrapped SIGPIPE is reported as an unpack failure when extraction fails.
 - Security: harden how an admitted job starts Bubblewrap. The `agcoord-bwrap` AppArmor profile
   now permits executable file mappings only under `/usr`, `/lib`, `/lib32`, and `/lib64`. To
   prevent job-controlled libraries from running with the sandbox builder's namespace and capability

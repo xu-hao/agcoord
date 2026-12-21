@@ -447,16 +447,15 @@ def test_a_damaged_copy_stays_until_the_process_that_uses_it_ends(host: Host):
     assert host.copies() == [image_id]
 
 
-def test_grown_damaged_copy_counts_actual_bytes_while_held(host: Host):
+def test_grown_damaged_copy_counts_actual_bytes_while_held(host: Host, clock: Clock, capfd):
     image_id = host.image("a")
     with host.in_use():
         size = int(host.listed()[image_id]["bytes"])
         host.set_limit(2 * size)
         (host.store / image_id / "rootfs/data").chmod(0o700)
         (host.store / image_id / "rootfs/data/extra").write_bytes(b"x" * (2 * size))
-        refused = host.prepare()
-        assert refused.returncode == 125, refused.stderr
-        assert "step room failed" in refused.stderr
+        assert cli.main(host.prepare_arguments()) == 125
+        assert "step room failed" in incident(capfd.readouterr().err)
         copies = host.copies()
         assert len(copies) == 1 and copies[0].startswith(".removed-")
         listed = host.run("list")
@@ -721,6 +720,159 @@ def test_remove_needs_the_start_of_exactly_one_unpacked_image(host: Host):
     assert host.copies() == ["a" * 64, "b" * 64]
 
 
+@pytest.mark.parametrize("damage", ["unreadable", "missing", "non-directory"])
+def test_damaged_rootfs_stays_visible_and_removable(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capfd, damage: str
+):
+    image_id = host.image("a")
+    size = host.prepared()["bytes"]
+    other = host.image("b")
+    host.prepared()
+    root = host.store / image_id / "rootfs"
+    if damage == "unreadable":
+        scandir = os.scandir
+
+        def deny_rootfs(path):
+            if not isinstance(path, int) and os.fsdecode(path) == str(root):
+                raise PermissionError("cannot read rootfs")
+            return scandir(path)
+
+        monkeypatch.setattr(image_store.os, "scandir", deny_rootfs)
+    else:
+        root.rename(root.with_name("old-rootfs"))
+        if damage == "non-directory":
+            root.touch()
+
+    assert cli.main(host.arguments("list")) == 0
+    copies = json.loads(capfd.readouterr().out)["images"]
+    assert (image_id, size) in [(copy["image"], copy["bytes"]) for copy in copies]
+    for selected in (other, image_id):
+        assert cli.main(host.arguments("remove", selected[:12])) == 0
+        assert json.loads(capfd.readouterr().out)["image"] == selected
+    assert host.copies() == []
+
+
+def test_prepare_can_evict_a_copy_with_missing_rootfs(host: Host):
+    damaged = host.image("a")
+    size = int(host.prepared()["bytes"])
+    root = host.store / damaged / "rootfs"
+    root.rename(root.with_name("old-rootfs"))
+    host.set_limit(size)
+    next_image = host.image("b")
+    assert host.prepared()["image"] == next_image
+    assert host.copies() == [next_image]
+
+
+@pytest.mark.parametrize("command", ["list", "prepare"])
+def test_a_mid_scan_unlink_counts_the_remaining_live_copy(
+    host: Host, clock: Clock, monkeypatch: pytest.MonkeyPatch, capfd, command: str
+):
+    image_id = host.image("a")
+    with host.in_use():
+        size = int(host.listed()[image_id]["bytes"])
+        directory = host.store / image_id / "rootfs/bin"
+        transient = directory / "transient"
+        scandir = os.scandir
+
+        def unlink_after_reading_directory(path):
+            if (
+                not isinstance(path, int)
+                and os.fsdecode(path) == str(directory)
+                and transient.exists()
+            ):
+                with scandir(path) as scan:
+                    children = list(scan)
+                transient.unlink()
+                return contextlib.nullcontext(iter(children))
+            return scandir(path)
+
+        monkeypatch.setattr(image_store.os, "scandir", unlink_after_reading_directory)
+        transient.touch()
+        if command == "list":
+            assert cli.main(host.arguments("list")) == 0
+            copies = json.loads(capfd.readouterr().out)["images"]
+            assert [(copy["image"], copy["bytes"]) for copy in copies] == [(image_id, size)]
+            return
+
+        host.set_limit(size)
+        host.image("b")
+        assert cli.main(host.prepare_arguments()) == 125
+        assert "step room failed" in incident(capfd.readouterr().err)
+        assert host.calls("export") == 1
+        assert host.copies() == [image_id]
+
+
+def test_only_the_new_copy_is_hashed_during_unpack_and_list_does_not_hash(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capfd
+):
+    image_id = host.image("a")
+    host.prepared()
+    root = host.store / image_id / "rootfs"
+    (root / "data").chmod(0o755)
+    os.link(root / "data/large", root / "data/linked")
+    (root / "bin/link").symlink_to("tool")
+    expected_size = image_store._listing(root)[2]
+    sha256 = image_store.hashlib.sha256
+    listing_hashes = []
+
+    def count_listing_hashes(*args, **kwargs):
+        if not args:
+            listing_hashes.append(True)
+        return sha256(*args, **kwargs)
+
+    monkeypatch.setattr(image_store.hashlib, "sha256", count_listing_hashes)
+    assert cli.main(host.arguments("list")) == 0
+    assert json.loads(capfd.readouterr().out)["images"][0]["bytes"] == expected_size
+    list_hashes = len(listing_hashes)
+    host.image("b")
+    assert cli.main(host.prepare_arguments()) == 0
+    assert (list_hashes, len(listing_hashes) - list_hashes) == (0, 1)
+
+
+@pytest.mark.parametrize("command", ["list", "remove"])
+def test_list_skips_idle_set_aside_rootfs_and_remove_skips_all_sizing(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capfd, command: str
+):
+    image_id = host.image("a")
+    host.prepared()
+    idle = host.store / f".removed-{image_id}-0"
+    shutil.copytree(host.store / image_id, idle)
+    scandir = os.scandir
+    scanned = []
+
+    def record_rootfs_scans(path):
+        if not isinstance(path, int) and Path(os.fsdecode(path)).name == "rootfs":
+            scanned.append(Path(os.fsdecode(path)).parent)
+        return scandir(path)
+
+    monkeypatch.setattr(image_store.os, "scandir", record_rootfs_scans)
+    if command == "list":
+        assert cli.main(host.arguments("list")) == 0
+        assert scanned == [host.store / image_id]
+        assert len(json.loads(capfd.readouterr().out)["images"]) == 1
+    else:
+        assert cli.main(host.arguments("remove", image_id)) == 0
+        assert scanned and all(path.name.startswith(".removed-") and path != idle for path in scanned)
+
+
+@pytest.mark.parametrize("method", ["listed", "published"])
+def test_copy_that_disappears_after_sizing_is_not_listed(
+    host: Host, monkeypatch: pytest.MonkeyPatch, method: str
+):
+    image_id = host.image("a")
+    host.prepared()
+    read_use = image_store._read_use
+
+    def remove_before_reading_use(path):
+        if path == host.store / image_id and path.exists():
+            path.rename(path.with_name("gone"))
+        return read_use(path)
+
+    monkeypatch.setattr(image_store, "_read_use", remove_before_reading_use)
+    store = image_store.ImageStore(host.state, limit=None, say=print)
+    assert getattr(store, method)() == []
+
+
 # Regression tests for review findings 1-11
 
 
@@ -922,7 +1074,7 @@ def test_export_reports_unpack_on_epipe_nonzero_and_captures_export_stderr(
     assert "tar" in err.lower()
 
 
-def test_export_failure_without_stderr_reports_export(host: Host, capfd):
+def test_export_failure_without_stderr_reports_export(host: Host, clock: Clock, capfd):
     host.image("a")
     tool = TOOL.replace(
         '    exec cat "$files" ;;',
@@ -933,6 +1085,19 @@ def test_export_failure_without_stderr_reports_export(host: Host, capfd):
     err = incident(capfd.readouterr().err)
     assert "step export failed on attempt 3 of 3" in err
     assert "export exited 7" in err
+
+
+def test_export_wrapper_that_returns_sigpipe_without_stderr_reports_unpack(
+    host: Host, clock: Clock, capfd
+):
+    host.image("a")
+    tool = TOOL.replace(
+        '    exec cat "$files" ;;',
+        """    sh -c 'kill -s PIPE "$$"'; exit $? ;;""",
+    )
+    (host.tool / "docker").write_text(tool, encoding="utf-8")
+    assert cli.main(host.prepare_arguments()) == 125
+    assert "step unpack failed on attempt 3 of 3" in incident(capfd.readouterr().err)
 
 
 def test_host_fixture_close_kills_and_reaps_gated_process_groups(
