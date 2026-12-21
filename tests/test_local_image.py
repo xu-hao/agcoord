@@ -467,40 +467,40 @@ def test_local_image_process_contract_hides_git_and_matches_container(tmp_path: 
                 text=True,
                 check=False,
             )
-            if build.returncode == 0:
-                try:
-                    parity_cmd = (
-                        "printf 'UID=%s\\nGID=%s\\nPWD=%s\\nUMASK=%s\\nPATH=%s\\nHOME=%s\\n"
-                        "FROM_IMAGE=%s\\nTMPDIR=%s\\nTMP=%s\\nTEMP=%s\\nTOOL=%s\\n' "
-                        "\"$(id -u)\" \"$(id -g)\" \"$(pwd)\" \"$(umask)\" \"$PATH\" \"$HOME\" "
-                        "\"$FROM_IMAGE\" \"$TMPDIR\" \"$TMP\" \"$TEMP\" \"$(imgtool)\""
-                    )
-                    container = subprocess.run(
-                        [
-                            docker_bin, "run", "--rm", "--network=none",
-                            "--security-opt=no-new-privileges",
-                            "--tmpfs", "/tmp:rw,size=8m",
-                            "-e", "TMPDIR=/tmp", "-e", "TMP=/tmp", "-e", "TEMP=/tmp",
-                            tag,
-                            "/bin/sh", "-c", f"umask 0077 && {parity_cmd}",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        check=True,
-                    )
-                    local_run = client.submit(
-                        ["/bin/sh", "-c", parity_cmd],
-                        checkout=str(repo),
-                        label="local image parity output",
-                        resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
-                        environment=_submit_env(tool_dir),
-                        local_image=True,
-                    )
-                    local_final = wait(client, local_run)
-                    assert local_final["status"] == "passed"
-                    assert _log_text(client, local_run) == container.stdout
-                finally:
-                    subprocess.run([docker_bin, "rmi", "-f", tag], capture_output=True, check=False)
+            assert build.returncode == 0, build.stderr
+            try:
+                parity_cmd = (
+                    "printf 'UID=%s\\nGID=%s\\nPWD=%s\\nUMASK=%s\\nPATH=%s\\nHOME=%s\\n"
+                    "FROM_IMAGE=%s\\nTMPDIR=%s\\nTMP=%s\\nTEMP=%s\\nTOOL=%s\\n' "
+                    "\"$(id -u)\" \"$(id -g)\" \"$(pwd)\" \"$(umask)\" \"$PATH\" \"$HOME\" "
+                    "\"$FROM_IMAGE\" \"$TMPDIR\" \"$TMP\" \"$TEMP\" \"$(imgtool)\""
+                )
+                container = subprocess.run(
+                    [
+                        docker_bin, "run", "--rm", "--network=none",
+                        "--security-opt=no-new-privileges",
+                        "--tmpfs", "/tmp:rw,size=8m",
+                        "-e", "TMPDIR=/tmp", "-e", "TMP=/tmp", "-e", "TEMP=/tmp",
+                        tag,
+                        "/bin/sh", "-c", f"umask 0077 && {parity_cmd}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                local_run = client.submit(
+                    ["/bin/sh", "-c", parity_cmd],
+                    checkout=str(repo),
+                    label="local image parity output",
+                    resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+                    environment=_submit_env(tool_dir),
+                    local_image=True,
+                )
+                local_final = wait(client, local_run)
+                assert local_final["status"] == "passed"
+                assert _log_text(client, local_run) == container.stdout
+            finally:
+                subprocess.run([docker_bin, "rmi", "-f", tag], capture_output=True, check=False)
     finally:
         running.stop()
 
@@ -779,4 +779,371 @@ def test_enter_step_failure_unknown_user_reports_local_image_unavailable(tmp_pat
         assert "step enter" in broker_log
     finally:
         running.stop()
+
+
+def test_ensure_mount_points_confines_symlinks_and_replaces_resolv_conf_symlink(tmp_path: Path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    rootfs = tmp_path / "rootfs"
+    rootfs.mkdir()
+    # Malicious etc symlink pointing outside rootfs must never touch `outside`.
+    (rootfs / "etc").symlink_to(outside)
+    # Dangling symlink at workspace must be replaced with a real directory.
+    (rootfs / "workspace").symlink_to("/nonexistent/outside/workspace")
+
+    image_store._ensure_mount_points(rootfs)
+    assert list(outside.iterdir()) == [], "mount-point setup must never follow symlinks outside rootfs"
+    assert image_store._has_mount_points(rootfs)
+    assert not (rootfs / "etc").is_symlink() and (rootfs / "etc").is_dir()
+    assert not (rootfs / "workspace").is_symlink() and (rootfs / "workspace").is_dir()
+
+    # Ubuntu/Debian/systemd-style dangling symlink at etc/resolv.conf must become a regular file.
+    (rootfs / "etc/resolv.conf").unlink()
+    (rootfs / "etc/resolv.conf").symlink_to("../run/systemd/resolve/stub-resolv.conf")
+    assert not image_store._has_mount_points(rootfs)
+    image_store._ensure_mount_points(rootfs)
+    assert image_store._has_mount_points(rootfs)
+    assert not (rootfs / "etc/resolv.conf").is_symlink() and (rootfs / "etc/resolv.conf").is_file()
+
+
+def test_image_user_confines_symlinks_and_handles_malformed_passwd(tmp_path: Path):
+    rootfs = tmp_path / "rootfs"
+    (rootfs / "etc").mkdir(parents=True)
+    (rootfs / "usr/lib").mkdir(parents=True)
+    # Absolute symlink inside image resolves inside rootfs, never to host /etc/passwd.
+    (rootfs / "usr/lib/passwd").write_text("wolfi:x:2000:2000::/home/wolfi:/bin/sh\n", encoding="utf-8")
+    (rootfs / "etc/passwd").symlink_to("/usr/lib/passwd")
+    assert local_image.image_user(rootfs, "wolfi") == (2000, 2000, "/home/wolfi")
+
+    # Escaping relative symlink is clamped inside rootfs and never reads host /etc/passwd.
+    (rootfs / "etc/passwd").unlink()
+    (rootfs / "etc/passwd").symlink_to("../../../../../../etc/passwd")
+    with pytest.raises(image_store.StepFailed) as exc_info:
+        local_image.image_user(rootfs, "root")
+    assert exc_info.value.step == "enter"
+
+    # Malformed non-integer UID raises StepFailed("enter"), never uncaught ValueError.
+    (rootfs / "etc/passwd").unlink()
+    (rootfs / "etc/passwd").write_text("broken:x:notanint:1000::/home/broken:/bin/sh\n", encoding="utf-8")
+    with pytest.raises(image_store.StepFailed) as exc_info:
+        local_image.image_user(rootfs, "broken")
+    assert exc_info.value.step == "enter"
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_bwrap_enter_failure_retries_three_times_and_reports_local_image_unavailable(tmp_path: Path):
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        # Nonexistent WorkingDir causes bwrap itself to fail --chdir before starting the command.
+        tool_dir = _make_fake_docker(tmp_path, working_dir="/nonexistent-workdir-for-test")
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:bad-chdir"})
+        marker = repo / "never-ran"
+        run_id = client.submit(
+            ["/bin/sh", "-c", f"touch {marker}"],
+            checkout=str(repo),
+            label="bwrap chdir failure retries",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        final = wait(client, run_id)
+        log = _log_text(client, run_id)
+        assert final["status"] == "failed", log
+        assert final["exit_status"] == 125
+        assert final["failure_reason"] == "local-image-unavailable"
+        assert "attempt 3 of 3 failed" in log
+        assert "AGCoord: incident:" in log
+        assert "step enter" in log
+        assert not marker.exists()
+        broker_log = running.stderr_path.read_text(encoding="utf-8", errors="replace")
+        assert "AGCoord: incident:" in broker_log
+        assert run_id in broker_log
+        assert "step enter" in broker_log
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_state_dir_inside_checkout_is_masked_from_sandbox(tmp_path: Path):
+    repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+    fixture = repo / ".agc-fixture"
+    state = fixture / "state"
+    state.mkdir(parents=True)
+    write_broker_config(
+        state,
+        bindings={
+            "disk": {
+                "backend": "project-quota",
+                "kind": "storage",
+                "mode": "required",
+                "unit": "bytes",
+            },
+            "disk_inodes": {
+                "backend": "project-quota",
+                "kind": "inodes",
+                "mode": "required",
+                "unit": "inodes",
+            },
+        },
+    )
+    running = RunningCoordinator(
+        state,
+        capacities={"jobs": 1, "cpu": 1, "disk": 16 * 1024 * 1024, "disk_inodes": 512},
+        options=["--project-quota-fixture", str(fixture)],
+    )
+    client = running.start()
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        run_id = client.submit(
+            ["/bin/sh", "-c", "test ! -e /workspace/.agc-fixture/state/broker.sock && echo MASKED_OK"],
+            checkout=str(repo),
+            label="state dir masked inside checkout",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        final = wait(client, run_id)
+        log = _log_text(client, run_id)
+        assert final["status"] == "passed", log
+        assert "MASKED_OK\n" in log
+    finally:
+        running.stop()
+
+
+def test_local_image_refuses_overflow_and_missing_userns_capability(tmp_path: Path):
+    fixture = tmp_path / "quota-fs"
+    state = fixture / "state"
+    state.mkdir(parents=True)
+    write_broker_config(
+        state,
+        bindings={
+            "disk": {
+                "backend": "project-quota",
+                "kind": "storage",
+                "mode": "required",
+                "unit": "bytes",
+            },
+            "disk_inodes": {
+                "backend": "project-quota",
+                "kind": "inodes",
+                "mode": "required",
+                "unit": "inodes",
+            },
+        },
+    )
+    running = RunningCoordinator(
+        state,
+        capacities={"jobs": 1, "cpu": 1, "disk": 16 * 1024 * 1024, "disk_inodes": 512},
+        options=["--project-quota-fixture", str(fixture), "--local-userns", "unavailable"],
+    )
+    client = running.start()
+    try:
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        with pytest.raises(CoordinatorError) as exc_info:
+            client.submit(
+                ["/bin/true"],
+                checkout=str(repo),
+                label="conflicts with overflow",
+                resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+                overflow=True,
+                local_image=True,
+            )
+        assert exc_info.value.code == "local-image-placement-conflict"
+
+        with pytest.raises(CoordinatorError) as exc_info:
+            client.submit(
+                ["/bin/true"],
+                checkout=str(repo),
+                label="no userns capability",
+                resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+                local_image=True,
+            )
+        assert exc_info.value.code == "local-image-userns-unavailable"
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_tmpfs_binding_and_limits_stop_sandboxed_jobs(tmp_path: Path):
+    state = tmp_path / "state"
+    cgroup_root = tmp_path / "cgroup"
+    state.mkdir()
+    cgroup_root.mkdir()
+    write_broker_config(
+        state,
+        cgroup_root=str(cgroup_root),
+        bindings={
+            "cpu": {"backend": "cgroup-v2", "kind": "cpu", "mode": "required", "unit": "logical-cpu"},
+            "memory": {"backend": "cgroup-v2", "kind": "memory", "mode": "required", "unit": "bytes"},
+            "pids": {"backend": "cgroup-v2", "kind": "processes", "mode": "required", "unit": "processes"},
+            "tmpfs": {"backend": "cgroup-v2", "kind": "tmpfs", "mode": "required", "unit": "bytes"},
+            "tmpfs_inodes": {"backend": "cgroup-v2", "kind": "inodes", "mode": "required", "unit": "inodes"},
+        },
+    )
+    running = RunningCoordinator(
+        state,
+        capacities={
+            "jobs": 2,
+            "cpu": 2,
+            "memory": 256 * 1024 * 1024,
+            "pids": 64,
+            "tmpfs": 64 * 1024 * 1024,
+            "tmpfs_inodes": 4096,
+        },
+        options=["--cgroup-fixture", str(cgroup_root)],
+    )
+    client = running.start()
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        claims = {
+            "cpu": 1,
+            "memory": 64 * 1024 * 1024,
+            "pids": 32,
+            "tmpfs": 16 * 1024 * 1024,
+            "tmpfs_inodes": 256,
+        }
+
+        # 1. tmpfs + tmpfs_inodes + memory scratch binding runs cleanly through supervise_tmpfs.
+        ok_id = client.submit(
+            ["/bin/sh", "-c", "echo ok > /tmp/probe && cat /tmp/probe"],
+            checkout=str(repo),
+            label="tmpfs local image check",
+            resources=claims,
+            environment=_submit_env(tool_dir),
+            learned_claims=False,
+            local_image=True,
+        )
+        ok_row = wait(client, ok_id)
+        assert ok_row["status"] == "passed", _log_text(client, ok_id)
+        assert ok_row["local_image"] is True
+        assert ok_row["local_image_id"] == IMAGE_ID
+        for name in claims:
+            assert name in ok_row["resource_receipt"]["applied"]
+
+        # 2. Scratch write limit stops a sandboxed job writing to /tmp.
+        scratch_id = client.submit(
+            ["/bin/sh", "-c", "ulimit -f 1 && dd if=/dev/zero of=/tmp/big bs=4096 count=8"],
+            checkout=str(repo),
+            label="scratch limit stops sandboxed job",
+            resources=claims,
+            environment=_submit_env(tool_dir),
+            learned_claims=False,
+            local_image=True,
+        )
+        scratch_row = wait(client, scratch_id)
+        assert scratch_row["status"] == "failed"
+        assert scratch_row["exit_status"] != 0
+        assert scratch_row["failure_reason"] is None
+
+        # 3. Memory OOM recorded on the job's cgroup stops the job as memory-oom (not unavailable).
+        go_file = repo / "oom-go"
+        oom_id = client.submit(
+            ["/bin/sh", "-c", "while [ ! -e /workspace/oom-go ]; do sleep 0.1; done; kill -9 $$"],
+            checkout=str(repo),
+            label="memory oom on sandboxed job",
+            resources=claims,
+            environment=_submit_env(tool_dir),
+            learned_claims=False,
+            local_image=True,
+        )
+
+        wait_for(
+            lambda: client.status(oom_id).get("local_image_id") == IMAGE_ID,
+            "local_image_id not reported before OOM simulation",
+        )
+
+        def find_leaf() -> Path | None:
+            for max_file in cgroup_root.rglob("memory.max"):
+                if max_file.read_text(encoding="utf-8").strip() == str(claims["memory"]):
+                    return max_file.parent
+            return None
+
+        leaf_dir = wait_for(find_leaf, "cgroup leaf for local-image job did not appear")
+        (leaf_dir / "memory.events").write_text("oom 1\noom_kill 1\n", encoding="utf-8")
+        # Verify the cgroup leaf received memory.max and pids.max controls for this sandboxed job.
+        assert (leaf_dir / "memory.max").read_text(encoding="utf-8").strip() == str(claims["memory"])
+        assert (leaf_dir / "pids.max").read_text(encoding="utf-8").strip() == str(claims["pids"])
+        go_file.write_text("1\n", encoding="utf-8")
+        oom_row = wait(client, oom_id)
+        assert oom_row["status"] == "failed"
+        assert oom_row["exit_status"] == 137
+        assert oom_row["failure_reason"] == "memory-oom"
+
+        # 4. Process limit (ulimit -u / fork exhaustion) stops a sandboxed job cleanly.
+        proc_id = client.submit(
+            ["/bin/sh", "-c", "ulimit -u 1 && (imgtool & wait)"],
+            checkout=str(repo),
+            label="process limit stops sandboxed job",
+            resources=claims,
+            environment=_submit_env(tool_dir),
+            learned_claims=False,
+            local_image=True,
+        )
+        proc_row = wait(client, proc_id)
+        assert proc_row["status"] == "failed"
+        assert proc_row["exit_status"] != 0
+        assert proc_row["failure_reason"] is None
+    finally:
+        running.stop()
+
+
+def test_overflow_visibility_and_tui_compact_width_for_long_pool_name():
+    row = {
+        "run_id": "check-overflow01",
+        "status": "passed",
+        "kind": "check",
+        "phase": "complete",
+        "pool": "very-long-overflow-pool-name-example",
+        "local_image": False,
+        "local_image_id": None,
+        "label": "overflowed run",
+        "agent": "agent-1",
+        "repository": "repo",
+        "repository_id": "repo-1",
+        "worktree_id": "wt-1",
+        "branch": "main",
+        "head_sha": None,
+        "gate_run_id": None,
+        "publication": None,
+        "resources": {"cpu": 1},
+        "claim_identity": None,
+        "submitted_resources": {"cpu": 1},
+        "learned_resources": {},
+        "claim_basis": {},
+        "claim_learning": False,
+        "memory_retry": False,
+        "memory_retry_receipt": None,
+        "resource_contract": {},
+        "resource_receipt": {},
+        "blocked_by": [],
+        "allowed_runtimes": None,
+        "required_capabilities": [],
+        "attempts": 1,
+        "preempted_by": None,
+        "gate_exit_status": None,
+        "exit_status": 0,
+        "failure_reason": None,
+        "checkout": "/workspace",
+        "caller_pid": 123,
+        "worker_pid": 456,
+        "log_bytes": 10,
+        "created_at": "2026-12-21T00:00:00+00:00",
+        "started_at": "2026-12-21T00:00:01+00:00",
+        "finished_at": "2026-12-21T00:00:02+00:00",
+        "cancel_requested": False,
+        "cancellation_reason": None,
+        "command": ["true"],
+        "barrier": False,
+        "overflow_stages": {},
+    }
+    show_text = cli._format_run_show(row)
+    assert "Execution: overflow (very-long-overflow-pool-name-example)" in show_text
+    detail_lines = tui._detail(row).splitlines()
+    assert len(detail_lines) == 10
+    assert len(detail_lines[8]) <= 78, detail_lines[8]
+    assert "execution: overflow" in detail_lines[8]
+    modal = tui._modal_detail(row)
+    assert "Execution: overflow (very-long-overflow-pool-name-example)" in modal
+
 

@@ -943,34 +943,60 @@ def _listed_copy(path: Path, image_id: str) -> Copy:
 
 
 def _has_mount_points(root: Path) -> bool:
-    """Return whether ``root`` already has every mount point the local-image sandbox binds."""
+    """Return whether ``root`` already has real mount-point directories and regular files."""
     for name in MOUNT_POINTS:
-        if not (root / name).is_dir():
+        try:
+            details = os.lstat(root / name)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(details.st_mode):
             return False
     for name in MOUNT_FILES:
-        if not os.path.lexists(root / name):
+        try:
+            details = os.lstat(root / name)
+        except OSError:
+            return False
+        if not stat.S_ISREG(details.st_mode):
             return False
     return True
 
 
 def _ensure_mount_points(root: Path) -> None:
-    """Create missing sandbox mount points on ``root`` before it is hashed and published."""
+    """Create or replace sandbox mount points strictly inside ``root`` without following symlinks."""
     root_mode = stat.S_IMODE(os.lstat(root).st_mode)
     if root_mode & 0o700 != 0o700:
         os.chmod(root, root_mode | 0o700)
     for name in MOUNT_POINTS:
         target = root / name
-        if not os.path.lexists(target):
+        try:
+            details = os.lstat(target)
+        except FileNotFoundError:
             target.mkdir(mode=0o755)
+            continue
+        if stat.S_ISDIR(details.st_mode):
+            continue
+        target.unlink()
+        target.mkdir(mode=0o755)
     etc = root / "etc"
-    if etc.is_dir():
-        etc_mode = stat.S_IMODE(os.lstat(etc).st_mode)
-        if etc_mode & 0o700 != 0o700:
-            os.chmod(etc, etc_mode | 0o700)
-        for name in MOUNT_FILES:
-            target = root / name
-            if not os.path.lexists(target):
-                target.touch(mode=0o644)
+    etc_mode = stat.S_IMODE(os.lstat(etc).st_mode)
+    if etc_mode & 0o700 != 0o700:
+        os.chmod(etc, etc_mode | 0o700)
+    for name in MOUNT_FILES:
+        target = root / name
+        try:
+            details = os.lstat(target)
+        except FileNotFoundError:
+            fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o644)
+            os.close(fd)
+            continue
+        if stat.S_ISREG(details.st_mode):
+            continue
+        if stat.S_ISDIR(details.st_mode):
+            _delete_tree(target)
+        else:
+            target.unlink()
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o644)
+        os.close(fd)
 
 
 def _open_directories(root: Path, mode: int) -> None:

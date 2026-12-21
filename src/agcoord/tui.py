@@ -869,14 +869,14 @@ def _compact_batch_detail(row: dict) -> tuple[str, str]:
 
 
 def _execution_label(row: dict, *, compact: bool = False) -> str:
+    pool_val = row.get("pool")
+    if isinstance(pool_val, str) and pool_val:
+        return "overflow" if compact else f"overflow ({pool_val})"
     if row.get("local_image"):
         image_id = row.get("local_image_id")
         if isinstance(image_id, str) and image_id:
             return f"local image ({image_id[:12] if compact else image_id})"
         return "local image"
-    pool_val = row.get("pool")
-    if isinstance(pool_val, str) and pool_val:
-        return f"overflow ({pool_val})"
     return "native"
 
 

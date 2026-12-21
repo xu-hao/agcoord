@@ -93,7 +93,11 @@ pub fn reset_attempt(connection: &Connection, run_id: &str) -> Result<()> {
     connection
         .execute(
             "UPDATE run_local_images
-                SET stage = NULL, stage_at = NULL, failed_step = NULL, failed_detail = NULL
+                SET image_id = NULL,
+                    stage = NULL,
+                    stage_at = NULL,
+                    failed_step = NULL,
+                    failed_detail = NULL
               WHERE run_id = ?1",
             params![run_id],
         )
@@ -167,7 +171,56 @@ pub fn record_stage(
     now: &str,
 ) -> Result<String> {
     ensure_schema(connection)?;
+    let existing_stage: Option<String> = connection
+        .query_row(
+            "SELECT stage FROM run_local_images WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_database_error)?
+        .flatten();
+    if let Some(finalized) = existing_stage
+        .as_deref()
+        .filter(|stage| matches!(*stage, "enter" | "unavailable"))
+    {
+        return Err(AppError::new(
+            "broker-local-image-stage-late",
+            format!("local-image stage for run {run_id} is already finalized as {finalized}"),
+        ));
+    }
     match request.stage.as_str() {
+        "prepared" => {
+            let Some(image_id) = request.image_id.as_deref() else {
+                return Err(AppError::new(
+                    "broker-local-image-stage-invalid",
+                    "local-image prepared stage requires --image-id",
+                ));
+            };
+            if !is_image_id(image_id) {
+                return Err(AppError::new(
+                    "broker-local-image-stage-invalid",
+                    "local-image --image-id must be a 64-character lowercase hex digest",
+                ));
+            }
+            if request.step.is_some() || request.detail.is_some() {
+                return Err(AppError::new(
+                    "broker-local-image-stage-invalid",
+                    "local-image prepared stage does not accept --step or --detail",
+                ));
+            }
+            connection
+                .execute(
+                    "UPDATE run_local_images
+                        SET image_id = ?1,
+                            stage = 'prepared',
+                            stage_at = ?2
+                      WHERE run_id = ?3",
+                    params![image_id, now, run_id],
+                )
+                .map_err(map_database_error)?;
+            Ok(now.to_owned())
+        }
         "enter" => {
             let Some(image_id) = request.image_id.as_deref() else {
                 return Err(AppError::new(
@@ -257,4 +310,91 @@ pub fn forget_cleared(connection: &Connection) -> Result<()> {
         )
         .map_err(map_database_error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_schema(&conn).unwrap();
+        conn
+    }
+
+    fn stage_req(
+        run_id: &str,
+        stage: &str,
+        image_id: Option<&str>,
+        step: Option<&str>,
+        detail: Option<&str>,
+    ) -> LocalImageStageRequest {
+        LocalImageStageRequest {
+            run_id: run_id.to_owned(),
+            stage: stage.to_owned(),
+            owner_pid: 1,
+            owner_start_token: "tok".to_owned(),
+            image_id: image_id.map(str::to_owned),
+            step: step.map(str::to_owned),
+            detail: detail.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn stage_transitions_are_monotonic_and_reset_clears_image_id() {
+        let conn = test_conn();
+        let img_a = "a".repeat(64);
+        let img_b = "b".repeat(64);
+        record_requested(&conn, "check-1").unwrap();
+
+        record_stage(
+            &conn,
+            "check-1",
+            &stage_req("check-1", "prepared", Some(&img_a), None, None),
+            "2026-12-21T00:00:01Z",
+        )
+        .unwrap();
+        let rec = load(&conn, "check-1").unwrap().unwrap();
+        assert_eq!(rec.stage.as_deref(), Some("prepared"));
+        assert_eq!(rec.image_id.as_deref(), Some(img_a.as_str()));
+
+        record_stage(
+            &conn,
+            "check-1",
+            &stage_req("check-1", "enter", Some(&img_a), None, None),
+            "2026-12-21T00:00:02Z",
+        )
+        .unwrap();
+
+        // Once finalized as enter, neither unavailable nor another enter may overwrite it.
+        let late_unavail = record_stage(
+            &conn,
+            "check-1",
+            &stage_req("check-1", "unavailable", None, Some("enter"), Some("spoof")),
+            "2026-12-21T00:00:03Z",
+        )
+        .unwrap_err();
+        assert_eq!(late_unavail.code, "broker-local-image-stage-late");
+
+        let late_enter = record_stage(
+            &conn,
+            "check-1",
+            &stage_req("check-1", "enter", Some(&img_b), None, None),
+            "2026-12-21T00:00:04Z",
+        )
+        .unwrap_err();
+        assert_eq!(late_enter.code, "broker-local-image-stage-late");
+
+        let rec = load(&conn, "check-1").unwrap().unwrap();
+        assert_eq!(rec.stage.as_deref(), Some("enter"));
+        assert_eq!(rec.image_id.as_deref(), Some(img_a.as_str()));
+        assert_eq!(rec.failed_step, None);
+
+        // Preemption reset must clear image_id as well as stage fields.
+        reset_attempt(&conn, "check-1").unwrap();
+        let reset = load(&conn, "check-1").unwrap().unwrap();
+        assert_eq!(reset.image_id, None);
+        assert_eq!(reset.stage, None);
+        assert_eq!(reset.failed_step, None);
+    }
 }

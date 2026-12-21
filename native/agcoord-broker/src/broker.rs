@@ -1276,7 +1276,7 @@ impl Broker {
                 placed && completed.is_none() && overflow::executor_failed(&run, exit_status);
             let local_image_failed = if !placed && completed.is_none() {
                 crate::local_image::load(connection, &run.run_id)?
-                    .filter(|record| record.failed_step.is_some())
+                    .filter(|record| record.stage.as_deref() != Some("enter"))
             } else {
                 None
             };
@@ -1295,8 +1295,11 @@ impl Broker {
                     Some(overflow::EXECUTOR_FAILED),
                 )
             } else if let Some(record) = &local_image_failed {
-                let step = record.failed_step.as_deref().unwrap_or("unknown");
-                let detail = record.failed_detail.as_deref().unwrap_or("no detail");
+                let step = record.failed_step.as_deref().unwrap_or("enter");
+                let detail = record
+                    .failed_detail
+                    .as_deref()
+                    .unwrap_or("executor exited before entering the image");
                 eprintln!(
                     "AGCoord: incident: run {} did not start, because its image is not usable (step {step}): {detail}",
                     run.run_id
@@ -1367,7 +1370,7 @@ impl Broker {
         let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
         let local_image_failed = if !placed && completed.is_none() {
             crate::local_image::load(connection, &run.run_id)?
-                .filter(|record| record.failed_step.is_some())
+                .filter(|record| record.stage.as_deref() != Some("enter"))
         } else {
             None
         };
@@ -1399,8 +1402,11 @@ impl Broker {
                 Some(overflow::EXECUTOR_FAILED),
             )
         } else if let Some(record) = &local_image_failed {
-            let step = record.failed_step.as_deref().unwrap_or("unknown");
-            let detail = record.failed_detail.as_deref().unwrap_or("no detail");
+            let step = record.failed_step.as_deref().unwrap_or("enter");
+            let detail = record
+                .failed_detail
+                .as_deref()
+                .unwrap_or("executor exited before entering the image");
             eprintln!(
                 "AGCoord: incident: run {} did not start, because its image is not usable (step {step}): {detail}",
                 run.run_id

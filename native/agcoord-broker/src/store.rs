@@ -2993,8 +2993,13 @@ pub fn public_run(
     result["claim_learning"] = claims["enabled"].clone();
     result["memory_retry"] = claims["retried"].clone();
     result["memory_retry_receipt"] = claims["retry_receipt"].clone();
-    result["local_image"] = json!(local_image.is_some());
-    result["local_image_id"] = json!(local_image.and_then(|record| record.image_id.as_deref()));
+    let placed_in_pool = placed.contains_key(&run.run_id);
+    result["local_image"] = json!(!placed_in_pool && local_image.is_some());
+    result["local_image_id"] = json!(if placed_in_pool {
+        None
+    } else {
+        local_image.and_then(|record| record.image_id.as_deref())
+    });
     result
 }
 
@@ -4489,6 +4494,26 @@ fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<(
             return Err(AppError::new(
                 "broker-submission-invalid",
                 "--local-image is currently supported only for check submissions",
+            ));
+        }
+        if !owner
+            .local_runtime
+            .capabilities
+            .contains(crate::overflow::USERNS_CAPABILITY)
+        {
+            return Err(AppError::new(
+                "local-image-userns-unavailable",
+                "--local-image requires unprivileged user namespaces (capability 'userns') on the local runtime",
+            ));
+        }
+        if request
+            .environment
+            .get(crate::overflow::ELIGIBLE)
+            .is_some_and(|value| value == "1")
+        {
+            return Err(AppError::new(
+                "local-image-placement-conflict",
+                "--local-image runs on this machine and cannot be marked overflow-eligible",
             ));
         }
         let executor_python = request.environment.get(crate::local_image::PYTHON_ENV);

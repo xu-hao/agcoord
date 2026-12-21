@@ -1900,6 +1900,18 @@ class CoordinatorClient:
             raise CoordinatorError(
                 "selecting only overflow runtimes conflicts with --no-overflow"
             )
+        if local_image:
+            if overflow is True:
+                raise CoordinatorError(
+                    "--local-image conflicts with --overflow",
+                    code="local-image-placement-conflict",
+                )
+            if selected_runtimes and selected_runtimes != (LOCAL_RUNTIME,):
+                raise CoordinatorError(
+                    "--local-image runs on this machine and cannot select overflow runtimes",
+                    code="local-image-placement-conflict",
+                )
+            overflow = False
         prepared = self._prepare_submission(
             checkout=checkout,
             repository=repository,
@@ -2003,6 +2015,14 @@ class CoordinatorClient:
             raise CoordinatorError(
                 "the running broker does not support --local-image; upgrade the broker first",
                 code="broker-local-image-unsupported",
+            )
+        if local_image and USERNS_CAPABILITY not in owner.get("local_runtime", {}).get(
+            "capabilities", ()
+        ):
+            raise CoordinatorError(
+                "--local-image requires unprivileged user namespaces (capability 'userns'), "
+                "which this broker does not advertise",
+                code="local-image-userns-unavailable",
             )
         environment, effective_overflow = _placement_environment(
             prepared.environment,
@@ -2275,6 +2295,18 @@ class CoordinatorClient:
             raise CoordinatorError(
                 "selecting only overflow runtimes conflicts with --no-overflow"
             )
+        if local_image:
+            if overflow is True:
+                raise CoordinatorError(
+                    "--local-image conflicts with --overflow",
+                    code="local-image-placement-conflict",
+                )
+            if selected_runtimes and selected_runtimes != (LOCAL_RUNTIME,):
+                raise CoordinatorError(
+                    "--local-image runs on this machine and cannot select overflow runtimes",
+                    code="local-image-placement-conflict",
+                )
+            overflow = False
         prepared = self._prepare_submission(
             checkout=checkout,
             repository=repository,

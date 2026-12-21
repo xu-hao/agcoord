@@ -201,11 +201,11 @@ def _format_run_show(row: dict) -> str:
         )
     else:
         pub_text = "—"
-    if row.get("local_image"):
+    if isinstance(pool_val, str) and pool_val:
+        execution_line = f"Execution: overflow ({pool_val})"
+    elif row.get("local_image"):
         image_id = row.get("local_image_id") or "—"
         execution_line = f"Execution: local image · Image: {image_id}"
-    elif isinstance(pool_val, str) and pool_val:
-        execution_line = f"Execution: overflow ({pool_val})"
     else:
         execution_line = "Execution: native"
     lines = [

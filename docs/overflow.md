@@ -94,7 +94,8 @@ The first command prints the directory that holds the files. `--local-image` req
 scratch claim (`tmpfs` or `project-quota`) for `/tmp`, mounts the unpacked image read-only outside
 `/workspace` and `/tmp`, hides `.git`, and takes `PATH` and `HOME` from the image. Differences that
 remain from overflow pools (host kernel, processor, network, host `/proc`, no `HOSTNAME`, local
-ignored files, and read-only rootfs outside `/workspace` and `/tmp`) are documented under
+ignored files, read-only rootfs outside `/workspace` and `/tmp`, and no nested Bubblewrap / user
+namespaces inside the image until a later step) are documented under
 [unpacked repository images](coordinator.md#unpacked-repository-images).
 
 ## 2. Make the command portable

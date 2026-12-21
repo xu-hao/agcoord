@@ -1619,7 +1619,9 @@ native job and leave no process, mount, or scratch behind.
     variables and no broker control socket are exposed inside the image.
 - **Differences from overflow pools that remain:** host kernel and processor, the host's network,
   host processes visible in `/proc`, no container `HOSTNAME`, ignored files present in the local
-  checkout, and read-only image files outside `/workspace` and `/tmp`.
+  checkout, read-only image files outside `/workspace` and `/tmp`, and no nested Bubblewrap /
+  unprivileged user namespaces inside the image (until the dedicated entry program and AppArmor
+  profiles are added in a later step).
 - **Failure path:** if `build`/`fetch`, `wait`, `check`, `room`, `export`, `unpack`, or `enter`
   fails after 3 attempts within 15 minutes, the job ends `failed` with exit status 125 and
   `failure_reason=local-image-unavailable`, emitting an `AGCoord: incident:` line naming the
