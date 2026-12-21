@@ -868,6 +868,18 @@ def _compact_batch_detail(row: dict) -> tuple[str, str]:
     return phase_suffix, branch_suffix
 
 
+def _execution_label(row: dict, *, compact: bool = False) -> str:
+    pool_val = row.get("pool")
+    if isinstance(pool_val, str) and pool_val:
+        return "overflow" if compact else f"overflow ({pool_val})"
+    if row.get("local_image"):
+        image_id = row.get("local_image_id")
+        if isinstance(image_id, str) and image_id:
+            return f"local image ({image_id[:12] if compact else image_id})"
+        return "local image"
+    return "native"
+
+
 def _detail(row: dict | None) -> str:
     if row is None:
         return "no coordinated runs"
@@ -904,6 +916,7 @@ def _detail(row: dict | None) -> str:
     pool = _pool_label(row)
     stage = preparation_stage(row)
     pool += f" · stage: {stage}" if stage is not None else ""
+    execution = _execution_label(row, compact=True)
     publication = row["publication"]
     target = (
         f" · publish {publication['adapter']} {publication['request']}"
@@ -929,7 +942,7 @@ def _detail(row: dict | None) -> str:
         f"checkout: {row['checkout']}\n"
         f"{process}{result}{failure}{cancel}{publication_cancel}{preemption} · log {row['log_bytes']} bytes\n"
         f"created: {row['created_at']}\n"
-        f"started: {row['started_at'] or '—'}\n"
+        f"started: {row['started_at'] or '—'} · execution: {execution}\n"
         f"{last_line}"
     )
 
@@ -939,11 +952,18 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
     reason = row.get("cancellation_reason")
     cancellation = f"Cancellation reason: {reason!r}\n" if reason is not None else ""
     not_batched = f"Not batched: {row['not_batched']}\n" if row.get("not_batched") else ""
+    image_line = (
+        f"Image: {row.get('local_image_id') or '—'}\n"
+        if row.get("local_image")
+        else ""
+    )
     base = (
         f"Status: {display_status(row)}\n"
         f"Kind: {row['kind']}\n"
         f"Phase: {row['phase']}\n"
         f"Pool: {_pool_label(row)}\n"
+        f"Execution: {_execution_label(row, compact=False)}\n"
+        f"{image_line}"
         f"Gate exit: {row['gate_exit_status'] if row['gate_exit_status'] is not None else '—'}\n"
         f"Repository: {row['repository']} ({row['repository_id']})\n"
         f"Worktree: {row['worktree_id']}\n"

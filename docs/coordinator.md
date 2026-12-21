@@ -1484,13 +1484,14 @@ accepted the job, as for Batch.
 
 `agc image` keeps unpacked copies of repository images on this machine. A copy holds the files of
 the image that the repository [declares for overflow](#repository-opt-in-and-the-job-image), so
-they can be used without a container. No job runs in a copy yet: jobs on this machine still use the
-host's tools.
+they can be used without a container. Pass `--local-image` to `agc run` to run a local check inside
+the repository's unpacked image using `/usr/bin/bwrap` (Bubblewrap).
 
 ```bash
 agc image prepare [--checkout PATH] [--state-dir PATH] [--json]
 agc image list [--state-dir PATH] [--json]
 agc image remove IMAGE [--state-dir PATH] [--json]
+agc run --local-image --label "Run checks in image" --resource cpu=1 --resource tmpfs=1073741824 --resource tmpfs_inodes=65536 --resource memory=2147483648 -- pytest -q
 ```
 
 **`prepare`** gets the image that `.agcoord/overflow.json` declares in the checkout, unpacks it if
@@ -1588,6 +1589,50 @@ Invalid `images.json` content, including invalid UTF-8, is refused with `image-c
 
 The images that the container tool itself keeps are separate, and none of these commands removes
 them.
+
+#### Running local jobs in an unpacked image (`agc run --local-image`)
+
+`agc run --local-image` runs a local check inside the unpacked copy of the repository's declared
+toolchain image (`.agcoord/overflow.json`) using `/usr/bin/bwrap`. The broker wraps the submitted
+command through the AGCoord local-image executor (`python -m agcoord.local_image`), which prepares
+and checks the image through the image store, marks it in-use for the job's lifetime, and replaces
+itself with Bubblewrap. Because the sandboxed job remains an ordinary child of its worker, CPU,
+memory, process, scratch, and inode claims, cancellation, and preemption act on it exactly as on a
+native job and leave no process, mount, or scratch behind.
+
+- **Required claims and declaration:** `--local-image` requires a valid `.agcoord/overflow.json`
+  and a bounded scratch claim (`tmpfs` or `project-quota`) for `/tmp`. Submissions missing either
+  are refused before entering the queue, naming what to claim.
+- **Process and mount contract:**
+  - The unpacked root filesystem is mounted **read-only** at `/`. Until writable overlays are added
+    in a later step, the image is read-only outside `/workspace` and `/tmp`, so tools that write to
+    the image's home directory or system directories fail here even if they succeed in a container.
+  - The checkout is bound writable at `/workspace` (also the default working directory when the
+    image's `WorkingDir` is empty or `/`), with `.git` hidden (a read-only empty tmpfs for a `.git`
+    directory, or `/dev/null` for a `.git` worktree file) so Git sees no repository, matching
+    overflow pools.
+  - The job's bounded scratch is bound at `/tmp` with `TMPDIR=/tmp`, `TMP=/tmp`, and `TEMP=/tmp`.
+  - Image `Env`, `User` (mapped to the broker's user), `WorkingDir` (default `/workspace`),
+    `umask 0077`, `no_new_privs`, minimal `/dev`, host `/proc`, read-only `/sys`,
+    `/etc/resolv.conf`, and `/etc/hosts` are applied.
+  - `PATH` and `HOME` always come from the image, never the submitter. No `AGCOORD_*` environment
+    variables and no broker control socket are exposed inside the image.
+- **Differences from overflow pools that remain:** host kernel and processor, the host's network,
+  host processes visible in `/proc`, no container `HOSTNAME`, ignored files present in the local
+  checkout, read-only image files outside `/workspace` and `/tmp`, and no nested Bubblewrap /
+  unprivileged user namespaces inside the image (until the dedicated entry program and AppArmor
+  profiles are added in a later step).
+- **Failure path:** if `build`/`fetch`, `wait`, `check`, `room`, `export`, `unpack`, or `enter`
+  fails after 3 attempts within 15 minutes, the job ends `failed` with exit status 125 and
+  `failure_reason=local-image-unavailable`, emitting an `AGCoord: incident:` line naming the
+  failing step in both the job log and the broker journal. The command never falls back to native
+  execution. The broker learns this via a stage report, so a command's own exit status 125 inside
+  the image is not misclassified as `local-image-unavailable`.
+- **Broker compatibility:** an older broker that does not advertise local-image support is refused
+  cleanly by the client (`broker-local-image-unsupported`) rather than silently running natively.
+- **Visibility:** `agc show`, `agc --json show`, `agc --json list`, and `agc tui` report whether a
+  local job ran natively or in a local image (`local_image`) and record its content ID
+  (`local_image_id`).
 
 ### Delegated cgroup v2 lifecycle
 

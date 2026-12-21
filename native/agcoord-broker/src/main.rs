@@ -5,6 +5,7 @@ mod claims;
 mod error;
 mod gate_tree;
 mod host;
+mod local_image;
 mod overflow;
 mod overflow_memory;
 mod overflow_memory_code;
@@ -63,6 +64,7 @@ fn print_help() {
             "  {NAME} lease-request|lease-status|lease-list --state-dir PATH [OPTIONS]\n",
             "  {NAME} lease-release|lease-cancel --state-dir PATH [OPTIONS]\n",
             "  {NAME} overflow-stage --state-dir PATH [OPTIONS]\n",
+            "  {NAME} local-image-stage --state-dir PATH [OPTIONS]\n",
             "  {NAME} migrate|rollback --state-dir PATH\n\n",
             "Commands:\n",
             "  identity --json  Report the exact build and durable protocol identity\n",
@@ -90,6 +92,7 @@ fn print_help() {
             "  report           Durably report a land publication result\n",
             "  lease-*          Manage authenticated child CPU leases\n",
             "  overflow-stage   Record an overflow executor's stage report\n",
+            "  local-image-stage Record a local-image executor's stage report\n",
             "  migrate          Explicitly migrate an idle protocol-4 spool\n",
             "  rollback         Explicitly return an idle migrated spool to protocol 4"
         ),
@@ -684,9 +687,15 @@ fn parse_submit(arguments: &[String]) -> Result<(Paths, SubmitRequest)> {
     let mut publication_request = None;
     let mut caller_pid = None;
     let mut environment = BTreeMap::new();
+    let mut local_image = false;
     let mut index = 0;
     while index < options.len() {
         let option = options[index].clone();
+        if option == "--local-image" {
+            local_image = true;
+            index += 1;
+            continue;
+        }
         let value = match option.as_str() {
             "--state-dir"
             | "--run-id"
@@ -775,6 +784,7 @@ fn parse_submit(arguments: &[String]) -> Result<(Paths, SubmitRequest)> {
             caller_pid: caller_pid.ok_or_else(|| AppError::usage("--caller-pid is required"))?,
             command,
             environment,
+            local_image,
         },
     ))
 }
@@ -1480,6 +1490,69 @@ fn parse_overflow_stage(arguments: &[String]) -> Result<(Paths, OverflowStageReq
     ))
 }
 
+fn parse_local_image_stage(
+    arguments: &[String],
+) -> Result<(Paths, local_image::LocalImageStageRequest)> {
+    let mut state_dir = None;
+    let mut run_id = None;
+    let mut stage = None;
+    let mut owner_pid = None;
+    let mut owner_start_token = None;
+    let mut image_id = None;
+    let mut step = None;
+    let mut detail = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        let option = arguments[index].clone();
+        let value = match option.as_str() {
+            "--state-dir"
+            | "--run-id"
+            | "--stage"
+            | "--owner-pid"
+            | "--owner-start-token"
+            | "--image-id"
+            | "--step"
+            | "--detail" => option_value(arguments, &mut index, &option)?,
+            option => return Err(AppError::usage(format!("unknown option: {option}"))),
+        };
+        match option.as_str() {
+            "--state-dir" => state_dir = Some(PathBuf::from(value)),
+            "--run-id" => run_id = Some(value),
+            "--stage" => stage = Some(value),
+            "--owner-pid" => {
+                owner_pid = Some(
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|pid| *pid > 0)
+                        .ok_or_else(|| AppError::usage("--owner-pid must be a positive integer"))?,
+                );
+            }
+            "--owner-start-token" => owner_start_token = Some(value),
+            "--image-id" => image_id = Some(value),
+            "--step" => step = Some(value),
+            "--detail" => detail = Some(value),
+            _ => unreachable!(),
+        }
+        index += 1;
+    }
+    let state_dir = state_dir.ok_or_else(|| AppError::usage("--state-dir is required"))?;
+    Ok((
+        Paths::new(&state_dir).configured()?,
+        local_image::LocalImageStageRequest {
+            run_id: run_id.ok_or_else(|| AppError::usage("--run-id is required"))?,
+            stage: stage.ok_or_else(|| AppError::usage("--stage is required"))?,
+            owner_pid: owner_pid.ok_or_else(|| AppError::usage("--owner-pid is required"))?,
+            owner_start_token: owner_start_token
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| AppError::usage("--owner-start-token is required"))?,
+            image_id,
+            step,
+            detail,
+        },
+    ))
+}
+
 fn parse_child_lease_owner(arguments: &[String]) -> Result<(Paths, ChildLeaseOwnerRequest)> {
     let mut state_dir = None;
     let mut lease_id = None;
@@ -1847,6 +1920,10 @@ pub(crate) fn dispatch_command(
         "overflow-stage" => {
             let (paths, request) = parse_overflow_stage(rest)?;
             store::report_overflow_stage(&paths, &request)
+        }
+        "local-image-stage" => {
+            let (paths, request) = parse_local_image_stage(rest)?;
+            store::report_local_image_stage(&paths, &request)
         }
         "migrate" => store::migrate(&parse_state_only(rest)?),
         "rollback" => store::rollback(&parse_state_only(rest)?),
