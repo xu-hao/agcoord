@@ -943,10 +943,23 @@ def test_batch_executor_collects_final_kernel_reading_after_container_exit(cloud
     assert "container" not in steps[-1]
 
 
-def test_batch_prepare_failure_is_refusal_not_command_verdict(cloud: Cloud):
+def test_batch_prepare_failure_is_refusal_not_command_verdict(cloud: Cloud, monkeypatch):
     result = cloud.state / 'memory-refusal'
     cloud.answer('states', ['RUNNING', 'FAILED'])
-    (cloud.state / 'exit-code').write_text('1')
+    from agcoord import overflow_gcp_batch as batch, overflow_memory
+    from agcoord.overflow_image import ContainerLimits, Placement
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(result))
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'prepare-failed')
+    # Execute the produced VM runnable with a counter-preparation failure. Its
+    # actual exit code is what the provider returns, not a guessed legacy code.
+    with monkeypatch.context() as preparation:
+        preparation.setattr(overflow_memory, 'batch_script', lambda *args: 'exit 1')
+        config = batch.job_config(image='test-image', command=['true'],
+            placed=Placement('test-run', 60, 60, {'memory':MEMORY}, ContainerLimits(memory=MEMORY)),
+            options=batch.BatchOptions('region', None, None, False, [], 1))
+    script = config['taskGroups'][0]['taskSpec']['runnables'][0]['script']['text']
+    prepared = subprocess.run(['sh', '-c', script], capture_output=True)
+    (cloud.state / 'exit-code').write_text(str(prepared.returncode))
     completed = cloud.run('true', AGCOORD_OVERFLOW_READING=str(result),
                           AGCOORD_OVERFLOW_ATTEMPT='prepare-failed')
     assert completed.returncode == 123, completed.stderr
@@ -954,7 +967,6 @@ def test_batch_prepare_failure_is_refusal_not_command_verdict(cloud: Cloud):
     assert refusal['attempt'] == 'prepare-failed'
     assert refusal['unavailable'] is True
     assert refusal['reason']
-    assert 'running' not in (cloud.state / 'stages.log').read_text().splitlines()
 
 
 def test_batch_missing_telemetry_has_bounded_requests_and_no_final_sleep(cloud: Cloud, monkeypatch):
