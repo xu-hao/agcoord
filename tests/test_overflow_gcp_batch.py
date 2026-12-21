@@ -1058,3 +1058,13 @@ def test_measured_batch_defers_flush_until_final_collection():
                drain_finished=False)
     assert 'relay' in events
     assert 'flush' not in events, 'final collection must see earlier sequence numbers'
+
+
+def test_measured_batch_missing_preparation_never_guesses_command_verdict(cloud: Cloud):
+    result=cloud.state/'reading'
+    cloud.answer('states', ['FAILED'])
+    cloud.answer('preparations', [None])
+    (cloud.state/'exit-code').write_text('1')
+    completed=cloud.run('true', AGCOORD_OVERFLOW_READING=str(result), AGCOORD_OVERFLOW_ATTEMPT='missing-preparation')
+    assert completed.returncode == 125, completed.stderr
+    assert not result.exists(), 'missing preparation evidence never authorizes replay'
