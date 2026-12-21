@@ -630,18 +630,20 @@ executable `/usr/bin/bwrap`, which transitions to `agcoord-admitted//&agcoord-bw
 an unprivileged sandbox; everything it launches runs as
 `agcoord-admitted//&agcoord-bwrap-child//&agcoord-job` (AppArmor's sorted rendering of the stack),
 which is capability- and user-namespace-denied and sticky across further execs, so no other
-submitted code gains namespace permission. The `agcoord-bwrap` profile maps files as executable
-code only from the root-owned system trees (`/usr`, `/lib*`) that hold Bubblewrap and its
-libraries, so a job that names its own library in a loader variable such as `LD_PRELOAD` on the
-`/usr/bin/bwrap` exec cannot have that code mapped and run with the sandbox builder's
-user-namespace and capability rights; a stacked label grants only what every profile in it grants,
-so this denial holds for the whole `agcoord-admitted//&agcoord-bwrap` label.
-The transition still keeps the environment, so the sandbox continues to see
-`TMPDIR` and the other broker-provided variables. Bubblewrap is an optional host package; without
-`/usr/bin/bwrap` these domains are inert. Every one of the seven domains is compiled in explicit enforce mode rather than
-Ubuntu 24.04's unconfined `default_allow` mode. During gate preparation only, the trusted launcher
-executes fixed `/usr/bin/git` in `agcoord-gate-git`, which denies capabilities, namespaces,
-ptrace and explicit profile changes; arbitrary Git helpers enter admitted restrictions.
+submitted code gains namespace permission. The `agcoord-bwrap` profile permits executable file
+mappings only under `/usr`, `/lib`, `/lib32`, and `/lib64`. Blocking mappings from job-controlled
+paths requires that admitted jobs have no write access anywhere in those trees, including
+`/usr/local`. A system library inside an allowed tree can still be mapped if named in `LD_PRELOAD`
+or `LD_AUDIT`. A stacked label grants only what every profile in it grants, so withholding `m` in
+`agcoord-bwrap` denies executable mappings outside the allowlist for the whole
+`agcoord-admitted//&agcoord-bwrap` label. The transition preserves the job
+environment, including `TMPDIR` when the broker provisions managed scratch. Bubblewrap can change
+the environment it passes to the sandbox. Bubblewrap is an optional host package and these
+domains are inert without `/usr/bin/bwrap`. All seven domains use explicit enforce mode.
+
+During gate preparation only, the trusted launcher executes fixed `/usr/bin/git` in
+`agcoord-gate-git`, which denies capabilities, namespaces, ptrace and explicit profile changes;
+arbitrary Git helpers enter admitted restrictions.
 Submitted Git never enters the setup helper profile. A failure to verify the loaded setup profile, the
 service cgroup, the global restriction, or the backend namespace probe makes required work
 unavailable; a missing `agcoord-job` profile makes the submitted command's exec transition fail

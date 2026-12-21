@@ -344,39 +344,28 @@ def test_native_apparmor_transitions_are_safe_after_no_new_privileges():
     )
 
 
-def test_bwrap_profile_maps_code_only_from_root_owned_system_trees():
-    # agcoord-bwrap is the one label admitted work can reach that permits user-namespace creation and
-    # capabilities. If it could map any file as executable code while the transition keeps the caller's
-    # environment, a job could preload its own library (LD_PRELOAD) and run it with those rights. The
-    # hardened profile maps code only from the root-owned system trees, so no job-writable path is
-    # executable; read, write, lock and link stay broad for the bind mounts bwrap assembles.
+def test_bwrap_profile_limits_executable_mapping_to_system_paths():
+    # The mapping boundary depends on these exact paths and on admitted jobs having no write
+    # access anywhere within them. Read, write, lock and link stay broad for bind mounts.
     policy = PROFILE.read_text(encoding="utf-8")
     bwrap = policy.split("profile agcoord-bwrap ", 1)[1].split("\n}", 1)[0]
-    assert "allow file rwlkm /{,**}," not in bwrap
     assert "allow file rwlk /{,**}," in bwrap
-    assert "allow file m /usr/{,**}," in bwrap
-    mapped = [
+    mapped = {
         match.group(2)
         for line in bwrap.splitlines()
-        if (match := re.fullmatch(r"\s*allow file ([rwlkma]+) (/\S+),", line))
+        if (match := re.fullmatch(r"\s*allow file ([a-z]+) (/\S+),", line))
         and "m" in match.group(1)
-    ]
-    assert mapped
-    assert all(path.startswith("/usr") or "lib" in path for path in mapped), mapped
+    }
+    assert mapped == {"/usr/{,**}", "/{,usr/}lib{,32,64}/{,**}"}
 
 
 def test_enforcement_probe_refuses_a_bwrap_preload_injection():
-    # The probe builds a job-controlled LD_PRELOAD library whose constructor would create a user
-    # namespace from inside the bwrap profile and leave a marker; the hardened policy must keep it
-    # from being mapped as code, so the marker never appears and the probe reports a refusal.
+    # The normal job exec must run the constructor. Bubblewrap must report a mapping failure
+    # from its loader and then successfully run the sandbox command.
     probe = PROBE.read_text(encoding="utf-8")
-    assert "__attribute__((constructor))" in probe
-    assert "AGCOORD_BWRAP_INJECT_MARKER" in probe
-    assert 'LD_PRELOAD="$inject/preload.so"' in probe
-    assert (
-        "a job-controlled LD_PRELOAD library created a user namespace in the bwrap profile"
-        in probe
-    )
+    assert 'LD_PRELOAD="$preload" /usr/bin/true || preload_status=$?' in probe
+    assert '--unsetenv LD_PRELOAD /usr/bin/true' in probe
+    assert "failed to map segment from shared object" in probe
     assert "printf 'bubblewrap preload injection refused\\n'" in probe
 
 
