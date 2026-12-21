@@ -1205,6 +1205,6 @@ pathlib.Path(os.environ['AGCOORD_OVERFLOW_READING']).write_text(json.dumps(dict(
 
 def test_unmeasured_ssh_uses_no_management_helper(destination: Destination):
     from agcoord.overflow_memory import MANAGEMENT_IMAGE
-    completed = destination.run('true')
+    completed = destination.run('true', options=('--remote-runtime', 'docker'))
     assert completed.returncode == 0, completed.stderr
     assert not any(MANAGEMENT_IMAGE in call for call in destination.calls(remote=True))
