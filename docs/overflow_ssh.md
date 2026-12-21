@@ -55,13 +55,15 @@ manager directly. No credentials, sudo rules or destination services change.
 An explicit transient slice retains the counters with `StopWhenUnneeded=false`.
 This avoids charging a sentinel container's memory to the job, and cleanup explicitly
 stops the slice: systemd does not generally drop an unused slice automatically.
-The executor retains the exited job container until it has cross-checked
-`State.OOMKilled` with `memory.events`; disagreement yields no sample. Ordinary
-cleanup then removes the job container and image.
+Measured containers use `--rm`, just like ordinary placements. The executor takes the
+verdict from `docker run` and the peak/OOM counters from the retained parent; it does
+not inspect an exited container. Attempt images have the ordinary SSH lifecycle.
 
 Preparation finishes before the executor reports `running`. If counters, the driver,
-helper image or existing authority are unavailable, the executor returns 123 with an
-attempt-bound refusal and reason. The broker remembers the pool and executor/destination
+helper image or existing authority are unavailable, a structured preparation record
+proves that the command never started. Only that evidence permits executor exit 123
+with an attempt-bound refusal and reason. A carried command that exits 123 runs once
+and retains that verdict. Missing evidence never permits a retry. The broker remembers the pool and executor/destination
 in its spool, including across restarts, and uses submitted claims for five minutes.
 The next eligible row retries; another refusal becomes a visible incident with
 thirty-minute retries. A changed executor identity or configured destination permits
@@ -73,16 +75,16 @@ the normal `overflow-not-started` path. Ordinary placements without measurement 
 not invoke the helper.
 
 A failed post-exit read yields no sample; it does not change the command's verdict.
-Removal is always attempted. Each slice records a monotonic expiry covering the
-start-wait bound, runtime and termination grace. Preparation first arms a transient
-systemd timer through the same explicit system bus. At expiry a short, bounded service
-runs AGCoord's fixed cleanup using destination binaries; no observer stays beside the
-job. The timer and service collect themselves afterwards. Later measured connections
-also retry expired cleanup. Recovery includes exited containers and attempt images,
-checked by ownership labels and the matching parent slice; a foreign container in the
-same slice prevents stopping that slice. A failed ownership lookup prevents removal.
-The timer's command disables systemd environment expansion so the fixed shell program
-reaches the shell unchanged. No persistent service or destination policy is installed.
+Removal is always attempted, and only an empty parent is stopped. There is no
+recovery timer or destination inventory scan. The executor journals exact acquired
+attempt identities locally. A later measured connection retries removal of those
+exact slices after their start-wait, runtime and grace bound, using fractional uptime.
+An empty retained slice holds counters but no running process or reserved memory.
+If the executor dies, the destination runtime bound still ends the `--rm` container;
+an empty slice can remain until a later connection. Lost local journal state can
+leave an empty slice requiring operator cleanup. No unrelated container or image is
+selected by label or enumeration. Attempt-image cleanup has the same executor-loss
+gap as unmeasured SSH on main; this feature does not claim to recover those images.
 See [overflow claims](coordinator.md#overflow-claims).
 
 ## Step 1: Prepare the remote host

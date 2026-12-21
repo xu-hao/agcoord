@@ -5,6 +5,13 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Overflow learning keeps preparation evidence separate from command verdicts, so a
+  carried exit 123 never triggers measurement fallback. Optional telemetry errors preserve
+  completed verdicts. Declaration caches distinguish executor environments, destination
+  cooldowns wake waiting rows, and package probes have bounded process-group lifetimes.
+  Measured SSH containers auto-remove; exact recorded slices replace timer-based cleanup.
+
+
 - Fixed: harden how an admitted job starts Bubblewrap. The `agcoord-bwrap` AppArmor profile
   now permits executable file mappings only under `/usr`, `/lib`, `/lib32`, and `/lib64`. To
   prevent job-controlled libraries from running with the sandbox builder's namespace and capability

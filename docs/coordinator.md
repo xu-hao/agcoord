@@ -919,11 +919,14 @@ The broker asks direct `agc overflow-ssh` and `agc overflow-gcp-batch` entry poi
 (including their `python -m` forms) for a local `--describe-memory` declaration.
 The declaration uses the row’s executor environment so executable and module resolution
 match the job invocation. It receives no destination or job arguments, is bounded by two seconds
-with a one-second kill grace, and must return exactly `{"memory_readings":1}`.
+in its own process group, and must return exactly `{"memory_readings":1}`.
 Names only select the probe grammar; the declaration enables learning. No new option
 is added to the job invocation. Released 0.17.1 clients, wrappers, custom executors
 and Cloud Run retain submitted claims and run normally. Capability strings alone
-cannot enable learning. The broker caches declarations for its lifetime by pool, executor command and resolved executable identity (canonical path, device, inode, size and
+cannot enable learning. Probes use bounded nonblocking output and kill their process
+group on completion or timeout; an inherited pipe cannot block the serving broker.
+The broker caches declarations for its lifetime by pool, exact executor environment,
+executor command and resolved executable identity (canonical path, device, inode, size and
 modification/change timestamps). For `python -m` entry points and standard Python console-script launchers it also fingerprints the
 loaded AGCoord package's Python and extension files. It asks the selected interpreter
 for package locations once, watches import directories and `.pth` files for resolution
@@ -931,7 +934,7 @@ changes, and stats package code before reusing a declaration. In-place package u
 therefore recheck support without restarting the broker. Generated `__pycache__` files
 do not invalidate the declaration. An unresolved package keeps submitted claims;
 failed location probes are retried after one minute. Interpreter invocation preserves
-its virtual-environment path. Replacing the executable rechecks support; destination
+its virtual-environment path and the launcher’s `PYTHONSAFEPATH` import behavior. Replacing the executable rechecks support; destination
 arguments and changes to resolved package code also invalidate the decision.
 Import-location inputs such as PATH and PYTHONPATH are checked when resolving that
 code; ordinary row metadata such as CI build identifiers never resets the cooldown. Relative executable
@@ -945,7 +948,8 @@ pool `max_claim`, budget reservation and waiting demand use the destination enve
 An SSH preparation refusal is returned before `running`, remembers the pool and
 executor/destination across broker restarts, and requeues without penalizing ordinary
 rows. Placements there use submitted claims during a five-minute cooldown. The next
-eligible row retries measurement; another refusal creates a visible incident with
+eligible row retries measurement; the cooldown deadline wakes already queued rows
+without another submission. Another refusal creates a visible incident with
 thirty-minute retries. Only one retry is outstanding per destination. A changed executor
 identity or destination permits an immediate retry, and a valid reading clears the
 incident. `agc show --json` and pool status expose `memory_learning` with `state`,
@@ -959,12 +963,14 @@ The contract protects against accidents, not deliberately hostile jobs, executor
 submission credentials. Kernel counters are read outside the carried container and
 separately from its output. SSH reads `memory.peak`, `memory.max` and the `oom_kill`
 counter in `memory.events` from an explicitly retained parent after container exit.
-It then attempts to remove that parent. A transient destination timer and later
-measured connections recover expired owned containers (including exited containers),
-images and slices after their start-wait, runtime and grace bounds. Measurement requires the systemd cgroup v2 driver;
-other drivers are refused before the command. An OOM kill and child-cgroup deletion cannot remove the
-parent counters. SSH also checks the retained container’s `State.OOMKilled` against
-the kernel hit; disagreement yields no sample. Rootful Docker uses the pinned,
+It then attempts to remove that empty parent. Measured containers use `--rm` and
+retain no exited container metadata. Later measured connections remove only exact
+expired slice identities recorded after successful creation; no timer, object labels
+or destination inventory select cleanup targets. Empty retained slices hold counters,
+not processes or reserved memory. Attempt images keep the ordinary SSH lifecycle,
+including its existing executor-loss cleanup gap. Measurement requires the systemd
+cgroup v2 driver; other drivers are refused before the command. An OOM kill and
+child-cgroup deletion cannot remove the parent counters. Rootful Docker uses the pinned,
 short-lived [management helper](overflow_ssh.md) through existing docker-group access,
 without sudo or job-image code. No observer runs alongside the job, whose stdin remains `/dev/null`.
 
@@ -973,8 +979,11 @@ with `--cgroup-parent`, and read/remove the parent on the VM. The final runnable
 [`alwaysRun`](https://docs.cloud.google.com/batch/docs/reference/rest/v1/projects.locations.jobs#Runnable),
 so a container failure or OOM still reaches it. VM loss and the provider's overall
 timeout can prevent it; these yield no usable reading. The final step attempts removal
-even when reading fails. Preparation failure exits 123 and produces an attempt-bound
-refusal, even if Batch reported RUNNING during preparation. A missing post-exit reading supplies no sample and does not
+even when reading fails. Preparation writes a structured record bound to the placement token before the
+container can start. Only a record proving preparation failed permits refusal 123,
+even if Batch reported RUNNING during preparation. A carried exit 123 remains a
+command verdict and never causes another execution. A missing or failed task lookup
+does not prove that nothing ran. A missing post-exit reading supplies no sample and does not
 turn a successful command into a failed job. The final step emits a
 structured Cloud Logging result labelled with the placement token. The executor
 selects that result by the provider job UID and label. Carried command output stays
@@ -983,13 +992,15 @@ text is parsed as a measurement. Every Batch log request has a finite timeout. A
 provider completion, logs and memory telemetry share a five-second budget including
 requests, with no sleep after the final lookup. Before collection the executor reports
 `command-finished` with the exit status through the existing descendant-checked stage
-API. Only a running measured attempt can report it before its runtime expires; a
-conflicting verdict is refused. The broker then gives collection its own 30-second
+API. Only a running measured attempt can report it before its runtime expires; any
+second completion verdict is refused, including after a duplicate running report. The broker then gives collection its own 30-second
 grace. If collection hangs, it drains the executor and preserves the known command
-verdict. Explicit cancellation still cancels; a gate verdict never grants land
+verdict. Collection errors, including writing the optional result file, also preserve
+that verdict. Measured Batch output is flushed only after final collection, so late
+earlier sequence numbers remain in order. Explicit cancellation still cancels; a gate verdict never grants land
 publication authority. The receipt also binds the collector's PID and start token;
 after that process exits, the collection grace cannot expire later land work. A later
-gate's running report starts a fresh collection phase.
+gate gets a fresh collection phase after the previous collector exits.
 If the completion report is refused, optional collection is skipped.
 
 The broker creates a fresh placement token and separate result-file path in its spool.

@@ -19571,96 +19571,6 @@ fn overflow_memory_page_rounding_never_exceeds_submitted_ceiling() {
     );
 }
 
-#[test]
-fn overflow_memory_console_script_rechecks_package_changed_in_place() {
-    for module in ["overflow_ssh", "overflow_gcp_batch"] {
-        let mut fixture = LearnedClaimsFixture::new();
-        fixture.seed();
-        let search = fixture._directory.path().join("python-modules");
-        let package = search.join("agcoord");
-        fs::create_dir_all(&package).unwrap();
-        fs::write(package.join("__init__.py"), "").unwrap();
-        let source = package.join(format!("{module}.py"));
-        let install = |mode: &str| {
-            fs::write(&source, fs::read(memory_executor(&fixture, mode)).unwrap()).unwrap();
-        };
-        install("undeclared");
-        let launch_dir = fixture._directory.path().join("launchers");
-        fs::create_dir(&launch_dir).unwrap();
-        let launcher = launch_dir.join("agc");
-        fs::write(
-            &launcher,
-            format!("#!/usr/bin/python3\nimport agcoord.{module}\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
-        restart_learned_overflow(
-            &mut fixture,
-            json!([{
-                "name":"python-package", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
-                "executor":[launcher, "overflow-ssh"],"wait_threshold":0,"max_runtime":600
-            }]),
-            GIB,
-        );
-        let submit = |run_id: &str| {
-            let result = submit_with_resources_and_environment(
-                &fixture.state,
-                &Submission {
-                    run_id,
-                    kind: "check",
-                    repository: "repo-a",
-                    checkout: &fixture.checkout,
-                    command: fixture.command(),
-                    gate_run_id: None,
-                },
-                &[
-                    ("cpu", 1),
-                    ("memory", 8 * GIB),
-                    ("tmpfs", GIB),
-                    ("tmpfs_inodes", 128),
-                ],
-                &[
-                    ("_AGCOORD_OVERFLOW", "1"),
-                    ("PYTHONPATH", search.to_str().unwrap()),
-                ],
-            );
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            wait_status(&fixture.state, run_id, "passed")
-        };
-        assert_eq!(submit("before-upgrade")["memory_retry"], false);
-        // Same interpreter, argv, environment and package path; only loaded code changes.
-        fs::write(
-            &source,
-            fs::read(memory_executor(&fixture, "valid")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(submit("after-upgrade")["memory_retry"], true);
-        fs::write(
-            &source,
-            fs::read(memory_executor(&fixture, "undeclared")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(submit("after-support-removed")["memory_retry"], false);
-        let broker_pid = fixture.broker.child.as_ref().unwrap().id().to_string();
-        assert_eq!(
-            fs::read_to_string(source.with_extension("py.probes"))
-                .unwrap()
-                .lines()
-                .filter(|pid| *pid == broker_pid)
-                .count(),
-            3,
-            "one serving-broker declaration per installed package version"
-        );
-        assert_eq!(
-            fs::read_to_string(source.with_extension("py.seen")).unwrap(),
-            format!("{}\n{}\n{}\n{}\n", 8 * GIB, 2 * GIB, 8 * GIB, 8 * GIB)
-        );
-    }
-}
 
 #[test]
 fn overflow_memory_refusal_without_fallback_finishes_as_no_runtime() {
@@ -19732,49 +19642,6 @@ fn overflow_memory_cooldown_survives_different_job_metadata() {
     );
 }
 
-#[test]
-fn overflow_memory_finished_command_survives_telemetry_past_runtime_bound() {
-    let mut fixture = LearnedClaimsFixture::new();
-    let executor = fixture._directory.path().join("agc");
-    let reported = fixture._directory.path().join("command-result");
-    let release = fixture._directory.path().join("telemetry-release");
-    let _release = ReleaseFiles(vec![release.clone()]);
-    fs::write(&executor,format!(r#"#!/bin/sh
-if [ "$2" = --describe-memory ]; then echo '{{"memory_readings":1}}'; exit 0; fi
-token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
-report() {{ '{broker}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" "$@"; }}
-report --stage running || exit 125
-report --stage command-finished --exit-status 0
-status=$?
-echo "$status" > '{reported}'
-[ "$status" = 0 ] || exit 125
-trap 'exit 143' TERM
-while [ ! -e '{release}' ]; do {alive} || exit 125; sleep 0.02; done
-exit 0
-"#,broker=BROKER,reported=reported.display(),release=release.display(),alive=shell_test_alive())).unwrap();
-    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
-    restart_learned_overflow(
-        &mut fixture,
-        json!([{
-            "name":"collecting", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
-            "executor":[executor,"overflow-gcp-batch"],"wait_threshold":0,"max_runtime":600
-        }]),
-        GIB,
-    );
-    set_overflow_clock(&fixture.state, 0);
-    submit_measured_overflow(&fixture, "telemetry-after-success");
-    assert_eq!(
-        String::from_utf8(wait_for_nonempty_file(&reported))
-            .unwrap()
-            .trim(),
-        "0"
-    );
-    // Provider verdict is already recorded; collector expiry must preserve it.
-    set_overflow_clock(&fixture.state, 601);
-    let ended = wait_status(&fixture.state, "telemetry-after-success", "passed");
-    assert!(ended["failure_reason"].is_null(), "{ended}");
-    assert_eq!(ended["exit_status"], 0);
-}
 
 #[test]
 fn overflow_memory_finished_collector_does_not_expire_later_land_work() {
@@ -19911,181 +19778,8 @@ fn overflow_memory_support_cache_separates_row_environments() {
     );
 }
 
-#[test]
-fn overflow_memory_finished_command_survives_collector_error() {
-    let mut fixture = LearnedClaimsFixture::new();
-    let executor = fixture._directory.path().join("agc");
-    let reported = fixture._directory.path().join("command-result");
-    let release = fixture._directory.path().join("telemetry-release");
-    let _release = ReleaseFiles(vec![release.clone()]);
-    fs::write(&executor,format!(r#"#!/bin/sh
-if [ "$2" = --describe-memory ]; then echo '{{"memory_readings":1}}'; exit 0; fi
-token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
-report() {{ '{broker}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" "$@"; }}
-report --stage running || exit 125
-report --stage command-finished --exit-status 0
-status=$?
-echo "$status" > '{reported}'
-[ "$status" = 0 ] || exit 125
-trap 'exit 143' TERM
-while [ ! -e '{release}' ]; do {alive} || exit 125; sleep 0.02; done
-exit 42
-"#,broker=BROKER,reported=reported.display(),release=release.display(),alive=shell_test_alive())).unwrap();
-    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
-    restart_learned_overflow(
-        &mut fixture,
-        json!([{
-            "name":"collecting", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
-            "executor":[executor,"overflow-gcp-batch"],"wait_threshold":0,"max_runtime":600
-        }]),
-        GIB,
-    );
-    set_overflow_clock(&fixture.state, 0);
-    submit_measured_overflow(&fixture, "telemetry-after-success");
-    wait_for_nonempty_file(&reported);
-    assert_eq!(fs::read_to_string(&reported).unwrap().trim(), "0");
-    // Provider verdict is already recorded; collector expiry must preserve it.
-    fs::write(&release, "release").unwrap();
-    let ended = wait_status(&fixture.state, "telemetry-after-success", "passed");
-    assert!(ended["failure_reason"].is_null(), "{ended}");
-    assert_eq!(ended["exit_status"], 0);
-}
 
-#[test]
-fn overflow_memory_duplicate_running_cannot_replace_completion() {
-    let mut fixture = LearnedClaimsFixture::new();
-    let executor = fixture._directory.path().join("agc");
-    let reported = fixture._directory.path().join("command-result");
-    let release = fixture._directory.path().join("telemetry-release");
-    let _release = ReleaseFiles(vec![release.clone()]);
-    fs::write(&executor,format!(r#"#!/bin/sh
-if [ "$2" = --describe-memory ]; then echo '{{"memory_readings":1}}'; exit 0; fi
-token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
-report() {{ '{broker}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" "$@"; }}
-report --stage running || exit 125
-report --stage command-finished --exit-status 0
-status=$?
-echo "$status" > '{reported}'
-[ "$status" = 0 ] || exit 125
-trap 'exit 143' TERM
-while [ ! -e '{release}' ]; do {alive} || exit 125; sleep 0.02; done
-report --stage running
-report --stage command-finished --exit-status 42 && exit 99
-exit 0
-"#,broker=BROKER,reported=reported.display(),release=release.display(),alive=shell_test_alive())).unwrap();
-    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
-    restart_learned_overflow(
-        &mut fixture,
-        json!([{
-            "name":"collecting", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
-            "executor":[executor,"overflow-gcp-batch"],"wait_threshold":0,"max_runtime":600
-        }]),
-        GIB,
-    );
-    set_overflow_clock(&fixture.state, 0);
-    submit_measured_overflow(&fixture, "telemetry-after-success");
-    wait_for_nonempty_file(&reported);
-    assert_eq!(fs::read_to_string(&reported).unwrap().trim(), "0");
-    // Provider verdict is already recorded; collector expiry must preserve it.
-    fs::write(&release, "release").unwrap();
-    let ended = wait_status(&fixture.state, "telemetry-after-success", "passed");
-    assert!(ended["failure_reason"].is_null(), "{ended}");
-    assert_eq!(ended["exit_status"], 0);
-}
 
-#[test]
-fn overflow_memory_console_safepath_fingerprints_actual_package() {
-    for module in ["overflow_ssh", "overflow_gcp_batch"] {
-        let mut fixture = LearnedClaimsFixture::new();
-        fixture.seed();
-        let search = fixture._directory.path().join("python-modules");
-        let package = search.join("agcoord");
-        fs::create_dir_all(&package).unwrap();
-        fs::write(package.join("__init__.py"), "").unwrap();
-        let source = package.join(format!("{module}.py"));
-        let install = |mode: &str| {
-            fs::write(&source, fs::read(memory_executor(&fixture, mode)).unwrap()).unwrap();
-        };
-        install("undeclared");
-        let launch_dir = fixture._directory.path().join("launchers");
-        fs::create_dir(&launch_dir).unwrap();
-        fs::create_dir(launch_dir.join("agcoord")).unwrap();
-        fs::write(launch_dir.join("agcoord/__init__.py"), "").unwrap();
-        let launcher = launch_dir.join("agc");
-        fs::write(
-            &launcher,
-            format!("#!/usr/bin/python3\nimport agcoord.{module}\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
-        restart_learned_overflow(
-            &mut fixture,
-            json!([{
-                "name":"python-package", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
-                "executor":[launcher, "overflow-ssh"],"wait_threshold":0,"max_runtime":600
-            }]),
-            GIB,
-        );
-        let submit = |run_id: &str| {
-            let result = submit_with_resources_and_environment(
-                &fixture.state,
-                &Submission {
-                    run_id,
-                    kind: "check",
-                    repository: "repo-a",
-                    checkout: &fixture.checkout,
-                    command: fixture.command(),
-                    gate_run_id: None,
-                },
-                &[
-                    ("cpu", 1),
-                    ("memory", 8 * GIB),
-                    ("tmpfs", GIB),
-                    ("tmpfs_inodes", 128),
-                ],
-                &[
-                    ("_AGCOORD_OVERFLOW", "1"),
-                    ("PYTHONPATH", search.to_str().unwrap()),
-                    ("PYTHONSAFEPATH", "1"),
-                ],
-            );
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            wait_status(&fixture.state, run_id, "passed")
-        };
-        assert_eq!(submit("before-upgrade")["memory_retry"], false);
-        // Same interpreter, argv, environment and package path; only loaded code changes.
-        fs::write(
-            &source,
-            fs::read(memory_executor(&fixture, "valid")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(submit("after-upgrade")["memory_retry"], true);
-        fs::write(
-            &source,
-            fs::read(memory_executor(&fixture, "undeclared")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(submit("after-support-removed")["memory_retry"], false);
-        let broker_pid = fixture.broker.child.as_ref().unwrap().id().to_string();
-        assert_eq!(
-            fs::read_to_string(source.with_extension("py.probes"))
-                .unwrap()
-                .lines()
-                .filter(|pid| *pid == broker_pid)
-                .count(),
-            3,
-            "one serving-broker declaration per installed package version"
-        );
-        assert_eq!(
-            fs::read_to_string(source.with_extension("py.seen")).unwrap(),
-            format!("{}\n{}\n{}\n{}\n", 8 * GIB, 2 * GIB, 8 * GIB, 8 * GIB)
-        );
-    }
-}
 
 #[test]
 fn overflow_memory_cooldown_expiry_wakes_queued_row() {
@@ -20196,3 +19890,161 @@ if sys.argv[0] == '-c':
     );
     wait_status(&fixture.state, "bounded-probe", "passed");
 }
+
+fn finished_command_case(mode: &str) {
+    let mut fixture = LearnedClaimsFixture::new();
+    let executor = fixture._directory.path().join("agc");
+    let reported = fixture._directory.path().join("command-result");
+    let release = fixture._directory.path().join("telemetry-release");
+    let duplicate = fixture._directory.path().join("duplicate-result");
+    let end = match mode {
+        "error" => "exit 42".to_owned(),
+        "duplicate" => format!("report --stage running; report --stage command-finished --exit-status 42; echo $? > '{}'; exit 0",duplicate.display()),
+        _ => "exit 0".to_owned(),
+    };
+    let _release = ReleaseFiles(vec![release.clone()]);
+    fs::write(&executor,format!(r#"#!/bin/sh
+if [ "$2" = --describe-memory ]; then echo '{{"memory_readings":1}}'; exit 0; fi
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+report() {{ '{broker}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" "$@"; }}
+report --stage running || exit 125
+report --stage command-finished --exit-status 0
+status=$?
+echo "$status" > '{reported}'
+[ "$status" = 0 ] || exit 125
+trap 'exit 143' TERM
+while [ ! -e '{release}' ]; do {alive} || exit 125; sleep 0.02; done
+{end}
+"#,broker=BROKER,reported=reported.display(),release=release.display(),alive=shell_test_alive())).unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"collecting", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-gcp-batch"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    set_overflow_clock(&fixture.state, 0);
+    submit_measured_overflow(&fixture, "telemetry-after-success");
+    assert_eq!(
+        String::from_utf8(wait_for_nonempty_file(&reported))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    // Provider verdict is already recorded; collector expiry must preserve it.
+    if mode == "expiry" { set_overflow_clock(&fixture.state, 601); } else { fs::write(&release,"release").unwrap(); }
+    let ended = wait_status(&fixture.state, "telemetry-after-success", "passed");
+    assert!(ended["failure_reason"].is_null(), "{ended}");
+    assert_eq!(ended["exit_status"], 0);
+    if mode == "duplicate" {
+        assert_ne!(String::from_utf8(wait_for_nonempty_file(&duplicate)).unwrap().trim(),"0");
+    }
+
+}
+
+#[test]
+fn overflow_memory_finished_command_survives_telemetry_past_runtime_bound() { finished_command_case("expiry"); }
+#[test]
+fn overflow_memory_finished_command_survives_collector_error() { finished_command_case("error"); }
+#[test]
+fn overflow_memory_duplicate_running_cannot_replace_completion() { finished_command_case("duplicate"); }
+
+fn console_package_upgrade(safe: bool) {
+    for module in ["overflow_ssh", "overflow_gcp_batch"] {
+        let mut fixture = LearnedClaimsFixture::new();
+        fixture.seed();
+        let search = fixture._directory.path().join("python-modules");
+        let package = search.join("agcoord");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("__init__.py"), "").unwrap();
+        let source = package.join(format!("{module}.py"));
+        let install = |mode: &str| {
+            fs::write(&source, fs::read(memory_executor(&fixture, mode)).unwrap()).unwrap();
+        };
+        install("undeclared");
+        let launch_dir = fixture._directory.path().join("launchers");
+        fs::create_dir(&launch_dir).unwrap();
+        if safe { fs::create_dir(launch_dir.join("agcoord")).unwrap();
+        fs::write(launch_dir.join("agcoord/__init__.py"), "").unwrap(); }
+        let launcher = launch_dir.join("agc");
+        fs::write(
+            &launcher,
+            format!("#!/usr/bin/python3\nimport agcoord.{module}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        restart_learned_overflow(
+            &mut fixture,
+            json!([{
+                "name":"python-package", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+                "executor":[launcher, "overflow-ssh"],"wait_threshold":0,"max_runtime":600
+            }]),
+            GIB,
+        );
+        let submit = |run_id: &str| {
+            let result = submit_with_resources_and_environment(
+                &fixture.state,
+                &Submission {
+                    run_id,
+                    kind: "check",
+                    repository: "repo-a",
+                    checkout: &fixture.checkout,
+                    command: fixture.command(),
+                    gate_run_id: None,
+                },
+                &[
+                    ("cpu", 1),
+                    ("memory", 8 * GIB),
+                    ("tmpfs", GIB),
+                    ("tmpfs_inodes", 128),
+                ],
+                &[
+                    ("_AGCOORD_OVERFLOW", "1"),
+                    ("PYTHONPATH", search.to_str().unwrap()),
+                    ("PYTHONSAFEPATH", if safe { "1" } else { "" }),
+                ],
+            );
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            wait_status(&fixture.state, run_id, "passed")
+        };
+        assert_eq!(submit("before-upgrade")["memory_retry"], false);
+        // Same interpreter, argv, environment and package path; only loaded code changes.
+        fs::write(
+            &source,
+            fs::read(memory_executor(&fixture, "valid")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(submit("after-upgrade")["memory_retry"], true);
+        fs::write(
+            &source,
+            fs::read(memory_executor(&fixture, "undeclared")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(submit("after-support-removed")["memory_retry"], false);
+        let broker_pid = fixture.broker.child.as_ref().unwrap().id().to_string();
+        assert_eq!(
+            fs::read_to_string(source.with_extension("py.probes"))
+                .unwrap()
+                .lines()
+                .filter(|pid| *pid == broker_pid)
+                .count(),
+            3,
+            "one serving-broker declaration per installed package version"
+        );
+        assert_eq!(
+            fs::read_to_string(source.with_extension("py.seen")).unwrap(),
+            format!("{}\n{}\n{}\n{}\n", 8 * GIB, 2 * GIB, 8 * GIB, 8 * GIB)
+        );
+    }
+}
+
+#[test]
+fn overflow_memory_console_script_rechecks_package_changed_in_place() { console_package_upgrade(false); }
+#[test]
+fn overflow_memory_console_safepath_fingerprints_actual_package() { console_package_upgrade(true); }
