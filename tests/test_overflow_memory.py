@@ -188,7 +188,7 @@ def test_success_survives_missing_reading_or_failed_removal(tmp_path, monkeypatc
     monkeypatch.setattr(executor, 'remote', remote)
     assert executor.run(name='test', image='untrusted-image', limits=ContainerLimits(memory=1024), max_runtime=60, command=['true']) == 0
     assert any('remove' in call for call in calls)
-    assert not result.exists()
+    assert result.exists() == (failure == 'remove')
 
 
 def test_rootful_management_never_uses_the_job_image():

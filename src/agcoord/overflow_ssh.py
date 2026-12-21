@@ -396,6 +396,9 @@ class SshExecutor:
                 if set(record) != {'prepared'} or type(record['prepared']) is not bool:
                     raise ValueError('invalid preparation record')
             except (ValueError, TypeError) as invalid:
+                # This executor has not invoked the carried command. Record that
+                # fact even when the helper cannot supply usable counters.
+                overflow_memory.unavailable('destination returned no preparation evidence')
                 raise ExecutorError('destination returned no preparation evidence') from invalid
             if not record['prepared']:
                 reason = _last_line(error.decode(errors="replace"))[:512] or "destination could not prepare memory measurement"
@@ -473,10 +476,6 @@ class SshExecutor:
                     self.memory_journal(name, remove=True)
                 except (ExecutorError, OSError) as error:
                     _say(f"{error}; a later connection will retry cleanup")
-                    try:
-                        overflow_memory.clear()
-                    except OSError:
-                        pass
         return status
 
     def cleanup_command(self, name: str, image: str) -> list[str]:
