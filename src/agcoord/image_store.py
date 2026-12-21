@@ -740,31 +740,90 @@ def _listing(root: Path) -> tuple[str, int, int]:
     return digest.hexdigest(), entries, blocks * 512
 
 
-def _allocations(copy: Path) -> Iterator[tuple[bool, os.stat_result]]:
-    """Yield every allocation and whether it belongs to the image payload.
+_METADATA_FILES = ("image.json", "use.json")
+_TRANSIENT_METADATA = "use.json.new"
 
-    Walk from the copy itself so we can measure what remains even if rootfs
-    was removed or renamed. A failed walk never produces a usable total.
-    """
-    root = os.fspath(copy)
-    top = copy.lstat()
-    yield False, top
-    pending = [(root, top)]
+
+def _top_entries(root: str) -> dict[str, tuple[str, os.stat_result]]:
+    """Snapshot non-metadata entries in a copy root, ignoring transient use.json.new."""
+    entries: dict[str, tuple[str, os.stat_result]] = {}
+    with os.scandir(root) as scan:
+        for entry in scan:
+            if entry.name == _TRANSIENT_METADATA or entry.name in _METADATA_FILES:
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                except FileNotFoundError:
+                    continue
+            details = entry.stat(follow_symlinks=False)
+            entries[entry.name] = (entry.path, details)
+    return entries
+
+
+def _top_entry_identities(
+    entries: Mapping[str, tuple[str, os.stat_result]],
+) -> dict[str, tuple[int, int, int, int, int]]:
+    return {
+        name: (
+            details.st_dev,
+            details.st_ino,
+            details.st_mode,
+            details.st_blocks,
+            details.st_ctime_ns,
+        )
+        for name, (_path, details) in entries.items()
+    }
+
+
+def _walk_directory(root: str, before: os.stat_result) -> Iterator[os.stat_result]:
+    """Yield every entry strictly below ``root``, failing if any directory changes."""
+    pending = [(root, before)]
     while pending:
-        directory, before = pending.pop()
+        directory, expected = pending.pop()
         with os.scandir(directory) as scan:
             for entry in scan:
                 details = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(details.st_mode):
                     pending.append((entry.path, details))
-                    payload = directory != root or entry.name != "rootfs"
-                else:
-                    payload = directory != root or entry.name not in (
-                        "image.json", "use.json", "use.json.new"
-                    )
-                yield payload, details
+                yield details
         after = os.lstat(directory)
-        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+        if not os.path.samestat(expected, after) or expected.st_ctime_ns != after.st_ctime_ns:
+            raise _ScanChanged("directory changed during the scan")
+
+
+def _allocations(copy: Path) -> Iterator[tuple[bool, os.stat_result]]:
+    """Yield every allocation and whether it belongs to the image payload.
+
+    Walk from the copy itself so we can measure what remains even if rootfs
+    was removed or renamed, while ignoring normal concurrent use.json updates
+    in the copy root. A failed walk never produces a usable total.
+    """
+    root = os.fspath(copy)
+    top = copy.lstat()
+    yield False, top
+    entries = _top_entries(root)
+    for name in _METADATA_FILES:
+        if name in entries:
+            continue
+        try:
+            details = (copy / name).lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(details.st_mode):
+            yield False, details
+    for name, (entry_path, details) in entries.items():
+        if stat.S_ISDIR(details.st_mode):
+            yield name != "rootfs", details
+            for child in _walk_directory(entry_path, details):
+                yield True, child
+        else:
+            yield True, details
+    after = copy.lstat()
+    if not os.path.samestat(top, after):
+        raise _ScanChanged("directory changed during the scan")
+    if top.st_ctime_ns != after.st_ctime_ns:
+        recheck = _top_entries(root)
+        if _top_entry_identities(entries) != _top_entry_identities(recheck):
             raise _ScanChanged("directory changed during the scan")
 
 
@@ -838,7 +897,7 @@ def _listed_copy(path: Path, image_id: str) -> Copy:
         try:
             size, source = _display_size(path)
             last_used, processes = _read_use(path)
-            if os.path.samestat(os.fstat(descriptor), path.stat()):
+            if os.path.samestat(os.fstat(descriptor), path.lstat()):
                 users = [pid for pid, _start in processes]
                 return Copy(path, image_id, size, last_used, users, source)
         finally:
