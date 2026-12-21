@@ -117,7 +117,7 @@ systemd)
         if [ "$lifetime" -gt 0 ]; then
             # Arm before creating anything retained. No resident observer and no job
             # image code: systemd runs this fixed cleanup with destination binaries.
-            busctl $user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' \
+            busctl $user -- call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' \
                 "${unit%.slice}-expiry.timer" fail 4 \
                 TimersMonotonic 'a(st)' 1 OnActiveSec "$((lifetime * 1000000))" \
                 AccuracyUSec t 1000000 RemainAfterElapse b false CollectMode s inactive-or-failed \
@@ -125,7 +125,7 @@ systemd)
                 CollectMode s inactive-or-failed ExecStartEx 'a(sasas)' 1 /bin/sh 7 /bin/sh -c ''' + shlex.quote(_EXPIRY) + r''' \
                 agcoord-expiry expire "$unit" "$tool" 1 no-env-expand >/dev/null
         fi
-        busctl $user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' "$unit" fail 4 MemoryAccounting b true MemoryMax t "$limit" StopWhenUnneeded b false Description s "agcoord-memory-expiry=$expiry" 0 >/dev/null
+        busctl $user -- call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' "$unit" fail 4 MemoryAccounting b true MemoryMax t "$limit" StopWhenUnneeded b false Description s "agcoord-memory-expiry=$expiry" 0 >/dev/null
         # StartTransientUnit returns a queued job, not an activation barrier.
         systemctl $user start "$unit"
     fi
