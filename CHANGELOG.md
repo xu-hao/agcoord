@@ -10,8 +10,25 @@ versioning; dates use ISO 8601.
   completed verdicts. Declaration caches distinguish executor environments, destination
   cooldowns wake waiting rows, and package probes have bounded process-group lifetimes.
   Measured SSH containers auto-remove; exact recorded slices replace timer-based cleanup.
-
-
+- New: `agc image prepare` builds or fetches the image a repository declares in
+  `.agcoord/overflow.json` and unpacks it once on this machine, below `images/` in the state
+  directory. Every use checks the copy, and a damaged one is unpacked again. A failing step is tried
+  at most three times within 15 minutes and then ends in one `AGCoord: incident:` line that names
+  it, with exit status 125. `agc image list` shows size, last use, and which processes use each
+  image (including in-use replaced copies), and `agc image remove` deletes one that is not in use.
+  Together the copies stay within `image_store_limit` (20 GiB by default) in the optional owner-only
+  `images.json` beside `config.json`, leaving `config.json` and broker compatibility/rollback
+  untouched; the images used least recently go first. No job runs in an unpacked image yet. See
+  [Unpacked repository images](docs/coordinator.md#unpacked-repository-images).
+- Fixed: image store accounting now includes the current size of grown damaged copies, an
+  exporter failure without diagnostics is reported as an export failure, and invalid UTF-8 in
+  `images.json` produces a configuration refusal rather than a traceback.
+- Fixed: image store size checks use allocated blocks and keep damaged copies visible and
+  eligible for removal. A file disappearing during the scan no longer drops the copy from limit
+  accounting. A silent shell-wrapped SIGPIPE is reported as an unpack failure when extraction fails.
+- Fixed: `agc image prepare` stops with an incident naming any copy it cannot measure for
+  admission, counts hard links once and checks actual disk space after eviction. `agc image list`
+  labels recorded or unknown sizes and shows the current users when an image is replaced.
 - Security: harden how an admitted job starts Bubblewrap. The `agcoord-bwrap` AppArmor profile
   now permits executable file mappings only under `/usr`, `/lib`, `/lib32`, and `/lib64`. To
   prevent job-controlled libraries from running with the sandbox builder's namespace and capability
@@ -75,7 +92,6 @@ versioning; dates use ISO 8601.
   Released 0.17.1 clients complete reduced land callbacks. A pre-start overflow refusal restores
   the local learned claim and queue position. Recent receipts seed learning
   in one atomic startup transaction.
-
 - Commit startup placement-scope backfills atomically in one transaction. Brokers publish
   their own `starting` identity before opening the spool, and clients retry startup without
   mistaking the previous owner for a version mismatch. Host install, upgrade, and recovery
