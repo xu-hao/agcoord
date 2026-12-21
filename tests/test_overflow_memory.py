@@ -67,7 +67,8 @@ def test_batch_has_outside_container_final_measurement(monkeypatch, tmp_path):
     assert runnables[2]['labels']['agcoord-reading'] == 'attempt-one'
 
 
-def test_parent_counters_survive_child_removal_and_batch_final_step(tmp_path, monkeypatch):
+@pytest.mark.parametrize('provider_container_retained', [False, True])
+def test_parent_counters_survive_child_removal_and_batch_final_step(tmp_path, monkeypatch, provider_container_retained):
     from agcoord.overflow_memory import PARENT_SCRIPT, unit
     from agcoord.overflow_gcp_batch import BatchJob
     root = tmp_path / 'cgroup'
@@ -77,7 +78,14 @@ def test_parent_counters_survive_child_removal_and_batch_final_step(tmp_path, mo
     group = root / unit('attempt-one')
     import sys
     programs = {
-        'docker': '#!/bin/sh\n[ "$1" != info ] || echo systemd\n',
+        'docker': f'''#!/bin/sh
+case "$1" in
+info) echo systemd;;
+ps) [ {int(provider_container_retained)} = 0 ] || echo provider-container;;
+inspect) echo '||{group.name}';;
+rm) echo 'must not remove a provider-managed container' >&2; exit 99;;
+esac
+''',
         'id': '#!/bin/sh\necho 0\n',
         'busctl': f'''#!{sys.executable}
 from pathlib import Path
