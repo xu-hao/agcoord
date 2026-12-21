@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["flit_core>=3.12,<4"]
+build-backend = "flit_core.buildapi"
 
 [project]
 name = "agcoord"
@@ -51,7 +51,7 @@ test = [
   "pytest-asyncio>=0.24",
   "pytest-xdist>=3.8",
   # The packaging tests build the source distribution without network build isolation.
-  "setuptools>=77",
+  "flit_core>=3.12,<4",
   "twine>=5",
 ]
 xdist = ["pytest-xdist>=3.8"]
@@ -69,17 +69,49 @@ Documentation = "https://agcoord.readthedocs.io"
 Issues = "https://github.com/xu-hao/agcoord/issues"
 Repository = "https://github.com/xu-hao/agcoord"
 
-[tool.setuptools]
-package-dir = {"" = "src"}
+[tool.flit.module]
+name = "agcoord"
 
-[tool.setuptools.packages.find]
-where = ["src"]
-
-[tool.setuptools.package-data]
-agcoord = ["py.typed", "native_host_pin.json"]
-
-[tool.setuptools.dynamic]
-version = {attr = "agcoord.__version__"}
+[tool.flit.sdist]
+include = [
+  "AGENTS.md",
+  "AGENTS.snippet.md",
+  "CHANGELOG.md",
+  "Cargo.lock",
+  "Cargo.toml",
+  "LICENSE",
+  "agcoord.toml",
+  "rust-toolchain.toml",
+  "conformance/**/*.json",
+  "docs/**/*.md",
+  "docs/**/*.png",
+  "docs/assets/*.svg",
+  "docs/assets/*.json",
+  "docs/assets/export_tui_screenshots.py",
+  "native/**/*.rs",
+  "native/**/*.toml",
+  "native/**/*.tsv",
+  "native/build-toolchain.json",
+  "packaging/apparmor/usr.libexec.agcoord.agcoord-broker",
+  "packaging/systemd/agcoord-broker.service",
+  "packaging/terraform/**/*.tf",
+  "scripts/*native*",
+  "scripts/check-conformance",
+  "scripts/check-plugins.py",
+  "scripts/verify-release-candidate",
+  "tests/**/*.py",
+  "plugin.json",
+  ".agents/plugins/marketplace.json",
+  ".claude-plugin/plugin.json",
+  ".claude-plugin/marketplace.json",
+  ".antigravity-plugin/plugin.json",
+  "skills/**/*.md",
+]
+exclude = [
+  "**/__pycache__/**",
+  "**/*.py[cod]",
+  "**/target/**",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
