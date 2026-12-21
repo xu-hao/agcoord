@@ -19250,6 +19250,18 @@ fn overflow_memory_refusal_retries_then_reports_incident_and_recovers() {
         status(&fixture.state, "first-refusal")["memory_learning"]["state"],
         "cooldown"
     );
+    let first_deadline = view["overflow_pools"][0]["memory_learning"]["retry_at"].clone();
+    set_overflow_clock(&fixture.state, 300 - CLOCK_MARGIN);
+    submit_measured_overflow(&fixture, "before-cooldown-expiry");
+    wait_status(&fixture.state, "before-cooldown-expiry", "passed");
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen")).unwrap(),
+        format!("{}\n{}\n{}\n", 2 * GIB, 8 * GIB, 8 * GIB)
+    );
+    assert_eq!(
+        snapshot(&fixture.state).unwrap()["overflow_pools"][0]["memory_learning"]["retry_at"],
+        first_deadline
+    );
     set_overflow_clock(&fixture.state, 301);
     submit_measured_overflow(&fixture, "retry-refusal");
     wait_status(&fixture.state, "retry-refusal", "passed");
@@ -19264,6 +19276,26 @@ fn overflow_memory_refusal_retries_then_reports_incident_and_recovers() {
             .unwrap()
             .contains("memory.peak")
     );
+    let incident_deadline = view["overflow_pools"][0]["memory_learning"]["retry_at"].clone();
+    set_overflow_clock(&fixture.state, 301 + 1800 - CLOCK_MARGIN);
+    submit_measured_overflow(&fixture, "before-incident-expiry");
+    wait_status(&fixture.state, "before-incident-expiry", "passed");
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen")).unwrap(),
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            2 * GIB,
+            8 * GIB,
+            8 * GIB,
+            2 * GIB,
+            8 * GIB,
+            8 * GIB
+        )
+    );
+    assert_eq!(
+        snapshot(&fixture.state).unwrap()["overflow_pools"][0]["memory_learning"]["retry_at"],
+        incident_deadline
+    );
     fs::write(executor.with_file_name("agc.repaired"), "repaired").unwrap();
     set_overflow_clock(&fixture.state, 2102);
     submit_measured_overflow(&fixture, "repaired");
@@ -19275,10 +19307,12 @@ fn overflow_memory_refusal_retries_then_reports_incident_and_recovers() {
     assert_eq!(
         fs::read_to_string(executor.with_file_name("agc.seen")).unwrap(),
         format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             2 * GIB,
             8 * GIB,
+            8 * GIB,
             2 * GIB,
+            8 * GIB,
             8 * GIB,
             2 * GIB,
             8 * GIB
