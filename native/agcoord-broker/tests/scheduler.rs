@@ -19442,3 +19442,48 @@ fn overflow_memory_declaration_rechecks_python_package_changed_in_place() {
         );
     }
 }
+
+#[test]
+fn overflow_memory_mixed_tmpfs_envelope_survives_admission_retry_and_restart() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "valid");
+    let pools = json!([{
+        "name":"mixed", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+        "executor":[executor,"overflow-ssh"], "wait_threshold":0,"max_runtime":600
+    }]);
+    restart_learned_overflow(&mut fixture, pools.clone(), GIB);
+    submit_learned_overflow(&fixture, "mixed-envelope");
+    wait_for(|| {
+        executor.with_extension("seen").exists()
+            || fixture
+                .broker
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_some()
+    });
+    if fixture
+        .broker
+        .child
+        .as_mut()
+        .unwrap()
+        .try_wait()
+        .unwrap()
+        .is_some()
+    {
+        let (exit, stderr) = fixture.broker.terminate_with_stderr();
+        panic!("valid mixed envelope terminated broker: {exit}: {stderr}");
+    }
+    let row = wait_status(&fixture.state, "mixed-envelope", "passed");
+    assert_eq!(row["memory_retry"], true);
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen")).unwrap(),
+        format!("{}\n{}\n", 4 * GIB, 8 * GIB)
+    );
+    assert_eq!(row["resources"]["tmpfs"], 4 * GIB);
+    restart_learned_overflow(&mut fixture, pools, GIB);
+    assert_eq!(status(&fixture.state, "mixed-envelope")["status"], "passed");
+}
