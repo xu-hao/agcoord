@@ -136,19 +136,36 @@ pub fn envelope(
     environment: &BTreeMap<String, String>,
     kind: impl Fn(&str) -> String,
 ) -> BTreeMap<String, u64> {
+    if measures(pool, environment) {
+        measured_envelope(resources, submitted, kind)
+    } else {
+        submitted.clone()
+    }
+}
+
+/// A measured destination keeps submitted tmpfs and all other dimensions. This is
+/// also the exact persisted attempt vector accepted by claim/receipt validation.
+pub fn measured_envelope(
+    resources: &BTreeMap<String, u64>,
+    submitted: &BTreeMap<String, u64>,
+    kind: impl Fn(&str) -> String,
+) -> BTreeMap<String, u64> {
     let mut result = submitted.clone();
-    if measures(pool, environment) && resources.keys().filter(|n| kind(n) == "memory").count() == 1
-    {
-        let scratch = submitted
-            .iter()
-            .filter(|(n, _)| kind(n) == "tmpfs")
-            .map(|(_, v)| *v)
-            .max()
-            .unwrap_or(0);
-        for (name, value) in resources {
-            if kind(name) == "memory" {
-                result.insert(name.clone(), (*value).max(scratch));
-            }
+    if resources.keys().filter(|n| kind(n) == "memory").count() != 1 {
+        return result;
+    }
+    let mut scratch = 0;
+    for (name, units) in submitted {
+        if kind(name) == "tmpfs" {
+            let Some((rounded, _)) = crate::resources::whole_pages(*units) else {
+                return result;
+            };
+            scratch = scratch.max(rounded);
+        }
+    }
+    for (name, value) in resources {
+        if kind(name) == "memory" {
+            result.insert(name.clone(), (*value).max(scratch).min(submitted[name]));
         }
     }
     result
