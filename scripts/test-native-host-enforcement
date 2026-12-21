@@ -46,50 +46,57 @@ else
     printf 'bubblewrap is not installed; sandbox widening not exercised\n'
 fi
 
-# A job chooses the arguments and environment of the bubblewrap exec, so it could name a library
-# of its own in a loader variable such as LD_PRELOAD. The transition keeps the environment (like
-# the upstream profile), so the policy, not a scrubbed environment, must stop that library from
-# being mapped as code in the privileged agcoord-bwrap profile: agcoord-bwrap allows executable
-# mapping only from the root-owned system trees. This builds a tiny library whose load-time
-# constructor would, in a throwaway child, create a user namespace and leave a marker; with the
-# hardened policy the library is never mapped, so the marker must never appear.
+# The preload constructor exits with a distinctive status as soon as it runs. An ordinary exec
+# under the job profile proves the fixture works on this filesystem. Under the bwrap profile
+# the loader must report a mapping failure and Bubblewrap must still build the sandbox.
 compiler=$(command -v cc || command -v gcc || true)
 if [[ -x "$bwrap" && -n "$compiler" ]]; then
-    inject=$(mktemp -d)
-    marker="$inject/created-user-namespace"
-    cat >"$inject/preload.c" <<'PRELOAD'
-#define _GNU_SOURCE
-#include <sched.h>
-#include <stdlib.h>
+    preload_dir=$(mktemp -d)
+    trap 'rm -rf -- "$preload_dir"' EXIT
+    cat >"$preload_dir/preload.c" <<'PRELOAD'
 #include <unistd.h>
-#include <fcntl.h>
-#include <sys/wait.h>
 __attribute__((constructor)) static void probe(void) {
-    const char *path = getenv("AGCOORD_BWRAP_INJECT_MARKER");
-    pid_t pid = fork();
-    if (pid == 0) {
-        if (path && unshare(CLONE_NEWUSER) == 0) {
-            int fd = open(path, O_CREAT | O_WRONLY, 0600);
-            if (fd >= 0) close(fd);
-        }
-        _exit(0);
-    }
-    if (pid > 0) { int status; waitpid(pid, &status, 0); }
+    _exit(42);
 }
 PRELOAD
-    if ! "$compiler" -w -shared -fPIC -o "$inject/preload.so" "$inject/preload.c"; then
+    preload="$preload_dir/preload.so"
+    if ! "$compiler" -shared -fPIC -o "$preload" "$preload_dir/preload.c"; then
         printf 'could not build the bubblewrap preload probe library\n' >&2
-        rm -rf "$inject"
         exit 1
     fi
-    AGCOORD_BWRAP_INJECT_MARKER="$marker" LD_PRELOAD="$inject/preload.so" \
-        "$bwrap" --unshare-user --ro-bind / / true >/dev/null 2>&1 || true
-    if [[ -e "$marker" ]]; then
-        printf 'a job-controlled LD_PRELOAD library created a user namespace in the bwrap profile\n' >&2
-        rm -rf "$inject"
+
+    preload_status=0
+    LD_PRELOAD="$preload" /usr/bin/true || preload_status=$?
+    if [[ "$preload_status" != 42 ]]; then
+        printf 'preload positive control returned %s, expected 42 from the constructor\n' \
+            "$preload_status" >&2
         exit 1
     fi
-    rm -rf "$inject"
+
+    # Exercise the loader on bwrap itself and keep LD_PRELOAD out of the sandbox payload.
+    # Glibc continues after rejecting the mapping. Require its diagnostic so a loader that
+    # silently ignored LD_PRELOAD could never pass the probe.
+    bwrap_status=0
+    LC_ALL=C LD_PRELOAD="$preload" "$bwrap" --unshare-user --ro-bind / / \
+        --unsetenv LD_PRELOAD /usr/bin/true 2>"$preload_dir/bwrap.stderr" || bwrap_status=$?
+    if [[ "$bwrap_status" == 42 ]]; then
+        printf 'the preload probe constructor ran in the bwrap profile\n' >&2
+        exit 1
+    elif [[ "$bwrap_status" != 0 ]]; then
+        cat "$preload_dir/bwrap.stderr" >&2
+        printf 'bubblewrap failed during the preload probe with status %s\n' "$bwrap_status" >&2
+        exit 1
+    fi
+    mapping_error='failed to map segment from shared object'
+    if ! grep -Fq -- "object '$preload' from LD_PRELOAD cannot be preloaded ($mapping_error)" \
+        "$preload_dir/bwrap.stderr"; then
+        cat "$preload_dir/bwrap.stderr" >&2
+        printf 'the loader did not report an executable-mapping failure for the probe library\n' >&2
+        exit 1
+    fi
+
+    rm -rf -- "$preload_dir"
+    trap - EXIT
     printf 'bubblewrap preload injection refused\n'
 elif [[ -x "$bwrap" ]]; then
     printf 'no C compiler available; bubblewrap preload injection not exercised\n'
