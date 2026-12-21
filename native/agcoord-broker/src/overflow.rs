@@ -117,7 +117,10 @@ CREATE TABLE IF NOT EXISTS overflow_memory_backoff (
 CREATE TABLE IF NOT EXISTS overflow_memory_attempts (
     run_id TEXT PRIMARY KEY, token TEXT NOT NULL, destination TEXT NOT NULL, identity TEXT NOT NULL,
     finished_at TEXT, exit_status INTEGER CHECK(exit_status BETWEEN 0 AND 255),
-    CHECK((finished_at IS NULL) = (exit_status IS NULL))
+    collector_pid INTEGER CHECK(collector_pid > 0), collector_token TEXT,
+    CHECK((finished_at IS NULL) = (exit_status IS NULL)),
+    CHECK((finished_at IS NULL) = (collector_pid IS NULL)),
+    CHECK((finished_at IS NULL) = (collector_token IS NULL))
 );
 CREATE TABLE IF NOT EXISTS overflow_attempts (
     run_id TEXT PRIMARY KEY,
@@ -1205,6 +1208,8 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
                 "identity",
                 "finished_at",
                 "exit_status",
+                "collector_pid",
+                "collector_token",
             ]
     {
         return Err(AppError::new(
@@ -2482,6 +2487,7 @@ pub fn bound_exceeded(
     pool: &Pool,
     now: &str,
 ) -> Result<Option<&'static str>> {
+    crate::overflow_memory::clear_finished_land_collector(connection, run_id)?;
     // Once the provider has returned a command verdict, optional collection gets
     // its own short bound. A missing sample cannot erase the known verdict.
     let collection: Option<i64> = connection.query_row(
@@ -2585,7 +2591,7 @@ pub fn record_stage(
         )
         .map_err(map_database_error)?;
     if stage == "running" {
-        connection.execute("UPDATE overflow_memory_attempts SET finished_at=NULL,exit_status=NULL WHERE run_id=?1",params![run.run_id]).map_err(map_database_error)?;
+        connection.execute("UPDATE overflow_memory_attempts SET finished_at=NULL,exit_status=NULL,collector_pid=NULL,collector_token=NULL WHERE run_id=?1",params![run.run_id]).map_err(map_database_error)?;
         let cpus = run.resources.get(BUDGET_RESOURCE).copied().unwrap_or(0);
         connection
             .execute(

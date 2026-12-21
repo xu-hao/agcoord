@@ -987,7 +987,9 @@ API. Only a running measured attempt can report it before its runtime expires; a
 conflicting verdict is refused. The broker then gives collection its own 30-second
 grace. If collection hangs, it drains the executor and preserves the known command
 verdict. Explicit cancellation still cancels; a gate verdict never grants land
-publication authority. A later land gate's running report ends the collection phase.
+publication authority. The receipt also binds the collector's PID and start token;
+after that process exits, the collection grace cannot expire later land work. A later
+gate's running report starts a fresh collection phase.
 If the completion report is refused, optional collection is skipped.
 
 The broker creates a fresh placement token and separate result-file path in its spool.
