@@ -955,3 +955,29 @@ def test_batch_prepare_failure_is_refusal_not_command_verdict(cloud: Cloud):
     assert refusal['unavailable'] is True
     assert refusal['reason']
     assert 'running' not in (cloud.state / 'stages.log').read_text().splitlines()
+
+
+def test_batch_missing_telemetry_has_bounded_requests_and_no_final_sleep(cloud: Cloud, monkeypatch):
+    from agcoord import overflow_gcp_batch as batch
+    from agcoord import overflow_image
+    clock = [0.0]
+    sleeps = []
+    calls = []
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(cloud.state/'reading'))
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'missing-telemetry')
+    # The provider has finished. Only the telemetry collection budget advances here.
+    monkeypatch.setattr(batch, 'follow_job', lambda **kwargs: 'SUCCEEDED')
+    monkeypatch.setattr(overflow_image.StopSignals, 'sleep', lambda self, seconds: (sleeps.append(seconds), clock.__setitem__(0, clock[0]+seconds)))
+    import time
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    original = batch.Gcloud.json
+    def read(self, *args, **kwargs):
+        if args[:2] == ('logging', 'read'):
+            calls.append(kwargs.get('timeout'))
+            return []
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(batch.Gcloud, 'json', read)
+    assert cloud.run_in_process(monkeypatch, batch, 'true') == 0
+    assert calls and all(timeout is not None and 0 < timeout <= 5 for timeout in calls)
+    assert clock[0] <= 5
+    assert len(sleeps) < len(calls), 'no sleep after the final lookup'
