@@ -1244,7 +1244,7 @@ impl Broker {
                         )?)
                     && (!run.cancel_requested
                         || overflow::stopped_at_bound(run.failure_reason.as_deref())))
-                    || overflow::stopped_waiting_for_capacity(connection, &run)?);
+                    || overflow::stopped_waiting_for_capacity(connection, &run, &self.paths.logs)?);
             let executor_failed =
                 placed && completed.is_none() && overflow::executor_failed(&run, exit_status);
             let (status, selected_exit, failure_reason) = if executor_not_started {
@@ -1324,9 +1324,15 @@ impl Broker {
             (if code == 0 { "passed" } else { "failed" }, code, None)
         } else if placed
             && ((overflow::executor_not_started(&run, -1)
+                && (!crate::overflow_memory::requires_refusal(connection, &run)?
+                    || crate::overflow_memory::refusal_evidence(
+                        connection,
+                        &run,
+                        &self.paths.logs,
+                    )?)
                 && (!run.cancel_requested
                     || overflow::stopped_at_bound(run.failure_reason.as_deref())))
-                || overflow::stopped_waiting_for_capacity(connection, &run)?)
+                || overflow::stopped_waiting_for_capacity(connection, &run, &self.paths.logs)?)
         {
             (
                 "not-started",

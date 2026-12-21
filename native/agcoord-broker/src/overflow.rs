@@ -1131,7 +1131,16 @@ pub fn executor_not_started(run: &RunRecord, exit_status: i64) -> bool {
 /// (`submitted` or `scheduled` reported) and before any `running` report.  No verdict can come
 /// from that attempt: a late `running` report is refused and the executor deletes the remote
 /// job, so the run is requeued with a capacity backoff whatever the executor's exit.
-pub fn stopped_waiting_for_capacity(connection: &Connection, run: &RunRecord) -> Result<bool> {
+pub fn stopped_waiting_for_capacity(
+    connection: &Connection,
+    run: &RunRecord,
+    logs: &Path,
+) -> Result<bool> {
+    if crate::overflow_memory::requires_refusal(connection, run)?
+        && !crate::overflow_memory::refusal_evidence(connection, run, logs)?
+    {
+        return Ok(false);
+    }
     if !run.cancel_requested
         || run.failure_reason.as_deref() != Some(START_WAIT_EXCEEDED)
         || !schema_present(connection)?
