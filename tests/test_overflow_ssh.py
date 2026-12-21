@@ -272,7 +272,7 @@ class Destination:
             path.chmod(0o755)
         # A fake SSH executes its command locally. Every host-management command
         # must therefore also be test-owned, including for ordinary cleanup probes.
-        for name in ("sudo", "systemctl", "busctl"):
+        for name in ("sudo", "systemctl", "busctl", "systemd-run"):
             path = self.bin / name
             path.write_text("#!/bin/sh\nexit 1\n")
             path.chmod(0o755)

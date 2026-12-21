@@ -58,6 +58,7 @@ else:raise SystemExit(1)
     (binary/'docker').write_text(f'#!{sys.executable}\n'+program)
     (binary/'docker').chmod(0o755)
     programs={
+        'systemd-run':'#!/bin/sh\nexit 0\n',
         'id':'#!/bin/sh\nif [ "$DOUBLE_HELPER" = 1 ]; then echo 0; else echo 1000; fi\n',
         'sudo':'#!/bin/sh\necho forbidden-sudo >&2\nexit 99\n',
         'busctl':f'''#!{sys.executable}
