@@ -7,6 +7,7 @@ mod gate_tree;
 mod host;
 mod overflow;
 mod overflow_memory;
+mod overflow_memory_code;
 mod platform;
 mod preempt;
 mod project_quota;

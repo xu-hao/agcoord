@@ -71,7 +71,7 @@ for name,value in [('memory.max',limit),('memory.peak','0'),('memory.events','oo
 import os,sys,shutil
 from pathlib import Path
 args=sys.argv[1:]
-if os.environ['DOUBLE_RESTRICTION']=='private-bus' and os.environ.get('SYSTEMCTL_FORCE_BUS')!='1':
+if os.environ['DOUBLE_RESTRICTION']=='private-bus' and (os.environ.get('SYSTEMCTL_FORCE_BUS')!='1' or os.environ.get('DBUS_SYSTEM_BUS_ADDRESS')!='unix:path=/run/dbus/system_bus_socket'):
  print('Failed to connect to system scope bus via local transport: No data available',file=sys.stderr);raise SystemExit(1)
 if os.environ['DOUBLE_RESTRICTION']=='chroot' and args[0] in ['start','stop'] and os.environ.get('SYSTEMD_IGNORE_CHROOT')!='1' and os.environ.get('SYSTEMD_IN_CHROOT')!='0':
  print('Running in chroot, ignoring command',file=sys.stderr);raise SystemExit(0)

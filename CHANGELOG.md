@@ -34,9 +34,12 @@ versioning; dates use ISO 8601.
   retries unmeasurable destinations after five minutes, then reports an incident with
   thirty-minute retries without disabling ordinary work. Show, pool JSON and TUI expose
   the reason and next retry; repair, executor replacement or destination changes allow
-  recovery. Declarations are cached by resolved executable identity and environment.
+  recovery. Declarations are cached by resolved executable, loaded Python package code
+  and environment, so in-place package upgrades recheck support without a broker restart.
   Rootful Docker uses a pinned independent helper and destination-owned management
-  binaries through docker-group access, without sudo or job-image code. Failed
+  binaries through docker-group access, without sudo or job-image code. The helper
+  explicitly selects the host system bus, authorizes unit management and disables
+  systemctl's chroot no-op. Failed
   post-exit reads supply no sample without changing successful command status; later
   SSH connections reap expired slices. Batch always attempts final cleanup.
   Batch uses a final always-run VM step, without changing machine

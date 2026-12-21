@@ -115,9 +115,12 @@ if [ "${tool##*/}" = podman ] || "$tool" info --format '{{json .SecurityOptions}
     exec /bin/sh -c "$program" agcoord-memory "$action" "$unit" "$limit" "$tool" "$lifetime"
 fi
 exec "$tool" run --rm --network=none --cgroupns=private --read-only \
-    --cap-drop=ALL --cap-add=SYS_CHROOT --security-opt=no-new-privileges \
+    --cap-drop=ALL --cap-add=SYS_CHROOT --cap-add=SYS_ADMIN --security-opt=no-new-privileges \
     --user=0:0 --pids-limit=32 --memory=67108864 --memory-swap=67108864 \
     --mount=type=bind,source=/,target=/agcoord-host,readonly \
+    --env=DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket \
+    --env=SYSTEMCTL_FORCE_BUS=1 --env=SYSTEMD_OFFLINE=0 \
+    --env=SYSTEMD_IGNORE_CHROOT=1 --env=SYSTEMD_IN_CHROOT=0 \
     --entrypoint=/bin/busybox "$helper" chroot /agcoord-host /bin/sh -c "$program" \
     agcoord-memory "$action" "$unit" "$limit" "$tool" "$lifetime"
 '''

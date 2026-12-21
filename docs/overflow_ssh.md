@@ -29,9 +29,17 @@ never invokes sudo. Before and after the command, a short-lived helper invokes
 `chroot` from AGCoord's pinned official BusyBox 1.37.0-musl image:
 `docker.io/library/busybox@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d`.
 This is the multi-platform index digest. The helper mounts the destination root
-read-only, drops all capabilities except `SYS_CHROOT`, has no network or host
+read-only, drops all capabilities except `SYS_CHROOT` and `SYS_ADMIN`, has no network or host
 namespaces, and is not privileged. Its static BusyBox enters the destination root;
 all subsequent shell, systemd and Docker commands are destination-owned binaries.
+`SYS_ADMIN` authorizes unit management through systemd's D-Bus API. The helper sets
+`DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket` and
+`SYSTEMCTL_FORCE_BUS=1` to use the destination's system bus rather than the private
+PID 1 transport, which does not work from its private PID namespace. It sets
+`SYSTEMD_OFFLINE=0`, `SYSTEMD_IGNORE_CHROOT=1` and `SYSTEMD_IN_CHROOT=0` so both older
+and newer systemctl versions execute start/stop inside the chroot. See systemd's
+[environment controls](https://systemd.io/ENVIRONMENT/). The read-only root bind
+includes the destination's existing `/run` sockets; no socket or service is created.
 No management step executes code from the job image. The helper's own memory is
 bounded at 64 MiB and runs outside the measured parent, whose `MemoryMax` remains
 exactly the attempt limit. Rootless Docker and Podman use the login's existing user

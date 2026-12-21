@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-fn probe(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
+fn declaration_prefix(pool: &Pool) -> Option<usize> {
     let argv = &pool.executor;
     let binary = argv
         .first()
@@ -29,12 +29,12 @@ fn probe(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
         None
     };
     if !matches!(command, Some("overflow-ssh" | "overflow-gcp-batch")) {
-        return false;
+        return None;
     }
     // Ask only the local CLI, with no destination or submitted command. The current
     // release rejects this option before doing any work. Names select a safe probe
     // grammar; only an exact declaration enables measurement.
-    let prefix = if argv.get(1).is_some_and(|s| s == "-m") {
+    Some(if argv.get(1).is_some_and(|s| s == "-m") {
         if argv.get(2).is_some_and(|s| s == "agcoord") {
             4
         } else {
@@ -42,7 +42,13 @@ fn probe(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
         }
     } else {
         2
+    })
+}
+fn probe(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
+    let Some(prefix) = declaration_prefix(pool) else {
+        return false;
     };
+    let argv = &pool.executor;
     let output = std::process::Command::new("/usr/bin/timeout")
         .env_clear()
         .envs(environment)
@@ -63,7 +69,9 @@ fn probe(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
 fn resolve(pool: &Pool, environment: &BTreeMap<String, String>) -> Option<PathBuf> {
     let executable = Path::new(pool.executor.first()?);
     if executable.is_absolute() {
-        return std::fs::canonicalize(executable).ok();
+        // Python determines its virtual environment from the invoked path. Do not
+        // replace a venv symlink with the base interpreter when executing probes.
+        return executable.is_file().then(|| executable.to_path_buf());
     }
     if executable.components().count() != 1 {
         return None;
@@ -80,35 +88,30 @@ fn resolve(pool: &Pool, environment: &BTreeMap<String, String>) -> Option<PathBu
         .into_iter()
         .map(|p| p.join(executable))
         .find(|p| p.is_file())
-        .and_then(|p| std::fs::canonicalize(p).ok())
 }
-fn identity(pool: &Pool, environment: &BTreeMap<String, String>) -> String {
+fn identity(pool: &Pool, environment: &BTreeMap<String, String>) -> (String, bool) {
     use std::hash::{Hash, Hasher};
-    use std::os::unix::fs::MetadataExt;
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     pool.executor.hash(&mut hash);
     environment.hash(&mut hash);
+    let mut known = true;
     if let Some(path) = resolve(pool, environment) {
-        path.hash(&mut hash);
-        if let Ok(m) = path.metadata() {
-            (
-                m.dev(),
-                m.ino(),
-                m.size(),
-                m.mtime(),
-                m.mtime_nsec(),
-                m.ctime(),
-                m.ctime_nsec(),
-            )
-                .hash(&mut hash);
+        crate::overflow_memory_code::stamp(&path, &mut hash);
+        if declaration_prefix(pool).is_some() && pool.executor.get(1).is_some_and(|s| s == "-m") {
+            let package = crate::overflow_memory_code::identity(hash.finish(), &path, environment);
+            known = package.is_some();
+            package.hash(&mut hash);
         }
     }
-    format!("{:016x}", hash.finish())
+    (format!("{:016x}", hash.finish()), known)
 }
 pub fn measures(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<BTreeMap<String, (String, bool)>>> = OnceLock::new();
-    let key = identity(pool, environment);
+    let (key, known) = identity(pool, environment);
+    if !known {
+        return false;
+    }
     let mut cache = CACHE
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
@@ -211,9 +214,9 @@ pub fn begin(connection: &Connection, run: &RunRecord, pool: &Pool, paths: &Path
         && memory(run).is_some()
     {
         connection.execute("UPDATE overflow_memory_backoff SET probe_run_id=?2, identity=?3, failures=CASE WHEN identity=?3 THEN failures ELSE 0 END WHERE destination=?1",
-            params![destination_key(pool),run.run_id,identity(pool,&run.environment)]).map_err(map_database_error)?;
+            params![destination_key(pool),run.run_id,identity(pool,&run.environment).0]).map_err(map_database_error)?;
 
-        connection.execute("INSERT INTO overflow_memory_attempts(run_id,token,destination,identity) VALUES (?1,lower(hex(randomblob(16))),?2,?3)",params![run.run_id,destination_key(pool),identity(pool,&run.environment)]).map_err(map_database_error)?;
+        connection.execute("INSERT INTO overflow_memory_attempts(run_id,token,destination,identity) VALUES (?1,lower(hex(randomblob(16))),?2,?3)",params![run.run_id,destination_key(pool),identity(pool,&run.environment).0]).map_err(map_database_error)?;
     }
     Ok(())
 }
@@ -333,7 +336,7 @@ fn disabled(connection: &Connection, pool: &Pool, run: &RunRecord) -> Result<boo
         return Ok(false);
     }
     connection.query_row("SELECT EXISTS(SELECT 1 FROM overflow_memory_backoff WHERE destination=?1 AND identity=?2 AND failures>0 AND (julianday(retry_at)>julianday(?3) OR (probe_run_id IN (SELECT run_id FROM runs WHERE status='running') AND probe_run_id<>?4)))",
-        params![destination_key(pool),identity(pool,&run.environment),at(connection)?,run.run_id],|r|r.get(0)).map_err(map_database_error)
+        params![destination_key(pool),identity(pool,&run.environment).0,at(connection)?,run.run_id],|r|r.get(0)).map_err(map_database_error)
 }
 pub fn state(connection: &Connection, pool: &Pool) -> Result<Value> {
     if !crate::overflow::table_present(connection, "overflow_memory_backoff")? {

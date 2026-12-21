@@ -925,7 +925,14 @@ is added to the job invocation. Released 0.17.1 clients, wrappers, custom execut
 and Cloud Run retain submitted claims and run normally. Capability strings alone
 cannot enable learning. The broker caches declarations for its lifetime by pool, executor command, row
 environment and resolved executable identity (canonical path, device, inode, size and
-modification/change timestamps). Replacing the executable rechecks support; destination
+modification/change timestamps). For `python -m` entry points it also fingerprints the
+loaded AGCoord package's Python and extension files. It asks the selected interpreter
+for package locations once, watches import directories and `.pth` files for resolution
+changes, and stats package code before reusing a declaration. In-place package upgrades
+therefore recheck support without restarting the broker. Generated `__pycache__` files
+do not invalidate the declaration. An unresolved package keeps submitted claims;
+failed location probes are retried after one minute. Interpreter invocation preserves
+its virtual-environment path. Replacing the executable rechecks support; destination
 arguments and environment changes also invalidate the decision. Relative executable
 paths and relative PATH entries conservatively retain submitted claims.
 

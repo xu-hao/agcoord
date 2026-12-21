@@ -19426,6 +19426,16 @@ fn overflow_memory_declaration_rechecks_python_package_changed_in_place() {
         )
         .unwrap();
         assert_eq!(submit("after-support-removed")["memory_retry"], false);
+        let broker_pid = fixture.broker.child.as_ref().unwrap().id().to_string();
+        assert_eq!(
+            fs::read_to_string(source.with_extension("py.probes"))
+                .unwrap()
+                .lines()
+                .filter(|pid| *pid == broker_pid)
+                .count(),
+            3,
+            "one serving-broker declaration per installed package version"
+        );
         assert_eq!(
             fs::read_to_string(source.with_extension("py.seen")).unwrap(),
             format!("{}\n{}\n{}\n{}\n", 8 * GIB, 2 * GIB, 8 * GIB, 8 * GIB)
