@@ -310,8 +310,9 @@ Claim learning: enabled · Memory retry: no
 JSON exposes `claim_identity`, `submitted_resources`, `learned_resources`,
 `claim_basis` (`samples` and `highest_peak` per resource), `claim_learning`,
 `memory_retry`, and `memory_retry_receipt`. `resources` and the receipt's `requested`
-are the effective envelope for the current attempt. They show the submitted envelope
-on every overflow destination and after a limit-hit retry; `learned_resources` retains the first recommendation
+are the effective envelope for the current attempt. They show the destination's learned memory
+envelope when measured SSH or Cloud Batch applies it, and the submitted envelope on Cloud Run,
+undeclared destinations, and after a limit-hit retry; `learned_resources` retains the first recommendation
 and `memory_retry_receipt` retains the hit attempt's receipt. Readable show and the
 TUI modal print this prior receipt under `Memory retry receipt`, including its
 applied limit, peak and hit events. A pre-start overflow refusal returns the row
