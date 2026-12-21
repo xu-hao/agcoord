@@ -307,11 +307,20 @@ def test_release_artifact_modes_are_exact_not_umask_dependent(tmp_path: Path):
 
 
 def _zip_bytes(
-    archive: zipfile.ZipFile, name: str, data: bytes, mode: int
+    archive: zipfile.ZipFile,
+    name: str,
+    data: bytes,
+    mode: int,
+    *,
+    file_type: int | None = None,
 ) -> None:
     info = zipfile.ZipInfo(name)
-    file_type = stat.S_IFDIR if name.endswith("/") else stat.S_IFREG
-    info.external_attr = (file_type | mode) << 16
+    resolved_type = (
+        file_type
+        if file_type is not None
+        else (stat.S_IFDIR if name.endswith("/") else stat.S_IFREG)
+    )
+    info.external_attr = (resolved_type | mode) << 16
     archive.writestr(info, data)
 
 
@@ -326,9 +335,11 @@ def _write_wheel(
     *,
     legacy_console: bool = False,
     include_skill: bool = False,
+    entry_points_text: str | None = None,
     member_modes: dict[str, int] | None = None,
     directories: dict[str, int] | None = None,
     extra_files: dict[str, tuple[bytes, int]] | None = None,
+    special_members: dict[str, tuple[int, int]] | None = None,
     symlinks: dict[str, str] | None = None,
 ) -> None:
     modes = member_modes or {}
@@ -336,6 +347,11 @@ def _write_wheel(
     console = "agc = agcoord.cli:main\n"
     if legacy_console:
         console += "agcoord = agcoord.cli:main\n"
+    entry_body = (
+        entry_points_text
+        if entry_points_text is not None
+        else f"[console_scripts]\n{console}\n[pytest11]\nagcoord-xdist = agcoord.pytest_xdist\n"
+    )
     with zipfile.ZipFile(path, "w") as archive:
         for name, mode in (directories or {}).items():
             _zip_bytes(archive, name, b"", mode)
@@ -350,10 +366,7 @@ def _write_wheel(
         _zip_bytes(
             archive,
             entry_name,
-            (
-                f"[console_scripts]\n{console}\n"
-                "[pytest11]\nagcoord-xdist = agcoord.pytest_xdist\n"
-            ).encode("utf-8"),
+            entry_body.encode("utf-8"),
             modes.get(entry_name, 0o644),
         )
         source_root = ROOT / "src/agcoord"
@@ -365,6 +378,8 @@ def _write_wheel(
                 _zip_bytes(archive, name, source.read_bytes(), modes.get(name, 0o644))
         for name, (data, mode) in (extra_files or {}).items():
             _zip_bytes(archive, name, data, mode)
+        for name, (file_type, mode) in (special_members or {}).items():
+            _zip_bytes(archive, name, b"", mode, file_type=file_type)
         for name, target in links.items():
             _zip_symlink(archive, name, target)
         if include_skill:
@@ -517,6 +532,67 @@ def test_wheel_contract_refuses_symlinks(tmp_path: Path):
         ),
     ):
         RELEASE["_wheel_metadata"](wheel, "0.3.0")
+
+
+def test_wheel_contract_refuses_unsupported_member_types(tmp_path: Path):
+    wheel = tmp_path / "agcoord-0.3.0-py3-none-any.whl"
+
+    _write_wheel(
+        wheel,
+        special_members={"agcoord-0.3.0.dist-info/fifo": (stat.S_IFIFO, 0o644)},
+    )
+    expected = (
+        "wheel contains an unsupported member: agcoord-0.3.0.dist-info/fifo (FIFO)"
+    )
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+    assert str(exc_info.value) == expected
+
+    _write_wheel(
+        wheel,
+        special_members={"agcoord/dev": (stat.S_IFCHR, 0o644)},
+    )
+    expected = "wheel contains an unsupported member: agcoord/dev (character device)"
+    with pytest.raises(CandidateError, match=re.escape(expected)) as exc_info:
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+    assert str(exc_info.value) == expected
+
+
+def test_cli_refuses_malformed_entry_points_without_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    wheel = tmp_path / "agcoord-0.3.0-py3-none-any.whl"
+    _write_wheel(wheel, entry_points_text="[console_scripts]\nagc: agcoord.cli:main\n")
+
+    def fake_verify_candidate(*_args, **_kwargs):
+        RELEASE["_wheel_metadata"](wheel, "0.3.0")
+        return {"version": "0.3.0"}
+
+    monkeypatch.setitem(
+        RELEASE["main"].__globals__, "verify_candidate", fake_verify_candidate
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT),
+            "--python-dir",
+            str(tmp_path / "python"),
+            "--native-dir",
+            str(tmp_path / "native"),
+            "--host-dir",
+            str(tmp_path / "host"),
+            "--output-dir",
+            str(tmp_path / "output"),
+        ],
+    )
+
+    assert RELEASE["main"]() == 1
+    captured = capsys.readouterr()
+    assert captured.err.startswith("release candidate refused: ")
+    assert "Traceback" not in captured.err
 
 
 def _tar_file(archive: tarfile.TarFile, name: str, data: bytes, mode: int) -> None:
