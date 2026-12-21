@@ -43,35 +43,72 @@ fn watched(paths: &[PathBuf]) -> u64 {
     hash.finish()
 }
 
+/// A child may retain stdout after its parent exits. Never wait for pipe EOF:
+/// read nonblocking, bound output and elapsed time, and stop the entire probe group.
+pub fn output(command: &mut std::process::Command) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut pipe = child.stdout.take()?;
+    // SAFETY: the descriptor belongs to this live pipe and F_SETFL accepts O_NONBLOCK.
+    let nonblocking = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut bytes = Vec::new();
+    let success = loop {
+        if nonblocking < 0 || Instant::now() >= deadline || bytes.len() > 65536 {
+            break false;
+        }
+        let mut buffer = [0u8; 4096];
+        match pipe.read(&mut buffer) {
+            Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+            Err(_) => break false,
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // Drain only bytes already available; descendants cannot hold this open.
+                let _ = pipe.take(65537).read_to_end(&mut bytes);
+                break status.success() && bytes.len() <= 65536;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => break false,
+        }
+    };
+    let _ = crate::platform::signal_process_group(child.id(), libc::SIGKILL);
+    let _ = child.wait();
+    success.then_some(bytes)
+}
+
 fn locate(
     executable: &Path,
     environment: &BTreeMap<String, String>,
     script_directory: Option<&Path>,
 ) -> Option<Locations> {
-    let output = std::process::Command::new("/usr/bin/timeout")
-        .env_clear()
-        .envs(environment)
-        .args(["--kill-after=1", "2"])
-        .arg(executable)
-        .args([
-            "-c",
-            r#"
+    let output = output(
+        std::process::Command::new(executable)
+            .env_clear()
+            .envs(environment)
+            .args([
+                "-c",
+                r#"
 import importlib.util, json, os, sys
-if sys.argv[1]: sys.path[0] = sys.argv[1]
+if sys.argv[1] and not sys.flags.safe_path: sys.path[0] = sys.argv[1]
 s = importlib.util.find_spec('agcoord')
 roots = list(s.submodule_search_locations or [s.origin]) if s else []
 print(json.dumps(dict(roots=roots, search=[os.path.abspath(p) for p in sys.path])))
 "#,
-        ])
-        .arg(script_directory.unwrap_or_else(|| Path::new("")))
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut fields: BTreeMap<String, Vec<PathBuf>> = serde_json::from_slice(&output.stdout).ok()?;
+            ])
+            .arg(script_directory.unwrap_or_else(|| Path::new(""))),
+    )?;
+    let mut fields: BTreeMap<String, Vec<PathBuf>> = serde_json::from_slice(&output).ok()?;
     if fields.len() != 2 {
         return None;
     }

@@ -1099,6 +1099,9 @@ impl Broker {
             let waited = overflow::waited(connection, &run.created_at)?;
             let excluded = exclusions.get(&run.run_id).unwrap_or(&none_excluded);
             for pool in &self.overflow_pools {
+                if let Some(seconds) = crate::overflow_memory::retry_in(connection, pool, &clock)? {
+                    wake.after(seconds);
+                }
                 let resources = crate::overflow_memory::for_pool(connection, run, pool)?;
                 let (offer, retry_in) = overflow::pool_offer_wait(
                     connection,
@@ -1230,12 +1233,18 @@ impl Broker {
                 exit_status
             };
             let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
-            let executor_not_started = placed
+            let executor_not_started = placed && completed.is_none()
                 && ((overflow::executor_not_started(&run, exit_status)
+                    && (!crate::overflow_memory::requires_refusal(connection, &run)?
+                        || crate::overflow_memory::refusal_evidence(
+                            connection,
+                            &run,
+                            &self.paths.logs,
+                        )?)
                     && (!run.cancel_requested
                         || overflow::stopped_at_bound(run.failure_reason.as_deref())))
                     || overflow::stopped_waiting_for_capacity(connection, &run)?);
-            let executor_failed = placed && overflow::executor_failed(&run, exit_status);
+            let executor_failed = placed && completed.is_none() && overflow::executor_failed(&run, exit_status);
             let (status, selected_exit, failure_reason) = if executor_not_started {
                 (
                     "not-started",

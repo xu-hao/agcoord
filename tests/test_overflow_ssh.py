@@ -72,6 +72,7 @@ remote = os.environ.get("FAKE_REMOTE") == "1"
 if remote and '--entrypoint=/bin/busybox' in argv:
     with open(state / 'management.log', 'a') as log:
         log.write(json.dumps(argv) + '\\n')
+    if 'prepare' in argv: print('{"prepared":false}')
     raise SystemExit(1)
 with open(state / "docker.log", "a", encoding="utf-8") as log:
     log.write(json.dumps({"remote": remote, "argv": argv}) + "\\n")

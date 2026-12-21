@@ -49,20 +49,17 @@ fn probe(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
         return false;
     };
     let argv = &pool.executor;
-    let output = std::process::Command::new("/usr/bin/timeout")
+    let output = crate::overflow_memory_code::output(
+        std::process::Command::new(
+            resolve(pool, environment).unwrap_or_else(|| PathBuf::from(&argv[0])),
+        )
         .env_clear()
         .envs(environment)
-        .args(["--kill-after=1", "2"])
-        .arg(resolve(pool, environment).unwrap_or_else(|| PathBuf::from(&argv[0])))
         .args(&argv[1..prefix])
-        .arg("--describe-memory")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
-    output.is_ok_and(|out| {
-        out.status.success()
-            && serde_json::from_slice::<Value>(&out.stdout).ok()
-                == Some(json!({"memory_readings":1}))
+        .arg("--describe-memory"),
+    );
+    output.is_some_and(|out| {
+        serde_json::from_slice::<Value>(&out).ok() == Some(json!({"memory_readings":1}))
     })
 }
 
@@ -163,7 +160,12 @@ fn identity(pool: &Pool, environment: &BTreeMap<String, String>) -> (String, boo
 pub fn measures(pool: &Pool, environment: &BTreeMap<String, String>) -> bool {
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<BTreeMap<String, (String, bool)>>> = OnceLock::new();
-    let (key, known) = identity(pool, environment);
+    use std::hash::{Hash, Hasher};
+    let (implementation, known) = identity(pool, environment);
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    implementation.hash(&mut hash);
+    environment.hash(&mut hash);
+    let key = format!("{:016x}", hash.finish());
     if !known {
         return false;
     }
@@ -428,9 +430,9 @@ pub fn row_state(connection: &Connection, row: &Value, pools: &[Pool]) -> Result
         None => Ok(Value::Null),
     }
 }
-pub fn refusal(connection: &Connection, run: &RunRecord, pool: &Pool, logs: &Path) -> Result<bool> {
+fn refusal_reason(connection: &Connection, run: &RunRecord, logs: &Path) -> Result<Option<String>> {
     let Some(token) = token(connection, run)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let path = logs.join(format!("{}.memory.json", run.run_id));
     let value = std::fs::read(path)
@@ -438,7 +440,7 @@ pub fn refusal(connection: &Connection, run: &RunRecord, pool: &Pool, logs: &Pat
         .filter(|v| v.len() < 4096)
         .and_then(|v| serde_json::from_slice::<Value>(&v).ok());
     let Some(value) = value else {
-        return Ok(false);
+        return Ok(None);
     };
     if value.as_object().is_none_or(|v| v.len() != 3)
         || value["attempt"] != token
@@ -447,9 +449,17 @@ pub fn refusal(connection: &Connection, run: &RunRecord, pool: &Pool, logs: &Pat
             .as_str()
             .is_none_or(|v| v.is_empty() || v.len() > 2048)
     {
-        return Ok(false);
+        return Ok(None);
     }
-    let reason = value["reason"].as_str().unwrap();
+    Ok(value["reason"].as_str().map(str::to_owned))
+}
+pub fn refusal_evidence(connection: &Connection, run: &RunRecord, logs: &Path) -> Result<bool> {
+    Ok(refusal_reason(connection, run, logs)?.is_some())
+}
+pub fn refusal(connection: &Connection, run: &RunRecord, pool: &Pool, logs: &Path) -> Result<bool> {
+    let Some(reason) = refusal_reason(connection, run, logs)? else {
+        return Ok(false);
+    };
     let key: String = connection
         .query_row(
             "SELECT identity FROM overflow_memory_attempts WHERE run_id=?1",
@@ -489,7 +499,7 @@ pub fn record_finished(
             "command finished after its bound",
         ));
     }
-    let changed=connection.execute("UPDATE overflow_memory_attempts SET finished_at=COALESCE(finished_at,?2),exit_status=COALESCE(exit_status,?3),collector_pid=COALESCE(collector_pid,?4),collector_token=COALESCE(collector_token,?5) WHERE run_id=?1 AND (exit_status IS NULL OR exit_status=?3) AND EXISTS (SELECT 1 FROM overflow_placements WHERE run_id=?1 AND settled=0 AND running_at IS NOT NULL)",params![run.run_id,now,code,request.owner_pid,request.owner_start_token]).map_err(map_database_error)?;
+    let changed=connection.execute("UPDATE overflow_memory_attempts SET finished_at=COALESCE(finished_at,?2),exit_status=COALESCE(exit_status,?3),collector_pid=COALESCE(collector_pid,?4),collector_token=COALESCE(collector_token,?5) WHERE run_id=?1 AND exit_status IS NULL AND EXISTS (SELECT 1 FROM overflow_placements WHERE run_id=?1 AND settled=0 AND running_at IS NOT NULL)",params![run.run_id,now,code,request.owner_pid,request.owner_start_token]).map_err(map_database_error)?;
     if changed != 1 {
         return Err(AppError::new(
             "broker-overflow-stage-invalid",
@@ -508,7 +518,9 @@ pub fn record_finished(
 /// After a collector is forcibly drained, retain its already recorded verdict.
 /// Explicit cancellation, broker shutdown and land publication keep their own rules.
 pub fn finish_collection(connection: &Connection, run: &RunRecord) -> Result<Option<i64>> {
-    if run.failure_reason.as_deref() != Some(crate::overflow::COLLECTION_EXCEEDED) {
+    if run.cancel_requested
+        && run.failure_reason.as_deref() != Some(crate::overflow::COLLECTION_EXCEEDED)
+    {
         return Ok(None);
     }
     let code: Option<i64> = connection
@@ -546,4 +558,15 @@ pub fn clear_finished_land_collector(connection: &Connection, run_id: &str) -> R
         connection.execute("UPDATE overflow_memory_attempts SET finished_at=NULL,exit_status=NULL,collector_pid=NULL,collector_token=NULL WHERE run_id=?1 AND collector_pid=?2 AND collector_token=?3",params![run_id,pid,token]).map_err(map_database_error)?;
     }
     Ok(())
+}
+
+/// A reduced queued envelope may become eligible when destination cooldown ends.
+pub fn retry_in(connection: &Connection, pool: &Pool, now: &str) -> Result<Option<f64>> {
+    connection.query_row("SELECT (julianday(retry_at)-julianday(?2))*86400 FROM overflow_memory_backoff WHERE destination=?1 AND failures>0 AND julianday(retry_at)>julianday(?2)",
+        params![destination_key(pool),now], |r| r.get(0)).optional().map_err(map_database_error)
+}
+
+/// Current measured attempts need explicit refusal evidence; a carried 123 is a verdict.
+pub fn requires_refusal(connection: &Connection, run: &RunRecord) -> Result<bool> {
+    Ok(token(connection, run)?.is_some())
 }

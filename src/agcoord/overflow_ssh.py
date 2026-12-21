@@ -115,6 +115,7 @@ class SshExecutor:
         self.privileged = privileged
         self.destination_files = list(destination_files)
         self.memory_attempts: set[str] = set()
+        self.built_images: set[str] = set()
 
     def remote(
         self,
@@ -344,8 +345,7 @@ class SshExecutor:
     def build_run_image(self, root: Path, toolchain: str, image: str, name: str | None = None) -> None:
         """Build the job's image on the destination from a streamed build context."""
         build = self.remote(
-            [self.remote_tool, "build", "-q", "-t", image,
-             *(["--label=agcoord.memory-owner=v1", f"--label=agcoord.memory-unit={overflow_memory.unit(name)}"] if name in self.memory_attempts else []), "-"],
+            [self.remote_tool, "build", "-q", "-t", image, "-"],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
         )
@@ -357,18 +357,54 @@ class SshExecutor:
             count = 0
         if build.wait() != 0:
             raise ExecutorError("cannot build the job's image on the destination")
+        self.built_images.add(image)
         _say(f"built {image} from {count} source files")
+
+    def memory_journal(self, name: str | None = None, *, remove: bool = False) -> list[str]:
+        # This local journal contains only names acquired by this executor. It never
+        # discovers objects from Docker labels or the destination's unit inventory.
+        import fcntl
+        directory = Path(os.environ['AGCOORD_OVERFLOW_READING']).parent
+        key = hashlib.sha256(json.dumps([self.ssh, self.remote_tool]).encode()).hexdigest()
+        path = directory / ('.ssh-memory-' + key)
+        with path.open('a+') as journal:
+            fcntl.flock(journal, fcntl.LOCK_EX)
+            journal.seek(0)
+            names = set(journal.read().splitlines())
+            if name is not None:
+                names.discard(name) if remove else names.add(name)
+                journal.seek(0)
+                journal.truncate()
+                journal.write(''.join(n + '\n' for n in sorted(names)))
+                journal.flush()
+            return sorted(names)
+
+    def prune_memory(self) -> None:
+        for name in self.memory_journal():
+            process = self.remote(overflow_memory.parent_command('prune', name, 0, self.remote_tool),
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if process.wait() == 0:
+                self.memory_journal(name, remove=True)
 
     def prepare_memory(self, name: str, limits: ContainerLimits, lifetime: int = 600) -> None:
         if overflow_memory.enabled() and limits.memory is not None:
-            self.memory_attempts.add(name)
             overflow_memory.clear()
             prepared = self.remote(overflow_memory.parent_command("prepare", name, limits.memory, self.remote_tool, lifetime), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            _, error = prepared.communicate()
-            if prepared.returncode != 0:
+            output, error = prepared.communicate()
+            try:
+                record = json.loads(output)
+                if set(record) != {'prepared'} or type(record['prepared']) is not bool:
+                    raise ValueError('invalid preparation record')
+            except (ValueError, TypeError) as invalid:
+                raise ExecutorError('destination returned no preparation evidence') from invalid
+            if not record['prepared']:
                 reason = _last_line(error.decode(errors="replace"))[:512] or "destination could not prepare memory measurement"
                 overflow_memory.unavailable(reason)
                 raise ExecutorError("destination cannot measure memory; retry with submitted claims")
+            self.memory_attempts.add(name)
+            self.memory_journal(name)
+            Path(os.environ['AGCOORD_OVERFLOW_READING']).write_text(json.dumps({
+                'attempt': os.environ['AGCOORD_OVERFLOW_ATTEMPT'], 'prepared': True}))
 
     def run(
         self,
@@ -392,13 +428,12 @@ class SshExecutor:
                 str(max_runtime),
                 self.remote_tool,
                 "run",
-                *([] if measured else ["--rm"]),
+                "--rm",
                 f"--name={name}",
                 *(["--privileged"] if self.privileged else []),
                 *container_security_options(),
                 *limits.run_options(),
-                *([f"--cgroup-parent={overflow_memory.unit(name)}", "--label=agcoord.memory-owner=v1",
-                   f"--label=agcoord.memory-unit={overflow_memory.unit(name)}"] if measured else []),
+                *([f"--cgroup-parent={overflow_memory.unit(name)}"] if measured else []),
                 *(f"--env={name}={value}" for name, value in environment.items()),
                 *(
                     option
@@ -423,11 +458,6 @@ class SshExecutor:
                     raise ExecutorError("cannot read the destination parent memory cgroup")
                 try:
                     value = overflow_memory.reading(json.loads(output), limits.memory)
-                    inspection = self.remote([self.remote_tool, "inspect", "--format", "{{json .State.OOMKilled}}", name], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-                    inspected, _ = inspection.communicate()
-                    killed = json.loads(inspected)
-                    if inspection.returncode != 0 or type(killed) is not bool or killed != (value["oom_kill"] > 0):
-                        raise ExecutorError("container OOM state disagrees with parent counters")
                     overflow_memory.write(value, limits.memory)
                 except ValueError as error:
                     raise ExecutorError("invalid destination memory reading") from error
@@ -438,6 +468,7 @@ class SshExecutor:
                     removal = self.remote(overflow_memory.parent_command("remove", name, limits.memory, self.remote_tool), stdin=subprocess.DEVNULL)
                     if removal.wait() != 0:
                         raise ExecutorError("cannot remove the destination parent memory cgroup")
+                    self.memory_journal(name, remove=True)
                 except (ExecutorError, OSError) as error:
                     _say(f"{error}; a later connection will retry cleanup")
                     try:
@@ -448,12 +479,16 @@ class SshExecutor:
 
     def cleanup_command(self, name: str, image: str) -> list[str]:
         parent_cleanup = (shlex.join(overflow_memory.parent_command("remove", name, 0, self.remote_tool)) + " >/dev/null 2>&1; ") if name in self.memory_attempts else ""
-        script = (
-            f"{shlex.quote(self.remote_tool)} rm -f {shlex.quote(name)} >/dev/null 2>&1; "
-            + parent_cleanup
-            + f"{shlex.quote(self.remote_tool)} rmi -f {shlex.quote(image)} >/dev/null 2>&1; "
-            "true"
-        )
+        if overflow_memory.enabled():
+            script = parent_cleanup
+            if image in self.built_images:
+                script += f"{shlex.quote(self.remote_tool)} rmi -f {shlex.quote(image)} >/dev/null 2>&1; "
+            script += "true"
+        else:
+            script = (
+                f"{shlex.quote(self.remote_tool)} rm -f {shlex.quote(name)} >/dev/null 2>&1; "
+                + f"{shlex.quote(self.remote_tool)} rmi -f {shlex.quote(image)} >/dev/null 2>&1; true"
+            )
         return [*self.ssh[:1], "-o", "ConnectTimeout=10", *self.ssh[1:], script]
 
     def cleanup(self, name: str, image: str, *, detached: bool) -> None:
@@ -595,15 +630,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
             images.keep(root, [toolchain] if config.dockerfile is not None else [])
         # The destination holds the toolchain, so this machine keeps only the current one.
         images.tidy()
-        attempt = attempt_name(placed.run_id)
+        attempt = os.environ["AGCOORD_OVERFLOW_ATTEMPT"] if overflow_memory.enabled() else attempt_name(placed.run_id)
         name = f"agcoord-{attempt}"
         image = f"agcoord-run:{attempt}"
         if overflow_memory.enabled() and placed.limits.memory is not None:
-            # Retry cleanup of this executor's expired, explicitly tagged slices. Failure
-            # affects neither ordinary work nor the measurement preparation verdict.
             try:
-                executor.remote(overflow_memory.parent_command("prune", name, 0, executor.remote_tool), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait()
-            except OSError:
+                executor.prune_memory()
+            except (OSError, ExecutorError):
                 pass
         executor.prepare_memory(name, placed.limits, placed.max_start_wait + placed.max_runtime + STOP_GRACE)
         executor.build_run_image(root, toolchain, image, name)
@@ -636,7 +669,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             images.tidy_detached()
         if not started:
             _say("stopped before the remote container started")
-            return EXIT_NOT_STARTED
+            return EXIT_NO_VERDICT if overflow_memory.enabled() else EXIT_NOT_STARTED
         return 128 + signal.SIGTERM
     except PlacementRefused as error:
         _say(str(error))
@@ -651,6 +684,14 @@ def main(arguments: Sequence[str] | None = None) -> int:
             executor.cleanup(name, image, detached=False)
         if images is not None:
             images.tidy()
+        if overflow_memory.enabled():
+            try:
+                record = json.loads(Path(os.environ["AGCOORD_OVERFLOW_READING"]).read_text())
+                if not started and record.get("attempt") == os.environ["AGCOORD_OVERFLOW_ATTEMPT"] and record.get("unavailable") is True:
+                    return EXIT_NOT_STARTED
+            except (OSError, ValueError):
+                pass
+            return EXIT_NO_VERDICT
         return EXIT_NO_VERDICT if started else EXIT_NOT_STARTED
     executor.cleanup(name, image, detached=False)
     if status == SSH_FAILED:

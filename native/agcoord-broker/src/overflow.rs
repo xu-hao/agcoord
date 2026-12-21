@@ -2591,7 +2591,6 @@ pub fn record_stage(
         )
         .map_err(map_database_error)?;
     if stage == "running" {
-        connection.execute("UPDATE overflow_memory_attempts SET finished_at=NULL,exit_status=NULL,collector_pid=NULL,collector_token=NULL WHERE run_id=?1",params![run.run_id]).map_err(map_database_error)?;
         let cpus = run.resources.get(BUDGET_RESOURCE).copied().unwrap_or(0);
         connection
             .execute(

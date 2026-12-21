@@ -468,7 +468,7 @@ def follow_job(
             if drain_index + 1 >= LOG_DRAIN_READS and printed == 0 and not has_pending():
                 break
     finally:
-        if flush():
+        if drain_finished and flush():
             say("remote output had missing sequence numbers; remaining lines were written in sequence order")
     return current
 
