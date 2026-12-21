@@ -209,17 +209,22 @@ class BatchJob(CloudJobOutput):
         self.runtime_exceeded = False
 
     def submit(self, config: dict[str, object]) -> None:
-        job = self.gcloud.json(
-            "batch",
-            "jobs",
-            "submit",
-            self.name,
-            f"--location={self.region}",
-            "--config=-",
-            stdin=json.dumps(config),
-        )
+        try:
+            job = self.gcloud.json(
+                "batch",
+                "jobs",
+                "submit",
+                self.name,
+                f"--location={self.region}",
+                "--config=-",
+                stdin=json.dumps(config),
+            )
+        except ExecutorError as exc:
+            if "returned output that is not JSON" in str(exc):
+                raise ExecutorLostContact(str(exc)) from exc
+            raise
         if not isinstance(job, dict) or not job.get("uid"):
-            raise ExecutorError("Batch accepted the job without returning its identity")
+            raise ExecutorLostContact("Batch accepted the job without returning its identity")
         self.uid = str(job["uid"])
         self.output = LogRelay(
             self.gcloud,
@@ -289,6 +294,8 @@ class BatchJob(CloudJobOutput):
         attempt = os.environ["AGCOORD_OVERFLOW_ATTEMPT"]
         entries = self.gcloud.json("logging", "read",
             f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs") AND labels."agcoord-reading"="{attempt}" AND jsonPayload.agcoord_memory:*', "--order=asc", timeout=timeout)
+        if entries is None:
+            return False
         if not isinstance(entries, list):
             raise ExecutorError("invalid Batch memory results")
         readings = [e["jsonPayload"]["agcoord_memory"] for e in entries
@@ -526,11 +533,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
             status = job.exit_status(started=started)
         else:
             raise ExecutorError(f"the Batch job ended as {state} without a verdict")
-        if declared and not refused and completion_accepted:
-            # The broker already knows the command verdict. Logs and memory telemetry
-            # share five seconds, including requests, and cannot consume its runtime.
+        if declared and not refused and (completion_accepted or getattr(job, "runtime_exceeded", False)):
+            # The broker already knows the command verdict (or Batch stopped the job at
+            # its runtime limit). Logs and optional memory telemetry share five seconds,
+            # including requests, and cannot consume the job's runtime.
             deadline = telemetry_deadline
-            sampled = not measured
+            collect_memory = measured and not getattr(job, "runtime_exceeded", False)
+            sampled = not collect_memory
             for read_attempt in range(LOST_CONTACT_CHECKS):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -587,7 +596,15 @@ def main(arguments: Sequence[str] | None = None) -> int:
             _say("stopped before the Batch job started")
             return EXIT_NOT_STARTED if overflow_memory.refused() or not overflow_memory.protocol() else EXIT_NO_VERDICT
         return 128 + signal.SIGTERM
-    except (PlacementRefused, ExecutorLostContact) as error:
+    except PlacementRefused as error:
+        _say(str(error))
+        run_detached(list(reversed(cleanup)))
+        if images is not None:
+            images.tidy()
+        return EXIT_NO_VERDICT
+    except ExecutorLostContact as error:
+        if declared:
+            overflow_memory.record_preparation(True)
         _say(str(error))
         run_detached(list(reversed(cleanup)))
         if images is not None:
