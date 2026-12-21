@@ -250,6 +250,7 @@ def _expected_file_mode(
 def _wheel_metadata(wheel: Path, version: str) -> None:
     tracked = _git_tracked_entries()
     tracked_dirs = _tracked_directories(tracked)
+    dist_info_prefix = f"agcoord-{version.replace('-', '_')}.dist-info/"
     with zipfile.ZipFile(wheel) as archive:
         infos = archive.infolist()
         mode_checks: list[tuple[str, int, bool, int | None]] = []
@@ -263,8 +264,10 @@ def _wheel_metadata(wheel: Path, version: str) -> None:
                 expected: int | None = 0o755
             elif info.filename.startswith("agcoord/"):
                 expected = _expected_file_mode(tracked, f"src/{info.filename}")
-            else:
+            elif info.filename.startswith(dist_info_prefix):
                 expected = _expected_file_mode(tracked, None, generated=True)
+            else:
+                expected = None
             mode_checks.append((info.filename, mode, is_dir, expected))
         _require_exact_member_modes(wheel.name, mode_checks)
         names = [info.filename for info in infos]
@@ -290,7 +293,10 @@ def _wheel_metadata(wheel: Path, version: str) -> None:
                         f"wheel contains an unsupported or mismatched symlink: {info.filename}"
                     )
                 continue
+            if info.filename.startswith(dist_info_prefix):
+                continue
             if not info.filename.startswith("agcoord/"):
+                untracked.append(info.filename)
                 continue
             is_dir = info.is_dir() or stat.S_ISDIR(raw_mode)
             repo_rel = f"src/{info.filename.rstrip('/')}"
@@ -355,6 +361,22 @@ def _plugin_sources(version: str) -> None:
             raise CandidateError(f"plugin marketplace {relative} does not declare agcoord")
 
 
+def _tar_member_kind(member: tarfile.TarInfo) -> str:
+    if member.issym():
+        return "symlink"
+    if member.islnk():
+        return "hard link"
+    if member.isfile():
+        return "regular file"
+    if member.ischr():
+        return "character device"
+    if member.isblk():
+        return "block device"
+    if member.isfifo():
+        return "FIFO"
+    return "unsupported entry"
+
+
 def _sdist_metadata(sdist: Path, version: str) -> None:
     prefix = f"agcoord-{version}/"
     required = {
@@ -377,6 +399,8 @@ def _sdist_metadata(sdist: Path, version: str) -> None:
         mode_checks: list[tuple[str, int, bool, int | None]] = []
         for member in members:
             if member.issym():
+                continue
+            if member.name == root_dir and not member.isdir():
                 continue
             relative = member.name.removeprefix(prefix) if member.name.startswith(prefix) else None
             if member.isdir():
@@ -404,10 +428,15 @@ def _sdist_metadata(sdist: Path, version: str) -> None:
                 )
             ):
                 raise CandidateError(f"sdist contains an unsafe or foreign path: {member.name}")
+            if member.name == root_dir:
+                if not member.isdir():
+                    raise CandidateError(
+                        f"sdist top-level member {member.name} is a "
+                        f"{_tar_member_kind(member)}, expected directory"
+                    )
+                continue
             if member.islnk() or not (member.isfile() or member.isdir() or member.issym()):
                 raise CandidateError(f"sdist contains an unsupported member: {member.name}")
-            if member.name == root_dir:
-                continue
             relative = member.name.removeprefix(prefix)
             if member.issym():
                 entry = tracked.get(relative)
@@ -463,10 +492,6 @@ def _sdist_metadata(sdist: Path, version: str) -> None:
         message = _metadata(package_info.read(), "sdist")
         if message.get("Version") != version:
             raise CandidateError("sdist version does not match the source release version")
-        for script in ("verify-release-candidate",):
-            member = archive.getmember(f"{prefix}scripts/{script}")
-            if member.mode & 0o111 == 0:
-                raise CandidateError(f"sdist release script is not executable: {script}")
 
 
 def _declared_c_toolchain(provenance: Path) -> None:
