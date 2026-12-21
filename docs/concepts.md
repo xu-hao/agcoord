@@ -128,9 +128,10 @@ For example, memory peaks of 1.2, 2.1, and 2.6 GiB produce a 4 GiB claim from an
 8 GiB submission: `ceil(2.6 × 1.25) = 4`. Local admission uses this recommendation.
 The built-in SSH and Cloud Batch executors learn memory from a parent cgroup
 that survives the container. Other claims, including tmpfs, stay submitted, so
-learned memory is raised if necessary to contain submitted tmpfs. Cloud Run and
-custom executors use submitted claims. The broker recognizes supported executor
-commands, not capability advertisements, and uses that destination's envelope for
+learned memory is raised if necessary to contain page-rounded submitted tmpfs,
+and is capped at submitted memory. Cloud Run and
+custom executors use submitted claims. The broker requires a supported executor’s explicit measurement declaration,
+not a capability advertisement, and uses that destination's envelope for
 placement, `max_claim`, budget reservations and waiting demand. Missing, malformed,
 stale or above-limit readings never train history; exit 137 alone proves nothing.
 See [overflow claims](coordinator.md#overflow-claims) for measurement and retry details.

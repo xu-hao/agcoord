@@ -2754,8 +2754,9 @@ class CoordinatorClient:
     def report_overflow_stage(self, stage: str, *, exit_status: int | None = None) -> str | None:
         """Report that the placed job this overflow executor carries reached ``stage``.
 
-        ``stage`` is ``image-pushed``, ``submitted``, ``scheduled``, or ``running``; the
-        broker counts the pool's runtime bound from ``running``.  Only a process inside the
+        ``stage`` is ``image-pushed``, ``submitted``, ``scheduled``, or ``running``.
+        A measured executor may report ``command-finished`` with ``exit_status``
+        before optional telemetry collection. The broker counts the pool's runtime bound from ``running``.  Only a process inside the
         admitted run's worker tree may report, while the run is placed and running.  Returns
         the recorded time of the stage, which is the first report's when it was reported
         before.
