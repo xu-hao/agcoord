@@ -150,8 +150,33 @@ def _metadata(raw: bytes, subject: str) -> Any:
     return message
 
 
+def _require_readable_members(
+    archive_name: str, members: Iterable[tuple[str, int, bool]]
+) -> None:
+    unreadable = []
+    for name, mode, is_dir in members:
+        required = 0o005 if is_dir else 0o004
+        if mode & required != required:
+            unreadable.append(f"{name} ({mode:04o})")
+    if unreadable:
+        raise CandidateError(
+            f"Files in {archive_name} that others cannot read: {', '.join(unreadable)}"
+        )
+
+
 def _wheel_metadata(wheel: Path, version: str) -> None:
     with zipfile.ZipFile(wheel) as archive:
+        _require_readable_members(
+            wheel.name,
+            (
+                (
+                    info.filename,
+                    stat.S_IMODE(info.external_attr >> 16),
+                    info.is_dir() or stat.S_ISDIR(info.external_attr >> 16),
+                )
+                for info in archive.infolist()
+            ),
+        )
         names = archive.namelist()
         if any(name.startswith("agcoord/skills/") for name in names):
             raise CandidateError("wheel bundles top-level skills inside agcoord/")
@@ -229,6 +254,13 @@ def _sdist_metadata(sdist: Path, version: str) -> None:
     }
     with tarfile.open(sdist, "r:gz") as archive:
         members = archive.getmembers()
+        _require_readable_members(
+            sdist.name,
+            (
+                (member.name, stat.S_IMODE(member.mode), member.isdir())
+                for member in members
+            ),
+        )
         names = {member.name for member in members}
         for member in members:
             path = PurePosixPath(member.name)
