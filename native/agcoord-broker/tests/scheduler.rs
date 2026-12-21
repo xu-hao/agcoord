@@ -20102,6 +20102,8 @@ fn overflow_memory_cooldown_expiry_wakes_queued_row() {
     set_overflow_clock(&fixture.state, -CLOCK_MARGIN);
     submit_measured_overflow(&fixture, "during-cooldown");
     wait_status(&fixture.state, "during-cooldown", "queued");
+    fs::write(fixture.state.join("test-observe-idle"), "observe").unwrap();
+    wait_for_nonempty_file(&fixture.state.join("test-admission-idle"));
     set_overflow_clock(&fixture.state, 301 + CLOCK_MARGIN);
     wait_status(&fixture.state, "during-cooldown", "interrupted");
     assert_eq!(fs::read_to_string(executor.with_extension("seen")).unwrap().lines().count(), 2);

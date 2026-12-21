@@ -851,6 +851,9 @@ impl Broker {
             settled.data_version == data_version
                 && settled.wake.is_none_or(|wake| Instant::now() < wake)
         }) {
+            if cfg!(debug_assertions) && self.paths.state_dir.join("test-observe-idle").exists() {
+                let _ = std::fs::write(self.paths.state_dir.join("test-admission-idle"), "idle");
+            }
             return Ok(());
         }
         self.settled = None;
