@@ -294,3 +294,40 @@ else: raise SystemExit(1)
                            'test','prune','agcoordtest.slice','0','docker'], capture_output=True)
     assert result.returncode==0, result.stderr
     assert set(removed.read_text().splitlines())=={'owned','agcoordold.slice'}
+
+
+def test_prepared_parent_schedules_destination_expiry_without_an_observer(tmp_path, monkeypatch):
+    """A lost SSH session cannot make expiry depend on another connection."""
+    import sys
+    from agcoord.overflow_memory import PARENT_SCRIPT, unit
+    root=tmp_path/'cgroup'; root.mkdir()
+    binary=tmp_path/'bin'; binary.mkdir()
+    scheduled=tmp_path/'scheduled'
+    group=root/unit('orphan')
+    programs={
+        'id':'#!/bin/sh\necho 0\n',
+        'docker':'#!/bin/sh\necho systemd\n',
+        'busctl':f'''#!{sys.executable}
+from pathlib import Path
+p=Path({str(group)!r});p.mkdir()
+for name,value in [('memory.max','1024'),('memory.peak','0'),('memory.events','oom_kill 0\\n')]: (p/name).write_text(value)
+''',
+        'systemctl':f'#!/bin/sh\nif [ "$1" = show ]; then echo /{group.name}; fi\n',
+        'systemd-run':f'''#!{sys.executable}
+import json,sys
+from pathlib import Path
+Path({str(scheduled)!r}).write_text(json.dumps(sys.argv[1:]))
+''',
+    }
+    for name,body in programs.items():
+        (binary/name).write_text(body);(binary/name).chmod(0o755)
+    monkeypatch.setenv('PATH',str(binary)+os.pathsep+os.environ['PATH'])
+    result=subprocess.run(['sh','-c',PARENT_SCRIPT.replace('/sys/fs/cgroup',str(root)),
+                           'test','prepare',group.name,'1024','docker','90'],capture_output=True)
+    assert result.returncode==0, result.stderr
+    assert scheduled.exists(), 'preparation must arm destination-side cleanup'
+    args=json.loads(scheduled.read_text())
+    assert '--on-active=90s' in args
+    assert '--collect' in args
+    assert '/bin/sh' in args
+    assert 'expire' in args
