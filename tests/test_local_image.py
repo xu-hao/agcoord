@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -1042,10 +1043,11 @@ def test_local_image_tmpfs_binding_and_limits_stop_sandboxed_jobs(tmp_path: Path
         assert scratch_row["exit_status"] != 0
         assert scratch_row["failure_reason"] is None
 
-        # 3. Memory OOM recorded on the job's cgroup stops the job as memory-oom (not unavailable).
-        go_file = repo / "oom-go"
+        # 3. Memory OOM (memory.oom.group = 1) killing the whole worker process group
+        # stops the sandboxed job as exit 137 / memory-oom (never 125 / local-image-unavailable).
+        started_file = repo / "oom-started"
         oom_id = client.submit(
-            ["/bin/sh", "-c", "while [ ! -e /workspace/oom-go ]; do sleep 0.1; done; kill -9 $$"],
+            ["/bin/sh", "-c", "touch /workspace/oom-started && sleep 60"],
             checkout=str(repo),
             label="memory oom on sandboxed job",
             resources=claims,
@@ -1055,8 +1057,8 @@ def test_local_image_tmpfs_binding_and_limits_stop_sandboxed_jobs(tmp_path: Path
         )
 
         wait_for(
-            lambda: client.status(oom_id).get("local_image_id") == IMAGE_ID,
-            "local_image_id not reported before OOM simulation",
+            lambda: started_file.exists() and client.status(oom_id).get("local_image_id") == IMAGE_ID,
+            "sandboxed job did not start before OOM group kill",
         )
 
         def find_leaf() -> Path | None:
@@ -1070,11 +1072,16 @@ def test_local_image_tmpfs_binding_and_limits_stop_sandboxed_jobs(tmp_path: Path
         # Verify the cgroup leaf received memory.max and pids.max controls for this sandboxed job.
         assert (leaf_dir / "memory.max").read_text(encoding="utf-8").strip() == str(claims["memory"])
         assert (leaf_dir / "pids.max").read_text(encoding="utf-8").strip() == str(claims["pids"])
-        go_file.write_text("1\n", encoding="utf-8")
+        worker_pid = client.status(oom_id)["worker_pid"]
+        assert isinstance(worker_pid, int) and worker_pid > 0
+        os.killpg(worker_pid, signal.SIGKILL)
         oom_row = wait(client, oom_id)
         assert oom_row["status"] == "failed"
         assert oom_row["exit_status"] == 137
         assert oom_row["failure_reason"] == "memory-oom"
+        assert oom_row["local_image_id"] == IMAGE_ID
+        broker_log = running.stderr_path.read_text(encoding="utf-8", errors="replace")
+        assert oom_id not in broker_log, f"unexpected incident for OOM job: {broker_log}"
 
         # 4. Process limit (ulimit -u / fork exhaustion) stops a sandboxed job cleanly.
         proc_id = client.submit(
@@ -1151,5 +1158,77 @@ def test_overflow_visibility_and_tui_compact_width_for_long_pool_name():
     assert "execution: overflow" in detail_lines[8]
     modal = tui._modal_detail(row)
     assert "Execution: overflow (very-long-overflow-pool-name-example)" in modal
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_missing_and_non_executable_command_inside_image_exit_127_and_126_without_incident(
+    tmp_path: Path,
+):
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        non_exec = repo / "not-exec.sh"
+        non_exec.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        non_exec.chmod(0o644)
+
+        # 1. Missing absolute command -> exit 127, no retries, no incident.
+        missing_abs = client.submit(
+            ["/nonexistent-cmd-for-test"],
+            checkout=str(repo),
+            label="missing absolute command",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        row_abs = wait(client, missing_abs)
+        log_abs = _log_text(client, missing_abs)
+        assert row_abs["status"] == "failed", log_abs
+        assert row_abs["exit_status"] == 127
+        assert row_abs["failure_reason"] is None
+        assert row_abs["local_image_id"] == IMAGE_ID
+        assert "attempt 2 of 3" not in log_abs
+        assert "AGCoord: incident:" not in log_abs
+
+        # 2. Missing PATH command -> exit 127, no retries, no incident.
+        missing_path = client.submit(
+            ["no-such-tool-in-path"],
+            checkout=str(repo),
+            label="missing PATH command",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        row_path = wait(client, missing_path)
+        log_path = _log_text(client, missing_path)
+        assert row_path["status"] == "failed", log_path
+        assert row_path["exit_status"] == 127
+        assert row_path["failure_reason"] is None
+        assert row_path["local_image_id"] == IMAGE_ID
+        assert "attempt 2 of 3" not in log_path
+        assert "AGCoord: incident:" not in log_path
+
+        # 3. Non-executable file in /workspace -> exit 126, no retries, no incident.
+        not_exec_run = client.submit(
+            ["./not-exec.sh"],
+            checkout=str(repo),
+            label="non-executable command",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        row_ne = wait(client, not_exec_run)
+        log_ne = _log_text(client, not_exec_run)
+        assert row_ne["status"] == "failed", log_ne
+        assert row_ne["exit_status"] == 126
+        assert row_ne["failure_reason"] is None
+        assert row_ne["local_image_id"] == IMAGE_ID
+        assert "attempt 2 of 3" not in log_ne
+        assert "AGCoord: incident:" not in log_ne
+
+        broker_log = running.stderr_path.read_text(encoding="utf-8", errors="replace")
+        assert "AGCoord: incident:" not in broker_log
+    finally:
+        running.stop()
 
 

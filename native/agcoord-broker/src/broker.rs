@@ -1294,6 +1294,28 @@ impl Broker {
                     overflow::EXECUTOR_FAILED_EXIT,
                     Some(overflow::EXECUTOR_FAILED),
                 )
+            } else if let Some(record) = local_image_failed
+                .as_ref()
+                .filter(|record| record.failed_step.is_some())
+            {
+                let step = record.failed_step.as_deref().unwrap_or("enter");
+                let detail = record
+                    .failed_detail
+                    .as_deref()
+                    .unwrap_or("executor exited before entering the image");
+                eprintln!(
+                    "AGCoord: incident: run {} did not start, because its image is not usable (step {step}): {detail}",
+                    run.run_id
+                );
+                (
+                    "failed",
+                    crate::local_image::UNAVAILABLE_EXIT,
+                    Some(crate::local_image::FAILURE_REASON),
+                )
+            } else if Self::has_resource_observation(&run, "memory-oom") {
+                ("failed", observed_exit, Some("memory-oom"))
+            } else if Self::has_resource_observation(&run, "host-oom") {
+                ("interrupted", observed_exit, Some("host-oom"))
             } else if let Some(record) = &local_image_failed {
                 let step = record.failed_step.as_deref().unwrap_or("enter");
                 let detail = record
@@ -1311,10 +1333,6 @@ impl Broker {
                 )
             } else if observed_exit == 0 {
                 ("passed", 0, None)
-            } else if Self::has_resource_observation(&run, "memory-oom") {
-                ("failed", observed_exit, Some("memory-oom"))
-            } else if Self::has_resource_observation(&run, "host-oom") {
-                ("interrupted", observed_exit, Some("host-oom"))
             } else {
                 (
                     "failed",
@@ -1401,7 +1419,10 @@ impl Broker {
                 overflow::EXECUTOR_FAILED_EXIT,
                 Some(overflow::EXECUTOR_FAILED),
             )
-        } else if let Some(record) = &local_image_failed {
+        } else if let Some(record) = local_image_failed
+            .as_ref()
+            .filter(|record| record.failed_step.is_some())
+        {
             let step = record.failed_step.as_deref().unwrap_or("enter");
             let detail = record
                 .failed_detail
@@ -1432,6 +1453,21 @@ impl Broker {
                 137
             };
             ("interrupted", exit, Some("host-oom"))
+        } else if let Some(record) = &local_image_failed {
+            let step = record.failed_step.as_deref().unwrap_or("enter");
+            let detail = record
+                .failed_detail
+                .as_deref()
+                .unwrap_or("executor exited before entering the image");
+            eprintln!(
+                "AGCoord: incident: run {} did not start, because its image is not usable (step {step}): {detail}",
+                run.run_id
+            );
+            (
+                "failed",
+                crate::local_image::UNAVAILABLE_EXIT,
+                Some(crate::local_image::FAILURE_REASON),
+            )
         } else if let ("land", Some(exit_status)) = (run.kind.as_str(), run.reported_exit_status) {
             (
                 "failed",

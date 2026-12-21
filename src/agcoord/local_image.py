@@ -22,6 +22,7 @@ from collections import deque
 import json
 import os
 from pathlib import Path, PurePosixPath
+import select
 import signal
 import stat
 import subprocess
@@ -54,8 +55,8 @@ EXIT_UNAVAILABLE = 125
 _MAX_SYMLINK_HOPS = 40
 
 
-def _read_rootfs_file(root: Path, relpath: str) -> str | None:
-    """Read a regular file inside ``root``, resolving all symlinks strictly confined to ``root``."""
+def _resolve_in_rootfs(root: Path, relpath: str) -> tuple[Path | None, os.stat_result | None]:
+    """Resolve ``relpath`` strictly inside ``root`` (chroot-style symlink confinement)."""
     root_resolved = root.resolve()
     current = root_resolved
     pending: deque[str] = deque(
@@ -72,7 +73,7 @@ def _read_rootfs_file(root: Path, relpath: str) -> str | None:
         try:
             details = os.lstat(candidate)
         except (FileNotFoundError, NotADirectoryError):
-            return None
+            return None, None
         if stat.S_ISLNK(details.st_mode):
             hops += 1
             if hops > _MAX_SYMLINK_HOPS:
@@ -87,15 +88,26 @@ def _read_rootfs_file(root: Path, relpath: str) -> str | None:
                 pending.appendleft(piece)
             continue
         current = candidate
-    if current == root_resolved:
+    try:
+        return current, os.lstat(current)
+    except OSError:
+        return None, None
+
+
+def _read_rootfs_file(root: Path, relpath: str) -> str | None:
+    """Read a regular file inside ``root``, resolving all symlinks strictly confined to ``root``."""
+    resolved, details = _resolve_in_rootfs(root, relpath)
+    if resolved is None or details is None or resolved == root.resolve():
+        return None
+    if not stat.S_ISREG(details.st_mode):
         return None
     try:
-        fd = os.open(current, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW)
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
         return None
     try:
-        details = os.fstat(fd)
-        if not stat.S_ISREG(details.st_mode):
+        fdetails = os.fstat(fd)
+        if not stat.S_ISREG(fdetails.st_mode):
             return None
         with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
             fd = -1
@@ -103,6 +115,84 @@ def _read_rootfs_file(root: Path, relpath: str) -> str | None:
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def _normalize_sandbox_path(raw: str, chdir: str) -> str:
+    """Normalize a path inside the sandbox relative to ``chdir``."""
+    base = PurePosixPath(chdir) if not raw.startswith("/") else PurePosixPath("/")
+    parts: list[str] = []
+    for piece in (base / raw).parts:
+        if piece in ("", "/", "."):
+            continue
+        if piece == "..":
+            if parts:
+                parts.pop()
+        else:
+            parts.append(piece)
+    return "/" + "/".join(parts)
+
+
+def _stat_sandbox_path(
+    rootfs: Path,
+    workspace: Path,
+    scratch: Path,
+    sandbox_path: str,
+) -> os.stat_result | None:
+    """Stat a normalized sandbox path across ``/workspace``, ``/tmp``, and ``rootfs``."""
+    if sandbox_path == WORKSPACE or sandbox_path.startswith(f"{WORKSPACE}/"):
+        rel = sandbox_path[len(WORKSPACE) :].lstrip("/")
+        if rel == ".git" or rel.startswith(".git/"):
+            return None
+        _, details = _resolve_in_rootfs(workspace, rel)
+        return details
+    if sandbox_path == "/tmp" or sandbox_path.startswith("/tmp/"):
+        rel = sandbox_path[len("/tmp") :].lstrip("/")
+        _, details = _resolve_in_rootfs(scratch, rel)
+        return details
+    _, details = _resolve_in_rootfs(rootfs, sandbox_path.lstrip("/"))
+    return details
+
+
+def _check_sandbox_command(
+    rootfs: Path,
+    workspace: Path,
+    scratch: Path,
+    *,
+    chdir: str,
+    path_env: str,
+    program: str,
+) -> tuple[int | None, str | None]:
+    """Check whether ``program`` exists and is executable in the sandbox view.
+
+    Returns ``(None, None)`` when executable (or when ``chdir`` itself is missing so
+    ``bwrap --chdir`` handles it as an ``enter`` failure), ``(127, detail)`` when not
+    found, or ``(126, detail)`` when found but not executable.
+    """
+    chdir_norm = _normalize_sandbox_path(chdir, "/")
+    chdir_stat = _stat_sandbox_path(rootfs, workspace, scratch, chdir_norm)
+    if chdir_stat is None or not stat.S_ISDIR(chdir_stat.st_mode):
+        return None, None
+    if "/" in program:
+        target = _normalize_sandbox_path(program, chdir_norm)
+        details = _stat_sandbox_path(rootfs, workspace, scratch, target)
+        if details is None:
+            return 127, f"{program}: command not found in image"
+        if not stat.S_ISREG(details.st_mode) or (details.st_mode & 0o111) == 0:
+            return 126, f"{program}: permission denied (not executable in image)"
+        return None, None
+    saw_not_exec = False
+    for entry in path_env.split(":"):
+        directory = entry or chdir_norm
+        candidate = _normalize_sandbox_path(f"{directory}/{program}", chdir_norm)
+        details = _stat_sandbox_path(rootfs, workspace, scratch, candidate)
+        if details is None:
+            continue
+        if stat.S_ISREG(details.st_mode) and (details.st_mode & 0o111) != 0:
+            return None, None
+        saw_not_exec = True
+    if saw_not_exec:
+        return 126, f"{program}: permission denied (not executable in image)"
+    return 127, f"{program}: command not found on image PATH"
 
 
 def image_user(root: Path, user: str) -> tuple[int, int, str]:
@@ -270,10 +360,26 @@ def _report_stage(
     return False
 
 
-def _run_bwrap(arguments: Sequence[str], status_read_fd: int, status_write_fd: int) -> tuple[bool, int]:
-    """Run ``bwrap`` and return ``(entered, exit_code)`` from ``--json-status-fd``."""
+def _run_bwrap(
+    arguments: Sequence[str],
+    status_read_fd: int,
+    status_write_fd: int,
+    *,
+    bwrap: str = BWRAP,
+    on_entered: Callable[[], bool] | None = None,
+) -> tuple[bool, int]:
+    """Run ``bwrap`` and report ``on_entered`` as soon as the command enters the sandbox.
+
+    ``--json-status-fd`` emits ``{"child-pid": N}`` before mounts/chdir and
+    ``{"exit-code": M}`` only after the sandboxed command runs and exits.  Watching
+    ``/proc/<child-pid>/exe`` transition off ``bwrap`` lets us lock ``stage="enter"``
+    immediately while long-running commands execute (so real cgroup OOM kills and
+    signals never misclassify an entered job as ``local-image-unavailable``), while
+    fast commands lock ``stage="enter"`` upon seeing ``{"exit-code": M}``.
+    """
     active_child: list[subprocess.Popen[bytes] | None] = [None]
     received_signal: list[int | None] = [None]
+    bwrap_resolved = os.path.realpath(bwrap)
 
     def forward_signal(signum: int, _frame: object) -> None:
         received_signal[0] = signum
@@ -287,24 +393,82 @@ def _run_bwrap(arguments: Sequence[str], status_read_fd: int, status_write_fd: i
     prev_term = signal.signal(signal.SIGTERM, forward_signal)
     prev_int = signal.signal(signal.SIGINT, forward_signal)
     previous_umask = os.umask(0o077)
+    entered = False
+    enter_report_failed = False
+    exit_code: int | None = None
     try:
+        os.set_blocking(status_read_fd, False)
         try:
             child = subprocess.Popen(arguments, pass_fds=(status_write_fd,))
             active_child[0] = child
         finally:
             os.close(status_write_fd)
-        raw_status = bytearray()
+
+        poller = select.poll()
+        poller.register(status_read_fd, select.POLLIN | select.POLLHUP)
+        buffer = bytearray()
+        child_pid: int | None = None
+        eof = False
+
+        def mark_entered() -> None:
+            nonlocal entered, enter_report_failed
+            if entered:
+                return
+            if on_entered is not None and not on_entered():
+                enter_report_failed = True
+                if child.poll() is None:
+                    try:
+                        child.terminate()
+                    except ProcessLookupError:
+                        pass
+                return
+            entered = True
+
         try:
-            while True:
+            while not eof:
+                timeout_ms = 10 if (child_pid is not None and not entered) else 100
                 try:
-                    chunk = os.read(status_read_fd, 4096)
+                    events = poller.poll(timeout_ms)
                 except InterruptedError:
-                    continue
-                if not chunk:
-                    break
-                raw_status.extend(chunk)
+                    events = []
+                if events:
+                    try:
+                        chunk = os.read(status_read_fd, 4096)
+                    except BlockingIOError:
+                        chunk = None
+                    except InterruptedError:
+                        chunk = None
+                    if chunk == b"":
+                        eof = True
+                    elif chunk:
+                        buffer.extend(chunk)
+                        while b"\n" in buffer:
+                            newline = buffer.index(b"\n")
+                            line = bytes(buffer[:newline]).decode("utf-8", errors="replace").strip()
+                            del buffer[: newline + 1]
+                            if not line:
+                                continue
+                            try:
+                                payload = json.loads(line)
+                            except ValueError:
+                                continue
+                            if not isinstance(payload, dict):
+                                continue
+                            if isinstance(payload.get("child-pid"), int):
+                                child_pid = int(payload["child-pid"])
+                            if isinstance(payload.get("exit-code"), int):
+                                exit_code = int(payload["exit-code"])
+                                mark_entered()
+                if child_pid is not None and not entered and not enter_report_failed:
+                    try:
+                        exe = os.readlink(f"/proc/{child_pid}/exe")
+                    except OSError:
+                        exe = None
+                    if exe is not None and os.path.realpath(exe) != bwrap_resolved:
+                        mark_entered()
         finally:
             os.close(status_read_fd)
+
         while True:
             try:
                 rc = child.wait()
@@ -316,23 +480,14 @@ def _run_bwrap(arguments: Sequence[str], status_read_fd: int, status_write_fd: i
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
 
-    exit_code: int | None = None
-    for line in raw_status.decode("utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            payload = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(payload, dict) and isinstance(payload.get("exit-code"), int):
-            exit_code = int(payload["exit-code"])
+    if enter_report_failed:
+        return False, EXIT_UNAVAILABLE
     if exit_code is not None:
-        return True, exit_code
+        return entered, exit_code
     if received_signal[0] is not None:
-        return True, 128 + received_signal[0]
+        return entered, 128 + received_signal[0]
     normalized = rc if rc >= 0 else 128 + (-rc)
-    return False, normalized
+    return entered, normalized
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -399,14 +554,43 @@ def main(argv: Sequence[str] | None = None) -> int:
                     os.close(status_r)
                     os.close(status_w)
                     raise
+                raw_workdir = str(record.get("working_directory") or "").strip()
+                chdir = WORKSPACE if raw_workdir in ("", "/") else raw_workdir
+                sandbox_path_env = DEFAULT_PATH
+                for idx, token in enumerate(arguments):
+                    if token == "--setenv" and idx + 2 < len(arguments) and arguments[idx + 1] == "PATH":
+                        sandbox_path_env = arguments[idx + 2]
+                        break
+                cmd_rc, cmd_error = _check_sandbox_command(
+                    rootfs,
+                    root.resolve(),
+                    scratch,
+                    chdir=chdir,
+                    path_env=sandbox_path_env,
+                    program=command[0],
+                )
+                if cmd_rc is not None:
+                    os.close(status_r)
+                    os.close(status_w)
+                    if not _report_stage(state_dir, "enter", image_id=image_id, say=say, retries=5):
+                        raise StepFailed("enter", "could not report enter stage to broker")
+                    print(f"AGCoord: {cmd_error}", file=sys.stderr, flush=True)
+                    return cmd_rc
                 _report_stage(state_dir, "prepared", image_id=image_id, say=say)
-                entered, exit_code = _run_bwrap(arguments, status_r, status_w)
+                entered, exit_code = _run_bwrap(
+                    arguments,
+                    status_r,
+                    status_w,
+                    bwrap=BWRAP,
+                    on_entered=lambda: _report_stage(
+                        state_dir, "enter", image_id=image_id, say=say, retries=5
+                    ),
+                )
                 if not entered:
                     raise StepFailed(
                         "enter",
                         f"Bubblewrap exited {exit_code} before starting the command",
                     )
-                _report_stage(state_dir, "enter", image_id=image_id, say=say, retries=5)
                 return exit_code
         except StepFailed as failure:
             say(f"attempt {attempt} of {ATTEMPTS} failed: {failure}")
