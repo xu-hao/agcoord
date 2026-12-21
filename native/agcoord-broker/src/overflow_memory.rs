@@ -392,6 +392,52 @@ pub fn forget(connection: &Connection, run: &RunRecord) -> Result<()> {
         .map_err(map_database_error)?;
     Ok(())
 }
+
+/// Clear per-attempt measurement state when an attempt ends or is requeued
+/// without charging destination measurement cooldowns.
+pub fn clear_attempt(connection: &Connection, run_id: &str) -> Result<()> {
+    if crate::overflow::table_present(connection, "overflow_memory_backoff")? {
+        connection
+            .execute(
+                "UPDATE overflow_memory_backoff SET probe_run_id=NULL WHERE probe_run_id=?1",
+                params![run_id],
+            )
+            .map_err(map_database_error)?;
+    }
+    if crate::overflow::table_present(connection, "overflow_memory_attempts")? {
+        connection
+            .execute(
+                "DELETE FROM overflow_memory_attempts WHERE run_id=?1",
+                params![run_id],
+            )
+            .map_err(map_database_error)?;
+    }
+    Ok(())
+}
+
+/// Drop stale per-attempt measurement state for rows that are no longer running.
+pub fn recover(connection: &Connection) -> Result<()> {
+    if crate::overflow::table_present(connection, "overflow_memory_backoff")? {
+        connection
+            .execute(
+                "UPDATE overflow_memory_backoff SET probe_run_id=NULL
+                 WHERE probe_run_id IS NOT NULL
+                   AND probe_run_id NOT IN (SELECT run_id FROM runs WHERE status='running')",
+                [],
+            )
+            .map_err(map_database_error)?;
+    }
+    if crate::overflow::table_present(connection, "overflow_memory_attempts")? {
+        connection
+            .execute(
+                "DELETE FROM overflow_memory_attempts
+                 WHERE run_id NOT IN (SELECT run_id FROM runs WHERE status='running')",
+                [],
+            )
+            .map_err(map_database_error)?;
+    }
+    Ok(())
+}
 pub fn remove_file(paths: &Paths, run: &RunRecord) {
     let _ = std::fs::remove_file(file(paths, run));
     let _ = std::fs::remove_file(paths.logs.join(format!("{}.preparation.json", run.run_id)));
@@ -543,6 +589,9 @@ pub fn record_finished(
 /// After a collector is forcibly drained, retain its already recorded verdict.
 /// Explicit cancellation, broker shutdown and land publication keep their own rules.
 pub fn finish_collection(connection: &Connection, run: &RunRecord) -> Result<Option<i64>> {
+    if !crate::overflow::live_placements(connection)?.contains_key(&run.run_id) {
+        return Ok(None);
+    }
     if run.cancel_requested
         && run.failure_reason.as_deref() != Some(crate::overflow::COLLECTION_EXCEEDED)
     {
