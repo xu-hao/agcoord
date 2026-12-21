@@ -6,6 +6,9 @@
 | `agc drain --cancel-queued [--reason REASON]` | Cancel the queued rows in the guard transaction and let running jobs finish. The default cancellation reason is `maintenance drain`. |
 | `agc resume DRAIN_ID` | Reopen submissions using the exact drain ID. |
 | `agc cancel RUN_ID [--reason REASON]` | Cancel a queued or cancellable running job. Supply a reason to record it in the run and its log. |
+| `agc image prepare [--checkout PATH]` | Build or fetch the image that the repository declares for overflow, and unpack it on this machine unless a complete copy is there. |
+| `agc image list` | Show each unpacked image with its size, last use, and whether a process uses it. |
+| `agc image remove IMAGE` | Delete one unpacked image, given the start of its content ID. An image in use is refused. |
 | `agc host upgrade --download [--cancel-queued]` | Stage and activate the managed broker. Within a release line it drains the outgoing broker itself, and the optional queue cancellation requires support in that broker. Across release lines it continues from a drain completed before the client changed and refuses `--cancel-queued`; cancel queued work with `agc drain --cancel-queued` instead. |
 
 Use `agc drain --cancel-queued --json` to read `cancelled_queued_ids` and
@@ -13,4 +16,5 @@ Use `agc drain --cancel-queued --json` to read `cancelled_queued_ids` and
 `cancellation_reason`. See the
 [durable drain contract](coordinator.md#durable-maintenance-drain) and the
 [host upgrade procedure](native_host.md#upgrade-recovery-and-rollback) for receipt and
-ownership details.
+ownership details, and [unpacked repository images](coordinator.md#unpacked-repository-images)
+for what `agc image` keeps and deletes.
