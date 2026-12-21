@@ -125,23 +125,12 @@ fn identity(pool: &Pool, environment: &BTreeMap<String, String>) -> (String, boo
             };
             if let Some(python) = interpreter {
                 crate::overflow_memory_code::stamp(&python, &mut hash);
-                // Only import-location inputs key the resolver cache. Ordinary job
-                // metadata does not change either support or a destination's refusal.
+                // Startup hooks can use any executor environment variable to resolve
+                // imports. The resulting package identity, not this lookup key, is
+                // what participates in destination cooldowns.
                 let mut location = std::collections::hash_map::DefaultHasher::new();
                 hash.finish().hash(&mut location);
-                for name in [
-                    "HOME",
-                    "PATH",
-                    "PYTHONPATH",
-                    "PYTHONHOME",
-                    "PYTHONUSERBASE",
-                    "PYTHONNOUSERSITE",
-                    "PYTHONSAFEPATH",
-                    "PYTHONPLATLIBDIR",
-                    "VIRTUAL_ENV",
-                ] {
-                    environment.get(name).hash(&mut location);
-                }
+                environment.hash(&mut location);
                 let package = crate::overflow_memory_code::identity(
                     location.finish(),
                     &python,
