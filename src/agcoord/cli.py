@@ -45,6 +45,7 @@ from .queue import (
     wait,
 )
 from .repo_config import REFUSED_CODE, RepoConfig, load_repo_config
+from .claims import format_claims
 from .resources import (
     ResourceContractError,
     placement_summary,
@@ -213,9 +214,12 @@ def _format_run_show(row: dict) -> str:
         f"Gate receipt: {row.get('gate_run_id') or '—'}",
         f"Publication: {pub_text}",
         f"Resources: {resources} · Enforcement: {enforcement}",
+        format_claims(row),
         f"Blocked by: {blockers}",
         f"May run on: {placement_summary(row)}",
     ]
+    if row.get("not_batched"):
+        lines.append(f"Not batched: {row['not_batched']}")
     if row.get("position") is not None:
         lines.append(f"Position: {row['position']}")
     lines.append(
@@ -505,6 +509,10 @@ def build_parser() -> argparse.ArgumentParser:
         )
         overflow_options(command)
         command.add_argument("--detach", action="store_true", help=_detach_help)
+        command.add_argument(
+            "--no-learned-claims", dest="learned_claims", action="store_false",
+            help="use the submitted memory and tmpfs claims exactly",
+        )
         if name == "run":
             command.add_argument(
                 "--no-preempt",
@@ -550,6 +558,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     overflow_options(land)
     land.add_argument("--detach", action="store_true", help=_detach_help)
+    land.add_argument(
+        "--no-learned-claims", dest="learned_claims", action="store_false",
+        help="use the submitted memory and tmpfs claims exactly",
+    )
     land.add_argument(
         "--no-target-sync",
         dest="synchronize_target",
@@ -1231,6 +1243,7 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 checkout=str(checkout),
                 label=args.label,
                 resources=claims,
+                learned_claims=args.learned_claims,
                 agent=args.agent,
                 repository=args.repository,
                 synchronize_target=args.synchronize_target,
@@ -1249,6 +1262,7 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 kind="full" if args.command == "full" else "check",
                 label=args.label,
                 resources=claims,
+                learned_claims=args.learned_claims,
                 agent=args.agent,
                 repository=args.repository,
                 overflow=overflow,
@@ -1270,6 +1284,13 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
         detail = exc.describe(dict.fromkeys(defaults, source))
         raise CoordinatorError(f"{exc.code}: {detail}", code=REFUSED_CODE) from exc
 
+    if args.command in {"full", "land"} and repository_config.gate.environment is None:
+        print(
+            "AGCoord: no [gate] environment declared. Gates compare the whole submitter "
+            "environment, so lands from different shells or worktrees do not batch. "
+            "See https://agcoord.readthedocs.io/en/latest/coordinator.html#making-lands-batch",
+            file=sys.stderr,
+        )
     if args.detach:
         if emit:
             emit({"run_id": run_id})

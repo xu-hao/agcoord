@@ -156,7 +156,33 @@
       "worker_pid": 50001,
       "cancel_requested": false,
       "log_bytes": 32768,
-      "position": null
+      "position": null,
+      "claim_identity": {
+        "repository": "repo-api",
+        "kind": "land",
+        "command": [
+          "python",
+          "-m",
+          "pytest",
+          "-q"
+        ]
+      },
+      "submitted_resources": {
+        "jobs": 1,
+        "cpu": 4,
+        "memory": 8589934592,
+        "tmpfs": 4294967296
+      },
+      "learned_resources": {
+        "jobs": 1,
+        "cpu": 4,
+        "memory": 8589934592,
+        "tmpfs": 4294967296
+      },
+      "claim_basis": {},
+      "claim_learning": true,
+      "memory_retry": false,
+      "memory_retry_receipt": null
     },
     {
       "run_id": "check-5d2e77b1c3a9",
@@ -242,7 +268,33 @@
       "worker_pid": 50002,
       "cancel_requested": false,
       "log_bytes": 32768,
-      "position": null
+      "position": null,
+      "claim_identity": {
+        "repository": "repo-web",
+        "kind": "check",
+        "command": [
+          "python",
+          "-m",
+          "pytest",
+          "-q"
+        ]
+      },
+      "submitted_resources": {
+        "jobs": 1,
+        "cpu": 2,
+        "memory": 4294967296,
+        "tmpfs": 2147483648
+      },
+      "learned_resources": {
+        "jobs": 1,
+        "cpu": 2,
+        "memory": 4294967296,
+        "tmpfs": 2147483648
+      },
+      "claim_basis": {},
+      "claim_learning": true,
+      "memory_retry": false,
+      "memory_retry_receipt": null
     },
     {
       "run_id": "check-3c9e8d7f6a51",
@@ -317,7 +369,29 @@
       "worker_pid": 50009,
       "cancel_requested": false,
       "log_bytes": 32768,
-      "position": null
+      "position": null,
+      "claim_identity": {
+        "repository": "repo-api",
+        "kind": "check",
+        "command": [
+          "python",
+          "-m",
+          "pytest",
+          "-q"
+        ]
+      },
+      "submitted_resources": {
+        "jobs": 1,
+        "cpu": 8
+      },
+      "learned_resources": {
+        "jobs": 1,
+        "cpu": 8
+      },
+      "claim_basis": {},
+      "claim_learning": true,
+      "memory_retry": false,
+      "memory_retry_receipt": null
     }
   ],
   "queued": [
@@ -405,7 +479,33 @@
       "worker_pid": null,
       "cancel_requested": false,
       "log_bytes": 0,
-      "position": 1
+      "position": 1,
+      "claim_identity": {
+        "repository": "repo-api",
+        "kind": "full",
+        "command": [
+          "python",
+          "-m",
+          "pytest",
+          "-q"
+        ]
+      },
+      "submitted_resources": {
+        "jobs": 1,
+        "cpu": 4,
+        "memory": 8589934592,
+        "tmpfs": 4294967296
+      },
+      "learned_resources": {
+        "jobs": 1,
+        "cpu": 4,
+        "memory": 8589934592,
+        "tmpfs": 4294967296
+      },
+      "claim_basis": {},
+      "claim_learning": true,
+      "memory_retry": false,
+      "memory_retry_receipt": null
     },
     {
       "run_id": "check-e4f5a6b7c8d9",
@@ -491,7 +591,33 @@
       "worker_pid": null,
       "cancel_requested": false,
       "log_bytes": 0,
-      "position": 2
+      "position": 2,
+      "claim_identity": {
+        "repository": "repo-web",
+        "kind": "check",
+        "command": [
+          "python",
+          "-m",
+          "pytest",
+          "-q"
+        ]
+      },
+      "submitted_resources": {
+        "jobs": 1,
+        "cpu": 2,
+        "memory": 4294967296,
+        "tmpfs": 2147483648
+      },
+      "learned_resources": {
+        "jobs": 1,
+        "cpu": 2,
+        "memory": 4294967296,
+        "tmpfs": 2147483648
+      },
+      "claim_basis": {},
+      "claim_learning": true,
+      "memory_retry": false,
+      "memory_retry_receipt": null
     }
   ],
   "recent": [
@@ -566,7 +692,29 @@
       "worker_pid": null,
       "cancel_requested": false,
       "log_bytes": 32768,
-      "position": null
+      "position": null,
+      "claim_identity": {
+        "repository": "repo-api",
+        "kind": "land",
+        "command": [
+          "python",
+          "-m",
+          "pytest",
+          "-q"
+        ]
+      },
+      "submitted_resources": {
+        "jobs": 1,
+        "cpu": 2
+      },
+      "learned_resources": {
+        "jobs": 1,
+        "cpu": 2
+      },
+      "claim_basis": {},
+      "claim_learning": true,
+      "memory_retry": false,
+      "memory_retry_receipt": null
     },
     {
       "run_id": "check-9a8b7c6d5e4f",
@@ -636,7 +784,29 @@
       "worker_pid": null,
       "cancel_requested": false,
       "log_bytes": 32768,
-      "position": null
+      "position": null,
+      "claim_identity": {
+        "repository": "repo-web",
+        "kind": "check",
+        "command": [
+          "python",
+          "-m",
+          "pytest",
+          "-q"
+        ]
+      },
+      "submitted_resources": {
+        "jobs": 1,
+        "cpu": 2
+      },
+      "learned_resources": {
+        "jobs": 1,
+        "cpu": 2
+      },
+      "claim_basis": {},
+      "claim_learning": true,
+      "memory_retry": false,
+      "memory_retry_receipt": null
     },
     {
       "run_id": "check-7f4c90a1b2e3",
@@ -711,7 +881,29 @@
       "worker_pid": null,
       "cancel_requested": false,
       "log_bytes": 32768,
-      "position": null
+      "position": null,
+      "claim_identity": {
+        "repository": "repo-api",
+        "kind": "check",
+        "command": [
+          "python",
+          "-m",
+          "pytest",
+          "-q"
+        ]
+      },
+      "submitted_resources": {
+        "jobs": 1,
+        "cpu": 8
+      },
+      "learned_resources": {
+        "jobs": 1,
+        "cpu": 8
+      },
+      "claim_basis": {},
+      "claim_learning": true,
+      "memory_retry": false,
+      "memory_retry_receipt": null
     },
     {
       "run_id": "land-6e5d4c3b2a19",
@@ -784,7 +976,29 @@
       "worker_pid": null,
       "cancel_requested": false,
       "log_bytes": 32768,
-      "position": null
+      "position": null,
+      "claim_identity": {
+        "repository": "repo-api",
+        "kind": "land",
+        "command": [
+          "python",
+          "-m",
+          "pytest",
+          "-q"
+        ]
+      },
+      "submitted_resources": {
+        "jobs": 1,
+        "cpu": 2
+      },
+      "learned_resources": {
+        "jobs": 1,
+        "cpu": 2
+      },
+      "claim_basis": {},
+      "claim_learning": true,
+      "memory_retry": false,
+      "memory_retry_receipt": null
     }
   ]
 }

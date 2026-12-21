@@ -140,6 +140,9 @@ def test_native_broker_configuration_is_strict_and_defaults_to_host_package():
         with pytest.raises(BrokerConfigError, match="preempt_after"):
             parse_broker_config(json.dumps({"preempt_after": invalid}))
 
+    with pytest.raises(BrokerConfigError, match="gate_path"):
+        parse_broker_config(json.dumps({"gate_path": "/bin"}))
+
     assert parse_broker_config(json.dumps({})).land_max_batch_size is None
     assert parse_broker_config(json.dumps({"land_max_batch_size": 1})).land_max_batch_size == 1
     assert parse_broker_config(json.dumps({"land_max_batch_size": 8})).land_max_batch_size == 8
@@ -1708,6 +1711,40 @@ def test_clients_retry_expected_starting_owner_until_serving(tmp_path, monkeypat
         else:
             assert client.submit(["/bin/true"], checkout=str(checkout), label="after startup").startswith("check-")
         assert transitions == ["serving"]
+
+
+def test_autostart_reports_an_owner_still_starting_at_the_deadline(tmp_path, monkeypatch):
+    import fcntl
+    from agcoord import queue
+
+    state = tmp_path / "state"
+    executable = native_broker_executable()
+    config = NativeBrokerConfig(path=str(executable), allow_development=True)
+    write_broker_config(state, native_broker={"path": config.path, "allow_development": True})
+    identity = NativeBrokerCommand.select(config).identity
+    token = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19]
+
+    now = 0.0
+    times_after_retry = iter((4.0, 5.0))
+
+    def advance(_interval):
+        nonlocal now
+        now = next(times_after_retry)
+
+    # Move only the client's clock, keeping the owner in its starting phase through both probes.
+    monkeypatch.setattr(queue, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    with (state / "broker.lock").open("w+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        (state / "broker.owner").write_text(
+            f"pid={os.getpid()}\nprocess_start_token={token}\nphase=starting\n"
+            f"protocol=5\nimplementation=rust-native\nversion={identity.version}\n"
+            f"build={identity.build}\n"
+            'capacities={"jobs":1}\nresource_bindings={}\nresource_capabilities={}\n'
+        )
+        with pytest.raises(CoordinatorError, match="phase=starting") as refused:
+            CoordinatorClient(state_dir=state)._wait_for_broker_start()
+    assert refused.value.code == "broker-starting"
+    assert now == 5.0
 
 
 @pytest.mark.parametrize("new_record", [True, False])

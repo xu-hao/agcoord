@@ -228,8 +228,8 @@ and its own gate cache. On managed hosts, only the trusted launcher enters the f
 disabled, helper programs transition to admitted restrictions, and submitted Git retains
 its ordinary admitted profile.
 
-One JSON file, `config.json` in the state directory, configures the broker that owns that
-directory. It holds at most `capacities`, `bindings`, `cgroup_root`, `cgroup_io`,
+The client and broker share `config.json` in the state directory.
+It holds at most `capacities`, `capabilities`, `bindings`, `cgroup_root`, `cgroup_io`,
 `database_timeout`, `land_gate_reuse_max_age`, `land_max_batch_size`, `stop_grace`,
 `preempt_after`, `native_broker`, and `overflow_pools`; invalid JSON, a top-level
 value that is not an object,
@@ -237,6 +237,21 @@ an unknown key, a section that is not an object, or an empty `cgroup_root` is re
 client or broker loads its configuration. When present, `cgroup_io` contains exactly one
 nonempty `paths` list of unique absolute strings. `database_timeout` is a positive finite number
 of seconds no greater than `2147483.647` (SQLite's millisecond limit) and defaults to `10`.
+
+Only the broker reads the optional **`gate.json`** beside `config.json`, at startup.
+This keeps the shared configuration readable by clients pinned to 0.17.1. Use a JSON
+object with at most one key, `gate_path`. For example:
+
+```json
+{"gate_path": "/opt/tools/bin:/usr/bin:/bin"}
+```
+
+This host setting supplies the search path for local gates whose
+[environment declaration](#declared-gate-environment) omits `PATH`. Use colon-separated
+absolute directories with no empty entries or ASCII control characters. The default is
+`/usr/bin:/bin`. Check the effective `gate_path` in `agc list --json`. A repository
+cannot set this key.
+
 `land_gate_reuse_max_age` is a finite number of seconds from `0` to `2147483.647`, defaults to
 `3600`, and bounds how long a passed `full` receipt may stand in for a land gate; `0` refuses
 every reuse on that host even when a caller asks for one. `land_max_batch_size` is an integer from
@@ -905,6 +920,20 @@ record, for three budget days after it settles. Any command that opens the spool
 serving broker, adds the stage columns to a placements table written before they existed, so
 `agc show` reads such a spool before its broker is restarted.
 
+#### Overflow claims
+
+Every pool uses all submitted claims. This applies to placement, capacity and
+`max_claim` checks, executor limits, budget reservations, and waiting demand,
+regardless of the pool's capabilities. Local admission and enforcement continue
+to use learned claims. A pre-start overflow refusal restores the local claim
+before considering whether the job has another allowed runtime, preserving its
+row and sequence; a row already retried at the ceiling stays at the ceiling.
+
+Overflow executors report stages, not enforced usage or limit hits. Their
+receipts therefore do not train history or trigger memory retries. Exit 137
+alone never proves a memory hit. Trusted attested overflow learning is deferred
+to [overflow learning follow-up #615](https://github.com/xu-hao/agcoord/issues/615).
+
 #### Preparing jobs
 
 A placed job is `running` in its row from its placement, but its command has not started until
@@ -1014,6 +1043,47 @@ Remote container process contract:
 - **Checkout:** `/workspace` holds only tracked and untracked working-tree files (for `full` and
   `land`, the exact clean commit); `.git`, ignored untracked files, and submodule contents are absent.
 
+#### Images and build cache on this machine
+
+The built-in executors build in this machine's container tool. Each builds the toolchain and tags
+it `agcoord-toolchain:ID`; the Google Cloud executors also build the job's image and tag it, and
+the toolchain, under the pool's registry (`REGISTRY/run:RUN_ID-TOKEN`,
+`REGISTRY/toolchain:ID`) to push them. Only a toolchain is worth keeping here, so that the next
+job of the same repository finds it instead of building it again. The executors remove the rest
+themselves:
+
+- **Job images.** A Google Cloud executor removes the local copy of the job's image once Batch or
+  Cloud Run has accepted the job, because the job's machine pulls the image from the registry, and
+  at the latest when the job ends, whether the pool refused it, it failed, or it was stopped.
+  The SSH executor builds the job's image on the destination, never here.
+- **Superseded toolchains.** Once the destination holds a toolchain, pushed to the registry or sent
+  to the SSH destination, its local tags become the current toolchain of that pool and repository,
+  and the tags of the toolchain it replaces are removed. Every worktree of a repository counts as
+  that repository, and each repository that shares a pool keeps its own current toolchain there.
+  A repository whose clone was deleted or moved has no current toolchain any more. Images left
+  under these names by earlier versions go the same way: anything under them that is current for
+  no pool and repository, so after an upgrade each pool and repository builds its toolchain once
+  more.
+- **Build cache.** After each build, Docker's build cache is trimmed, oldest entries first, to at
+  most `--build-cache-limit BYTES` (default `21474836480`, 20 GiB, the
+  [default Docker Desktop gives its builder](https://docs.docker.com/build/cache/garbage-collection/)). Every built-in executor takes the option; add it to the pool's `executor`
+  to change the cap. The trim is `docker builder prune --max-used-space`, which Docker 28 and later
+  accept. It applies to the daemon's whole build cache, so builds of your own share the cap.
+  Podman keeps no build cache apart from its images, so nothing is trimmed there.
+
+Every executor tidies, removing and trimming as above, once the destination holds what the job
+needs and again whenever the job ends. A stopped executor tidies from a process of its own, which
+outlives the broker's kill of the executor and reports in the job's log. Removal is never forced,
+so an image that a container uses stays. A removal or trim that fails, for that or any other
+reason, is reported in the job's log and never fails the job; it is tried again at the next tidy.
+
+While a job still needs its local images, from its toolchain build until the destination holds
+them, it holds a shared lock in the `overflow-images` directory of the broker's state directory.
+Removal and trimming happen only while no job holds it: a job that finishes with another job still
+holding it leaves the removal to that job, which removes what both left once it is done. The same
+directory records the current toolchain of each pool and repository, and the names the executors
+tag images under, so whichever executor tidies removes what any other left.
+
 #### SSH executor
 
 For host preparation, SSH keys, pool registration, and a placement smoke test, follow
@@ -1061,7 +1131,8 @@ and runs the command in a container named `agcoord-RUN_ID-TOKEN` with the limits
 `RUN_ID-TOKEN` names this [attempt](#overflow-pools) at the job. The destination itself stops
 the container after the pool's `max_runtime`, so a lost connection or broker cannot leave it
 running. When the job ends or is stopped, the container and the job's image are removed; the
-toolchain image stays on both machines as a cache. The executor exits with the command's
+toolchain image stays on the destination as a cache, and on this machine as the pool's
+[current toolchain](#images-and-build-cache-on-this-machine). The executor exits with the command's
 status, 123 when SSH, a destination file check, or image preparation failed or was stopped
 before the remote container started, or 125 when the connection was lost after the container started or a static claim was
 refused.
@@ -1222,8 +1293,9 @@ toward the pool's pre-start circuit breaker. After the job starts running, a tas
 Batch at the runtime limit exits 124, and any other failure that is Batch's rather than the
 command's, such as a preempted Spot machine or lost contact, exits 125 so the run ends without
 a verdict. When the job ends or is stopped, the Batch job and the attempt's tag of the job
-image, in the registry and on this machine, are deleted; deleting the Batch job is what stops
-its machine. Identical sources build identical images, so another attempt, or another job of the
+image in the registry are deleted; deleting the Batch job is what stops its machine. The local
+copy of the job's image is removed as soon as Batch has accepted the job, as
+[Images and build cache on this machine](#images-and-build-cache-on-this-machine) describes. Identical sources build identical images, so another attempt, or another job of the
 same source, can hold the very same image under its own tag. The image is therefore deleted with
 the attempt's tag only when no other tag holds it, which Artifact Registry checks itself;
 otherwise only the tag is removed, and the image goes with the last tag that holds it.
@@ -1287,9 +1359,10 @@ toward the pool's pre-start circuit breaker. Once the execution has started, whe
 the job without an exit status from the command, for example at a memory limit, the executor
 exits 125 and the run ends without a verdict. As with Batch, the Cloud Run job is named
 `agcoord-RUN_ID-TOKEN` and the job's image `run:RUN_ID-TOKEN` after the
-[attempt](#overflow-pools). When the job ends, the Cloud Run job and the attempt's tag of both
-copies of the job's image are deleted, the image itself only when no other tag holds it; when it
-is stopped, its execution is cancelled first.
+[attempt](#overflow-pools). When the job ends, the Cloud Run job and the attempt's tag of the
+job's image in the registry are deleted, the image itself only when no other tag holds it; when it
+is stopped, its execution is cancelled first. The local copy goes as soon as Cloud Run has
+accepted the job, as for Batch.
 
 ### Unpacked repository images
 
@@ -2044,8 +2117,10 @@ With `environment` present, an `agc full` or `agc land` gate that runs on this m
   batch slice, and a variable AGCoord supplies to jobs on this machine, such as the location
   of the [result-cache key](#gcp-result-cache), when the narrowed environment does not hold
   that name;
-- `PATH=/usr/bin:/bin` when the list leaves `PATH` out or the submitter has none. This is
-  the same fallback every worker without a `PATH` gets.
+- the broker's `gate_path` as `PATH` when the list omits `PATH`. If the list includes
+  `PATH`, the submitter supplies it as before, with the ordinary worker fallback
+  `/usr/bin:/bin` when unset. Overflow containers keep their image's search path when
+  the declaration omits `PATH`.
 
 Nothing else from the submitter's shell reaches the gate. An empty list is a valid declaration
 that passes nothing. The declaration belongs to the repository, so it applies whether the gate
@@ -2085,8 +2160,35 @@ broker validates again (`broker-submission-invalid`) and never passes to a job. 
 than this key ignores it and runs the gate with the whole environment, so upgrade the client
 and the host broker together.
 
-The declaration also decides which land requests may be
-[gated together](#batching-and-bisecting-queued-lands).
+When there is no declaration, `agc full` and `agc land` warn once on standard error that
+lands from different shells or worktrees do not batch. The warning also applies to a
+detached or JSON submission. An explicit empty list counts as a declaration.
+
+### Making lands batch
+
+Build the gate's dependencies **inside the gate checkout**, from the lock file in the
+tree being gated. Have the gate script synchronize a checkout-local environment to that
+lock on every run, including when a warm checkout already has one. This lets a batch
+test a dependency change from any member without relying on a submitter's virtual environment.
+
+This example assumes the only stable shell input the script needs is `HOME`.
+
+```toml
+[gate]
+command = ["./scripts/gate"]
+environment = ["HOME"]
+```
+
+Declare only names whose values are identical for every submitter. Leave `PATH` out and
+check `gate_path` in `agc list --json` for the tools that can bootstrap the gate. Leave out
+worktree-specific variables such as `PWD` and `VIRTUAL_ENV` too. Use `environment = []` if
+the gate needs no shell inputs.
+
+While a land waits, read `agc show <id>` or the TUI detail. For example,
+`Not batched: gate environment differs (PATH, PWD, VIRTUAL_ENV)` identifies the names to
+investigate. The same text after the label appears in `not_batched` in JSON. See
+[one gate environment per batch](#one-gate-environment-per-batch) for how the broker
+compares requests.
 
 ## Running checks and standalone full gates
 
@@ -2516,8 +2618,32 @@ The broker applies the rule when it offers candidates to a starting leader and a
 leader claims them, so a claim cannot add a request the rule excludes. A row drops its
 environment once its worker exists, so when a `full` or `land` worker starts the broker
 records a SHA-256 digest of the compared names and values, and compares digests afterwards.
-No variable value is kept for this. A request left out stays queued and leads or joins a
-later batch.
+The digest includes the host search path for a local declared gate that omits `PATH`.
+Changing that path prevents reuse of a verdict from the old path. A queued request uses
+the path in effect when its gate starts. A leader that survives a broker restart keeps
+its original host path for the gate and for claims against its offer. The broker retains
+that host setting until the leader exits. It retains no submitter values for comparison.
+
+A request left out stays queued and can lead or join a later batch. The broker stages the
+result of its checks while it still has both environments. The leader checks the target
+branch even for incompatible requests and reports screening results when it claims
+followers, including when it claims none. A different or unknown target leaves the last
+confirmed reason alone. The broker discards a failed leader's screening state and removes
+stale decisions on restart. A surviving leader can still claim its offer. The size limit
+explains a missed batch only after the request passes compatibility and readiness checks.
+
+The `not_batched` field on a waiting land in `agc show --json` and `agc list --json`
+holds the latest reason for its repository and target. It is `null` until a reason is
+recorded and clears when the land leaves the queue. This is separate from `blocked_by`,
+which describes what currently prevents admission.
+
+| Reason | What to check |
+| --- | --- |
+| `gate environment differs (…)` | Compare the declarations and named inputs. Only names appear, never values. The broker shows up to 16 sorted names of at most 64 ASCII letters, digits or underscores each. An ellipsis marks omissions. |
+| `gate command differs` | Compare the normalized commands. |
+| `resource envelope differs` | Check that the leader covers the claims, resource contracts and runtime requirements. |
+| `merge or readiness screening failed` | Check the request's state, head, mergeability, target synchronization, avoided commits and queue conflicts. |
+| `batch size reached` | The current limit or power-of-two rounding left this request for the next batch. |
 
 A claimed follower's own submitted environment is kept in the owner-only spool only while it
 may be requeued unchanged: until it is published, fails, or is cancelled, or its leader ends.

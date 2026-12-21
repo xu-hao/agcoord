@@ -1,5 +1,7 @@
+mod batch_wait;
 mod broker;
 mod cgroup;
+mod claims;
 mod error;
 mod gate_tree;
 mod host;
@@ -912,6 +914,7 @@ struct BatchArgs {
     checkout: Option<PathBuf>,
     head_sha: Option<String>,
     members_json: Option<String>,
+    screened_json: Option<String>,
     target_branch: Option<String>,
     max_batch_size: Option<u64>,
     step_json: Option<String>,
@@ -961,6 +964,7 @@ fn parse_batch_args(arguments: &[String], allowed: &[&str]) -> Result<(Paths, Ba
             "--checkout" => parsed.checkout = Some(PathBuf::from(value)),
             "--head" => parsed.head_sha = Some(value),
             "--members-json" => parsed.members_json = Some(value),
+            "--screened-json" => parsed.screened_json = Some(value),
             "--target-branch" => parsed.target_branch = Some(value),
             "--max-batch-size" => {
                 parsed.max_batch_size = Some(
@@ -1036,7 +1040,12 @@ fn require_batch_identity(args: &BatchArgs) -> Result<(String, u32, String, Path
 fn parse_claim_batch(arguments: &[String]) -> Result<(Paths, BatchClaimRequest)> {
     let (paths, args) = parse_batch_args(
         arguments,
-        &["--members-json", "--target-branch", "--max-batch-size"],
+        &[
+            "--members-json",
+            "--target-branch",
+            "--max-batch-size",
+            "--screened-json",
+        ],
     )?;
     let (run_id, worker_pid, worker_start_token, checkout, head_sha) =
         require_batch_identity(&args)?;
@@ -1054,6 +1063,12 @@ fn parse_claim_batch(arguments: &[String]) -> Result<(Paths, BatchClaimRequest)>
             checkout,
             head_sha,
             member_run_ids,
+            screened: args
+                .screened_json
+                .as_deref()
+                .map(batch_wait::parse_screened)
+                .transpose()?
+                .unwrap_or_default(),
             target_branch: args.target_branch,
             max_batch_size: args.max_batch_size,
         },
@@ -1634,6 +1649,31 @@ pub(crate) enum CommandTransport {
     Socket,
 }
 
+fn phase_callback(
+    transport: CommandTransport,
+    mut callback: impl FnMut() -> Result<Value>,
+) -> Result<Value> {
+    loop {
+        match callback() {
+            Err(error) if error.code == "broker-claim-sample-pending" => {
+                if matches!(transport, CommandTransport::Socket) {
+                    // Released clients already fall back to the native subprocess on
+                    // this wire response. A blocking socket handler would prevent the
+                    // serving thread from taking the measurement it is waiting for.
+                    return Err(AppError::new(
+                        "broker-wire-unsupported",
+                        "this phase checkpoint waits through the native subprocess transport",
+                    ));
+                }
+                // The subprocess holds no transaction while the serving owner samples.
+                // Reopening the callback also revalidates ownership and cancellation.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(crate) fn dispatch_command(
     command: &str,
     rest: &[String],
@@ -1724,7 +1764,7 @@ pub(crate) fn dispatch_command(
         }
         "phase" => {
             let (paths, request) = parse_phase(rest)?;
-            store::advance_land_phase(&paths, &request)
+            phase_callback(transport, || store::advance_land_phase(&paths, &request))
         }
         "reuse-gate" => {
             let (paths, request) = parse_reuse(rest)?;
@@ -1756,7 +1796,9 @@ pub(crate) fn dispatch_command(
         }
         "batch-phase" => {
             let (paths, request) = parse_batch_phase(rest)?;
-            store::advance_batch_member_phase(&paths, &request)
+            phase_callback(transport, || {
+                store::advance_batch_member_phase(&paths, &request)
+            })
         }
         "batch-reuse-gate" => {
             let (paths, request) = parse_batch_reuse(rest)?;

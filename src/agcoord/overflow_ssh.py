@@ -57,6 +57,7 @@ from agcoord.overflow_image import (
     stop_on_signals,
     write_build_context,
 )
+from agcoord.overflow_local_images import LocalImages, add_build_cache_option
 from agcoord.overflow_registry import CertificateError, ImageArchiveError, ToolchainRegistry
 
 
@@ -493,6 +494,7 @@ def _parser() -> argparse.ArgumentParser:
             "container and set NAME to where it is mounted (repeatable)"
         ),
     )
+    add_build_cache_option(parser)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     return parser
 
@@ -511,6 +513,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             )
     name = image = None
     executor = None
+    images: LocalImages | None = None
     started = False
     stops = stop_on_signals()
     try:
@@ -532,8 +535,15 @@ def main(arguments: Sequence[str] | None = None) -> int:
         )
         # Before anything is built: a pool whose file is missing fails as not started.
         executor.check_destination_files()
-        toolchain = build_toolchain(local_tool, root, config)
-        executor.ensure_toolchain(toolchain)
+        images = LocalImages.for_placement(
+            local_tool, os.environ, build_cache_limit=args.build_cache_limit, say=_say
+        )
+        with images.in_use():
+            toolchain = build_toolchain(local_tool, root, config)
+            executor.ensure_toolchain(toolchain)
+            images.keep(root, [toolchain] if config.dockerfile is not None else [])
+        # The destination holds the toolchain, so this machine keeps only the current one.
+        images.tidy()
         attempt = attempt_name(placed.run_id)
         name = f"agcoord-{attempt}"
         image = f"agcoord-run:{attempt}"
@@ -563,6 +573,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
         ignore_stop_signals()
         if executor is not None and name is not None and image is not None:
             executor.cleanup(name, image, detached=True)
+        if images is not None:
+            images.tidy_detached()
         if not started:
             _say("stopped before the remote container started")
             return EXIT_NOT_STARTED
@@ -571,11 +583,15 @@ def main(arguments: Sequence[str] | None = None) -> int:
         _say(str(error))
         if executor is not None and name is not None and image is not None:
             executor.cleanup(name, image, detached=False)
+        if images is not None:
+            images.tidy()
         return EXIT_NO_VERDICT
     except ExecutorError as error:
         _say(str(error))
         if executor is not None and name is not None and image is not None:
             executor.cleanup(name, image, detached=False)
+        if images is not None:
+            images.tidy()
         return EXIT_NO_VERDICT if started else EXIT_NOT_STARTED
     executor.cleanup(name, image, detached=False)
     if status == SSH_FAILED:
