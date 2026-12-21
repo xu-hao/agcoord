@@ -18965,6 +18965,7 @@ if '--describe-memory' in sys.argv:
     raise SystemExit(0)
 limit = json.loads(os.environ['AGCOORD_OVERFLOW_RESOURCES'])['memory']
 with open(__file__ + '.seen', 'a') as f: f.write(str(limit) + '\n')
+if os.environ.get('LEGITIMATE_123') == '1': raise SystemExit(123)
 if mode == 'refuse' and not pathlib.Path(__file__ + '.repaired').exists() and 'AGCOORD_OVERFLOW_READING' in os.environ:
     pathlib.Path(os.environ['AGCOORD_OVERFLOW_READING']).write_text(json.dumps(dict(attempt=os.environ['AGCOORD_OVERFLOW_ATTEMPT'], unavailable=True, reason="memory.peak unavailable")))
     raise SystemExit(123)
@@ -20077,4 +20078,47 @@ fn overflow_memory_console_safepath_fingerprints_actual_package() {
 #[test]
 fn overflow_memory_carried_exit123_runs_once() {
     finished_command_case("exit123");
+}
+
+#[test]
+fn overflow_memory_unmeasured_cooldown_command_exit123_runs_once() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "refuse");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"same-destination", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    for id in ["build-one", "build-two"] {
+        let result = submit_with_resources_and_environment(
+            &fixture.state,
+            &Submission {
+                run_id: id,
+                kind: "check",
+                repository: "repo-a",
+                checkout: &fixture.checkout,
+                command: fixture.command(),
+                gate_run_id: None,
+            },
+            &[
+                ("cpu", 1),
+                ("memory", 8 * GIB),
+                ("tmpfs", GIB),
+                ("tmpfs_inodes", 128),
+            ],
+            &[("_AGCOORD_OVERFLOW", "1"), ("LEGITIMATE_123", if id == "build-two" { "1" } else { "0" })],
+        );
+        assert!(result.status.success());
+        let ended=wait_status(&fixture.state, id, if id == "build-two" { "failed" } else { "passed" });
+        if id == "build-two" { assert_eq!(ended["exit_status"],123); assert_eq!(ended["attempts"],1); }
+        set_overflow_clock(&fixture.state, -CLOCK_MARGIN);
+    }
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen")).unwrap(),
+        format!("{}\n{}\n{}\n", 2 * GIB, 8 * GIB, 8 * GIB)
+    );
 }
