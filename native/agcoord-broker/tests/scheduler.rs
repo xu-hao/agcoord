@@ -19854,3 +19854,127 @@ code=$?; echo "$code" > '{report}'; exit "$code"
         0
     );
 }
+
+#[test]
+fn overflow_memory_support_cache_separates_row_environments() {
+    let mut fixture = LearnedClaimsFixture::new();
+    fixture.seed();
+    let executor = memory_executor(&fixture, "environment");
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"same-destination", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-ssh"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    for (id, disabled) in [("enabled", "0"), ("disabled", "1"), ("enabled-again", "0")] {
+        let result = submit_with_resources_and_environment(
+            &fixture.state,
+            &Submission {
+                run_id: id,
+                kind: "check",
+                repository: "repo-a",
+                checkout: &fixture.checkout,
+                command: fixture.command(),
+                gate_run_id: None,
+            },
+            &[
+                ("cpu", 1),
+                ("memory", 8 * GIB),
+                ("tmpfs", GIB),
+                ("tmpfs_inodes", 128),
+            ],
+            &[("_AGCOORD_OVERFLOW", "1"), ("MEASUREMENT_DISABLED", disabled)],
+        );
+        assert!(result.status.success());
+        wait_status(&fixture.state, id, "passed");
+        set_overflow_clock(&fixture.state, -CLOCK_MARGIN);
+    }
+    assert_eq!(
+        fs::read_to_string(executor.with_extension("seen")).unwrap(),
+        format!("{}\n{}\n{}\n{}\n{}\n", 2 * GIB, 8 * GIB, 8 * GIB, 3 * GIB, 8 * GIB)
+    );
+}
+
+#[test]
+fn overflow_memory_finished_command_survives_collector_error() {
+    let mut fixture = LearnedClaimsFixture::new();
+    let executor = fixture._directory.path().join("agc");
+    let reported = fixture._directory.path().join("command-result");
+    let release = fixture._directory.path().join("telemetry-release");
+    let _release = ReleaseFiles(vec![release.clone()]);
+    fs::write(&executor,format!(r#"#!/bin/sh
+if [ "$2" = --describe-memory ]; then echo '{{"memory_readings":1}}'; exit 0; fi
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+report() {{ '{broker}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" "$@"; }}
+report --stage running || exit 125
+report --stage command-finished --exit-status 0
+status=$?
+echo "$status" > '{reported}'
+[ "$status" = 0 ] || exit 125
+trap 'exit 143' TERM
+while [ ! -e '{release}' ]; do {alive} || exit 125; sleep 0.02; done
+exit 42
+"#,broker=BROKER,reported=reported.display(),release=release.display(),alive=shell_test_alive())).unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"collecting", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-gcp-batch"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    set_overflow_clock(&fixture.state, 0);
+    submit_measured_overflow(&fixture, "telemetry-after-success");
+    wait_for_nonempty_file(&reported);
+    assert_eq!(fs::read_to_string(&reported).unwrap().trim(), "0");
+    // Provider verdict is already recorded; collector expiry must preserve it.
+    fs::write(&release, "release").unwrap();
+    let ended = wait_status(&fixture.state, "telemetry-after-success", "passed");
+    assert!(ended["failure_reason"].is_null(), "{ended}");
+    assert_eq!(ended["exit_status"], 0);
+}
+
+#[test]
+fn overflow_memory_duplicate_running_cannot_replace_completion() {
+    let mut fixture = LearnedClaimsFixture::new();
+    let executor = fixture._directory.path().join("agc");
+    let reported = fixture._directory.path().join("command-result");
+    let release = fixture._directory.path().join("telemetry-release");
+    let _release = ReleaseFiles(vec![release.clone()]);
+    fs::write(&executor,format!(r#"#!/bin/sh
+if [ "$2" = --describe-memory ]; then echo '{{"memory_readings":1}}'; exit 0; fi
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+report() {{ '{broker}' overflow-stage --state-dir "$AGCOORD_STATE_DIR" --run-id "$AGCOORD_RUN_ID" --owner-pid $$ --owner-start-token "$token" "$@"; }}
+report --stage running || exit 125
+report --stage command-finished --exit-status 0
+status=$?
+echo "$status" > '{reported}'
+[ "$status" = 0 ] || exit 125
+trap 'exit 143' TERM
+while [ ! -e '{release}' ]; do {alive} || exit 125; sleep 0.02; done
+report --stage running
+report --stage command-finished --exit-status 42 && exit 99
+exit 0
+"#,broker=BROKER,reported=reported.display(),release=release.display(),alive=shell_test_alive())).unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    restart_learned_overflow(
+        &mut fixture,
+        json!([{
+            "name":"collecting", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
+            "executor":[executor,"overflow-gcp-batch"],"wait_threshold":0,"max_runtime":600
+        }]),
+        GIB,
+    );
+    set_overflow_clock(&fixture.state, 0);
+    submit_measured_overflow(&fixture, "telemetry-after-success");
+    wait_for_nonempty_file(&reported);
+    assert_eq!(fs::read_to_string(&reported).unwrap().trim(), "0");
+    // Provider verdict is already recorded; collector expiry must preserve it.
+    fs::write(&release, "release").unwrap();
+    let ended = wait_status(&fixture.state, "telemetry-after-success", "passed");
+    assert!(ended["failure_reason"].is_null(), "{ended}");
+    assert_eq!(ended["exit_status"], 0);
+}

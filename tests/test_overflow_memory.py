@@ -380,3 +380,20 @@ Path({str(scheduled)!r}).write_text(json.dumps(sys.argv[1:]))
     assert set(removed.read_text().splitlines()) == {
         'owned', 'owned-image', group.name, group.name.removesuffix('.slice') + '-expiry.timer'
     }
+
+
+def test_measured_ssh_container_auto_removes_and_never_inspects_exited_child(tmp_path, monkeypatch):
+    monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(tmp_path/'result'))
+    monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'auto-remove')
+    executor = SshExecutor(destination='double', ssh_options=[], local_tool='docker', remote_tool='docker', passed_environment=[])
+    calls = []
+    def remote(argv, **options):
+        calls.append(argv)
+        if 'read' in argv:
+            return RemoteProcess(b'{"limit":1024,"peak":1024,"oom_kill":1}')
+        return RemoteProcess(status=137 if 'run' in argv else 0)
+    monkeypatch.setattr(executor, 'remote', remote)
+    assert executor.run(name='job', image='image', limits=ContainerLimits(memory=1024), max_runtime=60, command=['true']) == 137
+    assert '--rm' in next(c for c in calls if 'run' in c)
+    assert not any('inspect' in c for c in calls)
+    assert json.loads((tmp_path/'result').read_text())['oom_kill'] == 1
