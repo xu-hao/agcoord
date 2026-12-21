@@ -37,7 +37,7 @@ Canonical contracts, schemas, and architecture. Guides link here for exact rules
 
 - [Coordinator contract and operations](coordinator.md) — scheduling, resource and pool
   schemas, repository lanes, atomic landing, cleanup, CLI, and TUI contracts.
-- [Maintenance command reference](reference.md) — drain, cancel, and upgrade options.
+- [Maintenance command reference](reference.md) — drain, cancel, image, and upgrade options.
 - [Native broker architecture](native_broker.md) — executable scope, trust model, durable
   protocol, worker boundary, and compatibility.
 - [Native host deployment](native_host.md) — supported host, package verification, managed

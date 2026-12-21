@@ -171,6 +171,7 @@ agc log land-0123456789ab --follow                                         # one
 agc cancel check-0123456789ab                                              # process-group cancellation
 agc tui                                                                    # live view across repositories
 agc repo-config                                                            # validate and print repository defaults
+agc image prepare                                                          # unpack the repository's overflow image here
 ```
 
 Every job implicitly holds one `jobs` slot. Repeatable `--resource NAME=UNITS` options add
