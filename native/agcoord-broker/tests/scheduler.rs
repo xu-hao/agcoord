@@ -861,7 +861,11 @@ fn submit_in_worktree(
             "1".to_owned(),
         ]);
     }
-    if submission.kind == "land" {
+    if submission.kind == "land"
+        && !environment
+            .iter()
+            .any(|(name, _)| *name == "_AGCOORD_LAND_PYTHON")
+    {
         let passthrough = submission.checkout.join("agcoord-test-land-python");
         fs::write(
             &passthrough,
