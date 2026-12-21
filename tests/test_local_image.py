@@ -822,11 +822,14 @@ def test_image_user_confines_symlinks_and_handles_malformed_passwd(
     (rootfs / "etc/passwd").symlink_to("/usr/lib/passwd")
     assert local_image.image_user(rootfs, "wolfi") == (2000, 2000, "/home/wolfi")
 
-    # Escaping relative symlink is clamped inside rootfs and never reads host /etc/passwd.
+    # Escaping relative symlink is clamped inside rootfs and never reads a file outside rootfs.
+    (tmp_path / "outside_passwd").write_text(
+        "escaped:x:0:0:escaped:/root:/bin/sh\n", encoding="utf-8"
+    )
     (rootfs / "etc/passwd").unlink()
-    (rootfs / "etc/passwd").symlink_to("../../../../../../etc/passwd")
+    (rootfs / "etc/passwd").symlink_to("../../outside_passwd")
     with pytest.raises(image_store.StepFailed) as exc_info:
-        local_image.image_user(rootfs, "root")
+        local_image.image_user(rootfs, "escaped")
     assert exc_info.value.step == "enter"
 
     # Malformed non-integer UID raises StepFailed("enter"), never uncaught ValueError.
