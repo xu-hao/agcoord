@@ -5,6 +5,16 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: `agc host upgrade` no longer reports that there is nothing to upgrade when an earlier
+  upgrade installed this release but failed before the host was running again. It now reports
+  `unchanged` only when the coordinator is open and the active service serves it with the
+  package's broker. Otherwise it resumes the completed drain if one is still held, starts the
+  service, and runs the enforcement proof, without `sudo`; if the activation itself stopped
+  partway through, it runs the whole upgrade again. It refuses under an unfinished drain
+  (`native-host-upgrade-drain-incomplete`) or an active guarded recovery
+  (`host-recovery-required`). See
+  [finishing an interrupted upgrade](docs/native_host.md#finishing-an-interrupted-upgrade). #642 —
+  Finish an interrupted host upgrade instead of reporting it unchanged.
 - Fixed: an unmanaged broker on a host with AGCoord installed no longer probes or runs the
   host's `/usr/libexec/agcoord/agcoord-image` or `agcoord-image-bwrap`. It previously refused
   `--local-image` with `local-image-userns-unavailable` whenever the installed entrypoint

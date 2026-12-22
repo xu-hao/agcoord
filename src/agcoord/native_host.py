@@ -59,6 +59,13 @@ SYSTEMCTL = Path("/usr/bin/systemctl")
 INSTALLED_BROKER = Path(DEFAULT_NATIVE_BROKER_PATH)
 INSTALLED_IMAGE_BWRAP = Path("/usr/libexec/agcoord/agcoord-image-bwrap")
 ACTIVE_IMAGE_BWRAP_MARKER = Path("/var/lib/agcoord/native-host-active/local-image-bwrap")
+#: Package manifest entries whose installation depends on the nested-``bwrap`` opt-in.
+PACKAGED_IMAGE = "/usr/libexec/agcoord/agcoord-image"
+PACKAGED_NESTED_BWRAP = "/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap"
+PACKAGED_PROFILE = "/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker"
+PACKAGED_BWRAP_PROFILE = (
+    "/usr/share/agcoord/apparmor/usr.libexec.agcoord.agcoord-broker.local-image-bwrap"
+)
 SERVICE = "agcoord-broker.service"
 OWNERSHIP_TIMEOUT = 30.0
 # A known replacement can be migrating a large spool; keep a separate, finite bound.
@@ -310,7 +317,7 @@ def _verified_bundle(package: str | os.PathLike[str]) -> tuple[Path, Path, Path]
     return selected, installer, probe
 
 
-def _expected_identity(package: Path) -> dict[str, Any]:
+def _release_manifest(package: Path) -> dict[str, Any]:
     try:
         with tarfile.open(package, "r:gz") as archive:
             member = archive.getmember(MANIFEST_NAME)
@@ -360,7 +367,11 @@ def _expected_identity(package: Path) -> dict[str, Any]:
             f"the installed agc client {__version__}; install the matching client first",
             code="native-host-version-mismatch",
         )
-    return dict(identity)
+    return manifest
+
+
+def _expected_identity(package: Path) -> dict[str, Any]:
+    return dict(_release_manifest(package)["identity"])
 
 
 def native_host_pin() -> dict[str, Any]:
@@ -1347,8 +1358,8 @@ def install_native_host(
     }
 
 
-def _active_broker_version() -> str:
-    """Return the version reported by the currently installed managed broker."""
+def _active_broker_identity() -> dict[str, Any]:
+    """Return the identity reported by the currently installed managed broker."""
     completed = _run_checked(
         [INSTALLED_BROKER, "identity", "--json"],
         phase="active broker identity check",
@@ -1372,7 +1383,7 @@ def _active_broker_version() -> str:
             "installed native-host broker returned an invalid identity",
             code="native-host-upgrade-active-identity-invalid",
         )
-    return version
+    return identity
 
 
 def _line_label(version: str) -> str:
@@ -1443,6 +1454,136 @@ def _require_completed_drain(
     )
 
 
+def _activation_is_complete(package: Path, *, local_image_bwrap: bool) -> bool:
+    """Return whether every file an activation of ``package`` installs is in place.
+
+    Activation replaces the broker before the files that go with it, so the broker's identity
+    alone does not show that an interrupted activation reached its end.
+    """
+    files = dict(_release_manifest(package)["files"])
+    opt_in_profile = files.pop(PACKAGED_BWRAP_PROFILE, None)
+    if local_image_bwrap:
+        # The opt-in profile takes the base profile's place, and the image entrypoint is
+        # installed a second time under the name that profile attaches to.
+        if opt_in_profile is not None:
+            files[PACKAGED_PROFILE] = opt_in_profile
+        if PACKAGED_IMAGE in files:
+            files[str(INSTALLED_IMAGE_BWRAP)] = files[PACKAGED_IMAGE]
+    else:
+        files.pop(PACKAGED_NESTED_BWRAP, None)
+    try:
+        return all(
+            hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest
+            for path, digest in files.items()
+        )
+    except OSError:
+        return False
+
+
+def _service_is_active() -> bool:
+    try:
+        _run_checked(
+            [SYSTEMCTL, "--user", "is-active", "--quiet", SERVICE],
+            phase="service inspection",
+            code="native-host-upgrade-verification-failed",
+        )
+    except CoordinatorError:
+        return False
+    return True
+
+
+def _refuse_unfinished_maintenance(maintenance: Mapping[str, Any]) -> None:
+    """Refuse to finish an activation under any guard but a drain that is wholly complete."""
+    guard = maintenance["drain_id"]
+    if maintenance["state"] == "recovering":
+        raise CoordinatorError(
+            f"guarded host recovery {guard} is active, and only `agc host recover` can finish "
+            "it; nothing was changed. Rerun `agc host recover` with the same verified package",
+            code="host-recovery-required",
+        )
+    if maintenance["state"] != "drained" or maintenance["live"] != 0:
+        observed = f"has {maintenance['live']} queued or running jobs"
+    elif maintenance["broker_pid"] is not None:
+        observed = f"still has a live owner, process {maintenance['broker_pid']}"
+    else:
+        return
+    raise CoordinatorError(
+        f"the installed broker is already at this release, but its drain {guard} is "
+        f"{maintenance['state']} and {observed}; nothing was changed. Wait for `agc drain` to "
+        "report `drained`, then rerun `agc host upgrade`. If the broker cannot run to finish "
+        "the drain, use `agc host recover`",
+        code="native-host-upgrade-drain-incomplete",
+    )
+
+
+def _upgrade_incomplete(
+    exc: CoordinatorError, *, drain_id: str | None, coordinator: str, service: str
+) -> CoordinatorError:
+    where = f"at drain {drain_id}" if drain_id else "while finishing an interrupted activation"
+    return CoordinatorError(
+        f"native-host upgrade stopped {where}: {exc}; coordinator {coordinator}; "
+        f"service {service}",
+        code="native-host-upgrade-incomplete",
+    )
+
+
+def _start_activated_host(
+    *,
+    drain_id: str | None,
+    service: str,
+    expected_identity: dict[str, Any],
+    probe: Path,
+    state_dir: Path,
+    checkout: Path,
+) -> dict[str, Any]:
+    """Reopen, start, and prove a host whose package is activated.
+
+    ``drain_id`` is the completed drain to resume, or ``None`` when the spool is already
+    open. ``service`` describes the service as it was before the start, for a failure.
+    Every step may be repeated, and none needs privilege.
+    """
+    coordinator = "remains drained" if drain_id else "is open"
+    receipts: dict[str, Any] = {}
+    try:
+        _run_checked(
+            [SYSTEMCTL, "--user", "daemon-reload"],
+            phase="service reload",
+            code="native-host-upgrade-reload-failed",
+        )
+        if drain_id is not None:
+            resume_client = CoordinatorClient(
+                state_dir=state_dir,
+                checkout=checkout,
+                autostart=False,
+            )
+            receipts["resume"] = resume_client.resume(drain_id)
+            coordinator = "is open"
+        _run_checked(
+            [SYSTEMCTL, "--user", "start", SERVICE],
+            phase="service start",
+            code="native-host-upgrade-start-failed",
+        )
+        service = "was started but verification failed"
+        identity, proof_run_id, proof = _verify_running_host(
+            operation="upgrade",
+            expected_identity=expected_identity,
+            probe=probe,
+            state_dir=state_dir,
+            checkout=checkout,
+        )
+    except CoordinatorError as exc:
+        raise _upgrade_incomplete(
+            exc, drain_id=drain_id, coordinator=coordinator, service=service
+        ) from exc
+    return {
+        **receipts,
+        "service": "active",
+        "identity": identity,
+        "proof_run_id": proof_run_id,
+        "proof": proof,
+    }
+
+
 def upgrade_native_host(
     package: str | os.PathLike[str],
     *,
@@ -1460,6 +1601,11 @@ def upgrade_native_host(
     Within one release line the upgrade drains the outgoing broker itself. Across release
     lines the outgoing broker's drain must already be complete, because the client changed
     after it; the upgrade then continues from that drain.
+
+    When this package is already installed, the result is ``unchanged`` only for an open spool
+    served by the active service. Otherwise an earlier upgrade stopped after activation, and
+    this one resumes its completed drain if it is still held, starts the service, and proves
+    the host, without privilege.
     """
     _operator_context()
     selected, installer, probe, expected_identity = _release_inputs(
@@ -1471,7 +1617,8 @@ def upgrade_native_host(
     paths = queue_paths(state_dir=state_dir, checkout=checkout_path)
     _prepare_state(paths.state_dir, operation="upgrade")
     target_version = expected_identity["version"]
-    active_version = _active_broker_version()
+    active_identity = _active_broker_identity()
+    active_version = active_identity["version"]
     try:
         relation = compare_versions(target_version, active_version)
     except ValueError as exc:
@@ -1486,18 +1633,6 @@ def upgrade_native_host(
         if enable_local_image_bwrap is None
         else enable_local_image_bwrap
     )
-    if relation == 0 and (
-        enable_local_image_bwrap is None
-        or enable_local_image_bwrap == currently_enabled_bwrap
-    ):
-        return {
-            "state": "unchanged",
-            "operation": "upgrade",
-            "version": target_version,
-            "active_version": active_version,
-            "local_image_bwrap": currently_enabled_bwrap,
-            "package": str(selected),
-        }
     if relation < 0 and not allow_downgrade:
         raise CoordinatorError(
             f"refusing to downgrade active broker {active_version} to older client "
@@ -1519,6 +1654,55 @@ def upgrade_native_host(
         autostart=False,
         host_maintenance=True,
     )
+    if relation == 0 and effective_bwrap == currently_enabled_bwrap:
+        maintenance = _outgoing_drain(drain_client)
+        if maintenance is not None:
+            _refuse_unfinished_maintenance(maintenance)
+        if active_identity == expected_identity:
+            service_active = _service_is_active()
+            if maintenance is None and service_active:
+                serving_client = CoordinatorClient(
+                    state_dir=paths.state_dir,
+                    checkout=checkout_path,
+                    autostart=False,
+                )
+                try:
+                    serving_client.ping(timeout=OWNERSHIP_TIMEOUT)
+                except CoordinatorError:
+                    pass  # Verification below waits for the owner and reports what it finds.
+                else:
+                    return {
+                        "state": "unchanged",
+                        "operation": "upgrade",
+                        "version": target_version,
+                        "active_version": active_version,
+                        "local_image_bwrap": currently_enabled_bwrap,
+                        "package": str(selected),
+                    }
+            if _activation_is_complete(selected, local_image_bwrap=effective_bwrap):
+                if progress is not None:
+                    progress(
+                        f"AGCoord: finishing the interrupted activation of {target_version}"
+                    )
+                result = {
+                    "state": "complete",
+                    "operation": "upgrade",
+                    "finished_interrupted_activation": True,
+                    "version": target_version,
+                    "previous_version": active_version,
+                    "package": str(selected),
+                    "local_image_bwrap": effective_bwrap,
+                }
+                if maintenance is not None:
+                    result.update(drain_id=maintenance["drain_id"], drain=maintenance)
+                return result | _start_activated_host(
+                    drain_id=result.get("drain_id"),
+                    service="was not stopped" if service_active else "remains stopped",
+                    expected_identity=expected_identity,
+                    probe=probe,
+                    state_dir=paths.state_dir,
+                    checkout=checkout_path,
+                )
     if crosses_line:
         _require_completed_drain(
             drain_client,
@@ -1552,9 +1736,7 @@ def upgrade_native_host(
         raise
     drain = _validate_drain(receipt, cancel_queued=cancel_queued)
     drain_id = drain["drain_id"]
-    service_stopped = False
-    service_started = False
-    resumed = False
+    service = "was not stopped"
     try:
         _run_checked(
             [SUDO, "-v"],
@@ -1566,7 +1748,7 @@ def upgrade_native_host(
             phase="service stop",
             code="native-host-upgrade-stop-failed",
         )
-        service_stopped = True
+        service = "remains stopped"
         activate_command = [
             SUDO,
             installer,
@@ -1584,47 +1766,18 @@ def upgrade_native_host(
             phase="package activation",
             code="native-host-upgrade-activation-failed",
         )
-        _run_checked(
-            [SYSTEMCTL, "--user", "daemon-reload"],
-            phase="service reload",
-            code="native-host-upgrade-reload-failed",
-        )
-        resume_client = CoordinatorClient(
-            state_dir=paths.state_dir,
-            checkout=checkout_path,
-            autostart=False,
-        )
-        resume = resume_client.resume(drain_id)
-        resumed = True
-        _run_checked(
-            [SYSTEMCTL, "--user", "start", SERVICE],
-            phase="service start",
-            code="native-host-upgrade-start-failed",
-        )
-        service_started = True
-        identity, proof_run_id, proof = _verify_running_host(
-            operation="upgrade",
-            expected_identity=expected_identity,
-            probe=probe,
-            state_dir=paths.state_dir,
-            checkout=checkout_path,
-        )
     except CoordinatorError as exc:
-        if resumed:
-            state = "coordinator is open"
-        else:
-            state = "coordinator remains drained"
-        if service_started:
-            service = "service was started but verification failed"
-        elif service_stopped:
-            service = "service remains stopped"
-        else:
-            service = "service was not stopped"
-        raise CoordinatorError(
-            f"native-host upgrade stopped at drain {drain_id}: {exc}; {state}; {service}",
-            code="native-host-upgrade-incomplete",
+        raise _upgrade_incomplete(
+            exc, drain_id=drain_id, coordinator="remains drained", service=service
         ) from exc
-
+    started = _start_activated_host(
+        drain_id=drain_id,
+        service=service,
+        expected_identity=expected_identity,
+        probe=probe,
+        state_dir=paths.state_dir,
+        checkout=checkout_path,
+    )
     return {
         "state": "complete",
         "operation": "upgrade",
@@ -1633,12 +1786,8 @@ def upgrade_native_host(
         "package": str(selected),
         "drain_id": drain_id,
         "drain": drain,
-        "resume": resume,
-        "service": "active",
-        "identity": identity,
         "local_image_bwrap": effective_bwrap,
-        "proof_run_id": proof_run_id,
-        "proof": proof,
+        **started,
     }
 
 

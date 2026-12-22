@@ -54,6 +54,7 @@ PREVIOUS_LINE = f"{_MAJOR}.{_MINOR - 1}.2" if _MINOR else f"{_MAJOR - 1}.9.2"
 NEXT_LINE = f"{_MAJOR}.{_MINOR + 1}.0"
 #: The drain an operator completed with the outgoing line's client before changing the client.
 OUTGOING_DRAIN_ID = "drain-feedc0ffee01"
+OUTGOING_RECOVERY_ID = "recovery-feedc0ffee02"
 OUTGOING_PID = 4242
 
 IDENTITY = {
@@ -90,6 +91,7 @@ def _release_bundle(
     tmp_path: Path,
     *,
     identity: dict[str, object] | None = None,
+    files: dict[str, str] | None = None,
 ) -> Path:
     bundle = tmp_path / "release"
     bundle.mkdir()
@@ -99,7 +101,7 @@ def _release_bundle(
             "format": 1,
             "development": False,
             "identity": IDENTITY if identity is None else identity,
-            "files": {},
+            "files": {} if files is None else files,
         },
         sort_keys=True,
     ).encode()
@@ -250,15 +252,20 @@ def _install_fakes(
     outgoing_drain: str | None = None,
     spool: Path | None = None,
     on_drain_wait=None,
+    service_active: bool = True,
+    failing: set[str] | None = None,
 ):
     """Stand in for the host's privileged commands, its outgoing broker, and the proof.
 
     ``outgoing_drain`` is the outgoing broker's maintenance before the upgrade starts:
     ``None`` while it is open, ``"draining"`` while accepted work remains, ``"drained"``
     once it yielded and exited, and ``"drained-owner-running"`` while it still runs after
-    committing ``drained``. Like the broker, a drain while a marker exists keeps that
+    committing ``drained``; ``"recovering"`` is a guarded host recovery. Like the broker, a drain while a marker exists keeps that
     marker's ID. With ``spool``, drain, status, and resume go to a real broker's spool
     instead, and ``on_drain_wait`` sees each status the upgrade's drain reads while it waits.
+    ``service_active`` is the managed service before the first command, and only an active
+    service owns the spool. ``failing`` names the ``systemctl`` verbs that fail; a test may
+    change it between two upgrades of the same host.
     """
     from agcoord import native_host
 
@@ -266,13 +273,16 @@ def _install_fakes(
     clients: list[object] = []
     real_run = subprocess.run
     probes = {"count": 0}
-    state = {"activated": False}
+    state = {"activated": False, "service": service_active}
+    failing = set() if failing is None else failing
     maintenance = (
         None
         if outgoing_drain is None
         else {
-            "state": "draining" if outgoing_drain == "draining" else "drained",
-            "drain_id": OUTGOING_DRAIN_ID,
+            "state": "drained" if outgoing_drain.startswith("drained") else outgoing_drain,
+            "drain_id": (
+                OUTGOING_RECOVERY_ID if outgoing_drain == "recovering" else OUTGOING_DRAIN_ID
+            ),
             "reason": "maintenance",
             "started_at": "2026-09-02T16:00:00Z",
             "protocol": 5,
@@ -314,8 +324,16 @@ def _install_fakes(
                     command, 0, json.dumps(active_identity), ""
                 )
             return subprocess.CompletedProcess(command, 0, json.dumps(IDENTITY), "")
-        if Path(command[0]).name == native_host.CHECKER_NAME:
-            state["activated"] = False
+        if command[0] == str(native_host.SYSTEMCTL):
+            verb = command[2]
+            if verb in failing:
+                return subprocess.CompletedProcess(command, 1, "", f"{verb} refused")
+            if verb == "is-active" and not state["service"]:
+                return subprocess.CompletedProcess(command, 3, "", "")
+            if verb in {"start", "enable"}:
+                state["service"] = True
+            elif verb in {"stop", "disable"}:
+                state["service"] = False
         if "activate" in command:
             if activation_status == 0:
                 state["activated"] = True
@@ -366,6 +384,7 @@ def _install_fakes(
             return observed
 
         def drain(self, *, reason, wait, cancel_queued):
+            nonlocal maintenance
             request = {"reason": reason, "wait": wait}
             if cancel_queued:
                 request["cancel_queued"] = True
@@ -412,6 +431,7 @@ def _install_fakes(
                 "live": 0,
                 "broker_pid": None,
             }
+            maintenance = dict(receipt)
             if cancel_queued:
                 receipt.update(cancelled_queued_ids=["check-queued"], cancelled_queued_count=1)
             return receipt
@@ -420,10 +440,13 @@ def _install_fakes(
             timeline.append(("resume", drain_id))
             if spool is not None:
                 return self._spool().resume(drain_id)
+            nonlocal maintenance
+            assert maintenance is not None and maintenance["drain_id"] == drain_id
+            maintenance = None
             return {"state": "open", "drain_id": drain_id, "resumed": True}
 
         def _owned(self) -> bool:
-            return probes["count"] >= ownership_after
+            return state["service"] and probes["count"] >= ownership_after
 
         def ping(self, *, timeout=None):
             probes["count"] += 1
@@ -1358,9 +1381,11 @@ def test_install_refuses_an_existing_queue_before_privileged_host_changes(
     ]
 
 
+@pytest.mark.parametrize("operation", ["install", "upgrade"])
 def test_install_and_upgrade_outside_git_repository_prepare_real_proof_submission(
     monkeypatch,
     tmp_path: Path,
+    operation,
 ):
     from agcoord.queue import CoordinatorClient as RealCoordinatorClient
 
@@ -1409,19 +1434,13 @@ def test_install_and_upgrade_outside_git_repository_prepare_real_proof_submissio
     non_git_home.mkdir()
     monkeypatch.chdir(non_git_home)
 
-    install_state = tmp_path / "install-state"
-    _managed_state(install_state, existing_spool=False)
-    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", install_state.resolve())
-    installed = native_host.install_native_host(package, state_dir=install_state)
-    assert installed["state"] == "complete"
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=operation == "upgrade")
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+    run = getattr(native_host, f"{operation}_native_host")
+    assert run(package, state_dir=state_dir)["state"] == "complete"
 
-    upgrade_state = tmp_path / "upgrade-state"
-    _managed_state(upgrade_state, existing_spool=True)
-    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", upgrade_state.resolve())
-    upgraded = native_host.upgrade_native_host(package, state_dir=upgrade_state)
-    assert upgraded["state"] == "complete"
-
-    assert len(proof_submissions) == 2
+    assert len(proof_submissions) == 1
     for temporary_checkout, repository_name, branch_name in proof_submissions:
         assert temporary_checkout != non_git_home
         assert repository_name == "agcoord-native-host-proof"
@@ -1459,11 +1478,285 @@ def test_upgrade_exits_without_draining_when_active_broker_matches_client_releas
     assert len(lines) == 2
     assert __version__ in lines[0]
     assert f"already at {__version__}" in lines[1]
-    assert clients == []
-    assert not any(kind == "drain" for kind, _value in timeline)
-    commands = [value for kind, value in timeline if kind == "command"]
-    assert not any("stage" in command for command in commands)
-    assert not any("activate" in command for command in commands)
+    assert all(client.autostart is False for client in clients)
+    assert not any(kind in {"drain", "resume", "proof-submit"} for kind, _value in timeline)
+    assert _changes(native_host, timeline) == []
+
+
+def _changes(native_host, timeline) -> list[list[str]]:
+    """The commands that change the host: every ``sudo`` and every ``systemctl`` but a query."""
+    return [
+        value
+        for kind, value in timeline
+        if kind == "command"
+        and (
+            value[0] == str(native_host.SUDO)
+            or (value[0] == str(native_host.SYSTEMCTL) and value[2] != "is-active")
+        )
+    ]
+
+
+def _service(native_host, *verbs: str) -> list[list[str]]:
+    return [
+        [str(native_host.SYSTEMCTL), "--user", verb]
+        + ([] if verb == "daemon-reload" else [native_host.SERVICE])
+        for verb in verbs
+    ]
+
+
+@pytest.mark.parametrize("bwrap", [None, True])
+def test_retry_finishes_an_upgrade_that_stopped_between_activation_and_resume(
+    monkeypatch, tmp_path: Path, bwrap
+):
+    """The retry resumes the retained drain, starts and proves the host, without ``sudo``."""
+    failing = {"daemon-reload"}
+    native_host, timeline, clients = _install_fakes(monkeypatch, failing=failing)
+    installed_bwrap = tmp_path / "agcoord-image-bwrap"
+    monkeypatch.setattr(native_host, "INSTALLED_IMAGE_BWRAP", installed_bwrap)
+    package, state_dir, checkout = _upgrade_paths(native_host, monkeypatch, tmp_path)
+    options = {
+        "state_dir": state_dir,
+        "checkout": checkout,
+        "enable_local_image_bwrap": bwrap,
+    }
+
+    with pytest.raises(CoordinatorError) as interrupted:
+        native_host.upgrade_native_host(package, **options)
+    assert interrupted.value.code == "native-host-upgrade-incomplete"
+    assert "coordinator remains drained; service remains stopped" in str(interrupted.value)
+    if bwrap:
+        installed_bwrap.write_text("activated\n", encoding="utf-8")
+
+    # The cause persists: the retry fails again rather than claiming nothing is left to do.
+    with pytest.raises(CoordinatorError) as repeated:
+        native_host.upgrade_native_host(package, **options)
+    assert repeated.value.code == "native-host-upgrade-incomplete"
+    assert "drain-0123456789ab" in str(repeated.value)
+    assert "coordinator remains drained; service remains stopped" in str(repeated.value)
+
+    failing.clear()
+    timeline.clear()
+    result = native_host.upgrade_native_host(package, **options)
+
+    assert result["state"] == "complete"
+    assert result["version"] == result["previous_version"] == __version__
+    assert result["drain_id"] == "drain-0123456789ab"
+    assert result["drain"]["state"] == "drained"
+    assert result["resume"] == {
+        "state": "open",
+        "drain_id": "drain-0123456789ab",
+        "resumed": True,
+    }
+    assert result["service"] == "active"
+    assert result["identity"] == IDENTITY
+    assert result["local_image_bwrap"] is bool(bwrap)
+    assert result["proof_run_id"] == "check-native-host-proof"
+    assert result["proof"] == _proof()
+    assert _changes(native_host, timeline) == _service(native_host, "daemon-reload", "start")
+    kinds = [kind for kind, _value in timeline]
+    assert "drain" not in kinds
+    start = ("command", *_service(native_host, "start"))
+    assert timeline.index(("resume", "drain-0123456789ab")) < timeline.index(start)
+    assert timeline.index(start) < kinds.index("proof-submit") < kinds.index("proof-wait")
+    assert all(client.autostart is False for client in clients)
+
+    # Once finished, the same command has nothing left to do.
+    assert native_host.upgrade_native_host(package, **options)["state"] == "unchanged"
+
+
+def test_retry_finishes_an_upgrade_that_stopped_after_resume(monkeypatch, tmp_path: Path):
+    failing = {"start"}
+    native_host, timeline, _clients = _install_fakes(monkeypatch, failing=failing)
+    package, state_dir, checkout = _upgrade_paths(native_host, monkeypatch, tmp_path)
+
+    for _attempt in range(2):
+        with pytest.raises(CoordinatorError) as interrupted:
+            native_host.upgrade_native_host(package, state_dir=state_dir, checkout=checkout)
+        assert interrupted.value.code == "native-host-upgrade-incomplete"
+        assert "coordinator is open; service remains stopped" in str(interrupted.value)
+
+    failing.clear()
+    timeline.clear()
+    result = native_host.upgrade_native_host(package, state_dir=state_dir, checkout=checkout)
+
+    assert result["state"] == "complete"
+    assert "drain_id" not in result
+    assert "resume" not in result
+    assert result["proof"] == _proof()
+    assert _changes(native_host, timeline) == _service(native_host, "daemon-reload", "start")
+    assert not any(kind in {"drain", "resume"} for kind, _value in timeline)
+
+
+def test_an_active_service_that_does_not_serve_the_spool_is_not_unchanged(
+    monkeypatch, tmp_path: Path
+):
+    native_host, timeline, _clients = _install_fakes(
+        monkeypatch, active_version=__version__, ownership_after=3
+    )
+    package, state_dir, checkout = _upgrade_paths(native_host, monkeypatch, tmp_path)
+
+    result = native_host.upgrade_native_host(package, state_dir=state_dir, checkout=checkout)
+
+    assert result["state"] == "complete"
+    assert ("proof-wait", "check-native-host-proof") in timeline
+
+
+@pytest.mark.parametrize(
+    ("guard", "code", "guidance"),
+    [
+        ("recovering", "host-recovery-required", "agc host recover"),
+        ("draining", "native-host-upgrade-drain-incomplete", "2 queued or running jobs"),
+        (
+            "drained-owner-running",
+            "native-host-upgrade-drain-incomplete",
+            f"process {OUTGOING_PID}",
+        ),
+    ],
+)
+@pytest.mark.parametrize("service_active", [True, False])
+def test_same_release_upgrade_refuses_an_unfinished_guard_without_changing_the_host(
+    monkeypatch, tmp_path: Path, guard, code, guidance, service_active
+):
+    native_host, timeline, _clients = _install_fakes(
+        monkeypatch,
+        active_version=__version__,
+        outgoing_drain=guard,
+        service_active=service_active,
+    )
+    package, state_dir, checkout = _upgrade_paths(native_host, monkeypatch, tmp_path)
+
+    with pytest.raises(CoordinatorError) as refused:
+        native_host.upgrade_native_host(package, state_dir=state_dir, checkout=checkout)
+
+    assert refused.value.code == code
+    assert guidance in str(refused.value)
+    expected_id = OUTGOING_RECOVERY_ID if guard == "recovering" else OUTGOING_DRAIN_ID
+    assert expected_id in str(refused.value)
+    assert _changes(native_host, timeline) == []
+    assert not any(
+        kind in {"drain", "resume", "proof-submit"} for kind, _value in timeline
+    )
+
+
+def test_retry_reopens_a_real_drained_spool_under_its_exact_id(
+    monkeypatch, tmp_path: Path, capsys
+):
+    """The public command resumes the drain a real broker completed and says what it did."""
+    from agcoord import cli
+
+    spool = tmp_path / "spool"
+    outgoing = RunningCoordinator(spool, capacities={"jobs": 1}, idle_timeout=None)
+    try:
+        operator = outgoing.start()
+        drain_id = operator.drain(reason="interrupted upgrade", wait=True)["drain_id"]
+        assert outgoing.wait(timeout=HANG_GUARD) == 0
+        native_host, _timeline, _clients = _install_fakes(
+            monkeypatch, active_version=__version__, spool=spool, service_active=False
+        )
+        package, state_dir, _checkout = _upgrade_paths(native_host, monkeypatch, tmp_path)
+
+        assert cli.main(["--state-dir", str(state_dir), "host", "upgrade", str(package)]) == 0
+
+        output = capsys.readouterr().out
+        assert "nothing to upgrade" not in output
+        assert f"finished the interrupted activation of native host {__version__}" in output
+        assert f"resumed {drain_id}" in output
+        with pytest.raises(CoordinatorError) as reopened:
+            operator.drain_status()
+        assert reopened.value.code == "broker-not-draining"
+    finally:
+        outgoing.stop()
+
+
+@pytest.mark.parametrize("partial", ["file", "identity"])
+def test_retry_reactivates_when_the_installed_files_are_not_all_from_the_package(
+    monkeypatch, tmp_path: Path, partial
+):
+    """An activation that stopped partway through is redone, not finished without its files."""
+    native_host, timeline, _clients = _install_fakes(
+        monkeypatch,
+        active_version=__version__,
+        outgoing_drain="drained",
+        service_active=False,
+    )
+    installed = tmp_path / "agcoord-image"
+    installed.write_bytes(b"previous release")
+    expected = b"this release" if partial == "file" else b"previous release"
+    identity = {**IDENTITY, "build": "sha256:" + "b" * 64} if partial == "identity" else IDENTITY
+    package = _release_bundle(
+        tmp_path,
+        identity=identity,
+        files={str(installed): hashlib.sha256(expected).hexdigest()},
+    )
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=True)
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+
+    if partial == "identity":
+        # The double installs IDENTITY, so its activation of another build is caught afterwards.
+        with pytest.raises(CoordinatorError, match="does not match the selected package"):
+            native_host.upgrade_native_host(package, state_dir=state_dir, checkout=tmp_path)
+    else:
+        result = native_host.upgrade_native_host(
+            package, state_dir=state_dir, checkout=tmp_path
+        )
+        assert result["state"] == "complete"
+        assert result["drain_id"] == OUTGOING_DRAIN_ID
+
+    activated = [value for value in _changes(native_host, timeline) if "activate" in value]
+    assert len(activated) == 1
+    assert activated[0][-2:] == ["--drain-id", OUTGOING_DRAIN_ID]
+
+
+@pytest.mark.parametrize("opted_in", [False, True])
+@pytest.mark.parametrize("stale", [None, "image", "profile", "nested-bwrap"])
+def test_retry_checks_the_files_the_local_image_bwrap_state_installs(
+    monkeypatch, tmp_path: Path, opted_in, stale
+):
+    """Each opt-in state is complete with its own profile and entrypoints, and only those."""
+    native_host, timeline, _clients = _install_fakes(
+        monkeypatch,
+        active_version=__version__,
+        outgoing_drain="drained",
+        service_active=False,
+    )
+    profile = tmp_path / "installed-profile"
+    monkeypatch.setattr(native_host, "PACKAGED_PROFILE", str(profile))
+    image = Path(native_host.PACKAGED_IMAGE)
+    nested = Path(native_host.PACKAGED_NESTED_BWRAP)
+
+    def digest(content: bytes) -> str:
+        return hashlib.sha256(content).hexdigest()
+
+    package = _release_bundle(
+        tmp_path,
+        files={
+            str(image): digest(b"image"),
+            str(nested): digest(b"bwrap"),
+            str(profile): digest(b"base profile"),
+            native_host.PACKAGED_BWRAP_PROFILE: digest(b"opt-in profile"),
+        },
+    )
+    nested.parent.mkdir(parents=True)
+    image.write_bytes(b"image")
+    profile.write_bytes(b"opt-in profile" if opted_in else b"base profile")
+    if opted_in:
+        nested.write_bytes(b"bwrap")
+        native_host.INSTALLED_IMAGE_BWRAP.write_bytes(b"image")
+    if stale is not None:
+        {"image": image, "profile": profile, "nested-bwrap": nested}[stale].write_bytes(b"old")
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=True)
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+
+    result = native_host.upgrade_native_host(package, state_dir=state_dir, checkout=tmp_path)
+
+    assert result["state"] == "complete"
+    assert result["local_image_bwrap"] is opted_in
+    # Without the opt-in a nested bwrap is not part of the installation, so it proves nothing.
+    reactivates = stale is not None and (opted_in or stale != "nested-bwrap")
+    activated = any("activate" in value for value in _changes(native_host, timeline))
+    assert activated is reactivates
 
 
 def test_upgrade_refuses_older_client_before_draining_without_allow_downgrade(
