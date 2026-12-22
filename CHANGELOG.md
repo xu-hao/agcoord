@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: concurrent protocol-5 spool openers (such as `agc host upgrade` resuming a drained host
+  while `agc tui` or `agc list` polls the spool in WAL mode) now serialize additive SQLite schema
+  upgrades and backfills (`run_claims`, `claim_samples`, `run_preemptions`, `land_batches`,
+  overflow tables and stage columns, local-image and gate-environment tables, snapshot indexes,
+  and placement-scope backfills) under `BEGIN IMMEDIATE` with a post-lock re-check while keeping
+  steady-state reads lock-free, preventing `table run_claims already exists` and duplicate-column
+  races. #641 — Serialize concurrent SQLite schema migrations under `BEGIN IMMEDIATE`.
+
 ## 0.18.0 — 2026-12-22
 
 - **Upgrade:** crossing from 0.17.x to 0.18.0 crosses a release line: drain the running 0.17

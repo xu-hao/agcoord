@@ -236,103 +236,91 @@ fn default_decision(identity: Value, resources: &BTreeMap<String, u64>) -> Value
         "basis":{},"enabled":true,"retried":false,"retry_receipt":null})
 }
 
-pub fn ensure_schema(connection: &Connection) -> Result<()> {
-    let columns = |table: &str| -> Result<Vec<String>> {
-        connection
-            .prepare(&format!("PRAGMA table_info({table})"))
-            .map_err(map_database_error)?
-            .query_map([], |row| row.get(1))
-            .map_err(map_database_error)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(map_database_error)
-    };
-    let runs = columns("run_claims")?;
-    let samples = columns("claim_samples")?;
-    if runs.is_empty() && samples.is_empty() {
-        // The current release has no learning tables. Create both and seed its recent
-        // receipts atomically; no per-row autocommit startup work.
-        connection
-            .execute_batch("SAVEPOINT claim_upgrade")
-            .map_err(map_database_error)?;
-        let upgrade = (|| {
-            connection
-                .execute_batch(SCHEMA)
-                .map_err(map_database_error)?;
-            connection
-                .execute(
-                    "INSERT INTO coordinator_meta(key,value)
-                SELECT 'claim_learning_floor',CAST(COALESCE(MAX(sequence),0)+1 AS TEXT) FROM runs",
-                    [],
-                )
-                .map_err(map_database_error)?;
-            let mut statement = connection
-                .prepare(
-                    "SELECT run_id FROM runs WHERE status IN ('passed','failed')
-                 AND julianday(COALESCE(finished_at,created_at)) >= julianday('now','-14 days')
-                 ORDER BY COALESCE(finished_at,created_at), sequence",
-                )
-                .map_err(map_database_error)?;
-            let ids = statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(map_database_error)?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(map_database_error)?;
-            let mut identities = IdentityResolver::default();
-            for id in ids {
-                let run = crate::store::load_run(connection, &id)?;
-                let identity =
-                    identities.identity(&run.checkout, &run.repository_id, &run.kind, &run.command);
-                if identity != literal_identity(&run.repository_id, &run.kind, &run.command) {
-                    insert(
-                        connection,
-                        &run.run_id,
-                        &default_decision(identity, &run.resources),
-                    )?;
-                }
-                record(
-                    connection,
-                    &run,
-                    &run.status,
-                    run.failure_reason.as_deref(),
-                    false,
-                )?;
-            }
-            Ok(())
-        })();
-        match upgrade {
-            Ok(()) => connection
-                .execute_batch("RELEASE claim_upgrade")
-                .map_err(map_database_error)?,
-            Err(error) => {
-                let _ =
-                    connection.execute_batch("ROLLBACK TO claim_upgrade; RELEASE claim_upgrade");
-                return Err(error);
-            }
-        }
-    } else if runs
-        != [
-            "run_id",
-            "decision_json",
-            "environment_json",
-            "sample_state",
-            "publication_authority",
-        ]
-        || samples
-            != [
-                "sequence",
-                "identity_json",
-                "run_id",
-                "attempt",
-                "observed_at",
-                "peaks_json",
-            ]
-    {
+const RUN_CLAIMS_COLUMNS: [&str; 5] = [
+    "run_id",
+    "decision_json",
+    "environment_json",
+    "sample_state",
+    "publication_authority",
+];
+const CLAIM_SAMPLES_COLUMNS: [&str; 6] = [
+    "sequence",
+    "identity_json",
+    "run_id",
+    "attempt",
+    "observed_at",
+    "peaks_json",
+];
+
+fn validate_schema_columns(runs: &[String], samples: &[String]) -> Result<()> {
+    if runs != RUN_CLAIMS_COLUMNS || samples != CLAIM_SAMPLES_COLUMNS {
         return Err(AppError::new(
             "broker-schema-invalid",
             "claim learning tables have an unsupported shape",
         ));
     }
     Ok(())
+}
+
+pub fn ensure_schema(connection: &Connection) -> Result<()> {
+    let runs = crate::store::table_columns(connection, "run_claims")?;
+    let samples = crate::store::table_columns(connection, "claim_samples")?;
+    if !runs.is_empty() || !samples.is_empty() {
+        return validate_schema_columns(&runs, &samples);
+    }
+    // The preceding release has no learning tables. Acquire the write lock, re-check
+    // in case a concurrent opener just migrated the spool, and create both tables plus
+    // seed recent receipts atomically before committing.
+    crate::store::with_immediate_transaction(connection, "claim_upgrade", |connection| {
+        let runs = crate::store::table_columns(connection, "run_claims")?;
+        let samples = crate::store::table_columns(connection, "claim_samples")?;
+        if !runs.is_empty() || !samples.is_empty() {
+            return validate_schema_columns(&runs, &samples);
+        }
+        connection
+            .execute_batch(SCHEMA)
+            .map_err(map_database_error)?;
+        connection
+            .execute(
+                "INSERT INTO coordinator_meta(key,value)
+            SELECT 'claim_learning_floor',CAST(COALESCE(MAX(sequence),0)+1 AS TEXT) FROM runs",
+                [],
+            )
+            .map_err(map_database_error)?;
+        let mut statement = connection
+            .prepare(
+                "SELECT run_id FROM runs WHERE status IN ('passed','failed')
+             AND julianday(COALESCE(finished_at,created_at)) >= julianday('now','-14 days')
+             ORDER BY COALESCE(finished_at,created_at), sequence",
+            )
+            .map_err(map_database_error)?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(map_database_error)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_database_error)?;
+        let mut identities = IdentityResolver::default();
+        for id in ids {
+            let run = crate::store::load_run(connection, &id)?;
+            let identity =
+                identities.identity(&run.checkout, &run.repository_id, &run.kind, &run.command);
+            if identity != literal_identity(&run.repository_id, &run.kind, &run.command) {
+                insert(
+                    connection,
+                    &run.run_id,
+                    &default_decision(identity, &run.resources),
+                )?;
+            }
+            record(
+                connection,
+                &run,
+                &run.status,
+                run.failure_reason.as_deref(),
+                false,
+            )?;
+        }
+        Ok(())
+    })
 }
 
 fn resource_map(value: &Value) -> Option<BTreeMap<String, u64>> {
@@ -834,14 +822,16 @@ pub fn mark_publication(connection: &Connection, run: &RunRecord) -> Result<()> 
 }
 
 pub fn recover(connection: &Connection) -> Result<()> {
-    connection
-        .execute(
-            "UPDATE run_claims SET environment_json=NULL WHERE run_id NOT IN
-        (SELECT run_id FROM runs WHERE status='running')",
-            [],
-        )
-        .map_err(map_database_error)?;
-    prune(connection, "")
+    crate::store::with_immediate_transaction(connection, "claim_recover", |connection| {
+        connection
+            .execute(
+                "UPDATE run_claims SET environment_json=NULL WHERE run_id NOT IN
+            (SELECT run_id FROM runs WHERE status='running')",
+                [],
+            )
+            .map_err(map_database_error)?;
+        prune(connection, "")
+    })
 }
 
 /// A gate must obtain a fresh broker measurement before it can publish. The
