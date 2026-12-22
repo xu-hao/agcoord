@@ -2270,19 +2270,52 @@ fn parse_proc_status_ppid(status: &str) -> Result<u32, String> {
     Err("missing PPid in proc status".to_owned())
 }
 
-fn verify_proc_is_self_or_descendant(
+fn verify_proc_status_matches_ids(
+    status: &str,
+    real_uid: u32,
+    real_gid: u32,
+) -> Result<(), String> {
+    let parse_quad = |prefix: &str, expected: u32| -> Result<(), String> {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                let ids: Vec<u32> = rest
+                    .split_whitespace()
+                    .map(str::parse::<u32>)
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|_| format!("invalid {prefix} line in proc status: {rest:?}"))?;
+                if ids.len() != 4 || ids.iter().any(|&v| v != expected) {
+                    return Err(format!("proc status {prefix} mismatch: {ids:?}"));
+                }
+                return Ok(());
+            }
+        }
+        Err(format!("missing {prefix} in proc status"))
+    };
+    parse_quad("Uid:", real_uid)?;
+    parse_quad("Gid:", real_gid)?;
+    Ok(())
+}
+
+fn verify_proc_is_strict_descendant(
     proc_fd: RawFd,
     req_pid: u32,
     peer_pid: u32,
+    real_uid: u32,
+    real_gid: u32,
 ) -> Result<(), String> {
     if req_pid == peer_pid {
-        return Ok(());
+        return Err(format!(
+            "idmap pid {req_pid} matches parent peer pid {peer_pid}; expected child userns pid"
+        ));
     }
     let mut current_fd: Option<OwnedFd> = None;
-    for _ in 0..3 {
+    for depth in 0..3 {
         let fd = current_fd.as_ref().map_or(proc_fd, AsRawFd::as_raw_fd);
         let status = read_proc_file_bounded_at(fd, "status", false)
             .map_err(|err| format!("read proc status failed: {err}"))?;
+        if depth == 0 {
+            verify_proc_status_matches_ids(&status, real_uid, real_gid)?;
+        }
         let ppid = parse_proc_status_ppid(&status)?;
         if ppid == peer_pid {
             return Ok(());
@@ -2293,11 +2326,46 @@ fn verify_proc_is_self_or_descendant(
         current_fd = Some(open_proc_dir(ppid)?);
     }
     Err(format!(
-        "idmap pid {req_pid} does not match peer pid {peer_pid}"
+        "idmap pid {req_pid} is not a child/descendant of peer pid {peer_pid}"
     ))
 }
 
-fn verify_proc_userns_matches(proc_fd: RawFd, userns3_fd: RawFd) -> Result<(), String> {
+fn verify_proc_map_state_via_proc_fd(
+    proc_fd: RawFd,
+    write_uid: bool,
+    real_uid: u32,
+) -> Result<(), String> {
+    let uid_map = read_proc_file_bounded_at(proc_fd, "uid_map", false)
+        .map_err(|err| format!("read uid_map via proc_fd: {err}"))?;
+    let gid_map = read_proc_file_bounded_at(proc_fd, "gid_map", false)
+        .map_err(|err| format!("read gid_map via proc_fd: {err}"))?;
+    if !gid_map.trim().is_empty() {
+        return Err("proc gid_map is already initialized".to_owned());
+    }
+    if write_uid {
+        if !uid_map.trim().is_empty() {
+            return Err("proc uid_map is already initialized".to_owned());
+        }
+        return Ok(());
+    }
+    let lines: Vec<&str> = uid_map
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() != 1 {
+        return Err("existing proc uid_map must contain a single mapping line".to_owned());
+    }
+    let normalized = lines[0].split_whitespace().collect::<Vec<_>>().join(" ");
+    parse_single_id_mapping(&normalized, real_uid, "existing proc uid_map")?;
+    Ok(())
+}
+
+fn verify_proc_userns_matches(
+    proc_fd: RawFd,
+    userns3_fd: RawFd,
+    enforce_apparmor: bool,
+) -> Result<(), String> {
     let fd = unsafe {
         libc::openat(
             proc_fd,
@@ -2306,10 +2374,15 @@ fn verify_proc_userns_matches(proc_fd: RawFd, userns3_fd: RawFd) -> Result<(), S
         )
     };
     if fd < 0 {
-        return Err(format!(
-            "cannot open proc ns/user: {}",
-            io::Error::last_os_error()
-        ));
+        let err = io::Error::last_os_error();
+        // `agcoord-bwrap` enforces `deny ptrace (readby, tracedby)`, so Linux's proc_ns_get_link
+        // `PTRACE_MODE_READ_FSCREDS` check returns EACCES under active AppArmor confinement even
+        // though parent/child lineage, UID/GID, and unmapped uid_map/gid_map are already verified
+        // via `proc_fd`.
+        if enforce_apparmor && err.raw_os_error() == Some(libc::EACCES) {
+            return Ok(());
+        }
+        return Err(format!("cannot open proc ns/user: {err}"));
     }
     let owned_ns = unsafe { OwnedFd::from_raw_fd(fd) };
     verify_same_inode(
@@ -2434,8 +2507,19 @@ fn process_idmap_request(
     let req = parse_and_validate_idmap_request(text, config.uid, config.gid)?;
 
     let proc_fd = open_proc_dir(req.pid)?;
-    verify_proc_is_self_or_descendant(proc_fd.as_raw_fd(), req.pid, ucred.pid as u32)?;
-    verify_proc_userns_matches(proc_fd.as_raw_fd(), userns3_fd.as_raw_fd())?;
+    verify_proc_is_strict_descendant(
+        proc_fd.as_raw_fd(),
+        req.pid,
+        ucred.pid as u32,
+        real_uid,
+        real_gid,
+    )?;
+    verify_proc_map_state_via_proc_fd(proc_fd.as_raw_fd(), req.write_uid, real_uid)?;
+    verify_proc_userns_matches(
+        proc_fd.as_raw_fd(),
+        userns3_fd.as_raw_fd(),
+        enforce_apparmor,
+    )?;
 
     if req.write_uid {
         write_proc_file_at(proc_fd.as_raw_fd(), "uid_map", req.uid_map.as_bytes())
@@ -3135,16 +3219,50 @@ mod tests {
     fn idmap_proc_binding_checks_lineage_userns_and_setgroups() {
         let self_pid = std::process::id();
         let parent_pid = std::os::unix::process::parent_id();
+        let self_uid = unsafe { libc::geteuid() };
+        let self_gid = unsafe { libc::getegid() };
         let proc_fd = open_proc_dir(self_pid).expect("open /proc/self");
 
-        verify_proc_is_self_or_descendant(proc_fd.as_raw_fd(), self_pid, self_pid)
-            .expect("self pid matches");
+        // Same pid as peer (parent userns) must be rejected; strict parent/descendant passes.
+        assert!(
+            verify_proc_is_strict_descendant(
+                proc_fd.as_raw_fd(),
+                self_pid,
+                self_pid,
+                self_uid,
+                self_gid
+            )
+            .is_err()
+        );
         if parent_pid > 1 {
-            verify_proc_is_self_or_descendant(proc_fd.as_raw_fd(), self_pid, parent_pid)
-                .expect("direct parent pid matches");
+            verify_proc_is_strict_descendant(
+                proc_fd.as_raw_fd(),
+                self_pid,
+                parent_pid,
+                self_uid,
+                self_gid,
+            )
+            .expect("direct parent pid matches");
+            assert!(
+                verify_proc_is_strict_descendant(
+                    proc_fd.as_raw_fd(),
+                    self_pid,
+                    parent_pid,
+                    self_uid.wrapping_add(1),
+                    self_gid,
+                )
+                .is_err()
+            );
         }
         assert!(
-            verify_proc_is_self_or_descendant(proc_fd.as_raw_fd(), self_pid, u32::MAX).is_err()
+            verify_proc_is_strict_descendant(
+                proc_fd.as_raw_fd(),
+                self_pid,
+                u32::MAX,
+                self_uid,
+                self_gid,
+            )
+            .is_err()
         );
 
         let userns_fd = unsafe {
@@ -3156,16 +3274,46 @@ mod tests {
         };
         assert!(userns_fd >= 0);
         let userns_fd = unsafe { OwnedFd::from_raw_fd(userns_fd) };
-        verify_proc_userns_matches(proc_fd.as_raw_fd(), userns_fd.as_raw_fd())
+        verify_proc_userns_matches(proc_fd.as_raw_fd(), userns_fd.as_raw_fd(), false)
             .expect("matching ns/user inode accepted");
+        verify_proc_userns_matches(proc_fd.as_raw_fd(), userns_fd.as_raw_fd(), true)
+            .expect("matching ns/user inode accepted when apparmor flag is set");
 
         let devnull = File::open("/dev/null").expect("open /dev/null");
-        assert!(verify_proc_userns_matches(proc_fd.as_raw_fd(), devnull.as_raw_fd()).is_err());
+        assert!(
+            verify_proc_userns_matches(proc_fd.as_raw_fd(), devnull.as_raw_fd(), false).is_err()
+        );
+        assert!(
+            verify_proc_userns_matches(proc_fd.as_raw_fd(), devnull.as_raw_fd(), true).is_err()
+        );
+
+        // Current process's own /proc/self has non-empty uid_map/gid_map so it must be rejected.
+        assert!(verify_proc_map_state_via_proc_fd(proc_fd.as_raw_fd(), true, self_uid).is_err());
 
         let dir = env::temp_dir().join(format!("agcoord-img-proc-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir mock proc dir");
         let mock_fd = open_path_fd(&dir, false).expect("open mock proc dir");
+
+        // Fresh unmapped child userns: empty uid_map + empty gid_map passes for write_uid=true.
+        fs::write(dir.join("uid_map"), b"").expect("write empty uid_map");
+        fs::write(dir.join("gid_map"), b"").expect("write empty gid_map");
+        verify_proc_map_state_via_proc_fd(mock_fd.as_raw_fd(), true, 0).expect("empty maps ok");
+
+        // Existing uid_map rejects write_uid=true; accepts single-ID fallback write_uid=false.
+        fs::write(dir.join("uid_map"), b"         0          0          1\n")
+            .expect("write mapped uid_map");
+        assert!(verify_proc_map_state_via_proc_fd(mock_fd.as_raw_fd(), true, 0).is_err());
+        verify_proc_map_state_via_proc_fd(mock_fd.as_raw_fd(), false, 0)
+            .expect("single-ID uid_map + empty gid_map passes for gid_map fallback");
+        assert!(
+            verify_proc_map_state_via_proc_fd(mock_fd.as_raw_fd(), false, 1000).is_err(),
+            "mismatched lower uid in existing uid_map must fail"
+        );
+
+        fs::write(dir.join("gid_map"), b"         0          0          1\n")
+            .expect("write mapped gid_map");
+        assert!(verify_proc_map_state_via_proc_fd(mock_fd.as_raw_fd(), false, 0).is_err());
 
         fs::write(dir.join("setgroups"), b"allow\n").expect("write allow");
         assert!(ensure_setgroups_denied_via_proc_fd(mock_fd.as_raw_fd(), false).is_err());
