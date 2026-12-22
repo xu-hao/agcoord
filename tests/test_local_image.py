@@ -3345,8 +3345,8 @@ def test_agcoord_image_overlay_and_vfs_immutability_direct(tmp_path: Path):
             (
                 "set -eu; "
                 "/usr/bin/bwrap | grep -qx NESTED_BWRAP_OK; "
-                "grep -q '^CapEff:\t0000000000000000$' /proc/self/status; "
-                "grep -q '^NoNewPrivs:\t1$' /proc/self/status; "
+                "grep -Eq '^CapEff:[[:space:]]*0000000000000000$' /proc/self/status; "
+                "grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status; "
                 "test -z \"$(ls -A /workspace/.git)\"; "
                 "! touch /cache/forbidden 2>/dev/null; "
                 "touch /cache/pip/ok; "

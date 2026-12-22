@@ -229,12 +229,11 @@ jobs:
           cat >"$probe_repo/agcoord.toml" <<'TOML'
           [run]
           no_overflow = true
-          environment = ["PATH"]
           [run.resources]
-          cpu = 1
-          memory = "128M"
-          tmpfs = "64M"
-          tmpfs_inodes = 8192
+          cpu = { default = 1 }
+          memory = { type = "bytes", default = "128M" }
+          tmpfs = { type = "bytes", default = "16M", requires = ["memory", "tmpfs_inodes"] }
+          tmpfs_inodes = { default = 4096, requires = ["tmpfs"] }
           TOML
           git -C "$probe_repo" add .agcoord/overflow.json agcoord.toml
           git -C "$probe_repo" commit -qm "probe repo"
@@ -297,12 +296,20 @@ jobs:
           test ! -e /usr/libexec/agcoord/agcoord-image-bwrap
           test ! -e /usr/libexec/agcoord/nested-bwrap
           agc --json run --checkout "$probe_repo" --local-image --label "overlay writable and unshare/bwrap denied" \
-            -- /bin/sh -c 'set -eu; touch "$HOME/ok" /var/tmp/ok; ! unshare -U true 2>/dev/null; ! /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>/dev/null' >img-off.json
-          jq -e '.status == "passed" and .local_image == true' img-off.json >/dev/null
+            -- /bin/sh -c 'set -eu; touch "$HOME/ok" /var/tmp/ok; ! unshare -U true 2>/dev/null; ! /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>/dev/null' >img-off.json || true
+          if ! jq -e '.status == "passed" and .local_image == true' img-off.json >/dev/null; then
+              cat img-off.json >&2
+              jq -r '.run_id // empty' img-off.json | xargs -r agc log >&2 || true
+              exit 1
+          fi
 
           agc --json run --checkout "$probe_repo" --local-image --label "overlay memory cgroup oom" \
             --resource memory=33554432 -- /bin/sh -c 'head -c 67108864 /dev/zero > "$HOME/oom-file"' >img-oom.json || true
-          jq -e '.status == "failed" and .failure_reason == "memory-oom"' img-oom.json >/dev/null
+          if ! jq -e '.status == "failed" and .failure_reason == "memory-oom"' img-oom.json >/dev/null; then
+              cat img-oom.json >&2
+              jq -r '.run_id // empty' img-oom.json | xargs -r agc log >&2 || true
+              exit 1
+          fi
 
           refused_out=$(mktemp)
           if agc run --checkout "$probe_repo" --local-image --no-overflow --require-capability bwrap --label "bwrap refused without opt-in" -- /bin/true 2>"$refused_out"; then
@@ -327,11 +334,16 @@ jobs:
           done
           test -x /usr/libexec/agcoord/agcoord-image-bwrap
           test -x /usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap
+          agc --json list --state-dir "$state" | jq -e '.local_image_capabilities == ["bwrap"]' >/dev/null
 
           # Ordinary --local-image (without bwrap capability) STILL denies unshare -U and bwrap.
           agc --json run --checkout "$probe_repo" --local-image --label "ordinary local-image denies unshare and bwrap" \
-            -- /bin/sh -c 'set -eu; ! unshare -U true 2>/dev/null; ! /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>/dev/null' >img-plain-after-optin.json
-          jq -e '.status == "passed" and .local_image == true' img-plain-after-optin.json >/dev/null
+            -- /bin/sh -c 'set -eu; ! unshare -U true 2>/dev/null; ! /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>/dev/null' >img-plain-after-optin.json || true
+          if ! jq -e '.status == "passed" and .local_image == true' img-plain-after-optin.json >/dev/null; then
+              cat img-plain-after-optin.json >&2
+              jq -r '.run_id // empty' img-plain-after-optin.json | xargs -r agc log >&2 || true
+              exit 1
+          fi
 
           # Opted-in --local-image --require-capability bwrap passes all 4 acceptance points
           # and uses AGCoord static bubblewrap 0.13.1 overlaid onto /usr/bin/bwrap.
@@ -341,8 +353,8 @@ jobs:
               /usr/bin/bwrap --version | grep -qx "bubblewrap 0.13.1"
               /usr/bin/bwrap --unshare-user --ro-bind / / /usr/bin/bwrap --version
               if unshare -U true 2>/dev/null; then exit 1; fi
-              /usr/bin/bwrap --unshare-user --ro-bind / / /bin/sh -c '\''
-                grep -q "^CapEff:\t0000000000000000$" /proc/self/status
+              /usr/bin/bwrap --unshare-user --ro-bind / / --proc /proc /bin/sh -c '\''
+                grep -Eq "^CapEff:[[:space:]]*0000000000000000$" /proc/self/status
                 if unshare -U true 2>/dev/null; then exit 1; fi
                 if /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>/dev/null; then exit 1; fi
               '\''
@@ -351,8 +363,13 @@ jobs:
               if mv /usr/bin /usr/bin.old 2>/dev/null; then exit 1; fi
               if mv /usr /usr.old 2>/dev/null; then exit 1; fi
               touch /usr/local/bin/writable "$HOME/writable" /var/tmp/writable /etc/writable /opt/writable /tmp/writable /workspace/writable
-            ' >img-bwrap-on.json
-          jq -e '.status == "passed" and .local_image == true' img-bwrap-on.json >/dev/null
+            ' >img-bwrap-on.json || true
+          if ! jq -e '.status == "passed" and .local_image == true' img-bwrap-on.json >/dev/null; then
+              cat img-bwrap-on.json >&2
+              jq -r '.run_id // empty' img-bwrap-on.json | xargs -r agc log >&2 || true
+              sudo journalctl --dmesg --no-pager | grep -iE 'apparmor|agcoord|bwrap' | tail -n 50 >&2 || true
+              exit 1
+          fi
 
           # 3. Host opt-in OFF again: disable and confirm removal.
           drain2_json=$(agc --json drain --state-dir "$state" --reason "disable local-image bwrap" --wait)
