@@ -3,6 +3,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      previous_version:
+        description: "Previous published stable release version to upgrade from (defaults to latest stable v* release older than candidate)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -58,9 +64,15 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install build twine
-      - name: Verify tag matches package version
+      - name: Verify package version and optional release tag
         shell: bash
-        run: test "${GITHUB_REF_NAME#v}" = "$(PYTHONPATH=src python -c 'from agcoord import __version__; print(__version__)')"
+        run: |
+          set -euo pipefail
+          version=$(PYTHONPATH=src python -c 'from agcoord import __version__; print(__version__)')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            test "${GITHUB_REF_NAME#v}" = "$version"
+          fi
       - name: Build Python distributions with fixed modes
         run: |
           umask 022
@@ -72,8 +84,110 @@ jobs:
           if-no-files-found: error
           path: dist/python/*
 
-  release-candidate:
+  native-host-upgrade:
+    name: native-host-upgrade (ubuntu-24.04)
     needs: [native-broker, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install supported-host prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends apparmor jq bubblewrap gcc
+          test -x /usr/bin/bwrap
+          command -v cc >/dev/null || command -v gcc >/dev/null
+      - uses: actions/download-artifact@v4
+        with:
+          name: agcoord-native-host-x86_64-linux
+          path: dist/input/native-host
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/input/python
+      - name: Restore declared executable modes after artifact transport
+        run: |
+          chmod 0755 \
+            dist/input/native-host/native/agcoord-broker-x86_64-unknown-linux-musl \
+            dist/input/native-host/native/agcoord-image-x86_64-unknown-linux-musl \
+            dist/input/native-host/native/bwrap-x86_64-unknown-linux-musl \
+            dist/input/native-host/host/check-native-host-package \
+            dist/input/native-host/host/install-native-host \
+            dist/input/native-host/host/test-native-host-enforcement
+      - name: Rehearse real-host upgrade from previous stable release under concurrent polling
+        env:
+          AGCOORD_CI_DISPOSABLE_HOST: "1"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AGCOORD_PREVIOUS_VERSION: ${{ inputs.previous_version }}
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            extra_args+=(--tag "$GITHUB_REF_NAME")
+          fi
+          if [[ -n "${AGCOORD_PREVIOUS_VERSION:-}" ]]; then
+            extra_args+=(--previous-version "$AGCOORD_PREVIOUS_VERSION")
+          fi
+          python ./scripts/verify-release-upgrade \
+            --python-dir dist/input/python \
+            --native-dir dist/input/native-host/native \
+            --host-dir dist/input/native-host/host \
+            --receipt native-host-upgrade-receipt.json \
+            "${extra_args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-host-upgrade-receipt
+          if-no-files-found: warn
+          path: native-host-upgrade-receipt.json
+      - name: Stop and remove the disposable host boundary
+        if: always()
+        run: |
+          set -euo pipefail
+          uid=$(id -u)
+          runtime=/run/user/$uid
+          export XDG_RUNTIME_DIR=$runtime
+          export DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus
+          systemctl --user stop agcoord-broker.service 2>/dev/null || true
+          systemctl --user disable agcoord-broker.service 2>/dev/null || true
+          sudo apparmor_parser --remove \
+            /etc/apparmor.d/usr.libexec.agcoord.agcoord-broker 2>/dev/null || true
+          sudo rm -rf -- \
+            /etc/apparmor.d/usr.libexec.agcoord.agcoord-broker \
+            /usr/lib/systemd/user/agcoord-broker.service \
+            /usr/libexec/agcoord/agcoord-broker \
+            /usr/libexec/agcoord/agcoord-broker.sha256 \
+            /usr/libexec/agcoord/agcoord-image \
+            /usr/libexec/agcoord/agcoord-image.sha256 \
+            /usr/libexec/agcoord/agcoord-image-bwrap \
+            /usr/libexec/agcoord/agcoord-image-bwrap.sha256 \
+            /usr/libexec/agcoord/nested-bwrap \
+            /usr/share/doc/agcoord/AGCOORD_LICENSE \
+            /usr/share/doc/agcoord/BWRAP_LICENSE \
+            /usr/share/doc/agcoord/THIRD_PARTY_LICENSES.tsv \
+            /usr/share/doc/agcoord/bwrap.provenance.json \
+            /usr/share/doc/agcoord/native-host-manifest.json \
+            /var/lib/agcoord/native-host-active/local-image-bwrap
+          sudo rmdir /usr/libexec/agcoord /usr/share/doc/agcoord 2>/dev/null || true
+          sudo rm -rf \
+            /var/lib/agcoord/native-host-active \
+            /var/lib/agcoord/native-host-pending
+          sudo rmdir /var/lib/agcoord 2>/dev/null || true
+          rm -rf "$HOME/.local/state/agcoord" "$HOME/.cache/agcoord"
+          systemctl --user daemon-reload 2>/dev/null || true
+          if [[ -f "$RUNNER_TEMP/agcoord-upgrade-started-user-manager" ]]; then
+            sudo systemctl stop "user@$uid.service" 2>/dev/null || true
+            sudo systemctl stop "user-runtime-dir@$uid.service" 2>/dev/null || true
+            rm -f "$RUNNER_TEMP/agcoord-upgrade-started-user-manager"
+          fi
+
+  release-candidate:
+    needs: [native-broker, verify, native-host-upgrade]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -107,16 +221,21 @@ jobs:
             dist/input/native-host/host/check-native-host-package \
             dist/input/native-host/host/install-native-host \
             dist/input/native-host/host/test-native-host-enforcement
-      - name: Verify tagged clean installs and assemble release bundle
+      - name: Verify clean installs and assemble release bundle
         run: |
+          set -euo pipefail
+          tag_args=()
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            tag_args+=(--tag "$GITHUB_REF_NAME")
+          fi
           ./scripts/verify-release-candidate \
-            --tag "$GITHUB_REF_NAME" \
+            "${tag_args[@]}" \
             --python-dir dist/input/python \
             --native-dir dist/input/native-host/native \
             --host-dir dist/input/native-host/host \
             --output-dir dist/release
       - uses: actions/upload-artifact@v4
         with:
-          name: agcoord-release-${{ github.ref_name }}
+          name: ${{ github.ref_type == 'tag' && format('agcoord-release-{0}', github.ref_name) || format('agcoord-release-candidate-{0}', github.sha) }}
           if-no-files-found: error
           path: dist/release/*

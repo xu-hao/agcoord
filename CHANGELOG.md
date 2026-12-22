@@ -5,6 +5,21 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: the `Release` workflow (`.github/workflows/release.yml`) now supports pre-tag
+  `workflow_dispatch` runs (with an optional `previous_version` input) alongside `v*` tags and
+  gates `release-candidate` assembly on a release-only `native-host-upgrade (ubuntu-24.04)` job
+  (`scripts/verify-release-upgrade`), keeping ordinary pull-request and push `CI` runs untouched.
+  The upgrade gate installs the previous published stable PyPI client and GitHub Release host
+  bundle on Ubuntu 24.04 under `kernel.apparmor_restrict_unprivileged_userns=1` and `nsdelegate`
+  cgroup v2, populates spool history with real jobs, runs a concurrent background `agc list` /
+  `agcoord-broker inspect` poller across the upgrade window to catch concurrent WAL migration
+  and cutover regressions, executes the documented cross-line or within-line upgrade to the
+  candidate wheel and host bundle, and verifies active candidate identity, preserved spool
+  history, `bwrap` runtime capabilities, the enforcement proof, and `--local-image
+  --require-capability bwrap` execution. See [the release checklist](docs/releasing.md#release-checklist).
+  #646 — Add release-only Ubuntu 24.04 real-host upgrade gate to Release workflow and release
+  playbook.
+
 - Fixed: concurrent protocol-5 spool openers (such as `agc host upgrade` resuming a drained host
   while `agc tui` or `agc list` polls the spool in WAL mode) now serialize additive SQLite schema
   upgrades and backfills (`run_claims`, `claim_samples`, `run_preemptions`, `land_batches`,
