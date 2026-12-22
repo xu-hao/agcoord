@@ -409,10 +409,26 @@ def preparation_stage(row: Mapping[str, Any]) -> str | None:
     return [name for name, key in PREPARATION_STAGES if stages[key] is not None][-1]
 
 
+def local_image_prepare_blocker(row: Mapping[str, Any]) -> str | None:
+    """Return the preparing run ID when a queued row waits on local-image preparation."""
+    if row.get("status") != "queued":
+        return None
+    for blocker in row.get("blocked_by") or ():
+        if isinstance(blocker, str) and blocker.startswith("local-image-prepare:"):
+            return blocker.split(":", 1)[1]
+    return None
+
+
 def display_status(row: Mapping[str, Any]) -> str:
-    """The status a person reads: ``preparing (<stage>)`` for a placed job not yet running."""
+    """The status a person reads: ``preparing (<stage>)`` for a placed job not yet running,
+    or ``queued (image prepare)`` for a queued job waiting on local-image preparation.
+    """
     stage = preparation_stage(row)
-    return str(row["status"]) if stage is None else f"preparing ({stage})"
+    if stage is not None:
+        return f"preparing ({stage})"
+    if local_image_prepare_blocker(row) is not None:
+        return "queued (image prepare)"
+    return str(row["status"])
 
 
 def format_batch_history(
@@ -2983,7 +2999,7 @@ class CoordinatorClient:
         step: str | None = None,
         detail: str | None = None,
     ) -> str | None:
-        """Report that a local-image executor reached ``enter`` or ``unavailable``."""
+        """Report that a local-image executor reached ``prepared``, ``enter``, or ``unavailable``."""
         run_id = self._admitted_callback_run_id()
         self._ensure_broker(admitted_callback=True)
         owner_pid = os.getpid()

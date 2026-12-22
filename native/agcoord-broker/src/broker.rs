@@ -986,8 +986,15 @@ impl Broker {
         used: &BTreeMap<String, u64>,
         wake: &mut Wake,
     ) -> Result<Option<PreemptionPlan>> {
-        let Some(starving) = starving_row(&state.active, &state.queued, &self.local_runtime, used)
-        else {
+        let Some(starving) = starving_row(
+            &state.active,
+            &state.queued,
+            &self.local_runtime,
+            used,
+            &state.placed,
+            &state.batch_followers,
+            &state.local_images,
+        ) else {
             return Ok(None);
         };
         if starving.kind != "land" {
@@ -1134,6 +1141,9 @@ impl Broker {
                 &state.queued,
                 &self.local_runtime,
                 used,
+                &state.placed,
+                &state.batch_followers,
+                &state.local_images,
                 hold,
             );
             let Some((allowed_runtimes, required_capabilities)) =
@@ -1208,6 +1218,9 @@ impl Broker {
                     &state.queued,
                     &self.local_runtime,
                     used,
+                    &state.placed,
+                    &state.batch_followers,
+                    &state.local_images,
                     hold,
                 )
                 .is_empty()

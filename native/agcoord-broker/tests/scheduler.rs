@@ -20237,3 +20237,600 @@ exit {overflow_exit}
         assert_eq!(leftover, 0);
     }
 }
+
+fn submit_local_image(
+    state_dir: &Path,
+    run_id: &str,
+    repository: &str,
+    checkout: &Path,
+    resources: &[(&str, u64)],
+    environment: &[(&str, &str)],
+    command: Vec<String>,
+) -> Output {
+    let mut arguments = vec![
+        "submit".to_owned(),
+        "--state-dir".to_owned(),
+        state_argument(state_dir).to_owned(),
+        "--run-id".to_owned(),
+        run_id.to_owned(),
+        "--kind".to_owned(),
+        "check".to_owned(),
+        "--label".to_owned(),
+        format!("{run_id} label"),
+        "--repository-id".to_owned(),
+        repository.to_owned(),
+        "--repository".to_owned(),
+        repository.to_owned(),
+        "--worktree-id".to_owned(),
+        format!("worktree-{run_id}"),
+        "--checkout".to_owned(),
+        checkout.to_str().unwrap().to_owned(),
+        "--branch".to_owned(),
+        "ticket".to_owned(),
+        "--head".to_owned(),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        "--resource".to_owned(),
+        "jobs=1".to_owned(),
+        "--caller-pid".to_owned(),
+        std::process::id().to_string(),
+        "--local-image".to_owned(),
+    ];
+    for (name, units) in resources {
+        arguments.extend(["--resource".to_owned(), format!("{name}={units}")]);
+    }
+    for (name, value) in environment {
+        arguments.extend(["--env".to_owned(), format!("{name}={value}")]);
+    }
+    arguments.push("--".to_owned());
+    arguments.extend(command);
+    let refs: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    run(&refs)
+}
+
+fn write_fake_local_image_python(path: &Path) {
+    let image_id = "ab".repeat(32);
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+report() {{
+    '{broker}' local-image-stage \
+        --state-dir "$AGCOORD_STATE_DIR" \
+        --run-id "$AGCOORD_RUN_ID" \
+        --owner-pid $$ \
+        --owner-start-token "$token" \
+        "$@"
+}}
+if [ -n "${{PREP_ENTERED:-}}" ]; then
+    printf '%s\n' "$$" > "$PREP_ENTERED"
+fi
+if [ -n "${{PREP_RELEASE:-}}" ]; then
+    while [ ! -e "$PREP_RELEASE" ]; do
+        sleep 0.02
+    done
+fi
+if [ "${{PREP_FAIL:-0}}" = "1" ]; then
+    report --stage unavailable --step export --detail "simulated export failure"
+    exit 125
+fi
+report --stage prepared --image-id '{image_id}'
+report --stage enter --image-id '{image_id}'
+if [ -n "${{CMD_ENTERED:-}}" ]; then
+    : > "$CMD_ENTERED"
+fi
+if [ -n "${{CMD_RELEASE:-}}" ]; then
+    while [ ! -e "$CMD_RELEASE" ]; do
+        sleep 0.02
+    done
+fi
+exit 0
+"#,
+        broker = BROKER,
+        image_id = image_id,
+    );
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn start_local_image_broker(
+    directory: &TestDirectory,
+    capacities: &[(&str, u64)],
+    overflow_pools: Option<Value>,
+) -> (PathBuf, RunningBroker) {
+    let fixture_raw = directory.path().join("quota-fs");
+    fs::create_dir_all(&fixture_raw).unwrap();
+    let fixture = fs::canonicalize(&fixture_raw).unwrap();
+    let state = fixture.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let mut config = json!({
+        "bindings": {
+            "disk": {
+                "backend": "project-quota",
+                "kind": "storage",
+                "mode": "required",
+                "unit": "bytes"
+            },
+            "disk_inodes": {
+                "backend": "project-quota",
+                "kind": "inodes",
+                "mode": "required",
+                "unit": "inodes"
+            }
+        }
+    });
+    if let Some(pools) = overflow_pools {
+        config["overflow_pools"] = pools;
+    }
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let broker = RunningBroker::start_with_options(
+        &state,
+        capacities,
+        &[
+            "--project-quota-fixture",
+            fixture.to_str().unwrap(),
+            "--local-userns",
+            "available",
+        ],
+    );
+    (state, broker)
+}
+
+fn wait_for_path_while_live(state: &Path, run_id: &str, path: &Path) {
+    wait_for(|| {
+        if path.exists() {
+            return true;
+        }
+        let row = status(state, run_id);
+        let st = row["status"].as_str().unwrap_or("");
+        if matches!(st, "passed" | "failed" | "cancelled" | "interrupted") {
+            panic!(
+                "run {run_id} ended early ({st}) before creating {}: {row}",
+                path.display()
+            );
+        }
+        false
+    });
+}
+
+#[test]
+fn local_image_preparation_queues_same_repo_without_claims_and_wakes_on_prepared() {
+    let directory = TestDirectory::new("local-image-prepare-queues");
+    let checkout_a = directory.path().join("repo-a");
+    let checkout_b = directory.path().join("repo-b");
+    fs::create_dir_all(&checkout_a).unwrap();
+    fs::create_dir_all(&checkout_b).unwrap();
+    let fake_py = directory.path().join("fake-local-image-python");
+    write_fake_local_image_python(&fake_py);
+    let fake_py_str = fake_py.to_str().unwrap();
+
+    let (state, _broker) = start_local_image_broker(
+        &directory,
+        &[
+            ("jobs", 4),
+            ("cpu", 4),
+            ("memory", 4096),
+            ("disk", 64 * 1024 * 1024),
+            ("disk_inodes", 4096),
+        ],
+        None,
+    );
+
+    let prep1_entered = directory.path().join("prep1-entered");
+    let prep1_release = directory.path().join("prep1-release");
+    let cmd1_entered = directory.path().join("cmd1-entered");
+    let cmd1_release = directory.path().join("cmd1-release");
+    let cmd2_entered = directory.path().join("cmd2-entered");
+    let cmd2_release = directory.path().join("cmd2-release");
+    let _release = ReleaseFiles(vec![
+        prep1_release.clone(),
+        cmd1_release.clone(),
+        cmd2_release.clone(),
+    ]);
+
+    let first = submit_local_image(
+        &state,
+        "img-a-1",
+        "repo-a",
+        &checkout_a,
+        &[
+            ("cpu", 1),
+            ("memory", 1024),
+            ("disk", 8 * 1024 * 1024),
+            ("disk_inodes", 256),
+        ],
+        &[
+            ("_AGCOORD_LOCAL_IMAGE_PYTHON", fake_py_str),
+            ("PREP_ENTERED", prep1_entered.to_str().unwrap()),
+            ("PREP_RELEASE", prep1_release.to_str().unwrap()),
+            ("CMD_ENTERED", cmd1_entered.to_str().unwrap()),
+            ("CMD_RELEASE", cmd1_release.to_str().unwrap()),
+        ],
+        vec!["true".to_owned()],
+    );
+    assert!(first.status.success(), "{first:?}");
+    wait_for_path_while_live(&state, "img-a-1", &prep1_entered);
+
+    // Second local-image job for the same repo must stay queued without holding claims.
+    let second = submit_local_image(
+        &state,
+        "img-a-2",
+        "repo-a",
+        &checkout_a,
+        &[
+            ("cpu", 1),
+            ("memory", 1024),
+            ("disk", 8 * 1024 * 1024),
+            ("disk_inodes", 256),
+        ],
+        &[
+            ("_AGCOORD_LOCAL_IMAGE_PYTHON", fake_py_str),
+            ("CMD_ENTERED", cmd2_entered.to_str().unwrap()),
+            ("CMD_RELEASE", cmd2_release.to_str().unwrap()),
+        ],
+        vec!["true".to_owned()],
+    );
+    assert!(second.status.success(), "{second:?}");
+
+    wait_for(|| {
+        let row = status(&state, "img-a-2");
+        row["status"] == "queued" && row["blocked_by"] == json!(["local-image-prepare:img-a-1"])
+    });
+    let snap = snapshot(&state).unwrap();
+    assert_eq!(snap["allocations"]["jobs"], 1, "{snap}");
+    assert_eq!(snap["allocations"]["cpu"], 1, "{snap}");
+    assert_eq!(snap["allocations"]["memory"], 1024, "{snap}");
+    assert_eq!(snap["allocations"]["disk"], 8 * 1024 * 1024, "{snap}");
+    assert_eq!(snap["allocations"]["disk_inodes"], 256, "{snap}");
+
+    // Unrelated native job in repo-a and local-image job in repo-b both schedule immediately.
+    let native_a = submit_with_resources(
+        &state,
+        &Submission {
+            run_id: "native-a",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout_a,
+            command: vec!["true".to_owned()],
+            gate_run_id: None,
+        },
+        &[("cpu", 1), ("memory", 512)],
+    );
+    assert!(native_a.status.success());
+    let img_b = submit_local_image(
+        &state,
+        "img-b-1",
+        "repo-b",
+        &checkout_b,
+        &[
+            ("cpu", 1),
+            ("memory", 512),
+            ("disk", 8 * 1024 * 1024),
+            ("disk_inodes", 256),
+        ],
+        &[("_AGCOORD_LOCAL_IMAGE_PYTHON", fake_py_str)],
+        vec!["true".to_owned()],
+    );
+    assert!(img_b.status.success());
+    wait_status(&state, "native-a", "passed");
+    wait_status(&state, "img-b-1", "passed");
+
+    // Still queued with zero claims while img-a-1 is preparing.
+    assert_eq!(status(&state, "img-a-2")["status"], "queued");
+
+    // Release preparation on img-a-1 while keeping img-a-1's command running:
+    // img-a-2 must start immediately and run concurrently with img-a-1!
+    fs::write(&prep1_release, "go").unwrap();
+    wait_for(|| cmd1_entered.exists() && cmd2_entered.exists());
+    assert_eq!(status(&state, "img-a-1")["status"], "running");
+    assert_eq!(status(&state, "img-a-2")["status"], "running");
+
+    fs::write(&cmd1_release, "done").unwrap();
+    fs::write(&cmd2_release, "done").unwrap();
+    wait_status(&state, "img-a-1", "passed");
+    wait_status(&state, "img-a-2", "passed");
+}
+
+#[test]
+fn local_image_preparation_hold_clears_on_unavailable_cancel_and_sigkill() {
+    for mode in ["unavailable", "cancel", "sigkill"] {
+        let directory = TestDirectory::new(&format!("local-image-prepare-{mode}"));
+        let checkout = directory.path().join("repo-a");
+        fs::create_dir_all(&checkout).unwrap();
+        let fake_py = directory.path().join("fake-local-image-python");
+        write_fake_local_image_python(&fake_py);
+        let fake_py_str = fake_py.to_str().unwrap();
+
+        let (state, _broker) = start_local_image_broker(
+            &directory,
+            &[
+                ("jobs", 2),
+                ("cpu", 2),
+                ("disk", 64 * 1024 * 1024),
+                ("disk_inodes", 4096),
+            ],
+            None,
+        );
+
+        let prep1_entered = directory.path().join("prep1-entered");
+        let prep1_release = directory.path().join("prep1-release");
+        let _release = ReleaseFiles(vec![prep1_release.clone()]);
+
+        let mut env1 = vec![
+            ("_AGCOORD_LOCAL_IMAGE_PYTHON", fake_py_str),
+            ("PREP_ENTERED", prep1_entered.to_str().unwrap()),
+            ("PREP_RELEASE", prep1_release.to_str().unwrap()),
+        ];
+        if mode == "unavailable" {
+            env1.push(("PREP_FAIL", "1"));
+        }
+        let first = submit_local_image(
+            &state,
+            "prep-first",
+            "repo-a",
+            &checkout,
+            &[("cpu", 1), ("disk", 8 * 1024 * 1024), ("disk_inodes", 256)],
+            &env1,
+            vec!["true".to_owned()],
+        );
+        assert!(first.status.success(), "{mode}: {first:?}");
+        wait_for_path_while_live(&state, "prep-first", &prep1_entered);
+
+        let second = submit_local_image(
+            &state,
+            "prep-second",
+            "repo-a",
+            &checkout,
+            &[("cpu", 1), ("disk", 8 * 1024 * 1024), ("disk_inodes", 256)],
+            &[("_AGCOORD_LOCAL_IMAGE_PYTHON", fake_py_str)],
+            vec!["true".to_owned()],
+        );
+        assert!(second.status.success(), "{mode}: {second:?}");
+        wait_for(|| {
+            status(&state, "prep-second")["blocked_by"] == json!(["local-image-prepare:prep-first"])
+        });
+
+        match mode {
+            "unavailable" => {
+                fs::write(&prep1_release, "fail-now").unwrap();
+                let first_end = wait_status(&state, "prep-first", "failed");
+                assert_eq!(first_end["failure_reason"], "local-image-unavailable");
+            }
+            "cancel" => {
+                let cancelled = run(&[
+                    "cancel",
+                    "--state-dir",
+                    state_argument(&state),
+                    "--run-id",
+                    "prep-first",
+                ]);
+                assert!(cancelled.status.success());
+                wait_status(&state, "prep-first", "cancelled");
+            }
+            "sigkill" => {
+                let pid: u32 = fs::read_to_string(&prep1_entered)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                signal_process(pid, "-KILL");
+                wait_for(|| status(&state, "prep-first")["status"] != "running");
+            }
+            _ => unreachable!(),
+        }
+
+        // Second job must wake and pass in every mode (never stranded).
+        let second_end = wait_status(&state, "prep-second", "passed");
+        assert_eq!(second_end["exit_status"], 0, "{mode}: {second_end}");
+    }
+}
+
+#[test]
+fn local_image_preparation_does_not_block_overflow_to_idle_pool() {
+    let directory = TestDirectory::new("local-image-prepare-overflow");
+    let checkout = directory.path().join("repo-a");
+    fs::create_dir_all(&checkout).unwrap();
+    let fake_py = directory.path().join("fake-local-image-python");
+    write_fake_local_image_python(&fake_py);
+    let fake_py_str = fake_py.to_str().unwrap();
+
+    let pool_exec = directory.path().join("pool-exec");
+    fs::write(
+        &pool_exec,
+        format!(
+            "#!/bin/sh\ntoken=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)\n\
+             '{broker}' overflow-stage --state-dir \"$AGCOORD_STATE_DIR\" \
+             --run-id \"$AGCOORD_RUN_ID\" --owner-pid $$ --owner-start-token \"$token\" \
+             --stage running\nexit 0\n",
+            broker = BROKER,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&pool_exec, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (state, _broker) = start_local_image_broker(
+        &directory,
+        &[
+            ("jobs", 2),
+            ("cpu", 2),
+            ("disk", 64 * 1024 * 1024),
+            ("disk_inodes", 4096),
+        ],
+        Some(json!([{
+            "name": "remote-pool",
+            "capacities": {"jobs": 2, "cpu": 2, "disk": 64 * 1024 * 1024, "disk_inodes": 4096},
+            "executor": [pool_exec],
+            "wait_threshold": 0,
+            "max_start_wait": 30,
+            "max_runtime": 60
+        }])),
+    );
+
+    let prep1_entered = directory.path().join("prep1-entered");
+    let prep1_release = directory.path().join("prep1-release");
+    let _release = ReleaseFiles(vec![prep1_release.clone()]);
+
+    let first = submit_local_image(
+        &state,
+        "local-prep",
+        "repo-a",
+        &checkout,
+        &[("cpu", 1), ("disk", 8 * 1024 * 1024), ("disk_inodes", 256)],
+        &[
+            ("_AGCOORD_LOCAL_IMAGE_PYTHON", fake_py_str),
+            ("_AGCOORD_RUNTIMES", r#"["local"]"#),
+            ("PREP_ENTERED", prep1_entered.to_str().unwrap()),
+            ("PREP_RELEASE", prep1_release.to_str().unwrap()),
+        ],
+        vec!["true".to_owned()],
+    );
+    assert!(first.status.success(), "{first:?}");
+    wait_for_path_while_live(&state, "local-prep", &prep1_entered);
+
+    // Overflow-eligible local-image job overflows to remote-pool while local prepares!
+    let second = submit_local_image(
+        &state,
+        "overflow-second",
+        "repo-a",
+        &checkout,
+        &[("cpu", 1), ("disk", 8 * 1024 * 1024), ("disk_inodes", 256)],
+        &[
+            ("_AGCOORD_LOCAL_IMAGE_PYTHON", fake_py_str),
+            ("_AGCOORD_OVERFLOW", "1"),
+        ],
+        vec!["true".to_owned()],
+    );
+    assert!(second.status.success(), "{second:?}");
+    let second_end = wait_status(&state, "overflow-second", "passed");
+    assert_eq!(second_end["pool"], "remote-pool", "{second_end}");
+    assert_eq!(second_end["local_image"], false, "{second_end}");
+
+    fs::write(&prep1_release, "done").unwrap();
+    wait_status(&state, "local-prep", "passed");
+}
+
+#[test]
+fn local_image_preparation_suppresses_starving_preemption_and_clears_on_preempt() {
+    let directory = TestDirectory::new("local-image-prepare-preempt");
+    let checkout = directory.path().join("repo-a");
+    fs::create_dir_all(&checkout).unwrap();
+    let fake_py = directory.path().join("fake-local-image-python");
+    write_fake_local_image_python(&fake_py);
+    let fake_py_str = fake_py.to_str().unwrap();
+
+    // 2 CPUs total: `prep-first` takes 1 CPU, `native-filler` takes 1 CPU;
+    // an older `img-waiting` needing 2 CPUs + local-image waits on both
+    // `local-image-prepare:prep-first` and `resource:cpu`, so it must NOT become
+    // `starving_row` and preempt `native-filler` while `prep-first` prepares.
+    let fixture_raw = directory.path().join("quota-fs");
+    fs::create_dir_all(&fixture_raw).unwrap();
+    let fixture = fs::canonicalize(&fixture_raw).unwrap();
+    let state = fixture.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        state.join("config.json"),
+        serde_json::to_vec(&json!({
+            "preempt_after": 0,
+            "bindings": {
+                "disk": {
+                    "backend": "project-quota",
+                    "kind": "storage",
+                    "mode": "required",
+                    "unit": "bytes"
+                },
+                "disk_inodes": {
+                    "backend": "project-quota",
+                    "kind": "inodes",
+                    "mode": "required",
+                    "unit": "inodes"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let _broker = RunningBroker::start_with_options(
+        &state,
+        &[
+            ("jobs", 4),
+            ("cpu", 2),
+            ("disk", 64 * 1024 * 1024),
+            ("disk_inodes", 4096),
+        ],
+        &[
+            "--project-quota-fixture",
+            fixture.to_str().unwrap(),
+            "--local-userns",
+            "available",
+        ],
+    );
+
+    let prep_entered = directory.path().join("prep-entered");
+    let prep_release = directory.path().join("prep-release");
+    let filler_entered = directory.path().join("filler-entered");
+    let filler_release = directory.path().join("filler-release");
+    let _release = ReleaseFiles(vec![prep_release.clone(), filler_release.clone()]);
+
+    let prep = submit_local_image(
+        &state,
+        "prep-first",
+        "repo-a",
+        &checkout,
+        &[("cpu", 1), ("disk", 8 * 1024 * 1024), ("disk_inodes", 256)],
+        &[
+            ("_AGCOORD_LOCAL_IMAGE_PYTHON", fake_py_str),
+            ("PREP_ENTERED", prep_entered.to_str().unwrap()),
+            ("PREP_RELEASE", prep_release.to_str().unwrap()),
+        ],
+        vec!["true".to_owned()],
+    );
+    assert!(prep.status.success(), "{prep:?}");
+    wait_for_path_while_live(&state, "prep-first", &prep_entered);
+
+    // Older local-image job needing 2 CPUs: blocked by both `local-image-prepare:prep-first`
+    // and `resource:cpu`, so it must NOT preempt a later check while `prep-first` prepares.
+    let waiting_img = submit_local_image(
+        &state,
+        "img-waiting",
+        "repo-a",
+        &checkout,
+        &[("cpu", 2), ("disk", 8 * 1024 * 1024), ("disk_inodes", 256)],
+        &[("_AGCOORD_LOCAL_IMAGE_PYTHON", fake_py_str)],
+        vec!["true".to_owned()],
+    );
+    assert!(waiting_img.status.success(), "{waiting_img:?}");
+    wait_for(|| {
+        let blockers = status(&state, "img-waiting")["blocked_by"].clone();
+        blockers == json!(["local-image-prepare:prep-first", "resource:cpu"])
+    });
+
+    // Later native check takes the remaining 1 CPU and is NOT preempted while `prep-first` prepares.
+    let filler = submit_with_resources(
+        &state,
+        &Submission {
+            run_id: "native-filler",
+            kind: "check",
+            repository: "repo-other",
+            checkout: &checkout,
+            command: blocking_command(&filler_entered, &filler_release, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 1)],
+    );
+    assert!(filler.status.success(), "{filler:?}");
+    wait_for_path_while_live(&state, "native-filler", &filler_entered);
+    assert_eq!(status(&state, "native-filler")["cancel_requested"], false);
+    assert_eq!(status(&state, "prep-first")["cancel_requested"], false);
+
+    // Once `prep-first` finishes preparing and exits, `img-waiting` lacks only `resource:cpu`
+    // and preempts `native-filler` cleanly!
+    fs::write(&prep_release, "go").unwrap();
+    wait_status(&state, "prep-first", "passed");
+    wait_for(|| status(&state, "native-filler")["status"] == "queued");
+    wait_status(&state, "img-waiting", "passed");
+    fs::write(&filler_release, "done").unwrap();
+    wait_status(&state, "native-filler", "passed");
+}

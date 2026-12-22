@@ -27,6 +27,14 @@ pub struct RunLocalImage {
     pub failed_detail: Option<String>,
 }
 
+impl RunLocalImage {
+    /// True while a running local-image job has not yet finished preparing its image
+    /// (neither `prepared`, `enter`, nor `unavailable` has been recorded).
+    pub fn is_preparing(&self) -> bool {
+        self.stage.is_none()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LocalImageStageRequest {
     pub run_id: String,
@@ -384,6 +392,7 @@ mod tests {
         let rec = load(&conn, "check-1").unwrap().unwrap();
         assert_eq!(rec.stage.as_deref(), Some("prepared"));
         assert_eq!(rec.image_id.as_deref(), Some(img_a.as_str()));
+        assert!(!rec.is_preparing());
 
         record_stage(
             &conn,
@@ -423,6 +432,7 @@ mod tests {
         assert_eq!(reset.image_id, None);
         assert_eq!(reset.stage, None);
         assert_eq!(reset.failed_step, None);
+        assert!(reset.is_preparing());
     }
 
     #[test]

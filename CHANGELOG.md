@@ -5,6 +5,16 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: while one admitted local-image job for a repository is still preparing its image (before
+  reporting `prepared`, `enter`, or `unavailable`), subsequent local-image jobs for that same
+  repository on this machine remain `queued` without holding CPU, memory, or scratch claims.
+  `agc list`, `agc show`, `--json`, and `agc tui` report the wait (`local-image-prepare:<run_id>`
+  in `blocked_by`, `queued (image prepare)` in formatted status output). Unrelated repositories
+  and native jobs continue scheduling normally, and overflow-eligible local-image jobs can still
+  overflow to an available pool while local prepares. As soon as preparation finishes (even while
+  the preparing job's command is still running), fails, is cancelled, is preempted, or the worker
+  dies, waiting jobs become eligible to schedule immediately and are never stranded. #629 — Keep
+  local-image jobs queued without holding claims while another job prepares the image.
 - New: `agcoord.toml` (and `[tool.agcoord]` in `pyproject.toml`) now supports
   `local_image = true|false` under `[gate]` and `[run]`, plus `[run] environment = [...]` for
   submitter variables forwarded into local-image checks (`PATH` and `HOME` still come from the

@@ -201,6 +201,10 @@ export)
         echo "simulated export failure" >&2
         exit 1
     fi
+    if [ -e "$here/fail-export-run" ] && [ "${AGCOORD_RUN_ID:-}" = "$(cat "$here/fail-export-run")" ]; then
+        echo "simulated export failure for $AGCOORD_RUN_ID" >&2
+        exit 1
+    fi
     cat "$here/rootfs.tar"
     ;;
 *)
@@ -2750,5 +2754,404 @@ def test_batch_member_reuse_full_checks_image_id(tmp_path: Path):
         assert "MEMBER_GATE VER=v2 BAD=no\n" in _log_text(client, r4)
     finally:
         running.stop()
+
+
+# --- Step 4 (#629): zero-claim queueing during repository image preparation ---
+
+GATED_FAKE_DOCKER = """#!/bin/sh
+here=$(dirname "$0")
+printf '%s\\n' "$1" >>"$here/calls"
+case "$1" in
+image)
+    cat "$here/image.json"
+    ;;
+create)
+    exit 0
+    ;;
+rm)
+    exit 0
+    ;;
+export)
+    if [ -e "$here/export-gate" ]; then
+        printf '%s\\n' "$$" > "$here/export-started"
+        while [ ! -e "$here/export-release" ]; do
+            sleep 0.02
+        done
+    fi
+    if [ -e "$here/fail-export" ]; then
+        echo "simulated export failure" >&2
+        exit 1
+    fi
+    if [ -e "$here/fail-export-run" ] && [ "${AGCOORD_RUN_ID:-}" = "$(cat "$here/fail-export-run")" ]; then
+        echo "simulated export failure for $AGCOORD_RUN_ID" >&2
+        exit 1
+    fi
+    cat "$here/rootfs.tar"
+    ;;
+*)
+    exit 0
+    ;;
+esac
+"""
+
+
+def _make_gated_fake_docker(
+    root: Path,
+    *,
+    name: str = "fake-docker",
+    image_id: str = IMAGE_ID,
+    gate_export: bool = False,
+    fail_export: bool = False,
+) -> Path:
+    tool_dir = root / name
+    tool_dir.mkdir(parents=True, exist_ok=True)
+    docker = tool_dir / "docker"
+    docker.write_text(GATED_FAKE_DOCKER, encoding="utf-8")
+    docker.chmod(0o755)
+    _build_minimal_rootfs_tar(tool_dir / "rootfs.tar")
+    image_doc = [
+        {
+            "Id": f"sha256:{image_id}",
+            "Size": (tool_dir / "rootfs.tar").stat().st_size,
+            "Config": {
+                "Env": ["PATH=/image/bin:/bin", "FROM_IMAGE=yes"],
+                "User": "builder",
+                "WorkingDir": "/",
+            },
+        }
+    ]
+    (tool_dir / "image.json").write_text(json.dumps(image_doc), encoding="utf-8")
+    if gate_export:
+        (tool_dir / "export-gate").write_text("1\n", encoding="utf-8")
+    if fail_export:
+        (tool_dir / "fail-export").write_text("1\n", encoding="utf-8")
+    return tool_dir
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_prepare_queues_second_job_without_claims_and_reports_in_cli_json_and_tui(
+    tmp_path: Path,
+):
+    running, client, state, _fixture = _start_scratch_broker(
+        tmp_path,
+        capacities={
+            "jobs": 4,
+            "cpu": 4,
+            "disk": 64 * 1024 * 1024,
+            "disk_inodes": 4096,
+        },
+    )
+    tool_dir_a = _make_gated_fake_docker(
+        tmp_path, name="fake-docker-a", image_id="aa" * 32, gate_export=True
+    )
+    tool_dir_b = _make_gated_fake_docker(
+        tmp_path, name="fake-docker-b", image_id="bb" * 32, gate_export=False
+    )
+    repo_a = _init_repo(tmp_path / "repo-a", overflow_config={"image": "toolchain:a"})
+    repo_b = _init_repo(tmp_path / "repo-b", overflow_config={"image": "toolchain:b"})
+    claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+    try:
+        # Pre-cache repo-b's image so repo-b can run without waiting on the store unpack lock
+        # while repo-a's first job is paused mid-export.
+        warm_b = client.submit(
+            ["/bin/true"],
+            checkout=str(repo_b),
+            label="warm image b",
+            resources=claims,
+            environment=_submit_env(tool_dir_b),
+            local_image=True,
+        )
+        assert wait(client, warm_b)["status"] == "passed"
+
+        # First local-image job enters export and pauses before finishing preparation.
+        first_id = client.submit(
+            [
+                "/bin/sh",
+                "-c",
+                "touch /workspace/cmd1-entered; while [ ! -e /workspace/cmd1-release ]; do sleep 0.02; done",
+            ],
+            checkout=str(repo_a),
+            label="prepare image a",
+            resources=claims,
+            environment=_submit_env(tool_dir_a),
+            local_image=True,
+        )
+        wait_for(lambda: (tool_dir_a / "export-started").exists(), "first job did not start export")
+
+        # Second local-image job for the same repo stays queued holding zero claims.
+        second_id = client.submit(
+            [
+                "/bin/sh",
+                "-c",
+                "touch /workspace/cmd2-entered; while [ ! -e /workspace/cmd2-release ]; do sleep 0.02; done",
+            ],
+            checkout=str(repo_a),
+            label="queued behind image a",
+            resources=claims,
+            environment=_submit_env(tool_dir_a),
+            local_image=True,
+        )
+        wait_for(
+            lambda: client.status(second_id)["blocked_by"] == [f"local-image-prepare:{first_id}"],
+            "second job did not report local-image-prepare blocker",
+        )
+
+        snap = client.snapshot()
+        assert snap["allocations"]["jobs"] == 1
+        assert snap["allocations"]["cpu"] == 1
+        assert snap["allocations"]["disk"] == 8 * 1024 * 1024
+        assert snap["allocations"]["disk_inodes"] == 256
+        queued_row = next(r for r in snap["queued"] if r["run_id"] == second_id)
+        assert queued_row["status"] == "queued"
+        assert queued_row["blocked_by"] == [f"local-image-prepare:{first_id}"]
+
+        # Verify CLI `agc list`, `agc show`, `--json`, and TUI visibility.
+        list_buf = io.StringIO()
+        with contextlib.redirect_stdout(list_buf):
+            assert cli.main(["list", "--state-dir", str(state)]) == 0
+        list_out = list_buf.getvalue()
+        assert "queued (image prepare)" in list_out, list_out
+
+        list_json_buf = io.StringIO()
+        with contextlib.redirect_stdout(list_json_buf):
+            assert cli.main(["list", "--json", "--state-dir", str(state)]) == 0
+        list_json = json.loads(list_json_buf.getvalue())
+        listed_second = next(r for r in list_json["queued"] if r["run_id"] == second_id)
+        assert listed_second["blocked_by"] == [f"local-image-prepare:{first_id}"]
+
+        show_buf = io.StringIO()
+        with contextlib.redirect_stdout(show_buf):
+            assert cli.main(["show", "--state-dir", str(state), second_id]) == 0
+        show_out = show_buf.getvalue()
+        assert "Status: queued (image prepare)" in show_out, show_out
+        assert f"Blocked by: local-image-prepare:{first_id}" in show_out, show_out
+
+        show_json_buf = io.StringIO()
+        with contextlib.redirect_stdout(show_json_buf):
+            assert cli.main(["show", "--json", "--state-dir", str(state), second_id]) == 0
+        show_json = json.loads(show_json_buf.getvalue())
+        assert show_json["status"] == "queued"
+        assert show_json["blocked_by"] == [f"local-image-prepare:{first_id}"]
+
+        assert tui._state_cell(queued_row).plain == "queued"
+        detail_lines = tui._detail(queued_row).splitlines()
+        assert len(detail_lines) == 10
+        assert len(detail_lines[8]) <= 78, detail_lines[8]
+        assert f"local-image-prepare:{first_id}" in detail_lines[2]
+        modal = tui._modal_detail(queued_row)
+        assert "Status: queued (image prepare)" in modal
+        assert f"Blocked by: local-image-prepare:{first_id}" in modal
+
+        # Unrelated native job in repo-a and local-image job in repo-b schedule immediately.
+        native_a = client.submit(
+            ["/bin/true"],
+            checkout=str(repo_a),
+            label="native repo-a",
+            resources={"cpu": 1},
+            local_image=False,
+        )
+        other_repo = client.submit(
+            ["/bin/true"],
+            checkout=str(repo_b),
+            label="local-image repo-b",
+            resources=claims,
+            environment=_submit_env(tool_dir_b),
+            local_image=True,
+        )
+        assert wait(client, native_a)["status"] == "passed"
+        assert wait(client, other_repo)["status"] == "passed"
+        assert client.status(second_id)["status"] == "queued"
+
+        # Release export on first job while keeping first job's command running:
+        # second job must start immediately and run concurrently with first!
+        (tool_dir_a / "export-release").write_text("go\n", encoding="utf-8")
+        wait_for(
+            lambda: (repo_a / "cmd1-entered").exists() and (repo_a / "cmd2-entered").exists(),
+            "second job did not start concurrently once first finished preparing",
+        )
+        assert client.status(first_id)["status"] == "running"
+        assert client.status(second_id)["status"] == "running"
+
+        (repo_a / "cmd1-release").write_text("done\n", encoding="utf-8")
+        (repo_a / "cmd2-release").write_text("done\n", encoding="utf-8")
+        assert wait(client, first_id)["status"] == "passed"
+        assert wait(client, second_id)["status"] == "passed"
+    finally:
+        (tool_dir_a / "export-release").write_text("cleanup\n", encoding="utf-8")
+        (repo_a / "cmd1-release").write_text("cleanup\n", encoding="utf-8")
+        (repo_a / "cmd2-release").write_text("cleanup\n", encoding="utf-8")
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+@pytest.mark.parametrize("mode", ["unavailable", "cancel", "sigkill"])
+def test_local_image_prepare_hold_clears_on_failure_cancellation_and_sigkill(
+    tmp_path: Path, mode: str
+):
+    running, client, _state, _fixture = _start_scratch_broker(
+        tmp_path,
+        capacities={
+            "jobs": 2,
+            "cpu": 2,
+            "disk": 64 * 1024 * 1024,
+            "disk_inodes": 4096,
+        },
+    )
+    tool_dir = _make_gated_fake_docker(
+        tmp_path,
+        name=f"fake-docker-{mode}",
+        image_id="cc" * 32,
+        gate_export=True,
+        fail_export=False,
+    )
+    repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:c"})
+    claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+    try:
+        first_id = client.submit(
+            ["/bin/true"],
+            checkout=str(repo),
+            label=f"first {mode}",
+            resources=claims,
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        if mode == "unavailable":
+            # Key the simulated failure to `first_id` only, so `second_id` succeeds on
+            # attempt 1 with zero timing race against `first_id` exiting.
+            (tool_dir / "fail-export-run").write_text(f"{first_id}\n", encoding="utf-8")
+        wait_for(lambda: (tool_dir / "export-started").exists(), "first job did not start export")
+
+        second_id = client.submit(
+            ["/bin/true"],
+            checkout=str(repo),
+            label=f"second {mode}",
+            resources=claims,
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        wait_for(
+            lambda: client.status(second_id)["blocked_by"] == [f"local-image-prepare:{first_id}"],
+            "second job did not wait on first job's preparation",
+        )
+
+        if mode == "unavailable":
+            (tool_dir / "export-gate").unlink()
+            (tool_dir / "export-release").write_text("fail\n", encoding="utf-8")
+            first_row = wait(client, first_id)
+            assert first_row["status"] == "failed"
+            assert first_row["failure_reason"] == "local-image-unavailable"
+        elif mode == "cancel":
+            (tool_dir / "export-gate").unlink()
+            client.cancel(first_id, reason="abort prepare")
+            first_row = wait(client, first_id)
+            assert first_row["status"] == "cancelled"
+        elif mode == "sigkill":
+            (tool_dir / "export-gate").unlink()
+            worker_pid = client.status(first_id)["worker_pid"]
+            assert isinstance(worker_pid, int) and worker_pid > 0
+            os.kill(worker_pid, signal.SIGKILL)
+            first_row = wait(client, first_id)
+            assert first_row["status"] in {"failed", "interrupted"}
+
+        second_row = wait(client, second_id)
+        assert second_row["status"] == "passed", _log_text(client, second_id)
+    finally:
+        (tool_dir / "export-release").write_text("cleanup\n", encoding="utf-8")
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_prepare_does_not_block_overflow_to_available_pool(tmp_path: Path):
+    fixture = tmp_path / "quota-fs"
+    state = fixture / "state"
+    state.mkdir(parents=True)
+    fake_pool_exec = tmp_path / "fake-pool-executor"
+    fake_pool_exec.write_text(
+        f"#!{sys.executable}\n"
+        "from agcoord.overflow_image import report_stage\n"
+        "report_stage('running', lambda _m: None)\n"
+        "print('OVERFLOWED_WHILE_LOCAL_PREPARED', flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_pool_exec.chmod(0o755)
+    write_broker_config(
+        state,
+        bindings={
+            "disk": {
+                "backend": "project-quota",
+                "kind": "storage",
+                "mode": "required",
+                "unit": "bytes",
+            },
+            "disk_inodes": {
+                "backend": "project-quota",
+                "kind": "inodes",
+                "mode": "required",
+                "unit": "inodes",
+            },
+        },
+        overflow_pools=[
+            {
+                "name": "remote-pool",
+                "capacities": {
+                    "jobs": 2,
+                    "cpu": 2,
+                    "disk": 32 * 1024 * 1024,
+                    "disk_inodes": 1024,
+                },
+                "executor": [str(fake_pool_exec)],
+                "wait_threshold": 0,
+                "max_start_wait": 30,
+                "max_runtime": 60,
+            }
+        ],
+    )
+    running = RunningCoordinator(
+        state,
+        capacities={"jobs": 2, "cpu": 2, "disk": 32 * 1024 * 1024, "disk_inodes": 1024},
+        options=["--project-quota-fixture", str(fixture), "--local-userns", "available"],
+    )
+    client = running.start()
+    tool_dir = _make_gated_fake_docker(
+        tmp_path, name="fake-docker-ovf", image_id="dd" * 32, gate_export=True
+    )
+    repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:d"})
+    claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+    try:
+        # First job prepares locally (with overflow disabled so it stays local).
+        first_id = client.submit(
+            ["/bin/true"],
+            checkout=str(repo),
+            label="local prepare",
+            resources=claims,
+            environment=_submit_env(tool_dir),
+            overflow=False,
+            local_image=True,
+        )
+        wait_for(lambda: (tool_dir / "export-started").exists(), "first job did not start export")
+
+        # Second job has local_image=True and overflow=True: must overflow immediately
+        # to remote-pool instead of waiting behind local image preparation!
+        second_id = client.submit(
+            ["/bin/true"],
+            checkout=str(repo),
+            label="overflow eligible",
+            resources=claims,
+            environment=_submit_env(tool_dir),
+            overflow=True,
+            local_image=True,
+        )
+        second_row = wait(client, second_id)
+        assert second_row["status"] == "passed", _log_text(client, second_id)
+        assert second_row["pool"] == "remote-pool"
+        assert second_row["local_image"] is False
+        assert "OVERFLOWED_WHILE_LOCAL_PREPARED" in _log_text(client, second_id)
+
+        (tool_dir / "export-release").write_text("done\n", encoding="utf-8")
+        assert wait(client, first_id)["status"] == "passed"
+    finally:
+        (tool_dir / "export-release").write_text("cleanup\n", encoding="utf-8")
+        running.stop()
+
 
 

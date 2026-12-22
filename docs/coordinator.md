@@ -1648,9 +1648,22 @@ leave no process, mount, or scratch behind.
   reason.
 - **Broker compatibility:** an older broker that does not advertise local-image support is refused
   cleanly by the client (`broker-local-image-unsupported`) rather than silently running natively.
-- **Visibility:** `agc show`, `agc --json show`, `agc --json list`, and `agc tui` report whether a
-  local job ran natively or in a local image (`local_image`) and record its content ID
-  (`local_image_id`).
+- **Queueing during image preparation:** while one admitted local-image job for a repository is
+  still preparing its image (before it reaches `prepared`, `enter`, or `unavailable`), subsequent
+  local-image jobs targeting that same repository on this machine remain `queued` without holding
+  CPU, memory, or scratch claims, and report `local-image-prepare:<run_id>` in `blocked_by`
+  (`agc show`, `agc --json show`, `agc --json list`, and `agc tui`), with `agc list`, `agc show`,
+  and the `agc tui` detail modal displaying `queued (image prepare)`. Native jobs for the same
+  repository and jobs for other repositories continue to schedule normally, and overflow-eligible
+  local-image jobs are not blocked from overflowing to an available pool while this machine
+  prepares the image. As soon as the preparing job finishes preparation (even while its command
+  is still running), fails (`local-image-unavailable`), is cancelled, is preempted, or its worker
+  exits abruptly, the hold clears immediately so queued local-image jobs schedule without ever
+  being stranded.
+- **Visibility:** `agc list`, `agc show`, `agc --json show`, `agc --json list`, and `agc tui`
+  report whether a local job ran natively or in a local image (`local_image`), record its content
+  ID (`local_image_id`), and show when a queued job is waiting on image preparation
+  (`local-image-prepare:<run_id>` in `blocked_by`, `queued (image prepare)` in status output).
 
 ### Delegated cgroup v2 lifecycle
 
