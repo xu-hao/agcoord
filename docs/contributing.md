@@ -122,6 +122,67 @@ includes the documentation build's requirements), and
 needs `CARGO_HOME` and `RUSTUP_HOME` too, which this repository does not declare. Gates batch only
 when the declared values are equal, so lands submitted with different `PATH`s gate one at a time.
 
+To let queued `agc land` requests from different worktrees [share a batch gate](coordinator.md#one-gate-environment-per-batch),
+point every shell's `PATH` at one shared virtual environment (for example
+`$HOME/.venvs/agcoord/bin` ahead of `$HOME/.cargo/bin`) instead of a per-worktree virtual
+environment. Because `[gate] command` prepends `PYTHONPATH="$PWD/src"` and clears
+`AGCOORD_TEST_NATIVE_BROKER`, each gate imports `agcoord` from the tree being gated and
+compiles its own broker rather than testing the checkout that populated the virtual
+environment. Re-run `python -m pip install -e '.[test]'` in that shared environment whenever
+`pyproject.toml` dependencies, entry points, or `src/agcoord/__init__.py`'s `__version__`
+change, because `tests/test_distribution.py` checks the installed distribution metadata
+through `importlib.metadata`.
+
+### Why this repository's gate stays native
+
+`agcoord.toml` keeps `no_overflow = true` and `environment = ["HOME", "PATH"]` rather than
+opting into [`local_image = true`](coordinator.md#running-local-jobs-in-an-unpacked-image-agc-run---local-image).
+Formatting, `scripts/check-docs`, `cargo clippy --frozen`, and
+`scripts/check-conformance --coverage-only` need only tracked files and offline compilers,
+but running `pytest` and the native Rust suites inside `--local-image` would either fail
+outright or silently skip host-boundary checks that this gate exists to enforce:
+
+- **Masked `.git` metadata breaks distribution verification.** `--local-image` masks
+  `/workspace/.git` (`src/agcoord/local_image.py`, `agcoord-image`) so Git sees no
+  repository, matching overflow containers. `tests/test_release_candidate.py` clones the
+  checkout with `git clone --no-hardlinks`
+  (`test_flit_core_build_under_umask_077_matches_git_modes`) and calls
+  `_git_tracked_entries` in `scripts/verify-release-candidate` (`git ls-files -s -z`) across
+  its wheel and sdist metadata checks to verify packaged file modes against Git's index;
+  those tests fail outright without `.git`.
+- **Single-level Bubblewrap and AppArmor user-namespace rules block or skip `--local-image`
+  tests.** Both `agcoord-image-job` and `agcoord-image-bwrap-job` enforce `deny userns`,
+  `deny capability`, `deny /usr/libexec/agcoord/agcoord-image x`, and
+  `deny /usr/libexec/agcoord/agcoord-image-bwrap x`. Without host
+  `--enable-local-image-bwrap` (off by default) and `require_capabilities = ["bwrap"]`,
+  `/usr/bin/bwrap` cannot create user namespaces inside the image, silently skipping the
+  end-to-end Bubblewrap sandbox suites in `tests/test_local_image.py` and
+  `tests/test_named_caches.py` as well as direct `agcoord-image` overlayfs and
+  VFS-immutability verification (`test_agcoord_image_overlay_and_vfs_immutability_direct`).
+  Even on a host that opts into `--enable-local-image-bwrap`, requiring `bwrap` would refuse
+  the gate on default managed hosts, raw `unshare(CLONE_NEWUSER)` stays denied so
+  test-built `agcoord-image` binaries still cannot enter user namespaces or mount
+  `overlayfs`, and `agcoord-bwrap-child` forbids a third user-namespace level so nested
+  `bwrap` inside a test-spawned `--local-image` job can never execute.
+- **No host container daemon socket inside the sandbox.** `--local-image` mounts a minimal
+  `/dev` without `/var/run/docker.sock`, so live container-parity checks
+  (`test_local_image_process_contract_hides_git_and_matches_container` in
+  `tests/test_local_image.py` and
+  `test_overflow_container_with_non_root_user_has_empty_writable_caches` in
+  `tests/test_named_caches.py`) would skip instead of comparing sandbox execution against
+  real Docker containers.
+- **Host policy tools and native broker probes.** `tests/test_native_host_package.py`,
+  `tests/test_native_host_assets.py`, and `native/agcoord-broker/tests/host_deployment.rs`
+  (`scripts/check-native-host-package`) compile the shipped base and opt-in AppArmor profiles
+  with `apparmor_parser` and verify `agcoord-broker.service` with `systemd-analyze` (skipping
+  when absent), and test-owned `agcoord-broker` instances started without `--local-userns`
+  probe the host's native `bwrap` and `userns` runtime (`native/agcoord-broker/src/overflow.rs`).
+- **Memory-accounted scratch.** `--local-image` requires a bounded scratch claim (`tmpfs` or
+  `project-quota`) for `/tmp`, charging every `pytest` temporary directory, staged debug
+  `agcoord-broker` and `agcoord-image` binary (`tests/conftest.py`), unpacked test rootfs,
+  and writable `overlayfs` page against the gate's hard `8G` `memory` cgroup limit with swap
+  disabled. The native gate leaves `tmpfs` unclaimed so temporary test trees stay on disk.
+
 ### What the gate runs and what stays in CI
 
 `agc land` publishes on its own gate's verdict without waiting for CI, so the gate runs every
