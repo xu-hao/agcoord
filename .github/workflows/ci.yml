@@ -360,7 +360,8 @@ jobs:
               /usr/bin/bwrap --version | grep -qx "bubblewrap 0.13.1"
               /usr/bin/bwrap --unshare-user --ro-bind / / /usr/bin/bwrap --version
               if unshare -U true 2>/dev/null; then exit 1; fi
-              /usr/bin/bwrap --unshare-user --ro-bind / / --proc /proc /bin/sh -c '\''
+              /usr/bin/bwrap --unshare-user --ro-bind / / --dev /dev --proc /proc /bin/sh -c '\''
+                set -eu
                 grep -Eq "^CapEff:[[:space:]]*0000000000000000$" /proc/self/status
                 if unshare -U true 2>/dev/null; then exit 1; fi
                 if /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>/dev/null; then exit 1; fi

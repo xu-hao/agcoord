@@ -1691,12 +1691,12 @@ leave no process, mount, or scratch behind.
     (without mutating the unpacked image store) and are strictly bounded by the job's `memory`
     claim, triggering kernel `memory-oom` if exceeded.
   - When the host opted in (`--enable-local-image-bwrap`) **and** the job requires capability `bwrap`,
-    `agcoord-image-bwrap` stacks `/usr/libexec/agcoord/nested-bwrap` as the top read-only lower
-    layer exposing AGCoord's static, permissively/LGPL-packaged `/usr/bin/bwrap` and enforces
-    kernel VFS immutability: `/usr` is a dedicated mount point and `/usr/bin` is bind-mounted
-    read-only, so attempts to unlink or overwrite `/usr/bin/bwrap` or rename `/usr/bin` or `/usr`
-    fail with `EROFS` or `EBUSY` while `/usr/local`, `$HOME`, `/var`, `/etc`, `/opt`, `/tmp`, and
-    `/workspace` stay writable. Ordinary `--local-image` jobs without capability `bwrap` run under
+    `agcoord-image-bwrap` bind-mounts AGCoord's root-owned static, permissively/LGPL-packaged
+    `/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap` read-only onto `/usr/bin/bwrap` and enforces
+    kernel VFS immutability: `/usr` is a dedicated mount point and both `/usr/bin` and
+    `/usr/bin/bwrap` are bind-mounted read-only, so attempts to unlink or overwrite
+    `/usr/bin/bwrap` or rename `/usr/bin` or `/usr` fail with `EROFS` or `EBUSY` while
+    `/usr/local`, `$HOME`, `/var`, `/etc`, `/opt`, `/tmp`, and `/workspace` stay writable. Ordinary `--local-image` jobs without capability `bwrap` run under
     `agcoord-image` / `agcoord-image-job`, never mount `/usr/libexec/agcoord/nested-bwrap`, and
     remain denied access to nested `bwrap` even on opted-in hosts.
   - The checkout is bound writable at `/workspace` (also the default working directory when the

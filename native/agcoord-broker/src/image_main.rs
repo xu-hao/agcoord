@@ -3,9 +3,10 @@
 //! Enters a fresh unprivileged user, mount, and IPC namespace while keeping the host PID
 //! namespace and memory cgroup v2 so signals, cancellation, and `memory.max` accounting work
 //! transparently. Always mounts a `tmpfs`-backed `overlayfs` rootfs inside the caller's cgroup;
-//! only the opted-in `/usr/libexec/agcoord/agcoord-image-bwrap` entrypoint with `--bwrap` merges
-//! AGCoord's root-owned static `/usr/libexec/agcoord/nested-bwrap` layer and locks `/usr` and
-//! `/usr/bin` against rename/write via kernel VFS bind-mounts.
+//! only the opted-in `/usr/libexec/agcoord/agcoord-image-bwrap` entrypoint with `--bwrap` bind-mounts
+//! AGCoord's root-owned static `/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap` at
+//! `/usr/bin/bwrap` and locks `/usr`, `/usr/bin`, and `/usr/bin/bwrap` against rename/write via
+//! kernel VFS bind-mounts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -676,6 +677,55 @@ fn openat_dir_or_create(root: RawFd, rel: &str, create_dir: bool) -> Result<Owne
     Ok(current.expect("non-empty path returned fd"))
 }
 
+fn ensure_regular_file_at(dir_fd: RawFd, name: &str) -> Result<OwnedFd, String> {
+    let c_name = cstr(name)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: inspecting direct child entry without following symlinks.
+    if unsafe { libc::fstatat(dir_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFDIR {
+            return Err(format!("cannot overwrite directory {name}"));
+        }
+        if ftype != libc::S_IFREG {
+            // SAFETY: removing non-regular entry inside confined overlay before mounting over it.
+            if unsafe { libc::unlinkat(dir_fd, c_name.as_ptr(), 0) } != 0 {
+                return Err(errno_err(&format!("unlink non-regular {name}")));
+            }
+        }
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            return Err(format!("stat {name} failed: {err}"));
+        }
+    }
+    // SAFETY: create regular placeholder file if absent so O_PATH open succeeds without EACCES.
+    let created = unsafe {
+        libc::openat(
+            dir_fd,
+            c_name.as_ptr(),
+            libc::O_CREAT | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o755,
+        )
+    };
+    if created < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EACCES) {
+        return Err(errno_err(&format!("ensure regular {name}")));
+    }
+    if created >= 0 {
+        unsafe { libc::close(created) };
+    }
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c_name.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(errno_err(&format!("reopen regular {name}")));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 fn ensure_file_node_confined(root: RawFd, rel: &str) -> Result<OwnedFd, String> {
     let trimmed = rel.trim_start_matches('/');
     let (parent_rel, file_name) = match trimmed.rsplit_once('/') {
@@ -943,7 +993,7 @@ fn drop_capabilities_and_nnp() -> Result<(), String> {
 
 struct OpenedHostFds {
     rootfs: OwnedFd,
-    nested_bwrap: Option<OwnedFd>,
+    nested_bwrap_exe: Option<OwnedFd>,
     workspace: OwnedFd,
     scratch: OwnedFd,
     caches: Vec<(String, OwnedFd)>,
@@ -953,8 +1003,11 @@ struct OpenedHostFds {
 
 fn open_host_fds(config: &Config) -> Result<OpenedHostFds, String> {
     let rootfs = open_path_fd(&config.rootfs, false)?;
-    let nested_bwrap = if config.enable_bwrap {
-        Some(open_path_fd(&config.nested_bwrap_dir, false)?)
+    let nested_bwrap_exe = if config.enable_bwrap {
+        Some(open_path_fd(
+            &config.nested_bwrap_dir.join("usr/bin/bwrap"),
+            false,
+        )?)
     } else {
         None
     };
@@ -979,7 +1032,7 @@ fn open_host_fds(config: &Config) -> Result<OpenedHostFds, String> {
     };
     Ok(OpenedHostFds {
         rootfs,
-        nested_bwrap,
+        nested_bwrap_exe,
         workspace,
         scratch,
         caches,
@@ -994,7 +1047,7 @@ fn verify_host_fds_same(parent: &OpenedHostFds, child: &OpenedHostFds) -> Result
         child.rootfs.as_raw_fd(),
         "rootfs",
     )?;
-    match (&parent.nested_bwrap, &child.nested_bwrap) {
+    match (&parent.nested_bwrap_exe, &child.nested_bwrap_exe) {
         (Some(p), Some(c)) => verify_same_inode(p.as_raw_fd(), c.as_raw_fd(), "nested-bwrap")?,
         (None, None) => {}
         _ => return Err("nested-bwrap state changed during namespace setup".to_owned()),
@@ -1177,15 +1230,9 @@ fn setup_and_exec_child(
         fail(format!("mount proc during setup failed: {err}"));
     }
 
-    // Mount overlayfs rootfs (3-layer with nested-bwrap only when enabled via agcoord-image-bwrap).
-    let lowerdir = match &host_fds.nested_bwrap {
-        Some(bwrap_dir_fd) => format!(
-            "/proc/self/fd/{}:/proc/self/fd/{}",
-            bwrap_dir_fd.as_raw_fd(),
-            host_fds.rootfs.as_raw_fd()
-        ),
-        None => format!("/proc/self/fd/{}", host_fds.rootfs.as_raw_fd()),
-    };
+    // Mount overlayfs rootfs from caller-owned unpacked rootfs so copy-up never sees unmapped
+    // host 0:0 lowerdir directories (which fails with EOVERFLOW in unprivileged userns).
+    let lowerdir = format!("/proc/self/fd/{}", host_fds.rootfs.as_raw_fd());
     let overlay_opts = format!(
         "lowerdir={lowerdir},upperdir=/tmp-overlay-upper,workdir=/tmp-overlay-work,userxattr"
     );
@@ -1568,10 +1615,15 @@ fn setup_and_exec_child(
         }
     }
 
-    // Opt-in nested bwrap VFS immutability: lock /usr against rename (mountpoint -> EBUSY)
-    // and lock /usr/bin read-only (MS_RDONLY -> EROFS/EBUSY) while leaving /usr/local writable.
+    // Opt-in nested bwrap VFS immutability: bind-mount host static bwrap over /usr/bin/bwrap
+    // after locking /usr (mountpoint -> EBUSY) and /usr/bin (MS_BIND | MS_RDONLY -> EROFS/EBUSY)
+    // while leaving /usr/local writable.
     if config.enable_bwrap {
-        let new_usr_fd = match openat_dir_or_create(newroot_fd.as_raw_fd(), "usr", false) {
+        let bwrap_src_fd = host_fds
+            .nested_bwrap_exe
+            .as_ref()
+            .unwrap_or_else(|| fail("nested bwrap executable fd missing".to_owned()));
+        let new_usr_fd = match openat_dir_or_create(newroot_fd.as_raw_fd(), "usr", true) {
             Ok(fd) => fd,
             Err(e) => fail(format!("missing /usr inside overlay: {e}")),
         };
@@ -1584,7 +1636,11 @@ fn setup_and_exec_child(
         ) {
             fail(format!("bind /usr mountpoint failed: {err}"));
         }
-        let new_usr_bin_fd = match openat_dir_or_create(newroot_fd.as_raw_fd(), "usr/bin", false) {
+        let new_usr_fd = match openat_dir_or_create(newroot_fd.as_raw_fd(), "usr", false) {
+            Ok(fd) => fd,
+            Err(e) => fail(format!("reopen /usr inside overlay: {e}")),
+        };
+        let new_usr_bin_fd = match openat_dir_or_create(new_usr_fd.as_raw_fd(), "bin", true) {
             Ok(fd) => fd,
             Err(e) => fail(format!("missing /usr/bin inside overlay: {e}")),
         };
@@ -1597,14 +1653,45 @@ fn setup_and_exec_child(
         ) {
             fail(format!("bind /usr/bin failed: {err}"));
         }
-        let new_usr_bin_fd = match openat_dir_or_create(newroot_fd.as_raw_fd(), "usr/bin", false) {
+        let new_usr_bin_fd = match openat_dir_or_create(new_usr_fd.as_raw_fd(), "bin", false) {
             Ok(fd) => fd,
-            Err(e) => fail(e),
+            Err(e) => fail(format!("reopen /usr/bin inside overlay: {e}")),
         };
+        let dst_bwrap_fd = match ensure_regular_file_at(new_usr_bin_fd.as_raw_fd(), "bwrap") {
+            Ok(fd) => fd,
+            Err(e) => fail(format!("prepare /usr/bin/bwrap failed: {e}")),
+        };
+        if let Err(err) = mount_raw(
+            Some(&CStrPath::from_fd(bwrap_src_fd.as_raw_fd())),
+            &CStrPath::from_fd(dst_bwrap_fd.as_raw_fd()),
+            None,
+            libc::MS_SILENT | libc::MS_BIND,
+            None,
+        ) {
+            fail(format!("bind /usr/bin/bwrap failed: {err}"));
+        }
+        let ro_bwrap_fd = match openat_dir_or_create(new_usr_bin_fd.as_raw_fd(), "bwrap", false) {
+            Ok(fd) => fd,
+            Err(e) => fail(format!("reopen /usr/bin/bwrap failed: {e}")),
+        };
+        if let Err(e) = verify_same_inode(
+            bwrap_src_fd.as_raw_fd(),
+            ro_bwrap_fd.as_raw_fd(),
+            "/usr/bin/bwrap",
+        ) {
+            fail(e);
+        }
+        if let Err(e) = make_ro(
+            ro_bwrap_fd.as_raw_fd(),
+            "/newroot/usr/bin/bwrap",
+            false,
+            false,
+        ) {
+            fail(e);
+        }
         if let Err(e) = make_ro(new_usr_bin_fd.as_raw_fd(), "/newroot/usr/bin", false, false) {
             fail(e);
         }
-        // Verify /usr/bin/bwrap exists inside /newroot.
         let mut bw_st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe {
             libc::fstatat(
@@ -2814,5 +2901,44 @@ mod tests {
             ),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn ensure_regular_file_at_replaces_symlinks_and_opens_exec_only() {
+        let dir = env::temp_dir().join(format!("agcoord-img-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir temp dir");
+        let dir_fd = open_path_fd(&dir, false).expect("open temp dir");
+
+        let created = ensure_regular_file_at(dir_fd.as_raw_fd(), "bwrap").expect("create regular");
+        drop(created);
+        assert!(dir.join("bwrap").is_file());
+
+        // Exec-only regular file (0111) still opens via O_PATH without copying up / EACCES.
+        fs::set_permissions(dir.join("bwrap"), fs::Permissions::from_mode(0o111))
+            .expect("chmod 0111");
+        let exec_only =
+            ensure_regular_file_at(dir_fd.as_raw_fd(), "bwrap").expect("open exec-only");
+        drop(exec_only);
+        fs::set_permissions(dir.join("bwrap"), fs::Permissions::from_mode(0o755))
+            .expect("restore perms");
+        fs::remove_file(dir.join("bwrap")).expect("remove");
+
+        // Symlink must be unlinked and replaced by a regular file without touching symlink target.
+        let target = dir.join("outside-target");
+        fs::write(&target, b"keep").expect("write target");
+        symlink(&target, dir.join("bwrap")).expect("create symlink");
+        let replaced =
+            ensure_regular_file_at(dir_fd.as_raw_fd(), "bwrap").expect("replace symlink");
+        drop(replaced);
+        let meta = fs::symlink_metadata(dir.join("bwrap")).expect("meta");
+        assert!(meta.is_file() && !meta.file_type().is_symlink());
+        assert_eq!(fs::read(&target).expect("read target"), b"keep");
+
+        // Directory target must be refused clearly.
+        fs::create_dir(dir.join("subdir")).expect("mkdir subdir");
+        let err = ensure_regular_file_at(dir_fd.as_raw_fd(), "subdir").unwrap_err();
+        assert!(err.contains("cannot overwrite directory"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
