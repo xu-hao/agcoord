@@ -567,6 +567,16 @@ immutable `/usr/bin/bwrap` (`agcoord-admitted//&agcoord-bwrap` → `agcoord-bwra
 unlinking or renaming `/usr/bin/bwrap`, `/usr/bin`, or `/usr` fail with `EROFS`/`EBUSY` while
 `unshare -U` remains denied at every level.
 
+Only a host-managed broker (`agcoord-broker serve --host-managed`) probes or runs these
+installed entrypoints, and it never falls back: without a working
+`/usr/libexec/agcoord/agcoord-image` it refuses `--local-image` (`local-image-userns-unavailable`),
+and without the opt-in `/usr/libexec/agcoord/agcoord-image-bwrap` it refuses
+`--require-capability bwrap`. An
+unmanaged broker ignores them whatever the host has installed: its `--local-image` jobs run in
+`/usr/bin/bwrap` (or a development `agcoord-image` named by `AGCOORD_LOCAL_IMAGE_BIN`), it
+accepts `--local-image` only when its own user-namespace probe passes, and it never offers nested
+`bwrap` inside them.
+
 Native `/usr/bin/bwrap` on the host itself remains optional: AGCoord neither requires nor installs
 a distro package; without host `/usr/bin/bwrap`, native `agcoord-bwrap` rules stay inert (though
 opted-in `--local-image` still serves AGCoord's isolated static binary inside image jobs).

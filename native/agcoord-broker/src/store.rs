@@ -4878,12 +4878,10 @@ fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<(
                 "--local-image is supported only for check, full, and land submissions",
             ));
         }
-        if !owner.local_image_enter
-            && !owner
-                .local_runtime
-                .capabilities
-                .contains(crate::overflow::USERNS_CAPABILITY)
-        {
+        // `owner_info` already maps an owner that predates `local_image_enter` to its userns
+        // capability; a current owner's `local_image_enter` alone decides, so a host-managed
+        // broker without a working installed `agcoord-image` refuses here.
+        if !owner.local_image_enter {
             return Err(AppError::new(
                 "local-image-userns-unavailable",
                 "--local-image requires unprivileged user namespaces (capability 'userns') on the local runtime",
@@ -9508,6 +9506,75 @@ mod tests {
         assert!(loaded.records.is_empty());
         assert!(loaded.batch_leaders.is_empty());
         assert!(loaded.batch_slices.is_empty());
+    }
+
+    #[test]
+    fn local_image_submit_refuses_an_owner_that_cannot_enter_even_with_userns() {
+        let local_runtime = |capabilities: &[&str]| {
+            crate::overflow::Runtime::local(
+                BTreeMap::from([("jobs".to_owned(), 4)]),
+                capabilities.iter().map(|name| (*name).to_owned()).collect(),
+            )
+        };
+        let owner = |local_image_enter: bool, capabilities: &[&str]| OwnerInfo {
+            pid: 1,
+            implementation: "rust-native".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            build: "test".to_owned(),
+            phase: "ready".to_owned(),
+            capacities: BTreeMap::from([("jobs".to_owned(), 4)]),
+            resource_bindings: BTreeMap::new(),
+            resource_capabilities: json!({}),
+            local_runtime: local_runtime(capabilities),
+            local_image: true,
+            local_image_enter,
+            local_image_capabilities: BTreeSet::new(),
+            overflow_pools: Vec::new(),
+        };
+        let request = SubmitRequest {
+            run_id: "img-refused".to_owned(),
+            kind: "check".to_owned(),
+            label: "img-refused".to_owned(),
+            agent: "agent".to_owned(),
+            repository_id: "repo-img".to_owned(),
+            repository: "repo-img".to_owned(),
+            worktree_id: "wt-img".to_owned(),
+            checkout: PathBuf::from("/tmp/wt"),
+            branch: "main".to_owned(),
+            head_sha: Some("a".repeat(40)),
+            resources: BTreeMap::from([("jobs".to_owned(), 1)]),
+            gate_run_id: None,
+            publication_adapter: None,
+            publication_request: None,
+            caller_pid: 1,
+            command: vec!["true".to_owned()],
+            environment: BTreeMap::new(),
+            local_image: true,
+        };
+        // A host-managed broker whose installed `agcoord-image` is missing or fails its probe
+        // still advertises `userns` when the host's own bwrap passes, and must refuse anyway.
+        for capabilities in [
+            &[crate::overflow::USERNS_CAPABILITY][..],
+            &[
+                crate::overflow::USERNS_CAPABILITY,
+                crate::overflow::BWRAP_CAPABILITY,
+            ][..],
+            &[][..],
+        ] {
+            let error = validate_submit(&request, &owner(false, capabilities)).unwrap_err();
+            assert_eq!(
+                error.code, "local-image-userns-unavailable",
+                "{capabilities:?}"
+            );
+        }
+        // An owner that can enter passes this check and reaches the next one.
+        let error = validate_submit(&request, &owner(true, &[])).unwrap_err();
+        assert_eq!(error.code, "broker-submission-invalid");
+        assert!(
+            error.message.contains("Python executor"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
