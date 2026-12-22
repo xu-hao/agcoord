@@ -481,67 +481,78 @@ pub fn placement_scopes<'a>(
 /// its scope is resolved as a new submission's would be.  A row that already started has
 /// dropped its environment; what remains known is the runtime it ran on, so that is its scope.
 pub fn record_missing_placement_scopes(connection: &Connection) -> Result<()> {
-    // One migration, one durable commit. Dropping the transaction on any refusal also
-    // undoes earlier rows, so a retry starts from the same spool.
-    let transaction = connection
-        .unchecked_transaction()
-        .map_err(map_database_error)?;
-    let connection = &*transaction;
-    let missing: Vec<(String, String, String, String)> = {
-        let mut statement = connection
-            .prepare(
-                "SELECT run_id, status, kind, environment_json FROM runs
+    let has_missing: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM runs
                  WHERE run_id NOT IN (SELECT run_id FROM run_placement_scopes)
-                 ORDER BY sequence",
-            )
-            .map_err(map_database_error)?;
-        statement
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .map_err(map_database_error)?
-            .collect::<std::result::Result<_, _>>()
-            .map_err(map_database_error)?
-    };
-    if missing.is_empty() {
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    if !has_missing {
         return Ok(());
     }
-    let batched = table_present(connection, "land_batch_members")?;
-    for (run_id, status, kind, environment_json) in missing {
-        let scope = if status == "queued" {
-            let kept: Option<String> = if batched {
-                connection
-                    .query_row(
-                        "SELECT original_environment_json FROM land_batch_members
-                         WHERE member_run_id = ?1 AND active = 1",
-                        params![run_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(map_database_error)?
-            } else {
-                None
-            };
-            let environment: BTreeMap<String, String> = serde_json::from_str(
-                kept.as_deref().unwrap_or(&environment_json),
-            )
-            .map_err(|_| {
-                AppError::new(
-                    "broker-state-invalid",
-                    format!("run {run_id} has an invalid environment"),
+    // One migration, one durable commit under the write lock. Rolling back on any refusal
+    // undoes earlier rows, so a retry starts from the same spool.
+    crate::store::with_immediate_transaction(connection, "placement_scopes_upgrade", |connection| {
+        let missing: Vec<(String, String, String, String)> = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT run_id, status, kind, environment_json FROM runs
+                         WHERE run_id NOT IN (SELECT run_id FROM run_placement_scopes)
+                         ORDER BY sequence",
                 )
-            })?;
-            PlacementScope::resolve(&kind, &environment)?
-        } else {
-            let pool = placements_for(connection, [run_id.as_str()])?.remove(&run_id);
-            PlacementScope {
-                allowed_runtimes: Some(vec![pool.unwrap_or_else(|| LOCAL_RUNTIME.to_owned())]),
-                required_capabilities: Vec::new(),
-            }
+                .map_err(map_database_error)?;
+            statement
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(map_database_error)?
+                .collect::<std::result::Result<_, _>>()
+                .map_err(map_database_error)?
         };
-        scope.record(connection, &run_id)?;
-    }
-    transaction.commit().map_err(map_database_error)
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let batched = table_present(connection, "land_batch_members")?;
+        for (run_id, status, kind, environment_json) in missing {
+            let scope = if status == "queued" {
+                let kept: Option<String> = if batched {
+                    connection
+                        .query_row(
+                            "SELECT original_environment_json FROM land_batch_members
+                                 WHERE member_run_id = ?1 AND active = 1",
+                            params![run_id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(map_database_error)?
+                } else {
+                    None
+                };
+                let environment: BTreeMap<String, String> = serde_json::from_str(
+                    kept.as_deref().unwrap_or(&environment_json),
+                )
+                .map_err(|_| {
+                    AppError::new(
+                        "broker-state-invalid",
+                        format!("run {run_id} has an invalid environment"),
+                    )
+                })?;
+                PlacementScope::resolve(&kind, &environment)?
+            } else {
+                let pool = placements_for(connection, [run_id.as_str()])?.remove(&run_id);
+                PlacementScope {
+                    allowed_runtimes: Some(vec![pool.unwrap_or_else(|| LOCAL_RUNTIME.to_owned())]),
+                    required_capabilities: Vec::new(),
+                }
+            };
+            scope.record(connection, &run_id)?;
+        }
+        Ok(())
+    })
 }
 
 /// Read the variables a submission gives only to a run admitted on this machine.
@@ -1531,88 +1542,124 @@ pub fn requested(environment: &BTreeMap<String, String>) -> bool {
     environment.get(ELIGIBLE).is_some_and(|value| value == "1")
 }
 
-/// Create the overflow tables, and add the stage columns to a placements table written
-/// before they existed.  Its placements keep a null time for every stage.
-pub fn ensure_schema(connection: &Connection) -> Result<()> {
-    let columns = connection
-        .prepare("PRAGMA table_info(overflow_memory_backoff)")
-        .map_err(map_database_error)?
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(map_database_error)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(map_database_error)?;
-    if !columns.is_empty()
-        && columns
-            != [
-                "destination",
-                "pool",
-                "identity",
-                "failures",
-                "reason",
-                "retry_at",
-                "probe_run_id",
-            ]
-    {
+const BACKOFF_COLUMNS: [&str; 7] = [
+    "destination",
+    "pool",
+    "identity",
+    "failures",
+    "reason",
+    "retry_at",
+    "probe_run_id",
+];
+const MEMORY_ATTEMPTS_COLUMNS: [&str; 9] = [
+    "run_id",
+    "token",
+    "destination",
+    "identity",
+    "measured",
+    "finished_at",
+    "exit_status",
+    "collector_pid",
+    "collector_token",
+];
+const CHARGE_HISTORY_COLUMNS: [&str; 6] = [
+    "sequence",
+    "run_id",
+    "pool",
+    "budget_day",
+    "cpu_seconds",
+    "placed_at",
+];
+
+fn optional_table_shapes_match(connection: &Connection) -> Result<bool> {
+    Ok(
+        crate::store::table_columns(connection, "overflow_memory_backoff")? == BACKOFF_COLUMNS
+            && crate::store::table_columns(connection, "overflow_memory_attempts")?
+                == MEMORY_ATTEMPTS_COLUMNS
+            && crate::store::table_columns(connection, "overflow_charge_history")?
+                == CHARGE_HISTORY_COLUMNS,
+    )
+}
+
+fn validate_optional_table_shapes(connection: &Connection) -> Result<()> {
+    let columns = crate::store::table_columns(connection, "overflow_memory_backoff")?;
+    if !columns.is_empty() && columns != BACKOFF_COLUMNS {
         return Err(AppError::new(
             "broker-schema-invalid",
             "overflow memory destination cache has an unsupported shape",
         ));
     }
 
-    let columns = connection
-        .prepare("PRAGMA table_info(overflow_memory_attempts)")
-        .map_err(map_database_error)?
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(map_database_error)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(map_database_error)?;
-    if !columns.is_empty()
-        && columns
-            != [
-                "run_id",
-                "token",
-                "destination",
-                "identity",
-                "measured",
-                "finished_at",
-                "exit_status",
-                "collector_pid",
-                "collector_token",
-            ]
-    {
+    let columns = crate::store::table_columns(connection, "overflow_memory_attempts")?;
+    if !columns.is_empty() && columns != MEMORY_ATTEMPTS_COLUMNS {
         return Err(AppError::new(
             "broker-schema-invalid",
             "overflow memory attempts have an unsupported shape",
         ));
     }
-    let columns = connection
-        .prepare("PRAGMA table_info(overflow_charge_history)")
-        .map_err(map_database_error)?
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(map_database_error)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(map_database_error)?;
-    if !columns.is_empty()
-        && columns
-            != [
-                "sequence",
-                "run_id",
-                "pool",
-                "budget_day",
-                "cpu_seconds",
-                "placed_at",
-            ]
-    {
+    let columns = crate::store::table_columns(connection, "overflow_charge_history")?;
+    if !columns.is_empty() && columns != CHARGE_HISTORY_COLUMNS {
         return Err(AppError::new(
             "broker-schema-invalid",
             "overflow charge history has an unsupported shape",
         ));
     }
+    Ok(())
+}
 
-    connection
-        .execute_batch(SCHEMA)
+fn overflow_objects_present(connection: &Connection) -> Result<bool> {
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE (type = 'table'
+                    AND name IN (
+                        'overflow_placements',
+                        'overflow_charge_history',
+                        'overflow_memory_backoff',
+                        'overflow_memory_attempts',
+                        'overflow_attempts',
+                        'overflow_pool_state',
+                        'overflow_exclusions',
+                        'run_placement_scopes'
+                    ))
+                OR (type = 'index'
+                    AND name IN (
+                        'overflow_placements_budget',
+                        'overflow_placements_live',
+                        'overflow_charge_history_budget'
+                    ))",
+            [],
+            |row| row.get(0),
+        )
         .map_err(map_database_error)?;
-    ensure_stage_columns(connection)
+    Ok(count == 11)
+}
+
+/// Create the overflow tables, and add the stage columns to a placements table written
+/// before they existed.  Its placements keep a null time for every stage.
+pub fn ensure_schema(connection: &Connection) -> Result<()> {
+    if optional_table_shapes_match(connection)?
+        && overflow_objects_present(connection)?
+        && missing_stage_columns(connection)?.is_empty()
+    {
+        return Ok(());
+    }
+    crate::store::with_immediate_transaction(connection, "overflow_schema_upgrade", |connection| {
+        validate_optional_table_shapes(connection)?;
+        if !overflow_objects_present(connection)? {
+            connection
+                .execute_batch(SCHEMA)
+                .map_err(map_database_error)?;
+        }
+        for (table, column, definition) in missing_stage_columns(connection)? {
+            connection
+                .execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+                ))
+                .map_err(map_database_error)?;
+        }
+        Ok(())
+    })
 }
 
 /// Add the stage columns to a placements table written before they existed, so that any
@@ -1651,27 +1698,20 @@ fn missing_stage_columns(
 /// both have seen them missing, so the columns are checked again under the write lock,
 /// which a caller's own transaction already holds when there is one.
 fn add_missing_stage_columns(connection: &Connection) -> Result<()> {
-    let own_transaction = connection.is_autocommit();
-    if own_transaction {
-        connection
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(map_database_error)?;
-    }
-    let added = (|| {
-        for (table, column, definition) in missing_stage_columns(connection)? {
-            connection
-                .execute_batch(&format!(
-                    "ALTER TABLE {table} ADD COLUMN {column} {definition};"
-                ))
-                .map_err(map_database_error)?;
-        }
-        Ok(())
-    })();
-    if own_transaction {
-        let end = if added.is_ok() { "COMMIT" } else { "ROLLBACK" };
-        connection.execute_batch(end).map_err(map_database_error)?;
-    }
-    added
+    crate::store::with_immediate_transaction(
+        connection,
+        "overflow_stage_columns_upgrade",
+        |connection| {
+            for (table, column, definition) in missing_stage_columns(connection)? {
+                connection
+                    .execute_batch(&format!(
+                        "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+                    ))
+                    .map_err(map_database_error)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// The instant overflow timing measures against, as a stored UTC timestamp.
