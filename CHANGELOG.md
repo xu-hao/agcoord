@@ -10,8 +10,11 @@ versioning; dates use ISO 8601.
   upgrades and backfills (`run_claims`, `claim_samples`, `run_preemptions`, `land_batches`,
   overflow tables and stage columns, local-image and gate-environment tables, snapshot indexes,
   and placement-scope backfills) under `BEGIN IMMEDIATE` with a post-lock re-check while keeping
-  steady-state reads lock-free, preventing `table run_claims already exists` and duplicate-column
-  races. #641 — Serialize concurrent SQLite schema migrations under `BEGIN IMMEDIATE`.
+  steady-state reads lock-free and deferring schema-shape refusals to the consistent locked
+  snapshot, preventing `table run_claims already exists`, duplicate-column races, and torn
+  pre-check errors, while unifying local-image SQLite busy/locked classification under
+  `broker-database-busy`. #641 — Serialize concurrent SQLite schema migrations under
+  `BEGIN IMMEDIATE`.
 
 ## 0.18.0 — 2026-12-22
 

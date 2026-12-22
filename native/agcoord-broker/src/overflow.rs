@@ -1542,20 +1542,48 @@ pub fn requested(environment: &BTreeMap<String, String>) -> bool {
     environment.get(ELIGIBLE).is_some_and(|value| value == "1")
 }
 
+const BACKOFF_COLUMNS: [&str; 7] = [
+    "destination",
+    "pool",
+    "identity",
+    "failures",
+    "reason",
+    "retry_at",
+    "probe_run_id",
+];
+const MEMORY_ATTEMPTS_COLUMNS: [&str; 9] = [
+    "run_id",
+    "token",
+    "destination",
+    "identity",
+    "measured",
+    "finished_at",
+    "exit_status",
+    "collector_pid",
+    "collector_token",
+];
+const CHARGE_HISTORY_COLUMNS: [&str; 6] = [
+    "sequence",
+    "run_id",
+    "pool",
+    "budget_day",
+    "cpu_seconds",
+    "placed_at",
+];
+
+fn optional_table_shapes_match(connection: &Connection) -> Result<bool> {
+    Ok(
+        crate::store::table_columns(connection, "overflow_memory_backoff")? == BACKOFF_COLUMNS
+            && crate::store::table_columns(connection, "overflow_memory_attempts")?
+                == MEMORY_ATTEMPTS_COLUMNS
+            && crate::store::table_columns(connection, "overflow_charge_history")?
+                == CHARGE_HISTORY_COLUMNS,
+    )
+}
+
 fn validate_optional_table_shapes(connection: &Connection) -> Result<()> {
     let columns = crate::store::table_columns(connection, "overflow_memory_backoff")?;
-    if !columns.is_empty()
-        && columns
-            != [
-                "destination",
-                "pool",
-                "identity",
-                "failures",
-                "reason",
-                "retry_at",
-                "probe_run_id",
-            ]
-    {
+    if !columns.is_empty() && columns != BACKOFF_COLUMNS {
         return Err(AppError::new(
             "broker-schema-invalid",
             "overflow memory destination cache has an unsupported shape",
@@ -1563,37 +1591,14 @@ fn validate_optional_table_shapes(connection: &Connection) -> Result<()> {
     }
 
     let columns = crate::store::table_columns(connection, "overflow_memory_attempts")?;
-    if !columns.is_empty()
-        && columns
-            != [
-                "run_id",
-                "token",
-                "destination",
-                "identity",
-                "measured",
-                "finished_at",
-                "exit_status",
-                "collector_pid",
-                "collector_token",
-            ]
-    {
+    if !columns.is_empty() && columns != MEMORY_ATTEMPTS_COLUMNS {
         return Err(AppError::new(
             "broker-schema-invalid",
             "overflow memory attempts have an unsupported shape",
         ));
     }
     let columns = crate::store::table_columns(connection, "overflow_charge_history")?;
-    if !columns.is_empty()
-        && columns
-            != [
-                "sequence",
-                "run_id",
-                "pool",
-                "budget_day",
-                "cpu_seconds",
-                "placed_at",
-            ]
-    {
+    if !columns.is_empty() && columns != CHARGE_HISTORY_COLUMNS {
         return Err(AppError::new(
             "broker-schema-invalid",
             "overflow charge history has an unsupported shape",
@@ -1633,8 +1638,10 @@ fn overflow_objects_present(connection: &Connection) -> Result<bool> {
 /// Create the overflow tables, and add the stage columns to a placements table written
 /// before they existed.  Its placements keep a null time for every stage.
 pub fn ensure_schema(connection: &Connection) -> Result<()> {
-    validate_optional_table_shapes(connection)?;
-    if overflow_objects_present(connection)? && missing_stage_columns(connection)?.is_empty() {
+    if optional_table_shapes_match(connection)?
+        && overflow_objects_present(connection)?
+        && missing_stage_columns(connection)?.is_empty()
+    {
         return Ok(());
     }
     crate::store::with_immediate_transaction(connection, "overflow_schema_upgrade", |connection| {

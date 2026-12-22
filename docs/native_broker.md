@@ -359,16 +359,16 @@ running.
 
 `serve` validates the complete schema and every stored run before changing activity metadata,
 puts new and migrated databases in WAL mode, and uses `database_timeout` and
-`land_gate_reuse_max_age` from the state directory's strict `config.json`. Busy or locked pump transactions are retried.
-Startup repeats its whole spool setup (schema, WAL mode, recovery, and reconciliation) while the
-spool is busy, including on the waits SQLite answers at once rather than under the busy timeout,
-and refuses with `broker-database-busy` only once `database_timeout` has passed. Every additive
-protocol-5 table, index, column, or backfill migration follows a two-phase WAL rule: steady-state
-openers inspect schema presence read-only without taking a write lock, and when work remains they
-acquire `BEGIN IMMEDIATE` (or a savepoint inside an existing write transaction), re-check inside
-the write lock, and commit the migration atomically. Other structural
-errors stop the owner with a stable JSON refusal; one executable that cannot be spawned fails
-only its owning row.
+`land_gate_reuse_max_age` from the state directory's strict `config.json`. Busy or locked pump
+transactions are retried. Startup repeats its whole spool setup (schema, WAL mode, recovery, and
+reconciliation) while the spool is busy, including on the waits SQLite answers at once rather than
+under the busy timeout, and refuses with `broker-database-busy` only once `database_timeout` has
+passed. Every additive protocol-5 table, index, column, or backfill migration follows a two-phase
+WAL rule: steady-state openers return lock-free only when the complete target schema already
+matches, and otherwise acquire `BEGIN IMMEDIATE` (or a savepoint inside an existing write
+transaction), re-check and validate on that single locked snapshot, and commit the migration
+atomically. Other structural errors stop the owner with a stable JSON refusal; one executable that
+cannot be spawned fails only its owning row.
 
 Admission commits before worker creation and worker identity commits separately. A replacement
 therefore classifies a committed admission with no live worker as `interrupted`, adopts an exact

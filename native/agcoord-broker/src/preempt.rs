@@ -198,9 +198,8 @@ fn validate_schema_columns(columns: &[String]) -> Result<()> {
 /// Create the table, or confirm that the one this spool holds has exactly its columns.  A
 /// spool written by another development build of this table is refused rather than read.
 pub fn ensure_schema(connection: &Connection) -> Result<()> {
-    let columns = crate::store::table_columns(connection, "run_preemptions")?;
-    if !columns.is_empty() {
-        return validate_schema_columns(&columns);
+    if crate::store::table_columns(connection, "run_preemptions")? == COLUMNS {
+        return Ok(());
     }
     crate::store::with_immediate_transaction(connection, "preempt_upgrade", |connection| {
         let columns = crate::store::table_columns(connection, "run_preemptions")?;

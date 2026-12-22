@@ -265,12 +265,13 @@ fn validate_schema_columns(runs: &[String], samples: &[String]) -> Result<()> {
 pub fn ensure_schema(connection: &Connection) -> Result<()> {
     let runs = crate::store::table_columns(connection, "run_claims")?;
     let samples = crate::store::table_columns(connection, "claim_samples")?;
-    if !runs.is_empty() || !samples.is_empty() {
-        return validate_schema_columns(&runs, &samples);
+    if runs == RUN_CLAIMS_COLUMNS && samples == CLAIM_SAMPLES_COLUMNS {
+        return Ok(());
     }
-    // The preceding release has no learning tables. Acquire the write lock, re-check
-    // in case a concurrent opener just migrated the spool, and create both tables plus
-    // seed recent receipts atomically before committing.
+    // Either the preceding release has no learning tables yet, a concurrent opener
+    // committed between the two unlocked reads, or a table has an unexpected shape.
+    // Acquire the write lock and re-check both tables on one consistent snapshot before
+    // creating/seeding or refusing with `broker-schema-invalid`.
     crate::store::with_immediate_transaction(connection, "claim_upgrade", |connection| {
         let runs = crate::store::table_columns(connection, "run_claims")?;
         let samples = crate::store::table_columns(connection, "claim_samples")?;
