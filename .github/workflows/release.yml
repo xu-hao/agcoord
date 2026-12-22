@@ -33,8 +33,13 @@ jobs:
       - name: Run versioned Python/native conformance gate
         run: ./scripts/check-conformance
       - run: ./scripts/build-native-broker
+      - run: ./scripts/build-native-bwrap
       - run: ./scripts/audit-native-broker dist/native/agcoord-broker-x86_64-unknown-linux-musl
+      - run: ./scripts/audit-native-broker dist/native/agcoord-image-x86_64-unknown-linux-musl
+      - run: ./scripts/audit-native-broker dist/native/bwrap-x86_64-unknown-linux-musl
       - run: ./scripts/check-native-licenses dist/native/agcoord-broker-x86_64-unknown-linux-musl
+      - run: ./scripts/check-native-licenses dist/native/agcoord-image-x86_64-unknown-linux-musl
+      - run: ./scripts/check-native-licenses --bwrap dist/native/bwrap-x86_64-unknown-linux-musl
       - run: ./scripts/check-native-reproducible
       - run: ./scripts/build-native-host-package dist/native/agcoord-broker-x86_64-unknown-linux-musl
       - uses: actions/upload-artifact@v4
@@ -97,6 +102,8 @@ jobs:
         run: |
           chmod 0755 \
             dist/input/native-host/native/agcoord-broker-x86_64-unknown-linux-musl \
+            dist/input/native-host/native/agcoord-image-x86_64-unknown-linux-musl \
+            dist/input/native-host/native/bwrap-x86_64-unknown-linux-musl \
             dist/input/native-host/host/check-native-host-package \
             dist/input/native-host/host/install-native-host \
             dist/input/native-host/host/test-native-host-enforcement

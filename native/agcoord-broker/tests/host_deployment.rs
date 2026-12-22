@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use support::connect_broker_socket;
 
 const BROKER: &str = env!("CARGO_BIN_EXE_agcoord-broker");
+const IMAGE: &str = env!("CARGO_BIN_EXE_agcoord-image");
 const HANG_GUARD: Duration = Duration::from_secs(120);
 
 struct TestDirectory(PathBuf);
@@ -579,11 +580,23 @@ fn host_bundle_is_reproducible_and_rejects_tampering() {
     let temporary = TestDirectory::new("package");
     let repository = repository_root();
     let output = temporary.path().join("dist");
+    let fake_bwrap = temporary.path().join("bwrap");
+    fs::write(&fake_bwrap, "#!/bin/sh\necho 'bubblewrap 0.13.1'\n").unwrap();
+    fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_bwrap_prov = temporary.path().join("bwrap.provenance.json");
+    fs::write(
+        &fake_bwrap_prov,
+        "{\"package\":\"bubblewrap\",\"version\":\"0.13.1\"}\n",
+    )
+    .unwrap();
     let first = Command::new("/bin/sh")
         .args(["-c", "umask 077; exec \"$@\"", "agcoord-host-package-test"])
         .arg(repository.join("scripts/build-native-host-package"))
         .args([BROKER, output.to_str().unwrap()])
         .env("AGCOORD_HOST_ALLOW_DEVELOPMENT", "1")
+        .env("AGCOORD_IMAGE_BIN", IMAGE)
+        .env("AGCOORD_BWRAP_BIN", &fake_bwrap)
+        .env("AGCOORD_BWRAP_PROVENANCE", &fake_bwrap_prov)
         .output()
         .unwrap();
     assert!(
@@ -606,6 +619,9 @@ fn host_bundle_is_reproducible_and_rejects_tampering() {
     let second = Command::new(repository.join("scripts/build-native-host-package"))
         .args([BROKER, output.to_str().unwrap()])
         .env("AGCOORD_HOST_ALLOW_DEVELOPMENT", "1")
+        .env("AGCOORD_IMAGE_BIN", IMAGE)
+        .env("AGCOORD_BWRAP_BIN", &fake_bwrap)
+        .env("AGCOORD_BWRAP_PROVENANCE", &fake_bwrap_prov)
         .output()
         .unwrap();
     assert!(second.status.success());
@@ -626,9 +642,21 @@ fn host_installer_stages_without_live_changes_and_activates_only_after_drain() {
     let temporary = TestDirectory::new("install");
     let repository = repository_root();
     let output = temporary.path().join("dist");
+    let fake_bwrap = temporary.path().join("bwrap");
+    fs::write(&fake_bwrap, "#!/bin/sh\necho 'bubblewrap 0.13.1'\n").unwrap();
+    fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_bwrap_prov = temporary.path().join("bwrap.provenance.json");
+    fs::write(
+        &fake_bwrap_prov,
+        "{\"package\":\"bubblewrap\",\"version\":\"0.13.1\"}\n",
+    )
+    .unwrap();
     let built = Command::new(repository.join("scripts/build-native-host-package"))
         .args([BROKER, output.to_str().unwrap()])
         .env("AGCOORD_HOST_ALLOW_DEVELOPMENT", "1")
+        .env("AGCOORD_IMAGE_BIN", IMAGE)
+        .env("AGCOORD_BWRAP_BIN", &fake_bwrap)
+        .env("AGCOORD_BWRAP_PROVENANCE", &fake_bwrap_prov)
         .output()
         .unwrap();
     assert!(
@@ -810,4 +838,85 @@ fn host_installer_stages_without_live_changes_and_activates_only_after_drain() {
     let fresh_lock = fs::metadata(fresh_state.join("broker.lock")).unwrap();
     assert_eq!(fresh_lock.permissions().mode() & 0o777, 0o600);
     assert_eq!(fresh_lock.uid(), fs::metadata(&fresh_state).unwrap().uid());
+
+    // Default install leaves host nested bwrap opt-in disabled.
+    assert!(
+        fresh_image
+            .join("usr/libexec/agcoord/agcoord-image")
+            .is_file()
+    );
+    assert!(
+        !fresh_image
+            .join("usr/libexec/agcoord/agcoord-image-bwrap")
+            .exists()
+    );
+    assert!(
+        !fresh_image
+            .join("usr/libexec/agcoord/nested-bwrap")
+            .exists()
+    );
+    assert_eq!(
+        fs::read_to_string(
+            fresh_image.join("var/lib/agcoord/native-host-active/local-image-bwrap")
+        )
+        .unwrap()
+        .trim(),
+        "disabled"
+    );
+
+    // Enabling opt-in via activate installs agcoord-image-bwrap, nested-bwrap/usr/bin/bwrap,
+    // and the opt-in AppArmor policy, and plain upgrade (--drain-id) preserves opt-in state.
+    let opted_image = temporary.path().join("opted-image");
+    let opted_state = temporary.path().join("opted-state");
+    fs::create_dir(&opted_state).unwrap();
+    fs::set_permissions(&opted_state, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        Command::new(&installer)
+            .args([
+                "stage",
+                package.to_str().unwrap(),
+                "--root",
+                opted_image.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        Command::new(&installer)
+            .args([
+                "activate",
+                opted_state.to_str().unwrap(),
+                "--enable-local-image-bwrap",
+                "--root",
+                opted_image.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        opted_image
+            .join("usr/libexec/agcoord/agcoord-image-bwrap")
+            .is_file()
+    );
+    assert!(
+        opted_image
+            .join("usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap")
+            .is_file()
+    );
+    let policy_text =
+        fs::read_to_string(opted_image.join("etc/apparmor.d/usr.libexec.agcoord.agcoord-broker"))
+            .unwrap();
+    assert!(policy_text.contains("profile agcoord-image-bwrap "));
+    assert_eq!(
+        fs::read_to_string(
+            opted_image.join("var/lib/agcoord/native-host-active/local-image-bwrap")
+        )
+        .unwrap()
+        .trim(),
+        "enabled"
+    );
 }

@@ -3,22 +3,22 @@ set -euo pipefail
 
 artifact=${1:?usage: audit-native-broker ARTIFACT}
 artifact=$(readlink -f "$artifact")
+repository=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 checksum="$artifact.sha256"
 provenance="$artifact.provenance.json"
-license_file="$(dirname -- "$artifact")/AGCOORD_LICENSE"
-license_inventory="$(dirname -- "$artifact")/THIRD_PARTY_LICENSES.tsv"
+artifact_dir=$(dirname -- "$artifact")
+artifact_name=$(basename -- "$artifact")
+license_file="$artifact_dir/AGCOORD_LICENSE"
+license_inventory="$artifact_dir/THIRD_PARTY_LICENSES.tsv"
+bwrap_license="$artifact_dir/BWRAP_LICENSE"
 
-if [[ ! -x "$artifact" ]] \
-    || [[ ! -f "$checksum" ]] \
-    || [[ ! -f "$provenance" ]] \
-    || [[ ! -f "$license_file" ]] \
-    || [[ ! -f "$license_inventory" ]]; then
-    printf 'artifact, checksum, provenance, or license inventory is missing: %s\n' "$artifact" >&2
+if [[ ! -x "$artifact" ]] || [[ ! -f "$checksum" ]] || [[ ! -f "$provenance" ]]; then
+    printf 'artifact, checksum, or provenance is missing: %s\n' "$artifact" >&2
     exit 2
 fi
 
 (
-    cd "$(dirname -- "$artifact")"
+    cd "$artifact_dir"
     sha256sum --check "$(basename -- "$checksum")"
 )
 
@@ -36,21 +36,76 @@ if readelf --dynamic "$artifact" | grep -q '(NEEDED)'; then
     exit 1
 fi
 
-identity=$(env -i "$artifact" identity --json)
-if ! jq -e \
-    '.name == "agcoord-broker"
-     and .protocol == 5
-     and .implementation == "rust-native"
-     and (.build | test("^sha256:[0-9a-f]{64}$"))
-     and .target == "x86_64-unknown-linux-musl"
-     and (.sqlite | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' \
-    <<<"$identity" >/dev/null; then
-    printf 'artifact identity failed audit: %s\n' "$identity" >&2
-    exit 1
+artifact_sha256=$(sha256sum "$artifact" | awk '{print $1}')
+
+if [[ "$artifact_name" == bwrap-* ]]; then
+    [[ -f "$bwrap_license" ]] || {
+        printf 'bwrap license notice is missing: %s\n' "$bwrap_license" >&2
+        exit 2
+    }
+    bwrap_manifest="$repository/native/bwrap-source.json"
+    expected_version=$(jq -er '.version' "$bwrap_manifest")
+    expected_upstream_sha=$(jq -er '.sha256' "$bwrap_manifest")
+    expected_license=$(jq -er '.license' "$bwrap_manifest")
+    observed_version=$(env -i "$artifact" --version)
+    if [[ "$observed_version" != "bubblewrap $expected_version" ]]; then
+        printf 'bwrap artifact reported unexpected version: %s\n' "$observed_version" >&2
+        exit 1
+    fi
+    if ! jq -e \
+        --arg artifact "$artifact_name" \
+        --arg artifact_sha256 "$artifact_sha256" \
+        --arg version "$expected_version" \
+        --arg upstream_sha256 "$expected_upstream_sha" \
+        --arg license "$expected_license" \
+        '.artifact == $artifact
+         and .artifact_sha256 == $artifact_sha256
+         and .package == "bubblewrap"
+         and .version == $version
+         and .upstream_sha256 == $upstream_sha256
+         and .license == $license
+         and .license_notice == "BWRAP_LICENSE"
+         and .target == "x86_64-unknown-linux-musl"
+         and (.c_compiler | length > 0)
+         and (.c_compiler_version | length > 0)' \
+        "$provenance" >/dev/null; then
+        printf 'bwrap provenance does not match its source pin or checksum\n' >&2
+        exit 1
+    fi
+    printf 'static audit passed: %s (%s)\n' "$artifact_name" "$observed_version"
+    exit 0
 fi
 
-artifact_name=$(basename -- "$artifact")
-artifact_sha256=$(sha256sum "$artifact" | awk '{print $1}')
+if [[ ! -f "$license_file" ]] || [[ ! -f "$license_inventory" ]]; then
+    printf 'artifact license file or inventory is missing: %s\n' "$artifact" >&2
+    exit 2
+fi
+
+identity=$(env -i "$artifact" identity --json)
+if [[ "$artifact_name" == agcoord-image-* ]]; then
+    if ! jq -e \
+        '.name == "agcoord-image"
+         and .implementation == "rust-native"
+         and (.build | test("^sha256:[0-9a-f]{64}$"))
+         and .target == "x86_64-unknown-linux-musl"' \
+        <<<"$identity" >/dev/null; then
+        printf 'agcoord-image identity failed audit: %s\n' "$identity" >&2
+        exit 1
+    fi
+else
+    if ! jq -e \
+        '.name == "agcoord-broker"
+         and .protocol == 5
+         and .implementation == "rust-native"
+         and (.build | test("^sha256:[0-9a-f]{64}$"))
+         and .target == "x86_64-unknown-linux-musl"
+         and (.sqlite | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' \
+        <<<"$identity" >/dev/null; then
+        printf 'artifact identity failed audit: %s\n' "$identity" >&2
+        exit 1
+    fi
+fi
+
 if ! jq -e \
     --arg artifact "$artifact_name" \
     --arg artifact_sha256 "$artifact_sha256" \
@@ -60,7 +115,7 @@ if ! jq -e \
      and .build == $identity.build
      and .identity == $identity
      and .license_inventory == "THIRD_PARTY_LICENSES.tsv"
-     and .protocol == $identity.protocol
+     and .protocol == 5
      and .source_sha256 == ($identity.build | sub("^sha256:"; ""))
      and .target == $identity.target
      and (.rustc | startswith("rustc 1.94.1 "))

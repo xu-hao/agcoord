@@ -60,51 +60,70 @@ mounts=(
     --env TZ=UTC \
     -- cargo build --frozen --release --target "$target" --package agcoord-broker
 
-artifact_name="agcoord-broker-$target"
-artifact="$output_directory/$artifact_name"
-install -m 0755 "$target_directory/$target/release/agcoord-broker" "$artifact"
+emit_rust_artifact() {
+    local binary_name=$1
+    local artifact_name="$binary_name-$target"
+    local artifact="$output_directory/$artifact_name"
+    install -m 0755 "$target_directory/$target/release/$binary_name" "$artifact"
+    local artifact_sha256
+    artifact_sha256=$(sha256sum "$artifact" | awk '{print $1}')
+    printf '%s  %s\n' "$artifact_sha256" "$artifact_name" >"$artifact.sha256"
+    chmod 0644 "$artifact.sha256"
+
+    local identity
+    identity=$(env -i "$artifact" identity --json)
+    if [[ "$binary_name" == agcoord-broker ]]; then
+        if ! jq -e \
+            --arg build "$build_id" \
+            --arg target "$target" \
+            '.build == $build and .target == $target and .protocol == 5 and .implementation == "rust-native"' \
+            <<<"$identity" >/dev/null; then
+            printf 'built artifact reported incompatible identity: %s\n' "$identity" >&2
+            exit 1
+        fi
+    else
+        if ! jq -e \
+            --arg name "$binary_name" \
+            --arg build "$build_id" \
+            --arg target "$target" \
+            '.name == $name and .build == $build and .target == $target and .implementation == "rust-native"' \
+            <<<"$identity" >/dev/null; then
+            printf 'built artifact reported incompatible identity: %s\n' "$identity" >&2
+            exit 1
+        fi
+    fi
+
+    jq -n \
+        --arg artifact "$artifact_name" \
+        --arg artifact_sha256 "$artifact_sha256" \
+        --arg build "$build_id" \
+        --argjson identity "$identity" \
+        --arg source_date_epoch "$source_date_epoch" \
+        --arg source_sha256 "$source_id" \
+        --arg target "$target" \
+        --argjson toolchain "$toolchain" \
+        '{
+            artifact: $artifact,
+            artifact_sha256: $artifact_sha256,
+            build: $build,
+            builder_image: $toolchain.builder_image,
+            c_compiler: "gcc",
+            c_compiler_version: $toolchain.c_compiler_version,
+            cargo: $toolchain.cargo,
+            identity: $identity,
+            license_inventory: "THIRD_PARTY_LICENSES.tsv",
+            musl_version: $toolchain.musl_version,
+            protocol: 5,
+            rustc: $toolchain.rustc,
+            source_date_epoch: $source_date_epoch,
+            source_sha256: $source_sha256,
+            target: $target
+        }' >"$artifact.provenance.json"
+    chmod 0644 "$artifact.provenance.json"
+    printf '%s\n' "$artifact"
+}
+
 install -m 0644 LICENSE "$output_directory/AGCOORD_LICENSE"
 install -m 0644 native/THIRD_PARTY_LICENSES.tsv "$output_directory/THIRD_PARTY_LICENSES.tsv"
-artifact_sha256=$(sha256sum "$artifact" | awk '{print $1}')
-printf '%s  %s\n' "$artifact_sha256" "$artifact_name" >"$artifact.sha256"
-chmod 0644 "$artifact.sha256"
-
-identity=$(env -i "$artifact" identity --json)
-if ! jq -e \
-    --arg build "$build_id" \
-    --arg target "$target" \
-    '.build == $build and .target == $target and .protocol == 5 and .implementation == "rust-native"' \
-    <<<"$identity" >/dev/null; then
-    printf 'built artifact reported incompatible identity: %s\n' "$identity" >&2
-    exit 1
-fi
-
-jq -n \
-    --arg artifact "$artifact_name" \
-    --arg artifact_sha256 "$artifact_sha256" \
-    --arg build "$build_id" \
-    --argjson identity "$identity" \
-    --arg source_date_epoch "$source_date_epoch" \
-    --arg source_sha256 "$source_id" \
-    --arg target "$target" \
-    --argjson toolchain "$toolchain" \
-    '{
-        artifact: $artifact,
-        artifact_sha256: $artifact_sha256,
-        build: $build,
-        builder_image: $toolchain.builder_image,
-        c_compiler: "gcc",
-        c_compiler_version: $toolchain.c_compiler_version,
-        cargo: $toolchain.cargo,
-        identity: $identity,
-        license_inventory: "THIRD_PARTY_LICENSES.tsv",
-        musl_version: $toolchain.musl_version,
-        protocol: 5,
-        rustc: $toolchain.rustc,
-        source_date_epoch: $source_date_epoch,
-        source_sha256: $source_sha256,
-        target: $target
-    }' >"$artifact.provenance.json"
-chmod 0644 "$artifact.provenance.json"
-
-printf '%s\n' "$artifact"
+emit_rust_artifact agcoord-broker
+emit_rust_artifact agcoord-image >/dev/null

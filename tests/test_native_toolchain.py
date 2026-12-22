@@ -77,6 +77,15 @@ elif command[:2] == ["cargo", "build"]:
     broker.parent.mkdir(parents=True)
     broker.write_text("#!/bin/sh\nprintf '%s\\n' '" + json.dumps(identity) + "'\n")
     broker.chmod(0o755)
+    image_identity = {
+        "name": "agcoord-image",
+        "build": variables["AGCOORD_BUILD_ID"],
+        "target": "x86_64-unknown-linux-musl",
+        "implementation": "rust-native",
+    }
+    image = Path(target) / "x86_64-unknown-linux-musl/release/agcoord-image"
+    image.write_text("#!/bin/sh\nprintf '%s\\n' '" + json.dumps(image_identity) + "'\n")
+    image.chmod(0o755)
 '''
 
 
@@ -362,8 +371,10 @@ def test_the_toolchain_declaration_is_part_of_the_native_source_identity(tmp_pat
         "Cargo.toml",
         "LICENSE",
         "rust-toolchain.toml",
+        "native/BWRAP_LICENSE",
         "native/THIRD_PARTY_LICENSES.tsv",
         "native/build-toolchain.json",
+        "native/bwrap-source.json",
     ):
         (copy / relative).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / relative, copy / relative)

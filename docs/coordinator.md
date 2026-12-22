@@ -561,9 +561,13 @@ executor's job, so provider-specific behavior stays in adapters.
 `local` and `overflow_pools` share one unified runtime capability model. The host runtime is
 always named `local` (`"privileged": false`, native host execution with no local container
 runtime). When the broker starts, it probes whether an admitted local process can create an
-unprivileged user namespace (exercising `bwrap` when installed, under the admitted AppArmor
-profile when confined) and adds `"userns"` to `local` automatically when that probe succeeds,
-merged with any optional top-level `"capabilities"` list in `config.json`.
+unprivileged user namespace (exercising `/usr/bin/bwrap` when installed, under the admitted AppArmor
+profile when confined) to advertise `"userns"` and `"bwrap"` natively, and separately probes the
+managed `agcoord-image` (writable overlay sandbox) and opt-in `agcoord-image-bwrap` (nested
+static `/usr/bin/bwrap`) entrypoints for `--local-image` runs, merged with any optional top-level
+`"capabilities"` list in `config.json`. Native `local` capability `"userns"` is never exposed
+inside `--local-image` runs; `--local-image` runs expose `"bwrap"` only when the host explicitly
+opted in with `--enable-local-image-bwrap`.
 
 Pools are the ordered `overflow_pools` list in `config.json`, and like every other section they
 are frozen when the broker starts:
@@ -608,10 +612,11 @@ seconds and bounds the command once it is running. `max_start_wait` is optional 
 seconds and bounds the wait from placement until the command is running; it defaults to `900`,
 or to `max_runtime` when that is shorter ([start wait and runtime](#start-wait-and-runtime)).
 `privileged` is an optional boolean, default `false`; setting `"privileged": true` marks the
-pool's containers as privileged and automatically implies the `"userns"` capability without
-requiring manual duplication. Privileged pools remain eligible for ordinary overflow jobs—no
-per-job permission flag is required to land on one. `capabilities` is an optional list of unique
-capability names following the resource-name rules (as is top-level `"capabilities"` for
+pool's containers as privileged and automatically implies both the `"userns"` and `"bwrap"`
+capabilities without requiring manual duplication (and any pool advertising `"userns"`
+automatically advertises `"bwrap"` as well). Privileged pools remain eligible for ordinary overflow
+jobs—no per-job permission flag is required to land on one. `capabilities` is an optional list of
+unique capability names following the resource-name rules (as is top-level `"capabilities"` for
 `local`). `budget` is optional: `cpu_hours_per_day` is a positive number and `rollover_utc` is
 the `HH:MM` UTC time at which a new budget day begins, default `00:00`. `cpu_hour_price` is an
 optional non-negative number that clients may use to display an estimated cost; the broker never
@@ -1165,11 +1170,14 @@ Remote container process contract:
 - **`no_new_privs`:** enabled (`--security-opt=no-new-privileges`, `NoNewPrivs=1`) on Docker/Podman
   and GCP Batch containers, matching local rows. Cloud Run runs in its own sandbox without setuid
   privilege escalation.
-- **Capabilities and `userns`:** unprivileged pools (`"privileged": false`, the default) do not
-  provide unprivileged user namespaces (`bwrap --unshare-user` fails inside default container
-  confinement). Jobs that need user namespaces must pass `--require-capability userns` so they
-  stay on `local` when supported or route only to a pool configured with `"privileged": true` (or
-  explicit `"capabilities": ["userns"]`).
+- **Capabilities, `bwrap`, and `userns`:** unprivileged pools (`"privileged": false`, the default)
+  do not provide unprivileged user namespaces (`bwrap --unshare-user` fails inside default
+  container confinement). Jobs that need Bubblewrap without raw `unshare -U` should request
+  `--require-capability bwrap` (satisfied by opted-in managed `--local-image` hosts, capable
+  native hosts, or pools with `"privileged": true` / explicit `"userns"` or `"bwrap"`). Jobs
+  that require raw `unshare -U` must pass `--require-capability userns` so they stay off
+  `--local-image` and route only to native `local` (when supported) or a pool configured with
+  `"privileged": true` (or explicit `"capabilities": ["userns"]`).
 - **Checkout:** `/workspace` holds only tracked and untracked working-tree files (for `full` and
   `land`, the exact clean commit); `.git`, ignored untracked files, and submodule contents are absent.
 
@@ -1503,7 +1511,8 @@ accepted the job, as for Batch.
 `agc image` keeps unpacked copies of repository images on this machine. A copy holds the files of
 the image that the repository [declares for overflow](#repository-opt-in-and-the-job-image), so
 they can be used without a container. Pass `--local-image` to `agc run` to run a local check inside
-the repository's unpacked image using `/usr/bin/bwrap` (Bubblewrap).
+the repository's unpacked image using AGCoord's dedicated root-owned entry binary
+(`agcoord-image`) with a writable memory-accounted overlay filesystem.
 
 ```bash
 agc image prepare [--checkout PATH] [--state-dir PATH] [--json]
@@ -1644,14 +1653,16 @@ entry for the selected checkout or `--repo` prefix/repository ID, refusing activ
 #### Running local jobs in an unpacked image (`agc run --local-image`)
 
 `agc run`, `agc full`, and `agc land` can run a local job inside the unpacked copy of the
-repository's declared toolchain image (`.agcoord/overflow.json`) using `/usr/bin/bwrap`, either
-by declaring `local_image = true` in `[gate]` or `[run]` of `agcoord.toml` (`[tool.agcoord]`) or
-by passing `--local-image` on the command line (and `--no-local-image` to override a repository
-default and run one job natively). The broker wraps the submitted command through the AGCoord
-local-image executor (`python -m agcoord.local_image`), which prepares and checks the image
-through the image store, marks it in-use for the job's lifetime, and runs the command inside
-Bubblewrap. For `agc land`, the land worker itself stays native (because it needs Git and forge
-credentials); only its gate invocation — including every batch slice and bisection step — runs
+repository's declared toolchain image (`.agcoord/overflow.json`), either by declaring
+`local_image = true` in `[gate]` or `[run]` of `agcoord.toml` (`[tool.agcoord]`) or by passing
+`--local-image` on the command line (and `--no-local-image` to override a repository default and
+run one job natively). The broker wraps the submitted command through the AGCoord local-image
+executor (`python -m agcoord.local_image`), which prepares and checks the image through the image
+store, marks it in-use for the job's lifetime, and enters the unpacked image through
+`/usr/libexec/agcoord/agcoord-image` (or `/usr/libexec/agcoord/agcoord-image-bwrap` when both the
+host opted in via `agc host install/upgrade --enable-local-image-bwrap` and the job requested
+capability `bwrap`). For `agc land`, the land worker itself stays native (because it needs Git and
+forge credentials); only its gate invocation — including every batch slice and bisection step — runs
 through the local-image executor, resolving the image from the exact tree being gated so a PR or
 batch that modifies `.agcoord/Dockerfile` or `.agcoord/overflow.json` is gated in the changed
 image. Because the sandboxed job remains an ordinary child of its worker, CPU, memory, process,
@@ -1664,14 +1675,30 @@ leave no process, mount, or scratch behind.
   busy; an overflow-placed run reports `local_image: false`, `local_image_id: null`, and
   `Execution: overflow (<pool>)`. Combining explicit `--local-image` with `--runtime` selectors
   that exclude `local` is refused (`local-image-placement-conflict`).
-- **Required claims and declaration:** `--local-image` (or `local_image = true`) requires a valid
-  `.agcoord/overflow.json`, a local runtime advertising capability `userns`, and a bounded
-  scratch claim (`tmpfs` or `project-quota`) for `/tmp`. Submissions missing any of these are
-  refused before entering the queue, naming what to claim.
+- **Required claims and capabilities:** `--local-image` (or `local_image = true`) requires a valid
+  `.agcoord/overflow.json`, local image sandbox entry support, and a bounded scratch claim
+  (`tmpfs` or `project-quota`) for `/tmp`. Submissions missing any of these are refused before
+  entering the queue, naming what to claim. Requests for `require_capabilities = ["bwrap"]` (or
+  `--require-capability bwrap`) run inside `--local-image` only when the managed host opted in
+  with `--enable-local-image-bwrap`; otherwise they overflow to a `bwrap`-capable pool or refuse
+  before queuing when overflow is disallowed or no capable pool exists. Requests for capability
+  `userns` never execute inside `--local-image` because raw `unshare -U` is intentionally withheld
+  at every level inside local-image sandboxes.
 - **Process and mount contract:**
-  - The unpacked root filesystem is mounted **read-only** at `/`. Until writable overlays are added
-    in a later step, the image is read-only outside `/workspace` and `/tmp`, so tools that write to
-    the image's home directory or system directories fail here even if they succeed in a container.
+  - The unpacked root filesystem is backed by a **writable `overlayfs` (`userxattr`)** whose
+    `upperdir` and `workdir` reside on a private `tmpfs` inside the job's existing memory cgroup v2.
+    Writes to `$HOME`, `/var`, `/etc`, `/opt`, and system paths succeed for the lifetime of the run
+    (without mutating the unpacked image store) and are strictly bounded by the job's `memory`
+    claim, triggering kernel `memory-oom` if exceeded.
+  - When the host opted in (`--enable-local-image-bwrap`) **and** the job requires capability `bwrap`,
+    `agcoord-image-bwrap` stacks `/usr/libexec/agcoord/nested-bwrap` as the top read-only lower
+    layer exposing AGCoord's static, permissively/LGPL-packaged `/usr/bin/bwrap` and enforces
+    kernel VFS immutability: `/usr` is a dedicated mount point and `/usr/bin` is bind-mounted
+    read-only, so attempts to unlink or overwrite `/usr/bin/bwrap` or rename `/usr/bin` or `/usr`
+    fail with `EROFS` or `EBUSY` while `/usr/local`, `$HOME`, `/var`, `/etc`, `/opt`, `/tmp`, and
+    `/workspace` stay writable. Ordinary `--local-image` jobs without capability `bwrap` run under
+    `agcoord-image` / `agcoord-image-job`, never mount `/usr/libexec/agcoord/nested-bwrap`, and
+    remain denied access to nested `bwrap` even on opted-in hosts.
   - The checkout is bound writable at `/workspace` (also the default working directory when the
     image's `WorkingDir` is empty or `/`), with `.git` hidden (a read-only empty tmpfs for a `.git`
     directory, or `/dev/null` for a `.git` worktree file) so Git sees no repository, matching
@@ -1681,17 +1708,18 @@ leave no process, mount, or scratch behind.
     `/cache/NAME` from `<state-dir>/caches/<repo_key>/<name>/data/`, inside a read-only `/cache`
     `tmpfs` that shadows any image `/cache` entries or symlinks.
   - Image `Env`, `User` (mapped to the broker's user), `WorkingDir` (default `/workspace`),
-    `umask 0077`, `no_new_privs`, minimal `/dev`, host `/proc`, read-only `/sys`,
-    `/etc/resolv.conf`, and `/etc/hosts` are applied.
+    umask inherited from the broker worker, `no_new_privs` (`CapBnd=0`, `CapEff=0`), minimal `/dev`,
+    host `/proc`, read-only `/sys`, `/etc/resolv.conf`, and `/etc/hosts` are applied.
   - Only declared variables enter the image from the submitter (`[run] environment` for checks,
     `[gate] environment` for `full` and `land` gates); when undeclared, no submitter variables
     enter. `PATH` and `HOME` always come from the image even if listed. No `AGCOORD_*`
     environment variables and no broker control socket are exposed inside the image.
 - **Differences from overflow pools that remain:** host kernel and processor, the host's network,
   host processes visible in `/proc`, no container `HOSTNAME`, ignored files present in the local
-  checkout, read-only image files outside `/workspace` and `/tmp`, and no nested Bubblewrap /
-  unprivileged user namespaces inside the image (until the dedicated entry program and AppArmor
-  profiles are added in a later step).
+  checkout, no raw `userns` (`unshare -U` denied inside every local-image domain), nested `/usr/bin/bwrap`
+  only via explicit host opt-in plus `--require-capability bwrap` (single nesting level, no third
+  level inside nested `bwrap`), and overlay writes accounted against memory rather than container
+  root disk.
 - **Failure path:** if `build`/`fetch`, `wait`, `check`, `room`, `export`, `unpack`, or `enter`
   fails after 3 attempts within 15 minutes, the job ends `failed` with exit status 125 and
   `failure_reason=local-image-unavailable`, emitting an `AGCoord: incident:` line naming the
@@ -2294,7 +2322,7 @@ The only top-level tables are `gate` and `run`, and every key is optional.
 | `[gate] docs_command` | The repository's documentation-only gate, in the same two forms. `agc` validates it and prints it from `agc repo-config` for people and tools that choose it; no `agc` submission selects it. |
 | `[gate] environment` | The [declared gate environment](#declared-gate-environment): a list of variable names, the only ones a `full` or `land` gate on this machine receives from the submitter. Absent, a native gate receives the submitter's whole environment, whereas a local-image gate receives no submitter variables (`PATH`, `HOME`, and `AGCOORD_*` never enter a local image even when listed). |
 | `[run] environment` | Variable names a local-image check (`agc run` with `local_image = true` or `--local-image`) receives from the submitter. `PATH` and `HOME` always come from the image even if listed, and `AGCOORD_*` is never exposed inside the image. Ignored for native `agc run`. |
-| `local_image` (`[gate]`, `[run]`) | `true` runs local jobs in the repository's unpacked `.agcoord/overflow.json` image with Bubblewrap unless `--no-local-image` is passed on the command line. `false` or absent keeps local runs native unless `--local-image` is passed. Independent of `no_overflow`. |
+| `local_image` (`[gate]`, `[run]`) | `true` runs local jobs in the repository's unpacked `.agcoord/overflow.json` image unless `--no-local-image` is passed on the command line. `false` or absent keeps local runs native unless `--local-image` is passed. Independent of `no_overflow`. |
 | `no_overflow` (`[gate]`, `[run]`) | `true` submits as if `--no-overflow` were passed whenever neither `--overflow` nor `--no-overflow` is on the command line. `false` or absent keeps the ordinary [overflow default](#repository-opt-in-and-the-job-image). |
 | `require_capabilities` (`[gate]`, `[run]`) | Capabilities added to those from `--require-capability`. The command line cannot remove one. |
 | `[run] allow_undeclared_resources` | Defaults to `true`. `false` makes `agc run` refuse a claim on a name that `[run.resources]` does not declare. A rule there may then require only declared names. |
@@ -3246,7 +3274,7 @@ detail, and `May run on:` in the modal detail and in `agc show`. The value is on
 | allowed overflow, no `--runtime` | `May run on: any runtime that fits` |
 | `--no-overflow`, or no overflow opt-in | `May run on: local only` |
 | `--runtime local --runtime ssh-builder --runtime gcp-batch` | `May run on: local, ssh-builder, gcp-batch` |
-| any of the above with `--require-capability userns` | the same line ending ` · needs: userns` |
+| any of the above with `--require-capability userns` (or `bwrap`) | the same line ending ` · needs: userns` (or `bwrap`) |
 
 The line states the submitter's restriction only; the jobs table carries no marker for it.
 

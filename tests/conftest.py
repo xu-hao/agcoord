@@ -195,6 +195,11 @@ def native_broker_executable() -> Path:
     staged = _native_broker_scratch / "agcoord-broker"
     shutil.copyfile(source, staged)
     staged.chmod(0o755)
+    image_source = source.parent / "agcoord-image"
+    if image_source.is_file():
+        staged_image = _native_broker_scratch / "agcoord-image"
+        shutil.copyfile(image_source, staged_image)
+        staged_image.chmod(0o755)
     _native_broker = staged
     return staged
 

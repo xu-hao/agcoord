@@ -25,6 +25,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = "x86_64-unknown-linux-musl"
 NATIVE_NAME = f"agcoord-broker-{TARGET}"
+IMAGE_NAME = f"agcoord-image-{TARGET}"
+BWRAP_NAME = f"bwrap-{TARGET}"
 HOST_NAME = "agcoord-native-host-x86_64-linux.tar.gz"
 HELPERS = (
     "check-native-host-package",
@@ -33,10 +35,17 @@ HELPERS = (
 )
 NATIVE_FILES = {
     "AGCOORD_LICENSE",
+    "BWRAP_LICENSE",
     "THIRD_PARTY_LICENSES.tsv",
     NATIVE_NAME,
     f"{NATIVE_NAME}.provenance.json",
     f"{NATIVE_NAME}.sha256",
+    IMAGE_NAME,
+    f"{IMAGE_NAME}.provenance.json",
+    f"{IMAGE_NAME}.sha256",
+    BWRAP_NAME,
+    f"{BWRAP_NAME}.provenance.json",
+    f"{BWRAP_NAME}.sha256",
 }
 HOST_FILES = {
     HOST_NAME,
@@ -528,29 +537,51 @@ def _declared_c_toolchain(provenance: Path) -> None:
 def _native_artifacts(directory: Path, version: str) -> dict[str, Any]:
     _require_exact_files(directory, NATIVE_FILES, "native artifact directory")
     artifact = directory / NATIVE_NAME
-    _require_mode(artifact, 0o755)
-    for name in NATIVE_FILES - {NATIVE_NAME}:
+    image_artifact = directory / IMAGE_NAME
+    bwrap_artifact = directory / BWRAP_NAME
+    executables = {NATIVE_NAME, IMAGE_NAME, BWRAP_NAME}
+    for exe in (artifact, image_artifact, bwrap_artifact):
+        _require_mode(exe, 0o755)
+    for name in NATIVE_FILES - executables:
         _require_mode(directory / name, 0o644)
-    expected = _sidecar(directory / f"{NATIVE_NAME}.sha256", NATIVE_NAME)
-    if _sha256(artifact) != expected:
-        raise CandidateError("native broker checksum does not match its sidecar")
+    for name, path in (
+        (NATIVE_NAME, artifact),
+        (IMAGE_NAME, image_artifact),
+        (BWRAP_NAME, bwrap_artifact),
+    ):
+        expected = _sidecar(directory / f"{name}.sha256", name)
+        if _sha256(path) != expected:
+            raise CandidateError(f"native artifact checksum does not match its sidecar: {name}")
     _run([ROOT / "scripts/audit-native-broker", artifact])
+    _run([ROOT / "scripts/audit-native-broker", image_artifact])
+    _run([ROOT / "scripts/audit-native-broker", bwrap_artifact])
     _run([ROOT / "scripts/check-native-licenses", artifact])
+    _run([ROOT / "scripts/check-native-licenses", image_artifact])
+    _run([ROOT / "scripts/check-native-licenses", "--bwrap", bwrap_artifact])
     try:
         identity = json.loads(_run([artifact, "identity", "--json"]).stdout)
         provenance = json.loads(
             (directory / f"{NATIVE_NAME}.provenance.json").read_text(encoding="utf-8")
         )
+        image_identity = json.loads(_run([image_artifact, "identity", "--json"]).stdout)
+        image_provenance = json.loads(
+            (directory / f"{IMAGE_NAME}.provenance.json").read_text(encoding="utf-8")
+        )
     except (OSError, json.JSONDecodeError) as exc:
         raise CandidateError(f"native identity or provenance is invalid: {exc}") from exc
     if identity.get("version") != version or provenance.get("identity") != identity:
         raise CandidateError("native artifact version or provenance does not match the release")
+    if image_identity.get("version") != version or image_provenance.get("identity") != image_identity:
+        raise CandidateError("agcoord-image artifact version or provenance does not match the release")
     _declared_c_toolchain(directory / f"{NATIVE_NAME}.provenance.json")
+    _declared_c_toolchain(directory / f"{IMAGE_NAME}.provenance.json")
     source_sha256 = _run([ROOT / "scripts/native-source-id"]).stdout.strip()
     if (
         not re.fullmatch(r"[0-9a-f]{64}", source_sha256)
         or identity.get("build") != f"sha256:{source_sha256}"
         or provenance.get("source_sha256") != source_sha256
+        or image_identity.get("build") != f"sha256:{source_sha256}"
+        or image_provenance.get("source_sha256") != source_sha256
     ):
         raise CandidateError("native artifact was not built from this exact source commit")
     return identity

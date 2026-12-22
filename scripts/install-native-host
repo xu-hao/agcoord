@@ -13,8 +13,8 @@ usage() {
     printf '%s\n' \
         'usage:' \
         '  install-native-host stage PACKAGE [--root ROOT]' \
-        '  install-native-host activate STATE_DIR [--drain-id ID] [--root ROOT]' \
-        '  install-native-host recover STATE_DIR --probe PATH [--root ROOT]' >&2
+        '  install-native-host activate STATE_DIR [--drain-id ID] [--enable-local-image-bwrap | --disable-local-image-bwrap] [--root ROOT]' \
+        '  install-native-host recover STATE_DIR --probe PATH [--enable-local-image-bwrap | --disable-local-image-bwrap] [--root ROOT]' >&2
     exit 2
 }
 
@@ -25,6 +25,7 @@ shift 2
 install_root=/
 drain_id=
 probe=
+local_image_bwrap=
 while (($#)); do
     case "$1" in
         --root)
@@ -41,6 +42,20 @@ while (($#)); do
             (($# >= 2)) || usage
             drain_id=$2
             shift 2
+            ;;
+        --enable-local-image-bwrap)
+            if [[ "$local_image_bwrap" == disable ]]; then
+                usage
+            fi
+            local_image_bwrap=enable
+            shift
+            ;;
+        --disable-local-image-bwrap)
+            if [[ "$local_image_bwrap" == enable ]]; then
+                usage
+            fi
+            local_image_bwrap=disable
+            shift
             ;;
         *) usage ;;
     esac
@@ -146,27 +161,70 @@ case "$action" in
             exit 1
         fi
 
-        profile_source="$staged/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker"
+        enable_bwrap=0
+        if [[ "$local_image_bwrap" == enable ]]; then
+            enable_bwrap=1
+        elif [[ "$local_image_bwrap" == disable ]]; then
+            enable_bwrap=0
+        elif [[ -n "$drain_id" || "$action" == recover ]]; then
+            if [[ -f "$active/local-image-bwrap" ]]; then
+                if [[ $(tr -d '\n' <"$active/local-image-bwrap") == enabled ]]; then
+                    enable_bwrap=1
+                fi
+            elif [[ -e "$install_root/usr/libexec/agcoord/agcoord-image-bwrap" ]]; then
+                enable_bwrap=1
+            fi
+        fi
+
+        if ((enable_bwrap == 1)); then
+            profile_source="$staged/usr/share/agcoord/apparmor/usr.libexec.agcoord.agcoord-broker.local-image-bwrap"
+            expected_domains=(
+                agcoord-admitted agcoord-broker agcoord-broker-client
+                agcoord-bwrap agcoord-bwrap-child agcoord-gate-git
+                agcoord-image agcoord-image-bwrap agcoord-image-bwrap-job
+                agcoord-image-job agcoord-job
+            )
+        else
+            profile_source="$staged/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker"
+            expected_domains=(
+                agcoord-admitted agcoord-broker agcoord-broker-client
+                agcoord-bwrap agcoord-bwrap-child agcoord-gate-git
+                agcoord-image agcoord-image-job agcoord-job
+            )
+        fi
         unit_source="$staged/usr/lib/systemd/user/agcoord-broker.service"
         checksum_source="$staged/usr/libexec/agcoord/agcoord-broker.sha256"
+        image_source="$staged/usr/libexec/agcoord/agcoord-image"
+        image_checksum_source="$staged/usr/libexec/agcoord/agcoord-image.sha256"
+        bwrap_source="$staged/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap"
         document_source="$staged/usr/share/doc/agcoord"
+
         profile_target="$install_root/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker"
         unit_target="$install_root/usr/lib/systemd/user/agcoord-broker.service"
         binary_target="$install_root/usr/libexec/agcoord/agcoord-broker"
         checksum_target="$install_root/usr/libexec/agcoord/agcoord-broker.sha256"
+        image_target="$install_root/usr/libexec/agcoord/agcoord-image"
+        image_checksum_target="$install_root/usr/libexec/agcoord/agcoord-image.sha256"
+        image_bwrap_target="$install_root/usr/libexec/agcoord/agcoord-image-bwrap"
+        image_bwrap_checksum_target="$install_root/usr/libexec/agcoord/agcoord-image-bwrap.sha256"
+        nested_bwrap_root="$install_root/usr/libexec/agcoord/nested-bwrap"
+        bwrap_target="$nested_bwrap_root/usr/bin/bwrap"
         document_target="$install_root/usr/share/doc/agcoord"
 
         install -D -m 0644 "$profile_source" "$profile_target"
         if [[ "$install_root" == / ]]; then
             chown root:root "$profile_target"
             apparmor_parser --replace --skip-cache "$profile_target"
+            if ((enable_bwrap == 0)); then
+                printf 'profile agcoord-image-bwrap {}\nprofile agcoord-image-bwrap-job {}\n' \
+                    | apparmor_parser --remove 2>/dev/null || true
+            fi
             # Fail closed unless every packaged domain is loaded in enforce mode. A partial load
             # would leave admitted work either unable to start or, worse, running under a missing
             # restriction, so refuse the activation rather than report success.
             loaded=$(sed -n 's/ (enforce)$//p' \
                 /sys/kernel/security/apparmor/profiles | LC_ALL=C sort -u)
-            for domain in agcoord-admitted agcoord-broker agcoord-broker-client \
-                agcoord-bwrap agcoord-bwrap-child agcoord-job agcoord-gate-git; do
+            for domain in "${expected_domains[@]}"; do
                 if ! grep -qxF "$domain" <<<"$loaded"; then
                     printf 'AppArmor domain %s is not loaded in enforce mode\n' "$domain" >&2
                     exit 1
@@ -175,22 +233,60 @@ case "$action" in
         fi
         install -D -m 0644 "$unit_source" "$unit_target"
         install -D -m 0644 "$checksum_source" "$checksum_target"
+        install -D -m 0644 "$image_checksum_source" "$image_checksum_target"
         mkdir -p "$document_target"
         install -m 0644 "$document_source/AGCOORD_LICENSE" "$document_target/AGCOORD_LICENSE"
+        install -m 0644 "$document_source/BWRAP_LICENSE" "$document_target/BWRAP_LICENSE"
+        install -m 0644 "$document_source/bwrap.provenance.json" \
+            "$document_target/bwrap.provenance.json"
         install -m 0644 "$document_source/THIRD_PARTY_LICENSES.tsv" \
             "$document_target/THIRD_PARTY_LICENSES.tsv"
         install -m 0644 "$manifest" "$document_target/native-host-manifest.json"
         binary_temporary="$binary_target.new.$$"
         install -D -m 0755 "$binary" "$binary_temporary"
+        image_temporary="$image_target.new.$$"
+        install -D -m 0755 "$image_source" "$image_temporary"
         if [[ "$install_root" == / ]]; then
-            chown root:root "$unit_target" "$checksum_target" "$document_target"/* \
-                "$binary_temporary"
+            chown root:root "$unit_target" "$checksum_target" "$image_checksum_target" \
+                "$document_target"/* "$binary_temporary" "$image_temporary"
         fi
         mv -f "$binary_temporary" "$binary_target"
+        mv -f "$image_temporary" "$image_target"
+
+        if ((enable_bwrap == 1)); then
+            image_bwrap_temporary="$image_bwrap_target.new.$$"
+            install -D -m 0755 "$image_source" "$image_bwrap_temporary"
+            image_sha=$(sha256sum "$image_target" | awk '{print $1}')
+            printf '%s  agcoord-image-bwrap\n' "$image_sha" >"$image_bwrap_checksum_target"
+            chmod 0644 "$image_bwrap_checksum_target"
+            install -d -m 0755 "$nested_bwrap_root" "$nested_bwrap_root/usr" "$nested_bwrap_root/usr/bin"
+            bwrap_temporary="$bwrap_target.new.$$"
+            install -D -m 0755 "$bwrap_source" "$bwrap_temporary"
+            if [[ "$install_root" == / ]]; then
+                chown root:root "$image_bwrap_temporary" "$image_bwrap_checksum_target"
+                chown -R root:root "$nested_bwrap_root"
+                chmod 0755 "$nested_bwrap_root" "$nested_bwrap_root/usr" "$nested_bwrap_root/usr/bin"
+            fi
+            mv -f "$image_bwrap_temporary" "$image_bwrap_target"
+            mv -f "$bwrap_temporary" "$bwrap_target"
+            expected_bwrap_sha=$(jq -er '.files["/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap"]' "$manifest")
+            actual_bwrap_sha=$(sha256sum "$bwrap_target" | awk '{print $1}')
+            if [[ "$actual_bwrap_sha" != "$expected_bwrap_sha" ]]; then
+                printf 'installed nested bwrap checksum mismatch\n' >&2
+                exit 1
+            fi
+        else
+            rm -f "$image_bwrap_target" "$image_bwrap_checksum_target"
+            rm -rf "$nested_bwrap_root"
+        fi
 
         (
             cd "$(dirname -- "$binary_target")"
             sha256sum --check "$(basename -- "$checksum_target")"
+            sha256sum --check "$(basename -- "$image_checksum_target")"
+            if ((enable_bwrap == 1)); then
+                sha256sum --check "$(basename -- "$image_bwrap_checksum_target")"
+            fi
         )
         installed_identity=$(env -i "$binary_target" identity --json)
         if ! jq -e --argjson identity "$installed_identity" '.identity == $identity' \
@@ -203,6 +299,12 @@ case "$action" in
         install -m 0600 "$manifest" "$active/$digest.json"
         printf '%s\n' "$digest" >"$active/current"
         chmod 0600 "$active/current"
+        if ((enable_bwrap == 1)); then
+            printf 'enabled\n' >"$active/local-image-bwrap"
+        else
+            printf 'disabled\n' >"$active/local-image-bwrap"
+        fi
+        chmod 0644 "$active/local-image-bwrap"
         exec {maintenance_input}>&-
         if ! wait "$maintenance_pid"; then
             printf 'native host maintenance lock ended unexpectedly\n' >&2

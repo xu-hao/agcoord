@@ -1,13 +1,43 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-artifact=${1:?usage: check-native-licenses ARTIFACT}
+mode=rust
+if [[ "${1:-}" == "--bwrap" ]]; then
+    mode=bwrap
+    shift
+fi
+artifact=${1:?usage: check-native-licenses [--bwrap] ARTIFACT}
 artifact=$(readlink -f "$artifact")
+artifact_name=$(basename -- "$artifact")
+if [[ "$artifact_name" == bwrap-* ]]; then
+    mode=bwrap
+fi
 repository=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 actual=$(mktemp)
 expected=$(mktemp)
 trap 'rm -f "$actual" "$expected"' EXIT
 cd "$repository"
+
+if [[ "$mode" == bwrap ]]; then
+    bwrap_dir=$(dirname -- "$artifact")
+    if ! cmp -s native/BWRAP_LICENSE "$bwrap_dir/BWRAP_LICENSE"; then
+        printf 'distributed bwrap license notice does not match native/BWRAP_LICENSE\n' >&2
+        exit 1
+    fi
+    provenance="$artifact.provenance.json"
+    if ! jq -e \
+        --arg expected_license "$(jq -er '.license' native/bwrap-source.json)" \
+        '.license == $expected_license
+         and .license_notice == "BWRAP_LICENSE"
+         and (.static_dependencies | any(.package == "libcap" and .license == "BSD-3-Clause"))
+         and (.static_dependencies | any(.package == "musl" and .license == "MIT"))' \
+        "$provenance" >/dev/null; then
+        printf 'bwrap provenance license metadata is incomplete: %s\n' "$provenance" >&2
+        exit 1
+    fi
+    printf 'bwrap third-party license notice passed\n'
+    exit 0
+fi
 
 if ! cmp -s native/THIRD_PARTY_LICENSES.tsv "$(dirname -- "$artifact")/THIRD_PARTY_LICENSES.tsv"; then
     printf 'distributed native license inventory does not match the reviewed source inventory\n' >&2
@@ -30,7 +60,16 @@ jq -r '
     | [.name, .version, (.license // "UNDECLARED")]
     | @tsv
 ' <<<"$metadata" >"$actual"
-sqlite_version=$(env -i "$artifact" identity --json | jq -er '.sqlite')
+sqlite_version=$(
+    if [[ "$artifact_name" == agcoord-image-* ]]; then
+        cargo metadata --frozen --format-version 1 \
+            | jq -er '.packages[] | select(.name == "libsqlite3-sys") | .version' >/dev/null
+        broker_candidate="$(dirname -- "$artifact")/agcoord-broker-${artifact_name#agcoord-image-}"
+        env -i "$broker_candidate" identity --json | jq -er '.sqlite'
+    else
+        env -i "$artifact" identity --json | jq -er '.sqlite'
+    fi
+)
 printf 'sqlite\t%s\tPublic-Domain\n' "$sqlite_version" >>"$actual"
 LC_ALL=C sort -o "$actual" "$actual"
 

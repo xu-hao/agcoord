@@ -644,9 +644,19 @@ paths requires that admitted jobs have no write access anywhere in those trees, 
 or `LD_AUDIT`. A stacked label grants only what every profile in it grants, so withholding `m` in
 `agcoord-bwrap` denies executable mappings outside the allowlist for the whole
 `agcoord-admitted//&agcoord-bwrap` label. The transition preserves the job
-environment, including `TMPDIR` when the broker provisions managed scratch. Bubblewrap can change
-the environment it passes to the sandbox. Bubblewrap is an optional host package and these
-domains are inert without `/usr/bin/bwrap`. All seven domains use explicit enforce mode.
+environment, including `TMPDIR` when the broker provisions managed scratch. Bubblewrap can change the environment it passes to the sandbox. Native `/usr/bin/bwrap` is an
+optional host package and the native `agcoord-bwrap` domains are inert without it. For
+`--local-image` jobs, nine base domains (`agcoord-broker`, `agcoord-admitted`, `agcoord-job`,
+`agcoord-bwrap`, `agcoord-bwrap-child`, `agcoord-broker-client`, `agcoord-gate-git`,
+`agcoord-image`, and `agcoord-image-job`) use explicit enforce mode by default, denying nested
+Bubblewrap and raw `userns` inside ordinary `--local-image` runs while allowing writable
+memory-accounted `overlayfs`. When the operator explicitly opts in via
+`agc host install --enable-local-image-bwrap` or `agc host upgrade --enable-local-image-bwrap`, two
+additional enforce domains (`agcoord-image-bwrap` and `agcoord-image-bwrap-job`, eleven total) are
+loaded alongside `/usr/libexec/agcoord/agcoord-image-bwrap` and AGCoord's static
+`/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap` asset so `--local-image` jobs requesting
+capability `bwrap` can invoke single-level immutable `/usr/bin/bwrap` while raw `unshare -U` and
+third-level nesting stay denied.
 
 During gate preparation only, the trusted launcher executes fixed `/usr/bin/git` in
 `agcoord-gate-git`, which denies capabilities, namespaces, ptrace and explicit profile changes;

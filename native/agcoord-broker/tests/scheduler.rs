@@ -15528,7 +15528,7 @@ fn unified_runtimes_filter_capabilities_and_propagate_privileged_placement() {
     assert_eq!(snap["overflow_pools"][1]["privileged"], true);
     assert_eq!(
         snap["overflow_pools"][1]["capabilities"],
-        json!(["ssd", "userns"])
+        json!(["bwrap", "ssd", "userns"])
     );
 
     // Unknown runtime, overflow runtime without _AGCOORD_OVERFLOW=1, and split resource+capability
@@ -20833,4 +20833,270 @@ fn local_image_preparation_suppresses_starving_preemption_and_clears_on_preempt(
     wait_status(&state, "img-waiting", "passed");
     fs::write(&filler_release, "done").unwrap();
     wait_status(&state, "native-filler", "passed");
+}
+
+#[test]
+fn local_image_separates_bwrap_from_userns_and_requires_host_optin() {
+    let temporary = TestDirectory::new("local-image-bwrap-caps");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let pool_script = temporary.path().join("pool-exec.sh");
+    let pool_marker = temporary.path().join("pool-entered");
+    fs::write(
+        &pool_script,
+        format!(
+            "#!/bin/sh\necho pooled > \"{}\"\nexit 0\n",
+            pool_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&pool_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Case 1: Host opt-in OFF (--local-image-bwrap unavailable), native bwrap ON (--local-bwrap available),
+    // and one privileged overflow pool advertising userns + bwrap.
+    let fake_python = temporary.path().join("fake_local_img.py");
+    let recorded_args = temporary.path().join("recorded-image-args");
+    fs::write(
+        &fake_python,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            recorded_args.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_python, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (state_off, broker_off) = {
+        let dir_off = TestDirectory::new("local-image-bwrap-off");
+        let fixture_raw = dir_off.path().join("quota-fs");
+        fs::create_dir(&fixture_raw).unwrap();
+        let fixture = fs::canonicalize(&fixture_raw).unwrap();
+        let state = fixture.join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let pools = json!([
+            {
+                "name": "priv-pool",
+                "capacities": {"jobs": 2, "cpu": 2, "disk": 64 * 1024 * 1024, "disk_inodes": 512},
+                "executor": [pool_script.to_str().unwrap()],
+                "max_runtime": 60,
+                "privileged": true,
+                "capabilities": []
+            }
+        ]);
+        fs::write(
+            state.join("config.json"),
+            json!({
+                "capacities": {"jobs": 2, "cpu": 2, "disk": 64 * 1024 * 1024, "disk_inodes": 512},
+                "bindings": {
+                    "disk": {"kind": "storage", "unit": "bytes", "mode": "required", "backend": "project-quota"},
+                    "disk_inodes": {"kind": "inodes", "unit": "inodes", "mode": "required", "backend": "project-quota"},
+                },
+                "overflow_pools": pools,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(state.join("config.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        let broker = RunningBroker::start_with_options(
+            &state,
+            &[
+                ("jobs", 2),
+                ("cpu", 2),
+                ("disk", 64 * 1024 * 1024),
+                ("disk_inodes", 512),
+            ],
+            &[
+                "--project-quota-fixture",
+                fixture.to_str().unwrap(),
+                "--local-userns",
+                "available",
+                "--local-bwrap",
+                "available",
+                "--local-image-bwrap",
+                "unavailable",
+            ],
+        );
+
+        let snap = snapshot(&state).unwrap();
+        assert!(
+            snap["local_runtime"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("bwrap"))
+        );
+        assert!(
+            snap["local_runtime"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("userns"))
+        );
+        assert_eq!(snap["local_image_capabilities"], json!([]));
+        assert_eq!(
+            snap["overflow_pools"][0]["capabilities"],
+            json!(["bwrap", "userns"])
+        );
+
+        // --local-image --no-overflow --require-capability userns is refused (never runs raw userns locally).
+        let userns_refused = submit_local_image(
+            &state,
+            "img-userns-refused",
+            "repo-a",
+            &checkout,
+            &[("cpu", 1), ("disk", 1024 * 1024), ("disk_inodes", 64)],
+            &[
+                ("_AGCOORD_LOCAL_IMAGE_PYTHON", fake_python.to_str().unwrap()),
+                ("_AGCOORD_CAPABILITIES", "[\"userns\"]"),
+            ],
+            vec!["/bin/true".to_owned()],
+        );
+        assert!(!userns_refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&userns_refused.stderr).contains("never exposes raw userns")
+        );
+
+        // --local-image --no-overflow --require-capability bwrap is refused naming opt-in command.
+        let bwrap_refused = submit_local_image(
+            &state,
+            "img-bwrap-refused",
+            "repo-a",
+            &checkout,
+            &[("cpu", 1), ("disk", 1024 * 1024), ("disk_inodes", 64)],
+            &[
+                ("_AGCOORD_LOCAL_IMAGE_PYTHON", fake_python.to_str().unwrap()),
+                ("_AGCOORD_CAPABILITIES", "[\"bwrap\"]"),
+            ],
+            vec!["/bin/true".to_owned()],
+        );
+        assert!(!bwrap_refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&bwrap_refused.stderr).contains("--enable-local-image-bwrap")
+        );
+
+        // --local-image --require-capability bwrap WITH overflow allowed overflows to priv-pool!
+        let bwrap_overflow = submit_local_image(
+            &state,
+            "img-bwrap-overflow",
+            "repo-a",
+            &checkout,
+            &[("cpu", 1), ("disk", 1024 * 1024), ("disk_inodes", 64)],
+            &[
+                ("_AGCOORD_LOCAL_IMAGE_PYTHON", fake_python.to_str().unwrap()),
+                ("_AGCOORD_OVERFLOW", "1"),
+                ("_AGCOORD_CAPABILITIES", "[\"bwrap\"]"),
+            ],
+            vec!["/bin/true".to_owned()],
+        );
+        assert!(bwrap_overflow.status.success(), "{bwrap_overflow:?}");
+        let overflowed = wait_status(&state, "img-bwrap-overflow", "passed");
+        assert_eq!(overflowed["pool"], "priv-pool");
+        assert!(pool_marker.is_file());
+
+        // Case 2: Host opt-in ON (--local-image-bwrap available) passes --bwrap only when job requested bwrap.
+        drop(broker);
+        (state, dir_off)
+    };
+    let _ = state_off;
+    drop(broker_off);
+
+    let dir_on = TestDirectory::new("local-image-bwrap-on");
+    let fixture_on_raw = dir_on.path().join("quota-fs");
+    fs::create_dir(&fixture_on_raw).unwrap();
+    let fixture_on = fs::canonicalize(&fixture_on_raw).unwrap();
+    let state_on = fixture_on.join("state");
+    fs::create_dir(&state_on).unwrap();
+    fs::set_permissions(&state_on, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        state_on.join("config.json"),
+        json!({
+            "capacities": {"jobs": 2, "cpu": 2, "disk": 64 * 1024 * 1024, "disk_inodes": 512},
+            "bindings": {
+                "disk": {"kind": "storage", "unit": "bytes", "mode": "required", "backend": "project-quota"},
+                "disk_inodes": {"kind": "inodes", "unit": "inodes", "mode": "required", "backend": "project-quota"},
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(
+        state_on.join("config.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let _broker_on = RunningBroker::start_with_options(
+        &state_on,
+        &[
+            ("jobs", 2),
+            ("cpu", 2),
+            ("disk", 64 * 1024 * 1024),
+            ("disk_inodes", 512),
+        ],
+        &[
+            "--project-quota-fixture",
+            fixture_on.to_str().unwrap(),
+            "--local-userns",
+            "available",
+            "--local-bwrap",
+            "available",
+            "--local-image-bwrap",
+            "available",
+        ],
+    );
+    let snap_on = snapshot(&state_on).unwrap();
+    assert_eq!(snap_on["local_image_capabilities"], json!(["bwrap"]));
+
+    // Ordinary local-image job does NOT receive --bwrap; opted-in bwrap job DOES receive --bwrap.
+    let plain_py = temporary.path().join("fake_plain_img.py");
+    let args_log = temporary.path().join("args-on.log");
+    let image_id = "ab".repeat(32);
+    fs::write(
+        &plain_py,
+        format!(
+            "#!/bin/sh\nset -eu\necho \"$AGCOORD_RUN_ID:$*\" >> \"{log}\"\ntoken=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)\n'{broker}' local-image-stage --state-dir \"$AGCOORD_STATE_DIR\" --run-id \"$AGCOORD_RUN_ID\" --owner-pid $$ --owner-start-token \"$token\" --stage prepared --image-id '{image_id}'\n'{broker}' local-image-stage --state-dir \"$AGCOORD_STATE_DIR\" --run-id \"$AGCOORD_RUN_ID\" --owner-pid $$ --owner-start-token \"$token\" --stage enter --image-id '{image_id}'\nexit 0\n",
+            log = args_log.display(),
+            broker = BROKER,
+            image_id = image_id,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&plain_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let plain_ok = submit_local_image(
+        &state_on,
+        "img-plain-on",
+        "repo-a",
+        &checkout,
+        &[("cpu", 1), ("disk", 1024 * 1024), ("disk_inodes", 64)],
+        &[("_AGCOORD_LOCAL_IMAGE_PYTHON", plain_py.to_str().unwrap())],
+        vec!["/bin/true".to_owned()],
+    );
+    assert!(plain_ok.status.success(), "{plain_ok:?}");
+    wait_status(&state_on, "img-plain-on", "passed");
+
+    let bwrap_ok = submit_local_image(
+        &state_on,
+        "img-bwrap-on",
+        "repo-a",
+        &checkout,
+        &[("cpu", 1), ("disk", 1024 * 1024), ("disk_inodes", 64)],
+        &[
+            ("_AGCOORD_LOCAL_IMAGE_PYTHON", plain_py.to_str().unwrap()),
+            ("_AGCOORD_CAPABILITIES", "[\"bwrap\"]"),
+        ],
+        vec!["/bin/true".to_owned()],
+    );
+    assert!(bwrap_ok.status.success(), "{bwrap_ok:?}");
+    wait_status(&state_on, "img-bwrap-on", "passed");
+
+    let lines = fs::read_to_string(&args_log).unwrap();
+    let plain_line = lines
+        .lines()
+        .find(|l| l.starts_with("img-plain-on:"))
+        .unwrap();
+    let bwrap_line = lines
+        .lines()
+        .find(|l| l.starts_with("img-bwrap-on:"))
+        .unwrap();
+    assert!(!plain_line.contains("--bwrap"), "{plain_line}");
+    assert!(bwrap_line.contains("--bwrap"), "{bwrap_line}");
 }

@@ -14,6 +14,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 UNIT = ROOT / "packaging/systemd/agcoord-broker.service"
 PROFILE = ROOT / "packaging/apparmor/usr.libexec.agcoord.agcoord-broker"
+OPTIN_PROFILE = (
+    ROOT / "packaging/apparmor/usr.libexec.agcoord.agcoord-broker.local-image-bwrap"
+)
 CI_WORKFLOW = ROOT / ".github/workflows/ci.yml"
 WORKER = ROOT / "native/agcoord-broker/src/worker.rs"
 PROBE = ROOT / "scripts/test-native-host-enforcement"
@@ -73,8 +76,31 @@ def test_native_apparmor_policy_compiles_with_all_domains():
         "agcoord-broker-client",
         "agcoord-bwrap",
         "agcoord-bwrap-child",
-        "agcoord-job",
         "agcoord-gate-git",
+        "agcoord-image",
+        "agcoord-image-job",
+        "agcoord-job",
+    }
+
+    optin_completed = subprocess.run(
+        [parser, "--skip-kernel-load", "--skip-cache", "--names", str(OPTIN_PROFILE)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert optin_completed.returncode == 0, optin_completed.stderr
+    assert set(optin_completed.stdout.splitlines()) == {
+        "agcoord-admitted",
+        "agcoord-broker",
+        "agcoord-broker-client",
+        "agcoord-bwrap",
+        "agcoord-bwrap-child",
+        "agcoord-gate-git",
+        "agcoord-image",
+        "agcoord-image-bwrap",
+        "agcoord-image-bwrap-job",
+        "agcoord-image-job",
+        "agcoord-job",
     }
 
 
@@ -82,31 +108,33 @@ def test_native_apparmor_policy_compiles_to_binary_without_loading(tmp_path: Pat
     parser = shutil.which("apparmor_parser") or shutil.which("apparmor_parser", path="/usr/sbin:/sbin")
     if parser is None:
         pytest.skip("apparmor_parser is unavailable")
-    binary = tmp_path / "policy.bin"
-    completed = subprocess.run(
-        [parser, "--skip-kernel-load", "--skip-cache", "--ofile", str(binary), str(PROFILE)],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stderr
-    assert binary.stat().st_size > 0
+    for idx, profile in enumerate((PROFILE, OPTIN_PROFILE)):
+        binary = tmp_path / f"policy-{idx}.bin"
+        completed = subprocess.run(
+            [parser, "--skip-kernel-load", "--skip-cache", "--ofile", str(binary), str(profile)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert binary.stat().st_size > 0
 
 
 def test_native_apparmor_policy_compiles_all_domains_in_enforce_mode():
     parser = shutil.which("apparmor_parser") or shutil.which("apparmor_parser", path="/usr/sbin:/sbin")
     if parser is None:
         pytest.skip("apparmor_parser is unavailable")
-    completed = subprocess.run(
-        [parser, "--skip-kernel-load", "--skip-cache", "--debug", str(PROFILE)],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stderr
-    diagnostics = completed.stdout + completed.stderr
-    assert diagnostics.count("Mode: enforce") == 7, diagnostics
-    assert "Mode: default_allow" not in diagnostics
+    for profile, expected_count in ((PROFILE, 9), (OPTIN_PROFILE, 11)):
+        completed = subprocess.run(
+            [parser, "--skip-kernel-load", "--skip-cache", "--debug", str(profile)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        diagnostics = completed.stdout + completed.stderr
+        assert diagnostics.count("Mode: enforce") == expected_count, diagnostics
+        assert "Mode: default_allow" not in diagnostics
 
 
 def _aare_path_pattern(pattern: str) -> re.Pattern[str]:
@@ -342,6 +370,41 @@ def test_native_apparmor_transitions_are_safe_after_no_new_privileges():
     assert "attach_disconnected.path=/agcoord-disconnected" in (
         policy.split("profile agcoord-job ", 1)[1].split("{", 1)[0]
     )
+
+    # Base policy separates agcoord-image -> agcoord-image-job with no /usr/bin/bwrap transition;
+    # opt-in policy adds agcoord-image-bwrap -> agcoord-image-bwrap-job with /usr/bin/bwrap.
+    base_image = policy.split("profile agcoord-image ", 1)[1].split("\n}", 1)[0]
+    base_image_job = policy.split("profile agcoord-image-job ", 1)[1].split("\n}", 1)[0]
+    assert "/usr/libexec/agcoord/agcoord-image px -> agcoord-admitted//&agcoord-image," in admitted
+    assert "/usr/libexec/agcoord/agcoord-image px -> agcoord-admitted//&agcoord-image," in job
+    assert "agcoord-image-bwrap" not in policy
+    assert "allow userns create," in base_image
+    assert "/** px -> agcoord-admitted//&agcoord-job//&agcoord-image-job," in base_image
+    assert "deny userns," in base_image_job
+    assert "deny capability," in base_image_job
+    assert "/** ix," in base_image_job
+    assert "/usr/bin/bwrap" not in base_image_job
+
+    optin = OPTIN_PROFILE.read_text(encoding="utf-8")
+    optin_admitted = optin.split("profile agcoord-admitted ", 1)[1].split("\n}", 1)[0]
+    optin_job = optin.split("profile agcoord-job ", 1)[1].split("\n}", 1)[0]
+    optin_image_bwrap = optin.split("profile agcoord-image-bwrap ", 1)[1].split("\n}", 1)[0]
+    optin_image_bwrap_job = optin.split("profile agcoord-image-bwrap-job ", 1)[1].split("\n}", 1)[0]
+    assert (
+        "/usr/libexec/agcoord/agcoord-image-bwrap px -> agcoord-admitted//&agcoord-image-bwrap,"
+        in optin_admitted
+    )
+    assert (
+        "/usr/libexec/agcoord/agcoord-image-bwrap px -> agcoord-admitted//&agcoord-image-bwrap,"
+        in optin_job
+    )
+    assert "allow userns create," in optin_image_bwrap
+    assert "/** px -> agcoord-admitted//&agcoord-job//&agcoord-image-bwrap-job," in optin_image_bwrap
+    assert "deny userns," in optin_image_bwrap_job
+    assert "deny capability," in optin_image_bwrap_job
+    assert "/usr/bin/bwrap px -> agcoord-admitted//&agcoord-bwrap," in optin_image_bwrap_job
+    assert "deny /usr/libexec/agcoord/agcoord-image x," in optin_image_bwrap_job
+    assert "deny /usr/libexec/agcoord/agcoord-image-bwrap x," in optin_image_bwrap_job
 
 
 def test_bwrap_profile_limits_executable_mapping_to_system_paths():

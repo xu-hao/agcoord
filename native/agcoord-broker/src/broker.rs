@@ -58,6 +58,8 @@ pub struct ServeOptions {
     pub cgroup_fixture: Option<PathBuf>,
     pub project_quota_fixture: Option<PathBuf>,
     pub local_userns: Option<bool>,
+    pub local_bwrap: Option<bool>,
+    pub local_image_bwrap: Option<bool>,
     /// A wait before exit that replaces the managed service's, in any broker (tests only).
     pub cleanup_grace: Option<Duration>,
     /// A cgroup directory whose processes the wait counts instead of the broker's own
@@ -71,6 +73,7 @@ pub struct Broker {
     paths: Paths,
     capacities: BTreeMap<String, u64>,
     local_runtime: overflow::Runtime,
+    local_image_capabilities: BTreeSet<String>,
     idle_timeout: Option<Duration>,
     managed_host: bool,
     crash_after: Option<String>,
@@ -233,6 +236,25 @@ impl Broker {
                     "--repository-id".to_owned(),
                     run.repository_id.clone(),
                 ];
+                let (_, required_capabilities) =
+                    overflow::parse_placement_constraints(&run.environment)?;
+                if required_capabilities.contains(overflow::BWRAP_CAPABILITY)
+                    && self
+                        .local_image_capabilities
+                        .contains(overflow::BWRAP_CAPABILITY)
+                {
+                    command.push("--bwrap".to_owned());
+                }
+                if !self.managed_host
+                    && cfg!(debug_assertions)
+                    && let Some(image_bin) = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|dir| dir.join("agcoord-image")))
+                        .filter(|p| p.is_file())
+                {
+                    command.push("--image-bin".to_owned());
+                    command.push(image_bin.to_string_lossy().into_owned());
+                }
                 for name in local_image_declared_names(&declared) {
                     command.push("--env".to_owned());
                     command.push(name);
@@ -344,13 +366,39 @@ impl Broker {
                 "capacities require a positive jobs entry",
             ));
         }
-        if options
+        let userns_available = options
             .local_userns
-            .unwrap_or_else(overflow::probe_local_userns)
-        {
+            .unwrap_or_else(overflow::probe_local_userns);
+        if userns_available {
             local_capabilities.insert(overflow::USERNS_CAPABILITY.to_owned());
         }
+        let bwrap_available = options.local_bwrap.unwrap_or_else(|| {
+            if options.local_userns == Some(false) {
+                false
+            } else {
+                overflow::probe_local_bwrap()
+            }
+        });
+        if bwrap_available {
+            local_capabilities.insert(overflow::BWRAP_CAPABILITY.to_owned());
+        }
         let local_runtime = overflow::Runtime::local(capacities.clone(), local_capabilities);
+        let local_image_enter = if options.local_userns == Some(false) {
+            false
+        } else {
+            userns_available || overflow::probe_local_image_enter()
+        };
+        let mut local_image_capabilities = BTreeSet::new();
+        let image_bwrap_available = options.local_image_bwrap.unwrap_or_else(|| {
+            if options.local_userns == Some(false) {
+                false
+            } else {
+                overflow::probe_local_image_bwrap()
+            }
+        });
+        if image_bwrap_available {
+            local_image_capabilities.insert(overflow::BWRAP_CAPABILITY.to_owned());
+        }
         let mut capability_map = Map::new();
         let referenced_backends: BTreeSet<String> = resource_configuration
             .bindings
@@ -447,7 +495,7 @@ impl Broker {
                 )
             })?;
         let owner_metadata = format!(
-            "pid={}\nprocess_start_token={}\nprotocol=5\nimplementation=rust-native\nversion={}\nbuild={}\ncapacities={}\nresource_bindings={}\nresource_capabilities={}\nlocal_runtime={}\nlocal_image=1\noverflow_pools={}\n",
+            "pid={}\nprocess_start_token={}\nprotocol=5\nimplementation=rust-native\nversion={}\nbuild={}\ncapacities={}\nresource_bindings={}\nresource_capabilities={}\nlocal_runtime={}\nlocal_image=1\nlocal_image_enter={}\nlocal_image_capabilities={}\noverflow_pools={}\n",
             std::process::id(),
             process_start_token,
             env!("CARGO_PKG_VERSION"),
@@ -456,6 +504,8 @@ impl Broker {
             bindings_json,
             capabilities_json,
             overflow::local_runtime_json(&local_runtime),
+            i32::from(local_image_enter),
+            overflow::local_image_capabilities_json(&local_image_capabilities),
             overflow::pools_json(&overflow_pools),
         );
         let mut owner = OwnerLock::acquire_with_retry(
@@ -621,6 +671,7 @@ impl Broker {
             paths,
             capacities,
             local_runtime,
+            local_image_capabilities,
             idle_timeout: options.idle_timeout,
             managed_host,
             crash_after: options.crash_after,
@@ -924,7 +975,8 @@ impl Broker {
         loop {
             let mut wake = Wake::default();
             let connection = connect(&self.paths)?;
-            let state = load_live_scheduler_state(&connection)?;
+            let mut state = load_live_scheduler_state(&connection)?;
+            state.local_images.capabilities = self.local_image_capabilities.clone();
             self.validate_active(
                 &state.active,
                 &state.placed,
@@ -1754,23 +1806,32 @@ impl Broker {
             && status == "not-started"
             && (!current.cancel_requested
                 || overflow::stopped_at_bound(current.failure_reason.as_deref()))
-            && let Some(outcome) = overflow::handle_unstarted_exit(
+        {
+            let effective_local_runtime =
+                if crate::local_image::load(connection, &current.run_id)?.is_some() {
+                    overflow::Runtime::local(
+                        self.local_runtime.capacities.clone(),
+                        self.local_image_capabilities.clone(),
+                    )
+                } else {
+                    self.local_runtime.clone()
+                };
+            if let Some(outcome) = overflow::handle_unstarted_exit(
                 connection,
                 &current,
                 &self.overflow_pools,
-                &self.local_runtime,
+                &effective_local_runtime,
                 &self.paths.logs,
                 &overflow::clock(connection, &self.paths.state_dir)?,
-            )?
-        {
-            crate::overflow_memory::clear_attempt(connection, &current.run_id)?;
-            match outcome {
-                overflow::UnstartedOutcome::BackedOff {
-                    pool,
-                    timeouts,
-                    until,
-                } => {
-                    self.log_finish(
+            )? {
+                crate::overflow_memory::clear_attempt(connection, &current.run_id)?;
+                match outcome {
+                    overflow::UnstartedOutcome::BackedOff {
+                        pool,
+                        timeouts,
+                        until,
+                    } => {
+                        self.log_finish(
                         &run.run_id,
                         &[format!(
                             "AGCoord: overflow pool {pool} accepted {} but had no machine for it \
@@ -1780,102 +1841,105 @@ impl Broker {
                             run.run_id,
                         )],
                     );
-                    preempt::release(connection, &run.run_id)?;
-                    if current.kind == "land" {
-                        reconcile_batch_on_leader_exit(
-                            &self.paths,
-                            connection,
-                            &current,
-                            "requeued",
-                            overflow::EXECUTOR_FAILED_EXIT,
-                            None,
-                        )?;
+                        preempt::release(connection, &run.run_id)?;
+                        if current.kind == "land" {
+                            reconcile_batch_on_leader_exit(
+                                &self.paths,
+                                connection,
+                                &current,
+                                "requeued",
+                                overflow::EXECUTOR_FAILED_EXIT,
+                                None,
+                            )?;
+                        }
+                        connection
+                            .execute_batch("COMMIT")
+                            .map_err(map_database_error)?;
+                        crate::overflow_memory::remove_file(&self.paths, &current);
+                        self.stop_at("finish-commit");
+                        return Ok(());
                     }
-                    connection
-                        .execute_batch("COMMIT")
-                        .map_err(map_database_error)?;
-                    crate::overflow_memory::remove_file(&self.paths, &current);
-                    self.stop_at("finish-commit");
-                    return Ok(());
-                }
-                overflow::UnstartedOutcome::Requeued { pool, returns } => {
-                    self.log_finish(
-                        &run.run_id,
-                        &[format!(
-                            "AGCoord: overflow pool {pool} did not start {}; requeued at its \
+                    overflow::UnstartedOutcome::Requeued { pool, returns } => {
+                        self.log_finish(
+                            &run.run_id,
+                            &[format!(
+                                "AGCoord: overflow pool {pool} did not start {}; requeued at its \
                              original position (return {returns}/{})",
-                            run.run_id,
-                            overflow::MAX_UNSTARTED_RETURNS,
-                        )],
-                    );
-                    preempt::release(connection, &run.run_id)?;
-                    if current.kind == "land" {
-                        reconcile_batch_on_leader_exit(
-                            &self.paths,
-                            connection,
-                            &current,
-                            "requeued",
-                            overflow::EXECUTOR_FAILED_EXIT,
-                            None,
-                        )?;
+                                run.run_id,
+                                overflow::MAX_UNSTARTED_RETURNS,
+                            )],
+                        );
+                        preempt::release(connection, &run.run_id)?;
+                        if current.kind == "land" {
+                            reconcile_batch_on_leader_exit(
+                                &self.paths,
+                                connection,
+                                &current,
+                                "requeued",
+                                overflow::EXECUTOR_FAILED_EXIT,
+                                None,
+                            )?;
+                        }
+                        connection
+                            .execute_batch("COMMIT")
+                            .map_err(map_database_error)?;
+                        crate::overflow_memory::remove_file(&self.paths, &current);
+                        self.stop_at("finish-commit");
+                        return Ok(());
                     }
-                    connection
-                        .execute_batch("COMMIT")
-                        .map_err(map_database_error)?;
-                    crate::overflow_memory::remove_file(&self.paths, &current);
-                    self.stop_at("finish-commit");
-                    return Ok(());
-                }
-                ended @ (overflow::UnstartedOutcome::Exhausted { .. }
-                | overflow::UnstartedOutcome::NoRuntimeLeft { .. }) => {
-                    let line = match ended {
-                        overflow::UnstartedOutcome::NoRuntimeLeft { pool, excluded } => format!(
-                            "AGCoord: overflow pool {pool} did not start {}; no runtime left \
+                    ended @ (overflow::UnstartedOutcome::Exhausted { .. }
+                    | overflow::UnstartedOutcome::NoRuntimeLeft { .. }) => {
+                        let line = match ended {
+                            overflow::UnstartedOutcome::NoRuntimeLeft { pool, excluded } => {
+                                format!(
+                                    "AGCoord: overflow pool {pool} did not start {}; no runtime left \
                              for it: it is excluded from overflow pools {} after failing \
                              there before start, and this machine may not or cannot hold \
                              it; ending interrupted ({})",
-                            run.run_id,
-                            excluded.join(", "),
-                            overflow::EXECUTOR_NOT_STARTED,
-                        ),
-                        overflow::UnstartedOutcome::Exhausted { pool, returns } => format!(
-                            "AGCoord: overflow pool {pool} did not start {} after {returns} \
+                                    run.run_id,
+                                    excluded.join(", "),
+                                    overflow::EXECUTOR_NOT_STARTED,
+                                )
+                            }
+                            overflow::UnstartedOutcome::Exhausted { pool, returns } => format!(
+                                "AGCoord: overflow pool {pool} did not start {} after {returns} \
                              requeues; ending interrupted ({})",
-                            run.run_id,
-                            overflow::EXECUTOR_NOT_STARTED,
-                        ),
-                        _ => unreachable!(),
-                    };
-                    self.log_finish(&run.run_id, &[line]);
-                    connection
-                        .execute(
-                            "UPDATE runs SET status = 'interrupted', phase = 'complete',
+                                run.run_id,
+                                overflow::EXECUTOR_NOT_STARTED,
+                            ),
+                            _ => unreachable!(),
+                        };
+                        self.log_finish(&run.run_id, &[line]);
+                        connection
+                            .execute(
+                                "UPDATE runs SET status = 'interrupted', phase = 'complete',
                              finished_at = ?1, exit_status = ?2, failure_reason = ?3,
                              environment_json = '{}'
                              WHERE run_id = ?4",
-                            params![
-                                now(connection)?,
-                                overflow::EXECUTOR_FAILED_EXIT,
-                                overflow::EXECUTOR_NOT_STARTED,
-                                run.run_id,
-                            ],
-                        )
-                        .map_err(map_database_error)?;
-                    preempt::release(connection, &run.run_id)?;
-                    reconcile_batch_on_leader_exit(
-                        &self.paths,
-                        connection,
-                        &current,
-                        "interrupted",
-                        overflow::EXECUTOR_FAILED_EXIT,
-                        Some(overflow::EXECUTOR_NOT_STARTED),
-                    )?;
-                    connection
-                        .execute_batch("COMMIT")
-                        .map_err(map_database_error)?;
-                    crate::overflow_memory::remove_file(&self.paths, &current);
-                    self.stop_at("finish-commit");
-                    return Ok(());
+                                params![
+                                    now(connection)?,
+                                    overflow::EXECUTOR_FAILED_EXIT,
+                                    overflow::EXECUTOR_NOT_STARTED,
+                                    run.run_id,
+                                ],
+                            )
+                            .map_err(map_database_error)?;
+                        preempt::release(connection, &run.run_id)?;
+                        reconcile_batch_on_leader_exit(
+                            &self.paths,
+                            connection,
+                            &current,
+                            "interrupted",
+                            overflow::EXECUTOR_FAILED_EXIT,
+                            Some(overflow::EXECUTOR_NOT_STARTED),
+                        )?;
+                        connection
+                            .execute_batch("COMMIT")
+                            .map_err(map_database_error)?;
+                        crate::overflow_memory::remove_file(&self.paths, &current);
+                        self.stop_at("finish-commit");
+                        return Ok(());
+                    }
                 }
             }
         }

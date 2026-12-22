@@ -569,6 +569,7 @@ def test_upgrade_stages_before_drain_and_proves_the_restarted_host(
         },
         "service": "active",
         "identity": IDENTITY,
+        "local_image_bwrap": False,
         "proof_run_id": "check-native-host-proof",
         "proof": _proof(),
     }
@@ -1112,9 +1113,77 @@ def test_install_prepares_a_fresh_greedy_capacity_and_activates_without_a_drain(
         "package": str(package),
         "service": "active",
         "identity": IDENTITY,
+        "local_image_bwrap": False,
         "proof_run_id": "check-native-host-proof",
         "proof": _proof(),
     }
+
+
+def test_same_version_upgrade_can_toggle_local_image_bwrap_without_short_circuiting(
+    monkeypatch,
+    tmp_path: Path,
+):
+    native_host, timeline, _clients = _install_fakes(monkeypatch, active_version=__version__)
+    marker = tmp_path / "active-local-image-bwrap"
+    installed_bwrap = tmp_path / "agcoord-image-bwrap"
+    monkeypatch.setattr(native_host, "ACTIVE_IMAGE_BWRAP_MARKER", marker)
+    monkeypatch.setattr(native_host, "INSTALLED_IMAGE_BWRAP", installed_bwrap)
+    state_dir = tmp_path / "state"
+    _managed_state(state_dir, existing_spool=True)
+    monkeypatch.setattr(native_host, "MANAGED_STATE_DIR", state_dir.resolve())
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    package = _release_bundle(tmp_path)
+
+    unchanged = native_host.upgrade_native_host(
+        package, state_dir=state_dir, checkout=checkout
+    )
+    assert unchanged["state"] == "unchanged"
+    assert unchanged["local_image_bwrap"] is False
+
+    enabled = native_host.upgrade_native_host(
+        package,
+        state_dir=state_dir,
+        checkout=checkout,
+        enable_local_image_bwrap=True,
+    )
+    assert enabled["state"] == "complete"
+    assert enabled["local_image_bwrap"] is True
+    commands = [value for kind, value in timeline if kind == "command"]
+    assert any("--enable-local-image-bwrap" in cmd for cmd in commands if "activate" in cmd)
+
+    # Active host now has opt-in enabled; toggling back off proceeds instead of returning unchanged.
+    marker.write_text("enabled\n", encoding="utf-8")
+    installed_bwrap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    disabled = native_host.upgrade_native_host(
+        package,
+        state_dir=state_dir,
+        checkout=checkout,
+        enable_local_image_bwrap=False,
+    )
+    assert disabled["state"] == "complete"
+    assert disabled["local_image_bwrap"] is False
+    commands = [value for kind, value in timeline if kind == "command"]
+    assert any("--disable-local-image-bwrap" in cmd for cmd in commands if "activate" in cmd)
+
+
+def test_host_cli_rejects_enable_local_image_bwrap_with_user_mode(
+    tmp_path: Path, capsys
+):
+    from agcoord import cli
+
+    exit_code = cli.main(
+        [
+            "--state-dir",
+            str(tmp_path / "state"),
+            "host",
+            "install",
+            "--user",
+            "--enable-local-image-bwrap",
+        ]
+    )
+    assert exit_code != 0
+    assert "--user" in capsys.readouterr().err
 
 
 def test_upgrade_proof_failure_reports_the_exact_open_restarted_state(

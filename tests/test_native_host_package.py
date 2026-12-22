@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CHECKER = ROOT / "scripts/check-native-host-package"
 BUILDER = ROOT / "scripts/build-native-host-package"
 PROFILE_NAME = "./etc/apparmor.d/usr.libexec.agcoord.agcoord-broker"
+OPTIN_PROFILE_NAME = "./usr/share/agcoord/apparmor/usr.libexec.agcoord.agcoord-broker.local-image-bwrap"
 MANIFEST_NAME = "./usr/share/doc/agcoord/native-host-manifest.json"
 
 
@@ -47,10 +48,31 @@ def host_package(tmp_path: Path) -> tuple[Path, dict[str, str], Path]:
         "name": "agcoord-broker", "protocol": 5, "implementation": "rust-native",
         "build": "development", "target": "x86_64-unknown-linux-gnu",
     }
+    image_identity = {
+        "name": "agcoord-image", "implementation": "rust-native",
+        "build": "development", "target": "x86_64-unknown-linux-gnu",
+    }
     broker = tmp_path / "broker"
     broker.write_text(f"#!/bin/sh\nprintf '%s\\n' '{json.dumps(identity)}'\n", encoding="utf-8")
     broker.chmod(0o755)
-    env = {**os.environ, "PATH": str(bindir), "AGCOORD_HOST_ALLOW_DEVELOPMENT": "1"}
+    image_bin = tmp_path / "agcoord-image"
+    image_bin.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' '{json.dumps(image_identity)}'\n", encoding="utf-8"
+    )
+    image_bin.chmod(0o755)
+    bwrap_bin = tmp_path / "bwrap"
+    bwrap_bin.write_text("#!/bin/sh\necho 'bubblewrap 0.13.1'\n", encoding="utf-8")
+    bwrap_bin.chmod(0o755)
+    bwrap_prov = tmp_path / "bwrap.provenance.json"
+    bwrap_prov.write_text(json.dumps({"package": "bubblewrap", "version": "0.13.1"}), encoding="utf-8")
+    env = {
+        **os.environ,
+        "PATH": str(bindir),
+        "AGCOORD_HOST_ALLOW_DEVELOPMENT": "1",
+        "AGCOORD_IMAGE_BIN": str(image_bin),
+        "AGCOORD_BWRAP_BIN": str(bwrap_bin),
+        "AGCOORD_BWRAP_PROVENANCE": str(bwrap_prov),
+    }
     completed = subprocess.run(
         [str(BUILDER), str(broker), str(tmp_path / "bundle")],
         env=env, capture_output=True, text=True, check=False,
@@ -60,7 +82,7 @@ def host_package(tmp_path: Path) -> tuple[Path, dict[str, str], Path]:
     return package, env, Path(parser)
 
 
-def _tamper_with_conflicting_exec_rule(package: Path) -> None:
+def _tamper_with_conflicting_exec_rule(package: Path, *, member_name: str = PROFILE_NAME, manifest_key: str = "/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker", profile_name: str = "agcoord-gate-git") -> None:
     with tarfile.open(package, "r:gz") as archive:
         members = archive.getmembers()
         contents = {
@@ -68,13 +90,13 @@ def _tamper_with_conflicting_exec_rule(package: Path) -> None:
             for member in members if member.isfile()
         }
 
-    profile = contents[PROFILE_NAME].decode()
-    prefix, gate = profile.split("profile agcoord-gate-git ", 1)
-    gate = gate.replace("\n}", "\n  /** px -> agcoord-admitted//&agcoord-job,\n}", 1)
-    contents[PROFILE_NAME] = (prefix + "profile agcoord-gate-git " + gate).encode()
+    profile = contents[member_name].decode()
+    prefix, target = profile.split(f"profile {profile_name} ", 1)
+    target = target.replace("\n}", "\n  /** px -> agcoord-admitted//&agcoord-job,\n}", 1)
+    contents[member_name] = (prefix + f"profile {profile_name} " + target).encode()
     manifest = json.loads(contents[MANIFEST_NAME])
-    manifest["files"]["/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker"] = hashlib.sha256(
-        contents[PROFILE_NAME]
+    manifest["files"][manifest_key] = hashlib.sha256(
+        contents[member_name]
     ).hexdigest()
     contents[MANIFEST_NAME] = json.dumps(manifest).encode()
 
@@ -99,6 +121,31 @@ def test_checker_rejects_binary_compilation_conflicts(host_package):
     assert completed.returncode != 0
     assert "profile has merged rule with conflicting x modifiers" in completed.stderr
     assert "agcoord-gate-git" in completed.stderr
+
+
+def test_checker_rejects_optin_profile_conflicts_and_bundles_assets(host_package):
+    package, env, _parser = host_package
+    with tarfile.open(package, "r:gz") as archive:
+        names = set(archive.getnames())
+    assert "./usr/libexec/agcoord/agcoord-image" in names
+    assert "./usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap" in names
+    assert "./usr/share/doc/agcoord/BWRAP_LICENSE" in names
+    assert "./usr/share/doc/agcoord/bwrap.provenance.json" in names
+    assert OPTIN_PROFILE_NAME in names
+
+    _tamper_with_conflicting_exec_rule(
+        package,
+        member_name=OPTIN_PROFILE_NAME,
+        manifest_key="/usr/share/agcoord/apparmor/usr.libexec.agcoord.agcoord-broker.local-image-bwrap",
+        profile_name="agcoord-image-bwrap-job",
+    )
+    completed = subprocess.run(
+        [str(CHECKER), str(package)], env=env, capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode != 0
+    assert "has merged rule" in completed.stderr
+    assert "with conflicting x modifiers" in completed.stderr
+    assert "agcoord-image-bwrap-job" in completed.stderr
 
 
 def test_checker_rejects_empty_binary_output(host_package):

@@ -34,8 +34,13 @@ jobs:
       - name: Run versioned Python/native conformance gate
         run: ./scripts/check-conformance
       - run: ./scripts/build-native-broker
+      - run: ./scripts/build-native-bwrap
       - run: ./scripts/audit-native-broker dist/native/agcoord-broker-x86_64-unknown-linux-musl
+      - run: ./scripts/audit-native-broker dist/native/agcoord-image-x86_64-unknown-linux-musl
+      - run: ./scripts/audit-native-broker dist/native/bwrap-x86_64-unknown-linux-musl
       - run: ./scripts/check-native-licenses dist/native/agcoord-broker-x86_64-unknown-linux-musl
+      - run: ./scripts/check-native-licenses dist/native/agcoord-image-x86_64-unknown-linux-musl
+      - run: ./scripts/check-native-licenses --bwrap dist/native/bwrap-x86_64-unknown-linux-musl
       - run: ./scripts/check-native-reproducible
       - run: ./scripts/build-native-host-package dist/native/agcoord-broker-x86_64-unknown-linux-musl
       - uses: actions/upload-artifact@v4
@@ -74,6 +79,8 @@ jobs:
           set -euo pipefail
           chmod 0755 \
             dist/native/agcoord-broker-x86_64-unknown-linux-musl \
+            dist/native/agcoord-image-x86_64-unknown-linux-musl \
+            dist/native/bwrap-x86_64-unknown-linux-musl \
             dist/host/check-native-host-package \
             dist/host/install-native-host \
             dist/host/test-native-host-enforcement
@@ -106,26 +113,33 @@ jobs:
           cgroup_root="/sys/fs/cgroup$user_cgroup/app.slice/agcoord-broker.service"
           state=$HOME/.local/state/agcoord
           install -d -m 0700 "$state"
-          jq -n --arg cgroup_root "$cgroup_root" --arg broker /usr/libexec/agcoord/agcoord-broker '
-            {
-              capacities: {jobs: 2, cpu: 2},
-              bindings: {
-                cpu: {
-                  kind: "cpu",
-                  unit: "logical-cpu",
-                  mode: "required",
-                  backend: "cgroup-v2"
+          delegated=$(cat "$(dirname -- "$cgroup_root")/cgroup.controllers" 2>/dev/null || true)
+          if grep -qw memory <<<"$delegated"; then
+            agc host config --managed --state-dir "$state" --write --force \
+              --cpu 2 --jobs 2 --memory 1073741824 --tmpfs 268435456 \
+              --cgroup-root "$cgroup_root" >/dev/null
+          else
+            jq -n --arg cgroup_root "$cgroup_root" --arg broker /usr/libexec/agcoord/agcoord-broker '
+              {
+                capacities: {jobs: 2, cpu: 2},
+                bindings: {
+                  cpu: {
+                    kind: "cpu",
+                    unit: "logical-cpu",
+                    mode: "required",
+                    backend: "cgroup-v2"
+                  }
+                },
+                cgroup_root: $cgroup_root,
+                native_broker: {
+                  path: $broker,
+                  allow_development: false,
+                  managed_service: true
                 }
-              },
-              cgroup_root: $cgroup_root,
-              native_broker: {
-                path: $broker,
-                allow_development: false,
-                managed_service: true
               }
-            }
-          ' >"$state/config.json"
-          chmod 0600 "$state/config.json"
+            ' >"$state/config.json"
+            chmod 0600 "$state/config.json"
+          fi
       - name: Activate the audited host boundary after an empty drain
         run: |
           set -euo pipefail
@@ -194,6 +208,168 @@ jobs:
             findmnt /sys/fs/cgroup
             cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns
           } >native-host-platform.txt
+      - name: Exercise local-image writable overlay, memory accounting, and opt-in nested bwrap
+        run: |
+          set -euo pipefail
+          state=$HOME/.local/state/agcoord
+          if ! jq -e '.bindings.memory and .bindings.tmpfs' "$state/config.json" >/dev/null; then
+              printf 'memory/tmpfs cgroup v2 delegation missing on runner; skipping local-image memory probe\n' >&2
+              exit 1
+          fi
+          probe_repo=$(mktemp -d "$RUNNER_TEMP/agcoord-local-img-repo.XXXXXX")
+          fake_bin=$(mktemp -d "$RUNNER_TEMP/agcoord-local-img-bin.XXXXXX")
+          trap 'rm -rf -- "$probe_repo" "$fake_bin"' EXIT
+          git init -q -b main "$probe_repo"
+          git -C "$probe_repo" config user.email "ci@example.com"
+          git -C "$probe_repo" config user.name "CI"
+          mkdir -p "$probe_repo/.agcoord"
+          cat >"$probe_repo/.agcoord/overflow.json" <<'OVF'
+          {"image": "toolchain:probe"}
+          OVF
+          cat >"$probe_repo/agcoord.toml" <<'TOML'
+          [run]
+          no_overflow = true
+          environment = ["PATH"]
+          [run.resources]
+          cpu = 1
+          memory = "128M"
+          tmpfs = "64M"
+          tmpfs_inodes = 8192
+          TOML
+          git -C "$probe_repo" add .agcoord/overflow.json agcoord.toml
+          git -C "$probe_repo" commit -qm "probe repo"
+
+          cat >"$fake_bin/docker" <<'DOCKER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          if [[ ! -f "$here/rootfs.tar" ]]; then
+              root=$(mktemp -d)
+              trap 'rm -rf -- "$root"' EXIT
+              mkdir -p "$root"/{bin,dev,etc,home/root,opt,proc,root,sys,tmp,usr/bin,usr/local/bin,var/tmp,workspace,cache}
+              printf 'root:x:0:0:root:/root:/bin/sh\n' >"$root/etc/passwd"
+              printf 'root:x:0:\n' >"$root/etc/group"
+              printf '\n' >"$root/etc/resolv.conf"
+              printf '127.0.0.1 localhost\n' >"$root/etc/hosts"
+              copy_bin() {
+                  local src=$1
+                  local dst=$2
+                  mkdir -p "$root$(dirname -- "$dst")"
+                  cp -L "$src" "$root$dst"
+                  for lib in $(ldd "$src" 2>/dev/null | awk '/=> \//{print $3} $1 ~ /^\//{print $1}'); do
+                      if [[ -f "$lib" ]]; then
+                          mkdir -p "$root$(dirname -- "$lib")"
+                          cp -L "$lib" "$root$lib"
+                      fi
+                  done
+              }
+              for b in /bin/sh /usr/bin/true /bin/true /usr/bin/cp /bin/cp /usr/bin/mv /bin/mv /usr/bin/rm /bin/rm /usr/bin/touch /bin/touch /usr/bin/cat /bin/cat /usr/bin/head /bin/head /usr/bin/grep /bin/grep /usr/bin/unshare /usr/bin/bwrap; do
+                  [[ -x "$b" ]] && copy_bin "$b" "$b" || true
+              done
+              tar -C "$root" -cf "$here/rootfs.tar" .
+          fi
+          case "$1" in
+              image)
+                  size=$(stat -c '%s' "$here/rootfs.tar")
+                  jq -n --argjson size "$size" '[{
+                      Id: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                      Size: $size,
+                      Config: {
+                          User: "0:0",
+                          Env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
+                          WorkingDir: "/workspace"
+                      }
+                  }]'
+                  ;;
+              create|rm|build)
+                  ;;
+              export)
+                  cat "$here/rootfs.tar"
+                  ;;
+          esac
+          DOCKER
+          chmod 0755 "$fake_bin/docker"
+          export PATH="$fake_bin:$PATH"
+
+          # 1. Host opt-in OFF (default): overlayfs writes succeed, memory OOM enforced,
+          #    unshare -U and /usr/bin/bwrap both fail inside agcoord-image-job, and
+          #    --local-image --require-capability bwrap is refused cleanly.
+          test ! -e /usr/libexec/agcoord/agcoord-image-bwrap
+          test ! -e /usr/libexec/agcoord/nested-bwrap
+          agc --json run --checkout "$probe_repo" --local-image --label "overlay writable and unshare/bwrap denied" \
+            -- /bin/sh -c 'set -eu; touch "$HOME/ok" /var/tmp/ok; ! unshare -U true 2>/dev/null; ! /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>/dev/null' >img-off.json
+          jq -e '.status == "passed" and .local_image == true' img-off.json >/dev/null
+
+          agc --json run --checkout "$probe_repo" --local-image --label "overlay memory cgroup oom" \
+            --resource memory=33554432 -- /bin/sh -c 'head -c 67108864 /dev/zero > "$HOME/oom-file"' >img-oom.json || true
+          jq -e '.status == "failed" and .failure_reason == "memory-oom"' img-oom.json >/dev/null
+
+          refused_out=$(mktemp)
+          if agc run --checkout "$probe_repo" --local-image --no-overflow --require-capability bwrap --label "bwrap refused without opt-in" -- /bin/true 2>"$refused_out"; then
+              printf 'expected --local-image --require-capability bwrap to be refused without opt-in\n' >&2
+              exit 1
+          fi
+          grep -Fq -- '--enable-local-image-bwrap' "$refused_out"
+
+          # 2. Host opt-in ON: enable via install-native-host activate --enable-local-image-bwrap.
+          drain_json=$(agc --json drain --state-dir "$state" --reason "enable local-image bwrap" --wait)
+          drain_id=$(jq -er '.drain_id' <<<"$drain_json")
+          systemctl --user stop agcoord-broker.service
+          sudo dist/host/install-native-host activate "$state" --drain-id "$drain_id" --enable-local-image-bwrap
+          systemctl --user daemon-reload
+          agc resume --state-dir "$state" "$drain_id"
+          systemctl --user start agcoord-broker.service
+          for attempt in {1..50}; do
+              if agc list --state-dir "$state" >/dev/null 2>&1; then
+                  break
+              fi
+              sleep 0.1
+          done
+          test -x /usr/libexec/agcoord/agcoord-image-bwrap
+          test -x /usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap
+
+          # Ordinary --local-image (without bwrap capability) STILL denies unshare -U and bwrap.
+          agc --json run --checkout "$probe_repo" --local-image --label "ordinary local-image denies unshare and bwrap" \
+            -- /bin/sh -c 'set -eu; ! unshare -U true 2>/dev/null; ! /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>/dev/null' >img-plain-after-optin.json
+          jq -e '.status == "passed" and .local_image == true' img-plain-after-optin.json >/dev/null
+
+          # Opted-in --local-image --require-capability bwrap passes all 4 acceptance points
+          # and uses AGCoord static bubblewrap 0.13.1 overlaid onto /usr/bin/bwrap.
+          agc --json run --checkout "$probe_repo" --local-image --require-capability bwrap --label "opted-in nested bwrap" \
+            -- /bin/sh -c '
+              set -eu
+              /usr/bin/bwrap --version | grep -qx "bubblewrap 0.13.1"
+              /usr/bin/bwrap --unshare-user --ro-bind / / /usr/bin/bwrap --version
+              if unshare -U true 2>/dev/null; then exit 1; fi
+              /usr/bin/bwrap --unshare-user --ro-bind / / /bin/sh -c '\''
+                grep -q "^CapEff:\t0000000000000000$" /proc/self/status
+                if unshare -U true 2>/dev/null; then exit 1; fi
+                if /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>/dev/null; then exit 1; fi
+              '\''
+              if rm /usr/bin/bwrap 2>/dev/null; then exit 1; fi
+              if cp /bin/true /usr/bin/bwrap 2>/dev/null; then exit 1; fi
+              if mv /usr/bin /usr/bin.old 2>/dev/null; then exit 1; fi
+              if mv /usr /usr.old 2>/dev/null; then exit 1; fi
+              touch /usr/local/bin/writable "$HOME/writable" /var/tmp/writable /etc/writable /opt/writable /tmp/writable /workspace/writable
+            ' >img-bwrap-on.json
+          jq -e '.status == "passed" and .local_image == true' img-bwrap-on.json >/dev/null
+
+          # 3. Host opt-in OFF again: disable and confirm removal.
+          drain2_json=$(agc --json drain --state-dir "$state" --reason "disable local-image bwrap" --wait)
+          drain2_id=$(jq -er '.drain_id' <<<"$drain2_json")
+          systemctl --user stop agcoord-broker.service
+          sudo dist/host/install-native-host activate "$state" --drain-id "$drain2_id" --disable-local-image-bwrap
+          systemctl --user daemon-reload
+          agc resume --state-dir "$state" "$drain2_id"
+          systemctl --user start agcoord-broker.service
+          for attempt in {1..50}; do
+              if agc list --state-dir "$state" >/dev/null 2>&1; then
+                  break
+              fi
+              sleep 0.1
+          done
+          test ! -e /usr/libexec/agcoord/agcoord-image-bwrap
+          test ! -e /usr/libexec/agcoord/nested-bwrap
       - name: Rehearse guarded recovery with retained queued work
         env:
           AGCOORD_CI_DISPOSABLE_HOST: "1"
@@ -223,14 +399,22 @@ jobs:
           systemctl --user disable agcoord-broker.service 2>/dev/null || true
           sudo apparmor_parser --remove \
             /etc/apparmor.d/usr.libexec.agcoord.agcoord-broker 2>/dev/null || true
-          sudo rm -f \
+          sudo rm -rf -- \
             /etc/apparmor.d/usr.libexec.agcoord.agcoord-broker \
             /usr/lib/systemd/user/agcoord-broker.service \
             /usr/libexec/agcoord/agcoord-broker \
             /usr/libexec/agcoord/agcoord-broker.sha256 \
+            /usr/libexec/agcoord/agcoord-image \
+            /usr/libexec/agcoord/agcoord-image.sha256 \
+            /usr/libexec/agcoord/agcoord-image-bwrap \
+            /usr/libexec/agcoord/agcoord-image-bwrap.sha256 \
+            /usr/libexec/agcoord/nested-bwrap \
             /usr/share/doc/agcoord/AGCOORD_LICENSE \
+            /usr/share/doc/agcoord/BWRAP_LICENSE \
             /usr/share/doc/agcoord/THIRD_PARTY_LICENSES.tsv \
-            /usr/share/doc/agcoord/native-host-manifest.json
+            /usr/share/doc/agcoord/bwrap.provenance.json \
+            /usr/share/doc/agcoord/native-host-manifest.json \
+            /var/lib/agcoord/native-host-active/local-image-bwrap
           sudo rmdir /usr/libexec/agcoord /usr/share/doc/agcoord 2>/dev/null || true
           sudo rm -rf \
             /var/lib/agcoord/native-host-active \
@@ -323,6 +507,8 @@ jobs:
         run: |
           chmod 0755 \
             dist/input/native-host/native/agcoord-broker-x86_64-unknown-linux-musl \
+            dist/input/native-host/native/agcoord-image-x86_64-unknown-linux-musl \
+            dist/input/native-host/native/bwrap-x86_64-unknown-linux-musl \
             dist/input/native-host/host/check-native-host-package \
             dist/input/native-host/host/install-native-host \
             dist/input/native-host/host/test-native-host-enforcement

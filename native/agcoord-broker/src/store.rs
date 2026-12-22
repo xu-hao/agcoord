@@ -352,6 +352,8 @@ pub struct OwnerInfo {
     pub resource_capabilities: Value,
     pub local_runtime: crate::overflow::Runtime,
     pub local_image: bool,
+    pub local_image_enter: bool,
+    pub local_image_capabilities: BTreeSet<String>,
     pub overflow_pools: Vec<Pool>,
 }
 
@@ -2142,6 +2144,19 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
         None => crate::overflow::Runtime::local(capacities.clone(), BTreeSet::new()),
     };
     let local_image = fields.get("local_image").is_some_and(|value| *value == "1");
+    let local_image_capabilities = fields
+        .get("local_image_capabilities")
+        .map(|value| crate::overflow::parse_local_image_capabilities_json(value))
+        .transpose()?
+        .unwrap_or_default();
+    let local_image_enter = fields
+        .get("local_image_enter")
+        .map(|value| *value == "1")
+        .unwrap_or_else(|| {
+            local_runtime
+                .capabilities
+                .contains(crate::overflow::USERNS_CAPABILITY)
+        });
     // An owner without overflow pools, or one that predates them, publishes none.
     let overflow_pools = fields
         .get("overflow_pools")
@@ -2171,6 +2186,8 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
         resource_capabilities,
         local_runtime,
         local_image,
+        local_image_enter,
+        local_image_capabilities,
         overflow_pools,
     })
 }
@@ -2204,6 +2221,8 @@ pub fn inspect(paths: &Paths, include_starting: bool) -> Result<Value> {
                 "capabilities": owner.local_runtime.capabilities,
             },
             "local_image": owner.local_image,
+            "local_image_enter": owner.local_image_enter,
+            "local_image_capabilities": owner.local_image_capabilities,
             "overflow_pools": owner.overflow_pools.iter().map(Pool::to_value).collect::<Vec<_>>(),
         })
     });
@@ -2501,9 +2520,17 @@ pub struct LocalImageState {
     pub batch_leaders: BTreeSet<String>,
     /// Active land-batch gating slice members keyed by `leader_run_id`.
     pub batch_slices: BTreeMap<String, Vec<String>>,
+    /// Capabilities available locally inside `--local-image` jobs (never raw `userns`;
+    /// includes `bwrap` only when host opt-in and startup probe pass).
+    pub capabilities: BTreeSet<String>,
 }
 
 impl LocalImageState {
+    pub fn with_capabilities(mut self, capabilities: BTreeSet<String>) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
     pub fn load<'a>(
         connection: &Connection,
         run_ids: impl IntoIterator<Item = &'a str>,
@@ -2521,6 +2548,7 @@ impl LocalImageState {
             records,
             batch_leaders,
             batch_slices,
+            capabilities: BTreeSet::new(),
         })
     }
 
@@ -2965,10 +2993,18 @@ pub fn starving_row<'a>(
             else {
                 return false;
             };
+            let caps = if local_images.is_local_image(&candidate.run_id) {
+                &local_images.capabilities
+            } else {
+                &local_runtime.capabilities
+            };
             allowed_runtimes
                 .as_ref()
                 .is_none_or(|allowed| allowed.contains(crate::overflow::LOCAL_RUNTIME))
-                && local_runtime.satisfies(&candidate.resources, &required_capabilities)
+                && local_runtime.satisfies(&candidate.resources, &BTreeSet::new())
+                && required_capabilities
+                    .iter()
+                    .all(|capability| caps.contains(capability))
         })
         .filter(|candidate| {
             // A row that also waits on its repository, barrier, worktree, or local-image
@@ -3084,8 +3120,13 @@ fn row_blockers(
         {
             reasons.push("runtime:local".to_owned());
         }
+        let available_capabilities = if local_images.is_local_image(&run.run_id) {
+            &local_images.capabilities
+        } else {
+            &local_runtime.capabilities
+        };
         for capability in &required_capabilities {
-            if !local_runtime.capabilities.contains(capability) {
+            if !available_capabilities.contains(capability) {
                 reasons.push(format!("capability:{capability}"));
             }
         }
@@ -3428,6 +3469,10 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             crate::overflow::load_local_capabilities(&paths.state_dir)?,
         ),
     };
+    let local_image_capabilities = owner
+        .as_ref()
+        .map(|owner| owner.local_image_capabilities.clone())
+        .unwrap_or_default();
     let overflow_pools = match &owner {
         Some(owner) => owner.overflow_pools.clone(),
         None => crate::overflow::load_pools(&paths.state_dir)?,
@@ -3464,7 +3509,8 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             .chain(&all_queued)
             .chain(recent_runs.iter().copied())
             .map(|run| run.run_id.as_str()),
-    )?;
+    )?
+    .with_capabilities(local_image_capabilities.clone());
     let mut batch_cache: BTreeMap<i64, (String, Value)> = BTreeMap::new();
     let mut active_public = Vec::with_capacity(active.len());
     for run in &active {
@@ -3552,10 +3598,16 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
         "waiting": crate::overflow::waiting_claims(&capacities, &all_queued, |run| {
             crate::overflow::parse_placement_constraints(&run.environment).is_ok_and(
                 |(allowed, required)| {
+                    let caps = if local_images.is_local_image(&run.run_id) {
+                        &local_image_capabilities
+                    } else {
+                        &local_runtime.capabilities
+                    };
                     allowed
                         .as_ref()
                         .is_none_or(|allowed| allowed.contains(crate::overflow::LOCAL_RUNTIME))
-                        && local_runtime.satisfies(&run.resources, &required)
+                        && local_runtime.satisfies(&run.resources, &BTreeSet::new())
+                        && required.iter().all(|capability| caps.contains(capability))
                 },
             )
         }),
@@ -3563,6 +3615,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             "privileged": local_runtime.privileged,
             "capabilities": local_runtime.capabilities,
         },
+        "local_image_capabilities": local_image_capabilities,
         "overflow_pools": crate::overflow::public_pools(
             &connection,
             &overflow_pools,
@@ -3620,6 +3673,10 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
         Some(owner) => owner.overflow_pools.clone(),
         None => crate::overflow::load_pools(&paths.state_dir)?,
     };
+    let local_image_capabilities = live_owner
+        .as_ref()
+        .map(|owner| owner.local_image_capabilities.clone())
+        .unwrap_or_default();
     let local_runtime = match live_owner {
         Some(owner) => owner.local_runtime,
         None => {
@@ -3647,7 +3704,8 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
             .iter()
             .map(|candidate| candidate.run_id.as_str())
             .chain(std::iter::once(run.run_id.as_str())),
-    )?;
+    )?
+    .with_capabilities(local_image_capabilities);
     let mut result = public_run(
         paths,
         &run,
@@ -4699,10 +4757,11 @@ fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<(
                 "--local-image is supported only for check, full, and land submissions",
             ));
         }
-        if !owner
-            .local_runtime
-            .capabilities
-            .contains(crate::overflow::USERNS_CAPABILITY)
+        if !owner.local_image_enter
+            && !owner
+                .local_runtime
+                .capabilities
+                .contains(crate::overflow::USERNS_CAPABILITY)
         {
             return Err(AppError::new(
                 "local-image-userns-unavailable",
@@ -4834,6 +4893,7 @@ fn validate_placement(request: &SubmitRequest, owner: &OwnerInfo) -> Result<()> 
         &request.resources,
         &request.kind,
         &request.environment,
+        request.local_image,
         owner,
     )
 }
@@ -4842,9 +4902,10 @@ pub(crate) fn validate_claim_placement(
     resources: &BTreeMap<String, u64>,
     kind: &str,
     environment: &BTreeMap<String, String>,
+    local_image: bool,
     owner: &OwnerInfo,
 ) -> Result<()> {
-    validate_placement_claims(resources, resources, kind, environment, owner)
+    validate_placement_claims(resources, resources, kind, environment, local_image, owner)
 }
 
 fn validate_placement_claims(
@@ -4852,6 +4913,7 @@ fn validate_placement_claims(
     submitted: &BTreeMap<String, u64>,
     kind: &str,
     environment: &BTreeMap<String, String>,
+    local_image: bool,
     owner: &OwnerInfo,
 ) -> Result<()> {
     let (allowed_runtimes, required_capabilities) =
@@ -4861,7 +4923,15 @@ fn validate_placement_claims(
         .as_ref()
         .is_none_or(|allowed| allowed.contains(crate::overflow::LOCAL_RUNTIME))
     {
-        permitted_runtimes.push((owner.local_runtime.clone(), resources.clone()));
+        let local_runtime = if local_image {
+            crate::overflow::Runtime::local(
+                owner.local_runtime.capacities.clone(),
+                owner.local_image_capabilities.clone(),
+            )
+        } else {
+            owner.local_runtime.clone()
+        };
+        permitted_runtimes.push((local_runtime, resources.clone()));
     }
     // A pool whose whole daily budget is smaller than the claim's worst-case reservation
     // can never place it, so it does not count as a runtime that may hold the claim.
@@ -4928,6 +4998,18 @@ fn validate_placement_claims(
                 .iter()
                 .any(|(runtime, _)| runtime.capabilities.contains(capability));
             if !cap_fits_any {
+                if local_image && capability == crate::overflow::BWRAP_CAPABILITY {
+                    return Err(AppError::new(
+                        "broker-resource-unavailable",
+                        "capability bwrap is unavailable for --local-image on the local runtime (enable host opt-in with 'agc host install --enable-local-image-bwrap' or 'agc host upgrade --enable-local-image-bwrap')",
+                    ));
+                }
+                if local_image && capability == crate::overflow::USERNS_CAPABILITY {
+                    return Err(AppError::new(
+                        "broker-resource-unavailable",
+                        "capability userns is unavailable for --local-image on the local runtime (--local-image never exposes raw userns)",
+                    ));
+                }
                 return Err(AppError::new(
                     "broker-resource-unavailable",
                     format!("capability {capability} is unavailable on every allowed runtime"),
@@ -5054,6 +5136,7 @@ pub fn submit(paths: &Paths, request: &SubmitRequest) -> Result<Value> {
         &request.resources,
         &request.kind,
         &request.environment,
+        request.local_image,
         &owner,
     )?;
     let request = &effective_request;
@@ -9084,8 +9167,7 @@ mod tests {
                 ("land-1".to_owned(), preparing_rec.clone()),
                 ("check-q".to_owned(), preparing_rec.clone()),
             ]),
-            batch_leaders: BTreeSet::new(),
-            batch_slices: BTreeMap::new(),
+            ..Default::default()
         };
         assert_eq!(
             row_blockers(
@@ -9154,6 +9236,7 @@ mod tests {
             ]),
             batch_leaders: BTreeSet::from(["land-1".to_owned()]),
             batch_slices: BTreeMap::from([("land-1".to_owned(), vec!["land-2".to_owned()])]),
+            ..Default::default()
         };
         assert_eq!(
             row_blockers(
@@ -9177,6 +9260,7 @@ mod tests {
             ]),
             batch_leaders: BTreeSet::from(["land-1".to_owned()]),
             batch_slices: BTreeMap::from([("land-1".to_owned(), vec!["land-2".to_owned()])]),
+            ..Default::default()
         };
         assert_eq!(
             row_blockers(
@@ -9202,6 +9286,7 @@ mod tests {
             ]),
             batch_leaders: BTreeSet::from(["land-1".to_owned()]),
             batch_slices: BTreeMap::from([("land-1".to_owned(), vec!["land-2".to_owned()])]),
+            ..Default::default()
         };
         assert_eq!(
             row_blockers(

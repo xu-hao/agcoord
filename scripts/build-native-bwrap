@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repository=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$repository"
+
+target=${AGCOORD_NATIVE_TARGET:-x86_64-unknown-linux-musl}
+if [[ "$target" != x86_64-unknown-linux-musl ]]; then
+    printf 'unsupported native bwrap target: %s\n' "$target" >&2
+    exit 2
+fi
+
+toolchain=$("$repository/scripts/native-toolchain" describe)
+if ! "$repository/scripts/native-toolchain" check - <<<"$toolchain"; then
+    printf '%s\n' \
+        'native bwrap builds require the toolchain declared in native/build-toolchain.json' >&2
+    exit 2
+fi
+
+source_manifest="$repository/native/bwrap-source.json"
+license_notice="$repository/native/BWRAP_LICENSE"
+if [[ ! -f "$source_manifest" ]] || [[ ! -f "$license_notice" ]]; then
+    printf 'bubblewrap source manifest or license notice is missing\n' >&2
+    exit 1
+fi
+
+package_name=$(jq -er '.package' "$source_manifest")
+version=$(jq -er '.version' "$source_manifest")
+license_id=$(jq -er '.license' "$source_manifest")
+source_url=$(jq -er '.url' "$source_manifest")
+expected_source_sha=$(jq -er '.sha256' "$source_manifest")
+static_dependencies=$(jq -ec '.static_dependencies' "$source_manifest")
+
+output_directory=${1:-"$repository/dist/native"}
+mkdir -p "$output_directory"
+output_directory=$(CDPATH= cd -- "$output_directory" && pwd)
+
+cache_directory=${AGCOORD_BWRAP_CACHE:-"$repository/target/native-bwrap-cache"}
+mkdir -p "$cache_directory"
+cache_directory=$(CDPATH= cd -- "$cache_directory" && pwd)
+
+if [[ -n ${AGCOORD_BWRAP_TARBALL:-} ]]; then
+    tarball=$(readlink -f "$AGCOORD_BWRAP_TARBALL")
+    [[ -f "$tarball" ]] || {
+        printf 'AGCOORD_BWRAP_TARBALL does not exist: %s\n' "$tarball" >&2
+        exit 2
+    }
+else
+    tarball="$cache_directory/${package_name}-${version}.tar.xz"
+    if [[ -f "$tarball" ]]; then
+        actual_sha=$(sha256sum "$tarball" | awk '{print $1}')
+        if [[ "$actual_sha" != "$expected_source_sha" ]]; then
+            rm -f "$tarball"
+        fi
+    fi
+    if [[ ! -f "$tarball" ]]; then
+        temporary_download=$(mktemp "$cache_directory/.download.XXXXXX")
+        trap 'rm -f -- "$temporary_download"' EXIT
+        python3 - "$source_url" "$temporary_download" <<'PY'
+import sys, urllib.request
+with urllib.request.urlopen(sys.argv[1], timeout=60) as response, open(sys.argv[2], "wb") as out:
+    while chunk := response.read(65536):
+        out.write(chunk)
+PY
+        mv -f "$temporary_download" "$tarball"
+        trap - EXIT
+    fi
+fi
+
+actual_source_sha=$(sha256sum "$tarball" | awk '{print $1}')
+if [[ "$actual_source_sha" != "$expected_source_sha" ]]; then
+    printf 'bubblewrap tarball SHA-256 mismatch: expected %s, got %s\n' \
+        "$expected_source_sha" "$actual_source_sha" >&2
+    exit 1
+fi
+
+staging=$(mktemp -d)
+trap 'rm -rf -- "$staging"' EXIT
+cp "$tarball" "$staging/source.tar.xz"
+cp "$license_notice" "$staging/BWRAP_LICENSE"
+
+source_id=$("$repository/scripts/native-source-id")
+build_id="sha256:$source_id"
+source_date_epoch=${SOURCE_DATE_EPOCH:-0}
+caller_uid=$(id -u)
+caller_gid=$(id -g)
+
+"$repository/scripts/native-toolchain" run \
+    --user 0:0 \
+    --volume "$staging:/work" \
+    --env "BWRAP_VERSION=$version" \
+    --env "CALLER_UID=$caller_uid" \
+    --env "CALLER_GID=$caller_gid" \
+    --env "SOURCE_DATE_EPOCH=$source_date_epoch" \
+    --env LC_ALL=C \
+    --env TZ=UTC \
+    -- sh -eu -c '
+apk add --no-cache linux-headers libcap-dev libcap-static meson ninja pkgconf >/work/apk.log
+rm -rf /tmp/src /tmp/build
+mkdir -p /tmp/src
+tar --strip-components=1 -C /tmp/src -xJf /work/source.tar.xz
+if ! python3 -c "
+import pathlib, sys
+copying = pathlib.Path(\"/tmp/src/COPYING\").read_text(encoding=\"utf-8\")
+notice = pathlib.Path(\"/work/BWRAP_LICENSE\").read_text(encoding=\"utf-8\")
+if copying not in notice:
+    sys.exit(1)
+"; then
+    printf "native/BWRAP_LICENSE does not contain upstream bubblewrap COPYING verbatim\n" >&2
+    exit 1
+fi
+cd /tmp/src
+meson setup /tmp/build \
+    --buildtype=release \
+    --prefer-static \
+    -Dselinux=disabled \
+    -Dman=disabled \
+    -Dtests=false \
+    -Dc_args="-ffile-prefix-map=/tmp/src=. -ffile-prefix-map=/tmp/build=." \
+    -Dc_link_args="-static -Wl,--build-id=sha1" >/work/meson.log
+ninja -C /tmp/build bwrap >/work/ninja.log
+strip --strip-all -o /work/bwrap.out /tmp/build/bwrap
+chmod 0755 /work/bwrap.out
+chown "$CALLER_UID:$CALLER_GID" /work/bwrap.out /work/apk.log /work/meson.log /work/ninja.log
+apk info -e -v linux-headers libcap-dev libcap-static meson pkgconf > /work/apk-versions.txt
+chown "$CALLER_UID:$CALLER_GID" /work/apk-versions.txt
+'
+
+artifact_name="bwrap-$target"
+artifact="$output_directory/$artifact_name"
+install -m 0755 "$staging/bwrap.out" "$artifact"
+install -m 0644 "$license_notice" "$output_directory/BWRAP_LICENSE"
+artifact_sha256=$(sha256sum "$artifact" | awk '{print $1}')
+printf '%s  %s\n' "$artifact_sha256" "$artifact_name" >"$artifact.sha256"
+chmod 0644 "$artifact.sha256"
+
+observed_version=$(env -i "$artifact" --version)
+if [[ "$observed_version" != "$package_name $version" ]]; then
+    printf 'built bwrap reported unexpected version: %s\n' "$observed_version" >&2
+    exit 1
+fi
+
+libcap_pkg=$(grep '^libcap-static-' "$staging/apk-versions.txt" | head -n 1 || true)
+linux_headers_pkg=$(grep '^linux-headers-' "$staging/apk-versions.txt" | head -n 1 || true)
+meson_pkg=$(grep '^meson-' "$staging/apk-versions.txt" | head -n 1 || true)
+
+jq -n \
+    --arg artifact "$artifact_name" \
+    --arg artifact_sha256 "$artifact_sha256" \
+    --arg build "$build_id" \
+    --arg package "$package_name" \
+    --arg version "$version" \
+    --arg license "$license_id" \
+    --arg source_url "$source_url" \
+    --arg source_sha256 "$expected_source_sha" \
+    --arg native_source_sha256 "$source_id" \
+    --arg source_date_epoch "$source_date_epoch" \
+    --arg target "$target" \
+    --arg libcap_pkg "$libcap_pkg" \
+    --arg linux_headers_pkg "$linux_headers_pkg" \
+    --arg meson_pkg "$meson_pkg" \
+    --argjson static_dependencies "$static_dependencies" \
+    --argjson toolchain "$toolchain" \
+    '{
+        artifact: $artifact,
+        artifact_sha256: $artifact_sha256,
+        build: $build,
+        builder_image: $toolchain.builder_image,
+        c_compiler: "gcc",
+        c_compiler_version: $toolchain.c_compiler_version,
+        libcap_package: $libcap_pkg,
+        license: $license,
+        license_notice: "BWRAP_LICENSE",
+        linux_headers_package: $linux_headers_pkg,
+        meson_package: $meson_pkg,
+        musl_version: $toolchain.musl_version,
+        package: $package,
+        source_date_epoch: $source_date_epoch,
+        source_sha256: $native_source_sha256,
+        static_dependencies: $static_dependencies,
+        target: $target,
+        upstream_sha256: $source_sha256,
+        upstream_url: $source_url,
+        version: $version
+    }' >"$artifact.provenance.json"
+chmod 0644 "$artifact.provenance.json"
+
+printf '%s\n' "$artifact"

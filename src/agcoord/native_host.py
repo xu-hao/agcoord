@@ -57,6 +57,8 @@ TMPFS_BYTES_PER_INODE = 8192
 SUDO = Path("/usr/bin/sudo")
 SYSTEMCTL = Path("/usr/bin/systemctl")
 INSTALLED_BROKER = Path(DEFAULT_NATIVE_BROKER_PATH)
+INSTALLED_IMAGE_BWRAP = Path("/usr/libexec/agcoord/agcoord-image-bwrap")
+ACTIVE_IMAGE_BWRAP_MARKER = Path("/var/lib/agcoord/native-host-active/local-image-bwrap")
 SERVICE = "agcoord-broker.service"
 OWNERSHIP_TIMEOUT = 30.0
 # A known replacement can be migrating a large spool; keep a separate, finite bound.
@@ -1245,6 +1247,19 @@ def _verify_running_host(
     return identity, proof_run_id, proof
 
 
+def _active_local_image_bwrap() -> bool:
+    """Return whether nested ``bwrap`` for ``--local-image`` is enabled on the host."""
+    try:
+        marker = ACTIVE_IMAGE_BWRAP_MARKER.read_text(encoding="utf-8").strip()
+    except OSError:
+        marker = ""
+    if marker == "enabled":
+        return INSTALLED_IMAGE_BWRAP.is_file()
+    if marker == "disabled":
+        return False
+    return INSTALLED_IMAGE_BWRAP.is_file()
+
+
 def install_native_host(
     package: str | os.PathLike[str],
     *,
@@ -1252,6 +1267,7 @@ def install_native_host(
     checkout: str | os.PathLike[str] | None = None,
     require_pin: bool = False,
     broker_sha256: str | None = None,
+    enable_local_image_bwrap: bool = False,
 ) -> dict[str, Any]:
     """Install one verified managed native host onto a fresh default spool."""
     _operator_context()
@@ -1275,8 +1291,11 @@ def install_native_host(
             phase="activation authorization",
             code="native-host-install-authorization-failed",
         )
+        activate_command = [SUDO, installer, "activate", paths.state_dir]
+        if enable_local_image_bwrap:
+            activate_command.append("--enable-local-image-bwrap")
         _run_checked(
-            [SUDO, installer, "activate", paths.state_dir],
+            activate_command,
             phase="package activation",
             code="native-host-install-activation-failed",
         )
@@ -1322,6 +1341,7 @@ def install_native_host(
         "package": str(selected),
         "service": "active",
         "identity": identity,
+        "local_image_bwrap": enable_local_image_bwrap,
         "proof_run_id": proof_run_id,
         "proof": proof,
     }
@@ -1432,6 +1452,7 @@ def upgrade_native_host(
     broker_sha256: str | None = None,
     allow_downgrade: bool = False,
     cancel_queued: bool = False,
+    enable_local_image_bwrap: bool | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Upgrade one managed native host without reopening an unverified activation.
@@ -1459,12 +1480,22 @@ def upgrade_native_host(
             f"version {target_version!r}: {exc}",
             code="native-host-upgrade-version-invalid",
         ) from exc
-    if relation == 0:
+    currently_enabled_bwrap = _active_local_image_bwrap()
+    effective_bwrap = (
+        currently_enabled_bwrap
+        if enable_local_image_bwrap is None
+        else enable_local_image_bwrap
+    )
+    if relation == 0 and (
+        enable_local_image_bwrap is None
+        or enable_local_image_bwrap == currently_enabled_bwrap
+    ):
         return {
             "state": "unchanged",
             "operation": "upgrade",
             "version": target_version,
             "active_version": active_version,
+            "local_image_bwrap": currently_enabled_bwrap,
             "package": str(selected),
         }
     if relation < 0 and not allow_downgrade:
@@ -1536,15 +1567,20 @@ def upgrade_native_host(
             code="native-host-upgrade-stop-failed",
         )
         service_stopped = True
+        activate_command = [
+            SUDO,
+            installer,
+            "activate",
+            paths.state_dir,
+            "--drain-id",
+            drain_id,
+        ]
+        if enable_local_image_bwrap is True:
+            activate_command.append("--enable-local-image-bwrap")
+        elif enable_local_image_bwrap is False:
+            activate_command.append("--disable-local-image-bwrap")
         _run_checked(
-            [
-                SUDO,
-                installer,
-                "activate",
-                paths.state_dir,
-                "--drain-id",
-                drain_id,
-            ],
+            activate_command,
             phase="package activation",
             code="native-host-upgrade-activation-failed",
         )
@@ -1600,6 +1636,7 @@ def upgrade_native_host(
         "resume": resume,
         "service": "active",
         "identity": identity,
+        "local_image_bwrap": effective_bwrap,
         "proof_run_id": proof_run_id,
         "proof": proof,
     }

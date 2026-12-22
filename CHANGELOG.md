@@ -5,6 +5,22 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: `--local-image` jobs now enter via AGCoord's dedicated static Rust binary
+  (`/usr/libexec/agcoord/agcoord-image`) with an always-on writable memory-accounted `overlayfs`
+  (`userxattr` backed by cgroup-v2-accounted `tmpfs`), allowing writes to `$HOME`, `/var`,
+  `/etc`, and `/opt` under the job's `memory` limit (triggering kernel `memory-oom` when
+  exceeded) without exposing raw `userns` (`unshare -U` stays denied) or nested `bwrap` by
+  default. Add a distinct `"bwrap"` capability across local, `--local-image`, and overflow
+  runtimes (`"privileged": true` and `"userns"` pools automatically imply `"bwrap"`), opt-in
+  host controls `agc host install --enable-local-image-bwrap` and
+  `agc host upgrade --enable-local-image-bwrap` / `--disable-local-image-bwrap` (preserving
+  opt-in state on plain upgrades), separate reproducibly built static `bubblewrap` `0.13.1`
+  bundling under `/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap` with separate
+  `BWRAP_LICENSE` attribution in `/usr/share/doc/agcoord/`, kernel VFS immutability on `/usr`
+  and `/usr/bin` when nested `bwrap` is active (`EROFS`/`EBUSY` on overwrite/unlink/rename while
+  keeping `/usr/local`, `$HOME`, `/var`, and `/workspace` writable), and updated AppArmor policy
+  domains (`9` base enforce domains by default, `11` when opted in). #632 — Add opt-in nested
+  `bwrap` and writable memory-accounted overlay for local-image jobs.
 - New: repositories can declare named caches in `.agcoord/overflow.json`
   (`"caches": ["pip", ...]`) mounted writable at `/cache/NAME` for local-image jobs and created
   as empty writable `/cache/NAME` directories in overflow containers (including images with a

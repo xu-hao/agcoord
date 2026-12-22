@@ -19,7 +19,7 @@ import pytest
 
 from agcoord import cli, image_store, local_image, tui
 from agcoord.queue import CoordinatorClient, CoordinatorError, wait
-from conftest import RunningCoordinator, wait_for, write_broker_config
+from conftest import RunningCoordinator, native_broker_executable, wait_for, write_broker_config
 
 IMAGE_ID = "ab" * 32
 GIT = shutil.which("git") or "git"
@@ -426,7 +426,12 @@ def test_local_image_process_contract_hides_git_and_matches_container(tmp_path: 
         assert "NO_AGCOORD_ENV\n" in log
         assert "NoNewPrivs:\t1\n" in log
         assert "GIT_HIDDEN\n" in log
-        assert "ROOT_RO\n" in log
+        image_bin = str(native_broker_executable().with_name("agcoord-image"))
+        runner_kind, _ = local_image._select_sandbox_runner(use_bwrap=False, image_bin=image_bin)
+        if runner_kind == "agcoord-image":
+            assert "ROOT_WRITABLE\n" in log
+        else:
+            assert "ROOT_RO\n" in log
         assert "TMP_OK\n" in log
         assert "WS_OK\n" in log
         assert "NO_SOCKET\n" in log
@@ -3152,6 +3157,211 @@ def test_local_image_prepare_does_not_block_overflow_to_available_pool(tmp_path:
     finally:
         (tool_dir / "export-release").write_text("cleanup\n", encoding="utf-8")
         running.stop()
+
+
+def test_local_image_runner_selection_and_agcoord_image_command(tmp_path: Path, monkeypatch):
+    # Managed host path refuses --bwrap unless agcoord-image-bwrap exists and never falls back to /usr/bin/bwrap.
+    managed_img = tmp_path / "agcoord-image"
+    managed_img.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    managed_img.chmod(0o755)
+    managed_bwrap = tmp_path / "agcoord-image-bwrap"
+    monkeypatch.setattr(local_image, "IMAGE_ENTRY", str(managed_img))
+    monkeypatch.setattr(local_image, "IMAGE_BWRAP_ENTRY", str(managed_bwrap))
+
+    assert local_image._select_sandbox_runner(use_bwrap=False) == ("agcoord-image", str(managed_img))
+    with pytest.raises(image_store.StepFailed, match="--enable-local-image-bwrap"):
+        local_image._select_sandbox_runner(use_bwrap=True)
+
+    managed_bwrap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    managed_bwrap.chmod(0o755)
+    assert local_image._select_sandbox_runner(use_bwrap=True) == ("agcoord-image", str(managed_bwrap))
+
+    # _check_sandbox_command recognizes overlaid /usr/bin/bwrap only when has_nested_bwrap is True.
+    rootfs = tmp_path / "rootfs"
+    (rootfs / "workspace").mkdir(parents=True)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    rc, _err = local_image._check_sandbox_command(
+        rootfs, ws, scratch, chdir="/workspace", path_env="/usr/bin:/bin",
+        program="/usr/bin/bwrap", has_nested_bwrap=False,
+    )
+    assert rc == 127
+    rc, err = local_image._check_sandbox_command(
+        rootfs, ws, scratch, chdir="/workspace", path_env="/usr/bin:/bin",
+        program="/usr/bin/bwrap", has_nested_bwrap=True,
+    )
+    assert (rc, err) == (None, None)
+
+    cmd = local_image.agcoord_image_command(
+        rootfs,
+        {"user": "0", "environment": ["KEEP=yes", "AGCOORD_BAD=drop"], "working_directory": "/workspace"},
+        workspace=ws,
+        scratch=scratch,
+        declared={"DECL": "1", "HOME": "/override-ignored"},
+        command=["/bin/true"],
+        use_bwrap=True,
+    )
+    assert cmd[0] == str(managed_img)
+    assert "--bwrap" in cmd
+    assert "--env" in cmd and "KEEP=yes" in cmd
+    assert not any("AGCOORD_BAD" in part for part in cmd)
+
+
+def test_local_image_separates_bwrap_and_userns_capabilities(tmp_path: Path):
+    fixture = tmp_path / "quota-fs"
+    fixture.mkdir()
+    pool_script = tmp_path / "pool-exec.sh"
+    pool_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    pool_script.chmod(0o755)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+
+    (state / "config.json").write_text(
+        json.dumps(
+            {
+                "capacities": {"jobs": 2, "cpu": 2, "disk": 16 * 1024 * 1024, "disk_inodes": 512},
+                "bindings": {
+                    "disk": {"kind": "storage", "unit": "bytes", "mode": "required", "backend": "project-quota"},
+                    "disk_inodes": {"kind": "inodes", "unit": "inodes", "mode": "required", "backend": "project-quota"},
+                },
+                "overflow_pools": [
+                    {
+                        "name": "priv-pool",
+                        "capacities": {"jobs": 1, "cpu": 1, "disk": 16 * 1024 * 1024, "disk_inodes": 512},
+                        "executor": [str(pool_script)],
+                        "max_runtime": 60,
+                        "privileged": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (state / "config.json").chmod(0o600)
+    running = RunningCoordinator(
+        state,
+        capacities={"jobs": 2, "cpu": 2, "disk": 16 * 1024 * 1024, "disk_inodes": 512},
+        options=[
+            "--project-quota-fixture", str(fixture),
+            "--local-userns", "available",
+            "--local-bwrap", "available",
+            "--local-image-bwrap", "unavailable",
+        ],
+    )
+    client = running.start()
+    try:
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        snap = client.snapshot()
+        assert "bwrap" in snap["local_runtime"]["capabilities"]
+        assert "userns" in snap["local_runtime"]["capabilities"]
+        assert snap["local_image_capabilities"] == []
+        assert snap["overflow_pools"][0]["capabilities"] == ["bwrap", "userns"]
+
+        with pytest.raises(CoordinatorError, match="--enable-local-image-bwrap"):
+            client.submit(
+                ["/bin/true"],
+                checkout=str(repo),
+                label="bwrap no-overflow refusal",
+                resources={"cpu": 1, "disk": 1024 * 1024, "disk_inodes": 64},
+                overflow=False,
+                require_capabilities=["bwrap"],
+                local_image=True,
+            )
+
+        with pytest.raises(CoordinatorError, match="raw userns"):
+            client.submit(
+                ["/bin/true"],
+                checkout=str(repo),
+                label="userns no-overflow refusal",
+                resources={"cpu": 1, "disk": 1024 * 1024, "disk_inodes": 64},
+                overflow=False,
+                require_capabilities=["userns"],
+                local_image=True,
+            )
+    finally:
+        running.stop()
+
+
+def test_agcoord_image_overlay_and_vfs_immutability_direct(tmp_path: Path):
+    image_bin = native_broker_executable().with_name("agcoord-image")
+    if not image_bin.is_file() or not local_image._agcoord_image_can_enter(str(image_bin)):
+        pytest.skip("uninstalled agcoord-image userns/overlayfs is restricted on this kernel")
+
+    # Build minimal rootfs containing /bin/sh + core utils (copied cleanly for host testing).
+    rootfs = tmp_path / "rootfs"
+    for d in ("bin", "dev", "etc", "home/user", "opt", "proc", "sys", "tmp", "usr/bin", "usr/local/bin", "var/tmp", "workspace", "cache"):
+        (rootfs / d).mkdir(parents=True, exist_ok=True)
+    for host_bin in ("/bin/sh", "/usr/bin/true", "/bin/true", "/usr/bin/rm", "/bin/rm", "/usr/bin/cp", "/bin/cp", "/usr/bin/mv", "/bin/mv", "/usr/bin/touch", "/bin/touch", "/usr/bin/grep", "/bin/grep"):
+        if os.path.exists(host_bin):
+            dest = rootfs / host_bin.lstrip("/")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(host_bin, dest)
+            ldd = subprocess.run(["ldd", host_bin], capture_output=True, text=True, check=False)
+            for line in ldd.stdout.splitlines():
+                parts = line.split()
+                for token in parts:
+                    if token.startswith("/") and os.path.isfile(token):
+                        lib_dest = rootfs / token.lstrip("/")
+                        lib_dest.parent.mkdir(parents=True, exist_ok=True)
+                        if not lib_dest.exists():
+                            shutil.copy2(token, lib_dest)
+
+    ws = tmp_path / "ws"
+    (ws / ".git").mkdir(parents=True)
+    (ws / ".git/HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    cache_dir = tmp_path / "cache-pip"
+    cache_dir.mkdir()
+
+    # Copy agcoord-image as agcoord-image-bwrap and build debug nested-bwrap fixture.
+    bwrap_entry = tmp_path / "agcoord-image-bwrap"
+    shutil.copyfile(image_bin, bwrap_entry)
+    bwrap_entry.chmod(0o755)
+    nested_dir = tmp_path / "nested-bwrap"
+    (nested_dir / "usr/bin").mkdir(parents=True)
+    dummy_bwrap = nested_dir / "usr/bin/bwrap"
+    dummy_bwrap.write_text("#!/bin/sh\necho NESTED_BWRAP_OK\n", encoding="utf-8")
+    dummy_bwrap.chmod(0o755)
+
+    probe = subprocess.run(
+        [
+            str(bwrap_entry),
+            "--rootfs", str(rootfs),
+            "--workspace", str(ws),
+            "--scratch", str(scratch),
+            "--uid", "0",
+            "--gid", "0",
+            "--chdir", "/workspace",
+            "--env", "PATH=/usr/local/bin:/usr/bin:/bin",
+            "--env", "HOME=/home/user",
+            "--cache", f"pip={cache_dir}",
+            "--bwrap",
+            "--nested-bwrap-dir", str(nested_dir),
+            "--",
+            "/bin/sh", "-c",
+            (
+                "set -eu; "
+                "/usr/bin/bwrap | grep -qx NESTED_BWRAP_OK; "
+                "grep -q '^CapEff:\t0000000000000000$' /proc/self/status; "
+                "grep -q '^NoNewPrivs:\t1$' /proc/self/status; "
+                "test -z \"$(ls -A /workspace/.git)\"; "
+                "! touch /cache/forbidden 2>/dev/null; "
+                "touch /cache/pip/ok; "
+                "! rm /usr/bin/bwrap 2>/dev/null; "
+                "! cp /bin/true /usr/bin/bwrap 2>/dev/null; "
+                "! mv /usr/bin /usr/bin.old 2>/dev/null; "
+                "! mv /usr /usr.old 2>/dev/null; "
+                "touch /usr/local/bin/w $HOME/w /var/tmp/w /etc/w /opt/w /tmp/w /workspace/w"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stdout + probe.stderr
 
 
 

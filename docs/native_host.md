@@ -11,11 +11,16 @@ The release produces `agcoord-native-host-x86_64-linux.tar.gz` and its SHA-256 s
 `check-native-host-package`, `install-native-host`, and `test-native-host-enforcement` with
 individual sidecars. The tar archive contains only these root-owned host files:
 
-- `/usr/libexec/agcoord/agcoord-broker` and its SHA-256 sidecar;
+- `/usr/libexec/agcoord/agcoord-broker`, `/usr/libexec/agcoord/agcoord-image`, and their SHA-256
+  sidecars (and `/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap` bundled for optional opt-in
+  activation alongside `/usr/libexec/agcoord/agcoord-image-bwrap`);
 - `/usr/lib/systemd/user/agcoord-broker.service`;
-- `/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker`;
-- the exact native identity and file-digest manifest, AGCoord license, and reviewed Rust
-  dependency inventory under `/usr/share/doc/agcoord/`.
+- `/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker`, plus the staged opt-in AppArmor snippet
+  `/usr/share/agcoord/apparmor/usr.libexec.agcoord.agcoord-broker.local-image-bwrap` (copied into
+  `/etc/apparmor.d/` only when opted in);
+- the exact native identity and file-digest manifest, AGCoord license, reviewed Rust dependency
+  inventory, and separate Bubblewrap third-party license/provenance notice (`BWRAP_LICENSE`,
+  `bwrap.provenance.json`) under `/usr/share/doc/agcoord/`.
 
 The builder normalizes its creation umask to `022`, so archive directory modes and bytes do not
 depend on the invoking shell. The checker rejects a changed package checksum, unexpected path,
@@ -134,8 +139,8 @@ units into an [overflow pool](coordinator.md#overflow-pools) entry:
   CPU quota (`granted_cpu_quota` when requested through the module). Cloud Run jobs have their
   own regional quotas. See [GCP project for overflow executors](overflow_gcp.md#gcp-project-for-overflow-executors).
 - `"privileged": true` marks the pool's containers as privileged (supported by `agc overflow-ssh`
-  and `agc overflow-gcp-batch`, refused by `agc overflow-gcp-run`) and automatically implies the
-  `"userns"` capability without listing `"userns"` manually in `capabilities`;
+  and `agc overflow-gcp-batch`, refused by `agc overflow-gcp-run`) and automatically implies both
+  `"userns"` and `"bwrap"` capabilities without listing either manually in `capabilities`;
 - optional `budget` sets `cpu_hours_per_day` and `rollover_utc` (`"HH:MM"` in UTC, default
   `"00:00"`).
 
@@ -252,6 +257,12 @@ pipx install agcoord                     # or: uv tool install agcoord
 agc --version && command -v agc
 agc host install --download
 ```
+
+Pass `--enable-local-image-bwrap` alongside `--download` (or a bundle path) when `--local-image`
+jobs on this managed host should satisfy `--require-capability bwrap` with AGCoord's bundled
+static `/usr/bin/bwrap` layer; without it, nested `bwrap` stays disabled inside `--local-image`
+while writable memory-accounted overlays still work. (`--enable-local-image-bwrap` requires the
+managed host installer and is refused with `--user`.)
 
 `--download` resolves the eight release files for the installed client's exact version through
 the optional GitHub adapter, caches them in an owner-only
@@ -537,14 +548,31 @@ The `agcoord-bwrap` profile permits executable file mappings only under `/usr`, 
 and `/lib64`. To block mappings from job-controlled paths, the host must
 ensure that admitted jobs have no write access anywhere in these trees, including `/usr/local`.
 `LD_PRELOAD` and `LD_AUDIT` can still name system libraries that are mappable within the allowed
-trees. All seven profiles use explicit enforce mode and broad enumerated host permissions.
-Activation fails closed unless all seven are loaded in enforce mode. Ubuntu 24.04 implements
-`default_allow` as an unconfined profile, which cannot enforce these restrictions.
+trees. Nine base profiles (`agcoord-broker`, `agcoord-admitted`, `agcoord-job`, `agcoord-bwrap`,
+`agcoord-bwrap-child`, `agcoord-broker-client`, `agcoord-gate-git`, `agcoord-image`, and
+`agcoord-image-job`) use explicit enforce mode and broad enumerated host permissions. Activation
+fails closed unless all active profiles (nine by default, eleven when `--enable-local-image-bwrap`
+adds `agcoord-image-bwrap` and `agcoord-image-bwrap-job`) are loaded in enforce mode. Ubuntu 24.04
+implements `default_allow` as an unconfined profile, which cannot enforce these restrictions.
 
-Bubblewrap itself is an optional host package. AGCoord neither requires nor installs it; without
-`/usr/bin/bwrap` the `agcoord-bwrap` domains are inert and every other boundary is unchanged.
-Install it (`sudo apt-get install bubblewrap`) only on hosts whose admitted jobs build sandboxes.
-The enforced-host probe exercises the widening when `/usr/bin/bwrap` is present and prints
+Ordinary `--local-image` jobs enter via `/usr/libexec/agcoord/agcoord-image` into
+`agcoord-admitted//&agcoord-job//&agcoord-image-job`, which allows writable memory-accounted
+`overlayfs` (`$HOME`, `/var`, `/etc`, etc. charged against `memory.max`) while withholding both
+`userns` and any `/usr/bin/bwrap` transition. Only when the operator explicitly passes
+`--enable-local-image-bwrap` on `agc host install` or `agc host upgrade` does the host install
+root-owned `/usr/libexec/agcoord/agcoord-image-bwrap` and
+`/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap` alongside the two opt-in profiles so jobs
+requesting `--require-capability bwrap` can enter `agcoord-image-bwrap-job`, execute single-level
+immutable `/usr/bin/bwrap` (`agcoord-admitted//&agcoord-bwrap` → `agcoord-bwrap-child`), and have
+unlinking or renaming `/usr/bin/bwrap`, `/usr/bin`, or `/usr` fail with `EROFS`/`EBUSY` while
+`unshare -U` remains denied at every level.
+
+Native `/usr/bin/bwrap` on the host itself remains optional: AGCoord neither requires nor installs
+a distro package; without host `/usr/bin/bwrap`, native `agcoord-bwrap` rules stay inert (though
+opted-in `--local-image` still serves AGCoord's isolated static binary inside image jobs).
+Install distro `bubblewrap` (`sudo apt-get install bubblewrap`) only when native host jobs
+themselves invoke `/usr/bin/bwrap`.
+The enforced-host probe exercises native `/usr/bin/bwrap` widening when present and prints
 `bubblewrap sandbox widening verified`; otherwise it prints that the widening was not exercised
 and still proves the user-namespace denial. When a C compiler is also available, the probe checks
 that a benign preload library runs under the ordinary job profile, that the Bubblewrap loader
@@ -607,13 +635,19 @@ guard, it queries the active installed broker's identity and compares its versio
 running client's release:
 
 - **Same release**: prints that the active broker is already at that release, installs no drain
-  guard, does not drain, and exits `0`.
+  guard, does not drain, and exits `0` — unless `--enable-local-image-bwrap` or
+  `--disable-local-image-bwrap` explicitly changes the host's current nested-`bwrap` opt-in state,
+  in which case the managed upgrade runs to apply that toggle.
 - **Older release**: refuses before draining (`native-host-upgrade-downgrade-refused`), naming
   both the active broker and client versions and pointing to
   [Normal restart and rollback](#normal-restart-and-rollback), unless `--allow-downgrade` is
   explicitly passed.
 - **Newer release**: prints `AGCoord: upgrading <active> -> <client>` and proceeds with staging,
   draining, and activation.
+
+Pass `--enable-local-image-bwrap` or `--disable-local-image-bwrap` to opt a managed host into or
+out of nested static `/usr/bin/bwrap` inside `--local-image` jobs requesting capability `bwrap`;
+omitting both preserves the host's current opt-in state across plain `agc host upgrade`.
 
 When the two versions are on different release lines, it first requires the outgoing broker's
 completed drain, as [Upgrading across release lines](#upgrading-across-release-lines) describes.

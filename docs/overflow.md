@@ -107,15 +107,16 @@ agc run --local-image --label "Smoke test in local image" --resource cpu=1 --res
 The first command prints the directory that holds the files. `--local-image` (and
 `local_image = true`) works on `agc run`, `agc full`, and `agc land` (pass `--no-local-image`
 to override a repository default and run one job natively), stays independent of `no_overflow`,
-requires a bounded scratch claim (`tmpfs` or `project-quota`) for `/tmp`, mounts the unpacked
-image read-only outside `/workspace` and `/tmp`, hides `.git`, and takes `PATH` and `HOME` from
+requires a bounded scratch claim (`tmpfs` or `project-quota`) for `/tmp`, gives the job a
+writable `overlayfs` backed by cgroup-accounted `tmpfs` (so writes to `$HOME`, `/var`, and `/etc`
+work and count against `memory`), hides `.git`, and takes `PATH` and `HOME` from
 the image (even if listed in `[gate] environment` or `[run] environment`). For `agc land`, the
 land worker itself stays native for Git and forge access while its gate — including every batch
 and bisection slice — runs in the image resolved from the tree being gated, allowing lands from
 different worktrees and shells to batch without a host gate `PATH`. Differences that remain from
 overflow pools (host kernel, processor, network, host `/proc`, no `HOSTNAME`, local ignored
-files, read-only rootfs outside `/workspace` and `/tmp`, and no nested Bubblewrap / user
-namespaces inside the image until a later step) are documented under
+files, raw `unshare -U` denied, and nested `/usr/bin/bwrap` requiring both host opt-in
+`--enable-local-image-bwrap` and `--require-capability bwrap`) are documented under
 [unpacked repository images](coordinator.md#unpacked-repository-images).
 
 ## 2. Make the command portable
@@ -136,13 +137,18 @@ worker counts explicitly for the CPU claim.
 
 ## 3. Choose capabilities and defaults
 
-Ordinary Docker/Podman confinement does not supply the `userns` capability used by
-nested sandbox tools. For jobs that need it, request `--require-capability userns` or
-add `require_capabilities = ["userns"]` to the relevant `[run]` or `[gate]` table in
-`agcoord.toml`. The broker routes only to runtimes advertising that capability.
+Ordinary Docker/Podman confinement does not supply the `userns` or `bwrap` capability used by
+nested sandbox tools. For jobs that invoke Bubblewrap (`/usr/bin/bwrap`) and should run cleanly on
+both opted-in `--local-image` hosts (`agc host install/upgrade --enable-local-image-bwrap`) and
+capable overflow pools, request `--require-capability bwrap` or add
+`require_capabilities = ["bwrap"]` to `[run]` or `[gate]` in `agcoord.toml`. For jobs that
+require unrestricted unprivileged user namespaces (`unshare -U`), request
+`--require-capability userns` (never granted inside `--local-image`). The broker routes only to
+runtimes advertising every requested capability.
 
-For SSH or Batch, `"privileged": true` in the **operator's pool configuration** both
-enables privileged containers and advertises `userns`. Only use it on a remote host
+For SSH or Batch, `"privileged": true` in the **operator's pool configuration** enables privileged
+containers and automatically implies both `"userns"` and `"bwrap"` (and pools advertising
+`"userns"` automatically advertise `"bwrap"` too). Only use `"privileged": true` on a remote host
 trusted for that code. A verified custom runtime may instead advertise explicit
 `capabilities`; merely adding a name does not enable the underlying feature. Cloud Run
 does not support privileged containers. See the

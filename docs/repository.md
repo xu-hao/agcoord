@@ -50,8 +50,10 @@ and requests batch only from identical shells. The
 [declared gate environment](coordinator.md#declared-gate-environment) contract has the details.
 
 If the repository declares a toolchain image in `.agcoord/overflow.json`, you can opt local
-checks and gates into running inside the unpacked image with Bubblewrap instead of depending on
-the host's tools or a host gate `PATH`:
+checks and gates into running inside the unpacked image with a writable memory-accounted overlay
+instead of depending on the host's tools or a host gate `PATH` (and add
+`require_capabilities = ["bwrap"]` for jobs that need Bubblewrap on opted-in hosts or capable
+overflow pools):
 
 ```toml
 [gate]

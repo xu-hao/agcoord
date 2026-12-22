@@ -77,6 +77,7 @@ profile agcoord-admitted flags=(enforce,attach_disconnected,attach_disconnected.
   deny change_profile -> agcoord-broker,
 
   /usr/libexec/agcoord/agcoord-broker px -> agcoord-admitted//&agcoord-broker-client,
+  /usr/libexec/agcoord/agcoord-image px -> agcoord-admitted//&agcoord-image,
   /usr/bin/bwrap px -> agcoord-admitted//&agcoord-bwrap,
   /** px -> agcoord-admitted//&agcoord-job,
 }
@@ -106,6 +107,7 @@ profile agcoord-job flags=(enforce,attach_disconnected,attach_disconnected.path=
   deny /{,agcoord-disconnected/}proc/thread-self/attr/{,apparmor/}{current,exec} w,
 
   /usr/libexec/agcoord/agcoord-broker px -> agcoord-admitted//&agcoord-broker-client,
+  /usr/libexec/agcoord/agcoord-image px -> agcoord-admitted//&agcoord-image,
   /usr/bin/bwrap px -> agcoord-admitted//&agcoord-bwrap,
   /** ix,
 }
@@ -166,6 +168,58 @@ profile agcoord-bwrap-child flags=(enforce,attach_disconnected,mediate_deleted) 
   deny /proc/@{pid}/attr/{,apparmor/}{current,exec} w,
   deny /proc/self/attr/{,apparmor/}{current,exec} w,
   deny /proc/thread-self/attr/{,apparmor/}{current,exec} w,
+  deny /usr/libexec/agcoord/agcoord-image x,
+
+  /** ix,
+}
+
+# Fixed image entry, stacked on the admitted anchor. It creates the user/mount namespaces and
+# memory-accounted overlayfs rootfs and launches the job in agcoord-image-job. The base policy
+# deliberately withholds /usr/bin/bwrap transition rules unless the host opts in.
+profile agcoord-image flags=(enforce,attach_disconnected,mediate_deleted) {
+  allow capability,
+  allow network,
+  allow signal,
+  allow dbus,
+  allow file rwlkm /{,**},
+  allow unix,
+  allow mqueue,
+  allow mount,
+  allow umount,
+  allow pivot_root,
+  allow io_uring,
+  allow userns create,
+  allow ptrace (read, trace),
+  deny ptrace (readby, tracedby),
+  deny change_profile -> agcoord-broker,
+  deny /proc/@{pid}/attr/{,apparmor/}{current,exec} w,
+  deny /proc/self/attr/{,apparmor/}{current,exec} w,
+  deny /proc/thread-self/attr/{,apparmor/}{current,exec} w,
+
+  /** px -> agcoord-admitted//&agcoord-job//&agcoord-image-job,
+}
+
+# A job running in an image without host nested-bwrap opt-in holds this restriction as well as
+# agcoord-job. It has no /usr/bin/bwrap transition (/** ix only), so both unshare -U and bwrap fail.
+profile agcoord-image-job flags=(enforce,attach_disconnected,attach_disconnected.path=/agcoord-disconnected,mediate_deleted) {
+  allow network,
+  allow signal,
+  allow dbus,
+  allow file rwlkm /{,**},
+  allow unix,
+  allow mqueue,
+  allow mount,
+  allow umount,
+  allow pivot_root,
+  allow io_uring,
+  allow ptrace,
+  deny capability,
+  deny userns,
+  deny change_profile -> agcoord-broker,
+  deny /{,agcoord-disconnected/}proc/@{pid}/attr/{,apparmor/}{current,exec} w,
+  deny /{,agcoord-disconnected/}proc/self/attr/{,apparmor/}{current,exec} w,
+  deny /{,agcoord-disconnected/}proc/thread-self/attr/{,apparmor/}{current,exec} w,
+  deny /usr/libexec/agcoord/agcoord-image x,
 
   /** ix,
 }
