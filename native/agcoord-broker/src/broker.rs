@@ -383,10 +383,12 @@ impl Broker {
             local_capabilities.insert(overflow::BWRAP_CAPABILITY.to_owned());
         }
         let local_runtime = overflow::Runtime::local(capacities.clone(), local_capabilities);
-        let local_image_enter = if options.local_userns == Some(false) {
-            false
-        } else {
-            userns_available || overflow::probe_local_image_enter()
+        let local_image_enter = match options.local_userns {
+            Some(explicit) => explicit,
+            None if Path::new("/usr/libexec/agcoord/agcoord-image").exists() => {
+                overflow::probe_local_image_enter()
+            }
+            None => userns_available || overflow::probe_local_image_enter(),
         };
         let mut local_image_capabilities = BTreeSet::new();
         let image_bwrap_available = options.local_image_bwrap.unwrap_or_else(|| {

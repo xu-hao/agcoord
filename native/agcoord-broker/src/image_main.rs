@@ -732,7 +732,12 @@ fn remount_ro_fallback(
                 libc::MS_SILENT | libc::MS_BIND | libc::MS_REMOUNT | desired,
                 None,
             )
-            && !(recursive && err.raw_os_error() == Some(libc::EACCES) && mp != target_path)
+            && !(recursive
+                && matches!(
+                    err.raw_os_error(),
+                    Some(libc::EACCES | libc::EPERM | libc::EINVAL)
+                )
+                && mp != target_path)
         {
             return Err(format!("remount readonly failed at {mp}: {err}"));
         }
@@ -756,6 +761,24 @@ fn make_ro(
         Ok(()) => Ok(()),
         Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {
             remount_ro_fallback(fallback_path, legacy, recursive)
+        }
+        Err(err)
+            if recursive
+                && matches!(
+                    err.raw_os_error(),
+                    Some(libc::EPERM | libc::EACCES | libc::EINVAL)
+                ) =>
+        {
+            match mount_setattr_fd(target_fd, attr_set, false) {
+                Ok(()) => {}
+                Err(inner) if inner.raw_os_error() == Some(libc::ENOSYS) => {
+                    remount_ro_fallback(fallback_path, legacy, false)?;
+                }
+                Err(inner) => {
+                    return Err(format!("mount_setattr failed at {fallback_path}: {inner}"));
+                }
+            }
+            remount_ro_fallback(fallback_path, legacy, true)
         }
         Err(err) => Err(format!("mount_setattr failed at {fallback_path}: {err}")),
     }
@@ -843,9 +866,56 @@ fn open_host_fds(config: &Config) -> Result<OpenedHostFds, String> {
     })
 }
 
+fn verify_host_fds_same(parent: &OpenedHostFds, child: &OpenedHostFds) -> Result<(), String> {
+    verify_same_inode(
+        parent.rootfs.as_raw_fd(),
+        child.rootfs.as_raw_fd(),
+        "rootfs",
+    )?;
+    match (&parent.nested_bwrap, &child.nested_bwrap) {
+        (Some(p), Some(c)) => verify_same_inode(p.as_raw_fd(), c.as_raw_fd(), "nested-bwrap")?,
+        (None, None) => {}
+        _ => return Err("nested-bwrap state changed during namespace setup".to_owned()),
+    }
+    verify_same_inode(
+        parent.workspace.as_raw_fd(),
+        child.workspace.as_raw_fd(),
+        "workspace",
+    )?;
+    verify_same_inode(
+        parent.scratch.as_raw_fd(),
+        child.scratch.as_raw_fd(),
+        "scratch",
+    )?;
+    if parent.caches.len() != child.caches.len() {
+        return Err("cache mount set changed during namespace setup".to_owned());
+    }
+    for ((p_name, p_fd), (c_name, c_fd)) in parent.caches.iter().zip(child.caches.iter()) {
+        if p_name != c_name {
+            return Err("cache mount order changed during namespace setup".to_owned());
+        }
+        verify_same_inode(
+            p_fd.as_raw_fd(),
+            c_fd.as_raw_fd(),
+            &format!("cache:{p_name}"),
+        )?;
+    }
+    for (label, p_opt, c_opt) in [
+        ("resolv.conf", &parent.resolv_conf, &child.resolv_conf),
+        ("hosts", &parent.hosts, &child.hosts),
+    ] {
+        match (p_opt, c_opt) {
+            (Some(p), Some(c)) => verify_same_inode(p.as_raw_fd(), c.as_raw_fd(), label)?,
+            (None, None) => {}
+            _ => return Err(format!("{label} changed during namespace setup")),
+        }
+    }
+    Ok(())
+}
+
 fn setup_and_exec_child(
     config: &Config,
-    host_fds: OpenedHostFds,
+    parent_fds: OpenedHostFds,
     real_uid: libc::uid_t,
     real_gid: libc::gid_t,
     parent_pid: libc::pid_t,
@@ -893,6 +963,18 @@ fn setup_and_exec_child(
     ) {
         fail(format!("make / slave failed: {err}"));
     }
+
+    // Re-open all validated host paths inside the child's own mount namespace so every descriptor
+    // satisfies Linux `check_mnt()` during `overlayfs` and `MS_BIND`, while pinning the exact
+    // inodes opened before `clone`.
+    let host_fds = match open_host_fds(config) {
+        Ok(fds) => fds,
+        Err(e) => fail(format!("reopen host paths: {e}")),
+    };
+    if let Err(e) = verify_host_fds_same(&parent_fds, &host_fds) {
+        fail(e);
+    }
+    drop(parent_fds);
 
     // Mount tmpfs in the job's memory cgroup v2 at /tmp (private to this mount ns).
     // upperdir and workdir stay outside newroot after the second pivot_root.
