@@ -1107,3 +1107,224 @@ def test_ssh_and_gcp_executors_carry_declared_caches_into_job_build_context(tmp_
     with tarfile.open(gcp_tar) as arc:
         assert "COPY cache /cache\n" in arc.extractfile("Dockerfile").read().decode()
         assert {"cache", "cache/cargo", "cache/pip"} <= set(arc.getnames())
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression coverage for chmod-000 isolation, cold-start races, and live scans
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_unreadable_cache_dirs_release_lease_and_do_not_block_other_repositories(tmp_path: Path):
+    running, client, state = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        repo_a = _init_repo(
+            tmp_path / "repo-a",
+            overflow_config={"image": "toolchain:test", "caches": ["pip"]},
+        )
+        repo_b = _init_repo(
+            tmp_path / "repo-b",
+            overflow_config={"image": "toolchain:test", "caches": ["pip"]},
+        )
+
+        # 1. Job leaves a 000 subdirectory inside /cache/pip AND chmod 000 on /cache/pip itself.
+        bad_sub = client.submit(
+            [
+                "/bin/sh",
+                "-c",
+                "mkdir -p /cache/pip/locked && echo secret > /cache/pip/locked/file && "
+                "chmod 000 /cache/pip/locked && chmod 000 /cache/pip",
+            ],
+            checkout=str(repo_a),
+            label="repo a chmod 000 cache",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        assert wait(client, bad_sub)["status"] == "passed"
+
+        # Lease must be released immediately and recorded bytes populated.
+        store = cache_store.CacheStore(state, limit=None, say=lambda _m: None)
+        entries = store.listed()
+        assert len(entries) == 1
+        assert entries[0].processes == []
+        assert (entries[0].bytes or 0) > 0
+
+        # 2. An unrelated repository AND repo A itself must both run cleanly afterwards.
+        ok_b = client.submit(
+            ["/bin/sh", "-c", "echo ok-b > /cache/pip/b.txt"],
+            checkout=str(repo_b),
+            label="repo b unaffected by repo a chmod 000",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        assert wait(client, ok_b)["status"] == "passed"
+
+        ok_a = client.submit(
+            ["/bin/sh", "-c", "cat /cache/pip/locked/file"],
+            checkout=str(repo_a),
+            label="repo a recovers restored cache",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        row_a = wait(client, ok_a)
+        assert row_a["status"] == "passed"
+        assert _log_text(client, ok_a).strip() == "secret"
+
+        # 3. A live in-use cache with chmod 000 subdir also never DoSes another repository.
+        started = repo_a / "live-locked-ready"
+        release = repo_a / "live-locked-go"
+        live_a = client.submit(
+            [
+                "/bin/sh",
+                "-c",
+                "mkdir -p /cache/pip/live000 && echo x > /cache/pip/live000/f && "
+                "chmod 000 /cache/pip/live000 && touch /workspace/live-locked-ready && "
+                "while [ ! -e /workspace/live-locked-go ]; do sleep 0.02; done",
+            ],
+            checkout=str(repo_a),
+            label="repo a live chmod 000",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        wait_for(started.exists, "live chmod-000 job did not start")
+        try:
+            ok_b2 = client.submit(
+                ["/bin/sh", "-c", "echo ok-b2 > /cache/pip/b2.txt"],
+                checkout=str(repo_b),
+                label="repo b runs while repo a holds chmod 000",
+                resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+                environment=_submit_env(tool_dir),
+                local_image=True,
+            )
+            assert wait(client, ok_b2)["status"] == "passed"
+        finally:
+            release.touch()
+            assert wait(client, live_a)["status"] == "passed"
+
+        # 4. Removal cleanly deletes the previously chmod-000 cache.
+        assert (
+            cli.main(["--state-dir", str(state), "cache", "remove", "pip", "--checkout", str(repo_a)])
+            == 0
+        )
+    finally:
+        running.stop()
+
+
+def test_cold_start_concurrent_acquire_does_not_race_on_caches_dir(tmp_path: Path):
+    import threading
+
+    state = tmp_path / "cold-state"
+    workers = 8
+    barrier = threading.Barrier(workers)
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        try:
+            store = cache_store.CacheStore(state, limit=1024**3, say=lambda _m: None)
+            barrier.wait(timeout=10.0)
+            with store.acquire(f"repo-{idx}", ["pip"], image_store._Deadline(30.0)) as mounts:
+                (mounts["pip"] / "item").write_text(f"ok-{idx}\n", encoding="utf-8")
+        except BaseException as exc:  # pragma: no cover - collected for assertion
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30.0)
+        assert not t.is_alive()
+    assert errors == []
+
+
+def test_live_cache_scan_handles_concurrent_mutation_and_hardlink_growth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    state = tmp_path / "state"
+    store = cache_store.CacheStore(state, limit=1024**3, say=lambda _m: None)
+    deadline = image_store._Deadline(30.0)
+
+    with store.acquire("live-repo", ["pip"], deadline) as mounts:
+        sub = mounts["pip"] / "sub"
+        sub.mkdir()
+        target = mounts["pip"] / "base.bin"
+        target.write_bytes(b"x" * 4096)
+        link = mounts["pip"] / "link.bin"
+        os.link(target, link)
+
+        entry_path = store.root / cache_store.repository_cache_key("live-repo") / "pip"
+        real_scandir = cache_store.os.scandir
+        calls = {"count": 0}
+
+        def mutating_scandir(path):
+            calls["count"] += 1
+            if calls["count"] <= cache_store._LIVE_SCAN_ATTEMPTS + 1 and str(path) == str(sub):
+                raise NotADirectoryError("converted to file mid-scan")
+            return real_scandir(path)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(cache_store.os, "scandir", mutating_scandir)
+            with store._locked("store", deadline):
+                sizes, idle = store._measure_all()
+            assert len(sizes) == 1
+            assert idle == set()
+            assert next(iter(sizes.values())) >= 4096
+
+        # Also directly exercise scan(strict=False) when a hard-linked inode grows between
+        # two sightings inside the same live scan.
+        base_blocks = target.stat().st_blocks
+        grown_blocks = base_blocks + 8
+        dir_blocks = sub.stat().st_blocks
+
+        class _ProxyEntry:
+            def __init__(self, inner, override_blocks=None):
+                self._inner = inner
+                self._override_blocks = override_blocks
+
+            @property
+            def name(self):
+                return self._inner.name
+
+            @property
+            def path(self):
+                return self._inner.path
+
+            def is_dir(self, *, follow_symlinks=True):
+                return self._inner.is_dir(follow_symlinks=follow_symlinks)
+
+            def stat(self, *, follow_symlinks=True):
+                res = self._inner.stat(follow_symlinks=follow_symlinks)
+                if self._override_blocks is None:
+                    return res
+                return SimpleNamespace(
+                    st_mode=res.st_mode,
+                    st_dev=res.st_dev,
+                    st_ino=res.st_ino,
+                    st_blocks=self._override_blocks,
+                )
+
+        @contextlib.contextmanager
+        def growing_scandir(path):
+            with real_scandir(path) as scan:
+                entries = sorted(list(scan), key=lambda e: e.name)
+            wrapped = []
+            for entry in entries:
+                extra = grown_blocks if entry.name == "link.bin" else None
+                wrapped.append(_ProxyEntry(entry, extra))
+            yield iter(wrapped)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                cache_store,
+                "_allocations",
+                lambda _e: iter([(_ for _ in ()).throw(cache_store._ScanChanged("live"))]),
+            )
+            mp.setattr(cache_store.os, "scandir", growing_scandir)
+            measured = cache_store._entry_size(entry_path, allow_live_mutation=True)
+            assert measured == (dir_blocks + grown_blocks) * 512
+
+

@@ -116,14 +116,95 @@ def _ensure_owned_dir(path: Path, *, mode: int = 0o700, parents: bool = False) -
     try:
         details = os.lstat(path)
     except FileNotFoundError:
-        os.mkdir(path, mode)
+        try:
+            os.mkdir(path, mode)
+        except FileExistsError:
+            pass
         details = os.lstat(path)
     if stat.S_ISLNK(details.st_mode) or not stat.S_ISDIR(details.st_mode):
         raise StepFailed("cache", f"cache store path {path} is not a real directory")
     if details.st_uid != os.geteuid():
         raise StepFailed("cache", f"cache store path {path} is not owned by the current user")
-    if stat.S_IMODE(details.st_mode) != mode:
-        os.chmod(path, mode)
+    fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fdetails = os.fstat(fd)
+        if fdetails.st_uid != os.geteuid():
+            raise StepFailed("cache", f"cache store path {path} is not owned by the current user")
+        if stat.S_IMODE(fdetails.st_mode) != mode:
+            os.chmod(f"/proc/self/fd/{fd}", mode)
+    finally:
+        os.close(fd)
+
+
+def _ensure_dir_tree_accessible(
+    entry_path: Path,
+    child_name: str,
+    *,
+    root_mode: int = 0o700,
+    child_mode: int = 0o500,
+) -> None:
+    """Restore owner access on ``entry_path/child_name`` and subdirectories without following symlinks."""
+    parent_fd = os.open(entry_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        root_path_fd = os.open(
+            child_name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+        )
+        try:
+            details = os.fstat(root_path_fd)
+            if details.st_uid != os.geteuid():
+                raise StepFailed(
+                    "cache", f"cache data directory {entry_path / child_name} is not owned by user"
+                )
+            current = stat.S_IMODE(details.st_mode)
+            if current & root_mode != root_mode:
+                os.chmod(f"/proc/self/fd/{root_path_fd}", current | root_mode)
+        finally:
+            os.close(root_path_fd)
+        root_fd = os.open(
+            child_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+        )
+    finally:
+        os.close(parent_fd)
+
+    pending = [root_fd]
+    try:
+        while pending:
+            dir_fd = pending.pop()
+            try:
+                with os.scandir(dir_fd) as scan:
+                    subdirs = [
+                        entry.name for entry in scan if entry.is_dir(follow_symlinks=False)
+                    ]
+                for sub_name in subdirs:
+                    try:
+                        sub_path_fd = os.open(
+                            sub_name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
+                        )
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    try:
+                        sub_stat = os.fstat(sub_path_fd)
+                        if sub_stat.st_uid != os.geteuid():
+                            continue
+                        sub_mode = stat.S_IMODE(sub_stat.st_mode)
+                        if sub_mode & child_mode != child_mode:
+                            os.chmod(f"/proc/self/fd/{sub_path_fd}", sub_mode | child_mode)
+                    finally:
+                        os.close(sub_path_fd)
+                    with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                        pending.append(
+                            os.open(
+                                sub_name,
+                                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=dir_fd,
+                            )
+                        )
+            finally:
+                os.close(dir_fd)
+    finally:
+        for leftover in pending:
+            with contextlib.suppress(OSError):
+                os.close(leftover)
 
 
 @dataclass(frozen=True)
@@ -206,7 +287,10 @@ def _note_lease(entry: Path, lease_id: str) -> None:
     _write_use(entry, time.time(), [*kept, me])
 
 
-def _release_lease(entry: Path, lease_id: str, recorded_bytes: int | None = None) -> None:
+def _release_lease(
+    entry: Path, lease_id: str, recorded_bytes: int | None = None
+) -> list[tuple[int, str, str]]:
+    """Remove this process's ``lease_id`` from ``use.json`` and return remaining live leases."""
     me_pid = os.getpid()
     me_start = _process_start_token(me_pid)
     _, live = _read_use(entry)
@@ -221,6 +305,7 @@ def _release_lease(entry: Path, lease_id: str, recorded_bytes: int | None = None
         if metadata is not None:
             metadata["bytes"] = recorded_bytes
             _write_json_owner_only(entry / "cache.json", metadata)
+    return kept
 
 
 def _walk_directory(root: str, before: os.stat_result) -> Iterator[os.stat_result]:
@@ -274,10 +359,14 @@ def _entry_size(entry: Path, *, allow_live_mutation: bool = False) -> int:
                 * 512
             )
         # Live cache writers can modify subdirectories concurrently; collect a bounded
-        # snapshot without stalling other repositories on repeated directory ctime updates.
+        # snapshot without stalling other repositories on transient mutations.
         total = 0
         data_dir = entry / "data"
-        if not data_dir.is_dir() or data_dir.is_symlink():
+        try:
+            data_stat = os.lstat(data_dir)
+        except OSError:
+            return 0
+        if stat.S_ISLNK(data_stat.st_mode) or not stat.S_ISDIR(data_stat.st_mode):
             return 0
         pending = [os.fspath(data_dir)]
         while pending:
@@ -287,12 +376,19 @@ def _entry_size(entry: Path, *, allow_live_mutation: bool = False) -> int:
                     for item in scan_it:
                         try:
                             details = item.stat(follow_symlinks=False)
-                        except FileNotFoundError:
+                        except (FileNotFoundError, PermissionError, NotADirectoryError):
                             continue
                         if stat.S_ISDIR(details.st_mode):
                             pending.append(item.path)
-                        total += _blocks(details, seen) * 512
-            except FileNotFoundError:
+                        inode = (details.st_dev, details.st_ino)
+                        previous = seen.get(inode)
+                        if previous is None:
+                            seen[inode] = details.st_blocks
+                            total += details.st_blocks * 512
+                        elif details.st_blocks > previous:
+                            total += (details.st_blocks - previous) * 512
+                            seen[inode] = details.st_blocks
+            except (FileNotFoundError, NotADirectoryError, PermissionError):
                 continue
         return total
 
@@ -304,7 +400,7 @@ def _entry_size(entry: Path, *, allow_live_mutation: bool = False) -> int:
     for _ in range(_LIVE_SCAN_ATTEMPTS):
         try:
             return scan(strict=True)
-        except (FileNotFoundError, _ScanChanged):
+        except (FileNotFoundError, NotADirectoryError, PermissionError, _ScanChanged):
             continue
     return scan(strict=False)
 
@@ -425,13 +521,25 @@ class CacheStore:
         for item in acquired:
             try:
                 with self._locked(_entry_lock_name(item.repo_key, item.name), deadline):
-                    if item.entry_path.is_dir():
-                        measured = (
-                            _entry_size(item.entry_path, allow_live_mutation=True)
-                            if _has_valid_data_dir(item.entry_path)
-                            else None
+                    if not item.entry_path.is_dir():
+                        continue
+                    # Always release our lease first so a measurement or chmod failure never
+                    # leaves a stale pin in use.json.
+                    remaining = _release_lease(item.entry_path, item.lease_id)
+                    if not _has_valid_data_dir(item.entry_path):
+                        continue
+                    if not remaining:
+                        _ensure_dir_tree_accessible(
+                            item.entry_path,
+                            "data",
+                            root_mode=0o700,
+                            child_mode=0o500,
                         )
-                        _release_lease(item.entry_path, item.lease_id, measured)
+                    measured = _entry_size(item.entry_path, allow_live_mutation=True)
+                    metadata = _read_metadata(item.entry_path)
+                    if metadata is not None:
+                        metadata["bytes"] = measured
+                        _write_json_owner_only(item.entry_path / "cache.json", metadata)
             except (StepFailed, OSError) as error:
                 self.say(f"warning: cannot release cache lease for {item.name}: {error}")
         try:
@@ -676,7 +784,15 @@ class CacheStore:
         if not self._is_entry_healthy(entry_path, repo_key, name):
             raise StepFailed("cache", f"cache {repo_key[:12]}/{name} is missing or invalid")
         _ensure_owned_dir(entry_path, mode=0o700)
-        _ensure_owned_dir(entry_path / "data", mode=0o700)
+        if not _read_use(entry_path)[1]:
+            _ensure_dir_tree_accessible(
+                entry_path,
+                "data",
+                root_mode=0o700,
+                child_mode=0o500,
+            )
+        else:
+            _ensure_owned_dir(entry_path / "data", mode=0o700)
 
     def _create_entry(
         self,
@@ -718,26 +834,34 @@ class CacheStore:
         for path, repo_key, name, published in self._entry_paths():
             key = (path, repo_key, name, published)
             is_live = bool(_read_use(path)[1])
-            if not is_live and published:
-                probe = self._try_lock(_entry_lock_name(repo_key, name))
-                if probe is None:
-                    is_live = True
-                else:
-                    os.close(probe)
+            entry_lock: int | None = None
             try:
+                if not is_live and published:
+                    entry_lock = self._try_lock(_entry_lock_name(repo_key, name))
+                    if entry_lock is None:
+                        is_live = True
+                    else:
+                        is_live = bool(_read_use(path)[1])
+                if not is_live and _has_valid_data_dir(path):
+                    _ensure_dir_tree_accessible(
+                        path,
+                        "data",
+                        root_mode=0o700,
+                        child_mode=0o500,
+                    )
                 sizes[key] = _entry_size(path, allow_live_mutation=is_live)
+                if not is_live:
+                    second = _entry_size(path, allow_live_mutation=False)
+                    if second != sizes[key]:
+                        raise _ScanChanged("idle cache changed between scans")
+                    idle_items.add(key)
             except OSError as error:
+                if isinstance(error, _ScanChanged):
+                    raise
                 raise StepFailed("room", f"cannot measure cache {repo_key[:12]}/{name}: {error}") from error
-            if not is_live:
-                idle_items.add(key)
-        for key in idle_items:
-            path, repo_key, name, _published = key
-            try:
-                second = _entry_size(path, allow_live_mutation=False)
-            except OSError as error:
-                raise StepFailed("room", f"cannot measure cache {repo_key[:12]}/{name}: {error}") from error
-            if second != sizes[key]:
-                raise _ScanChanged("idle cache changed between scans")
+            finally:
+                if entry_lock is not None:
+                    os.close(entry_lock)
         return sizes, idle_items
 
     def _make_room(self, target_repo_key: str, target_names: Sequence[str]) -> None:
@@ -841,6 +965,13 @@ class CacheStore:
                 over_limit -= sizes[key]
                 if possible < over_disk:
                     try:
+                        if _has_valid_data_dir(path):
+                            _ensure_dir_tree_accessible(
+                                path,
+                                "data",
+                                root_mode=0o700,
+                                child_mode=0o500,
+                            )
                         possible += _reclaimable(path, links)
                     except OSError as error:
                         if strict_room:
