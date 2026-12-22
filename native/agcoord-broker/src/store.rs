@@ -2485,6 +2485,7 @@ pub struct LiveSchedulerState {
     pub placed: BTreeMap<String, String>,
     pub batch_followers: BTreeMap<String, String>,
     pub batch_owners: BTreeMap<String, String>,
+    pub local_images: BTreeMap<String, crate::local_image::RunLocalImage>,
     pub preemption: crate::preempt::Live,
     /// What the preemption that is still stopping its victims holds back.
     pub hold: Option<crate::preempt::Hold>,
@@ -2569,6 +2570,10 @@ pub fn load_live_scheduler_state(connection: &Connection) -> Result<LiveSchedule
         let placed = crate::overflow::live_placements(connection)?;
         let batch_followers = active_batch_followers(connection)?;
         let batch_owners = active_batch_owners(connection)?;
+        let local_images = crate::local_image::load_many(
+            connection,
+            active.iter().chain(&queued).map(|run| run.run_id.as_str()),
+        )?;
         let preemption = crate::preempt::live(connection)?;
         let hold = preemption.hold(&queued);
         Ok(LiveSchedulerState {
@@ -2577,6 +2582,7 @@ pub fn load_live_scheduler_state(connection: &Connection) -> Result<LiveSchedule
             placed,
             batch_followers,
             batch_owners,
+            local_images,
             preemption,
             hold,
             recovery,
@@ -2659,6 +2665,7 @@ pub fn local_allocations(
 }
 
 /// Everything that keeps a queued row from starting on this machine right now.
+#[allow(clippy::too_many_arguments)]
 pub fn blocked_by(
     run: &RunRecord,
     active: &[RunRecord],
@@ -2666,16 +2673,27 @@ pub fn blocked_by(
     local_runtime: &crate::overflow::Runtime,
     placed: &BTreeMap<String, String>,
     batch_followers: &BTreeMap<String, String>,
+    local_images: &BTreeMap<String, crate::local_image::RunLocalImage>,
     hold: Option<&crate::preempt::Hold>,
 ) -> Vec<String> {
     // Pool placements keep their repository exclusions but consume no local capacity.
     let used = local_allocations(active, placed, batch_followers);
-    local_blockers(run, active, queued, local_runtime, &used, hold)
+    local_blockers(
+        run,
+        active,
+        queued,
+        local_runtime,
+        &used,
+        placed,
+        batch_followers,
+        local_images,
+        hold,
+    )
 }
 
 /// The placement constraints of a queued row that may leave this machine now: its submitter
-/// allowed overflow and nothing but this machine's capacity, runtime, or capabilities, or an
-/// in-flight preemption, keeps it here.  `None` for any other row.
+/// allowed overflow and nothing but this machine's capacity, runtime, capabilities, local
+/// image preparation, or an in-flight preemption keeps it here.  `None` for any other row.
 pub(crate) fn overflow_constraints(
     run: &RunRecord,
     local_reasons: &[String],
@@ -2687,6 +2705,7 @@ pub(crate) fn overflow_constraints(
                 && !reason.starts_with("preemption:")
                 && !reason.starts_with("runtime:")
                 && !reason.starts_with("capability:")
+                && !reason.starts_with("local-image-prepare:")
         })
     {
         return None;
@@ -2756,6 +2775,7 @@ fn reported_blockers(
     pools: &[Pool],
     placed: &BTreeMap<String, String>,
     batch_followers: &BTreeMap<String, String>,
+    local_images: &BTreeMap<String, crate::local_image::RunLocalImage>,
     hold: Option<&crate::preempt::Hold>,
     now: &str,
 ) -> Result<Vec<String>> {
@@ -2766,6 +2786,7 @@ fn reported_blockers(
         local_runtime,
         placed,
         batch_followers,
+        local_images,
         hold,
     );
     let overflow = overflow_blockers(connection, run, &reasons, pools, active, placed, now)?;
@@ -2775,20 +2796,34 @@ fn reported_blockers(
 
 /// `blocked_by` against local allocations the caller already summed.
 ///
-/// Admission is first fit: a row is blocked by its repository, by a runtime or capability
-/// this machine lacks, or by a shortage of a resource it claims.  While a preemption is
-/// stopping its victims, a row submitted after the row it serves also waits if admitting it
-/// would leave that row unable to fit once the victims are gone, so the capacity they release
-/// reaches that row instead of a later one.
+/// Admission is first fit: a row is blocked by its repository, by an active local-image
+/// preparation for its repository, by a runtime or capability this machine lacks, or by a
+/// shortage of a resource it claims.  While a preemption is stopping its victims, a row
+/// submitted after the row it serves also waits if admitting it would leave that row unable
+/// to fit once the victims are gone, so the capacity they release reaches that row instead
+/// of a later one.
+#[allow(clippy::too_many_arguments)]
 pub fn local_blockers(
     run: &RunRecord,
     active: &[RunRecord],
     queued: &[RunRecord],
     local_runtime: &crate::overflow::Runtime,
     used: &BTreeMap<String, u64>,
+    placed: &BTreeMap<String, String>,
+    batch_followers: &BTreeMap<String, String>,
+    local_images: &BTreeMap<String, crate::local_image::RunLocalImage>,
     hold: Option<&crate::preempt::Hold>,
 ) -> Vec<String> {
-    let mut reasons = row_blockers(run, active, queued, local_runtime, used);
+    let mut reasons = row_blockers(
+        run,
+        active,
+        queued,
+        local_runtime,
+        used,
+        placed,
+        batch_followers,
+        local_images,
+    );
     if run.status == "queued"
         && let Some(hold) = hold
         && hold.holds(run, used, &local_runtime.capacities)
@@ -2805,6 +2840,9 @@ pub fn starving_row<'a>(
     queued: &'a [RunRecord],
     local_runtime: &crate::overflow::Runtime,
     used: &BTreeMap<String, u64>,
+    placed: &BTreeMap<String, String>,
+    batch_followers: &BTreeMap<String, String>,
+    local_images: &BTreeMap<String, crate::local_image::RunLocalImage>,
 ) -> Option<&'a RunRecord> {
     queued
         .iter()
@@ -2821,21 +2859,35 @@ pub fn starving_row<'a>(
                 && local_runtime.satisfies(&candidate.resources, &required_capabilities)
         })
         .filter(|candidate| {
-            // A row that also waits on its repository, barrier, or worktree could not
-            // start even with the capacity, so it preempts nothing.
-            let reasons = row_blockers(candidate, active, queued, local_runtime, used);
+            // A row that also waits on its repository, barrier, worktree, or local-image
+            // preparation could not start even with the capacity, so it preempts nothing.
+            let reasons = row_blockers(
+                candidate,
+                active,
+                queued,
+                local_runtime,
+                used,
+                placed,
+                batch_followers,
+                local_images,
+            );
             !reasons.is_empty() && reasons.iter().all(|reason| reason.starts_with("resource:"))
         })
         .min_by_key(|candidate| candidate.sequence)
 }
 
-/// The repository, runtime, capability, and local-resource blockers of one queued row.
+/// The repository, local-image preparation, runtime, capability, and local-resource
+/// blockers of one queued row.
+#[allow(clippy::too_many_arguments)]
 fn row_blockers(
     run: &RunRecord,
     active: &[RunRecord],
     queued: &[RunRecord],
     local_runtime: &crate::overflow::Runtime,
     used: &BTreeMap<String, u64>,
+    placed: &BTreeMap<String, String>,
+    batch_followers: &BTreeMap<String, String>,
+    local_images: &BTreeMap<String, crate::local_image::RunLocalImage>,
 ) -> Vec<String> {
     if run.status != "queued" {
         return Vec::new();
@@ -2900,6 +2952,20 @@ fn row_blockers(
             "repository:{}:barrier:{}",
             run.repository_id, candidate.run_id
         ));
+    }
+    // While an admitted local-image job for this repository is still preparing its image,
+    // keep subsequent local-image jobs for the same repository queued without holding local
+    // claims.  Native jobs and other repositories are unaffected.
+    if local_images.contains_key(&run.run_id)
+        && let Some(preparer) = same_active.iter().copied().find(|candidate| {
+            !placed.contains_key(&candidate.run_id)
+                && !batch_followers.contains_key(&candidate.run_id)
+                && local_images
+                    .get(&candidate.run_id)
+                    .is_some_and(crate::local_image::RunLocalImage::is_preparing)
+        })
+    {
+        reasons.push(format!("local-image-prepare:{}", preparer.run_id));
     }
     if let Ok((allowed_runtimes, required_capabilities)) =
         crate::overflow::parse_placement_constraints(&run.environment)
@@ -3285,9 +3351,9 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
     )?;
     let local_images = crate::local_image::load_many(
         &connection,
-        active
+        all_active
             .iter()
-            .chain(&queued)
+            .chain(&all_queued)
             .chain(recent_runs.iter().copied())
             .map(|run| run.run_id.as_str()),
     )?;
@@ -3329,6 +3395,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
                 &overflow_pools,
                 &live_placed,
                 &batch_followers,
+                &local_images,
                 hold.as_ref(),
                 &overflow_clock,
             )?,
@@ -3466,7 +3533,13 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
     let mut batch_cache = BTreeMap::new();
     let batch = batch_for_run_cached(connection, &run, &mut batch_cache)?;
     let overflow_clock = crate::overflow::clock(connection, &paths.state_dir)?;
-    let local_image = crate::local_image::load(connection, &run.run_id)?;
+    let local_images = crate::local_image::load_many(
+        connection,
+        active
+            .iter()
+            .map(|candidate| candidate.run_id.as_str())
+            .chain(std::iter::once(run.run_id.as_str())),
+    )?;
     let mut result = public_run(
         paths,
         &run,
@@ -3480,6 +3553,7 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
             &overflow_pools,
             &live_placed,
             &batch_followers,
+            &local_images,
             hold.as_ref(),
             &overflow_clock,
         )?,
@@ -3488,7 +3562,7 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
         Some(&attempts),
         &crate::overflow::placement_scopes(connection, [run.run_id.as_str()])?[&run.run_id],
         crate::claims::decision(connection, &run)?,
-        local_image.as_ref(),
+        local_images.get(&run.run_id),
     );
     result["memory_learning"] =
         crate::overflow_memory::row_state(connection, &result, &overflow_pools)?;

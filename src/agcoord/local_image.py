@@ -576,7 +576,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         raise StepFailed("enter", "could not report enter stage to broker")
                     print(f"AGCoord: {cmd_error}", file=sys.stderr, flush=True)
                     return cmd_rc
-                _report_stage(state_dir, "prepared", image_id=image_id, say=say)
+                _report_stage(state_dir, "prepared", image_id=image_id, say=say, retries=5)
                 entered, exit_code = _run_bwrap(
                     arguments,
                     status_r,
