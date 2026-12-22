@@ -164,19 +164,133 @@ fn parse_cache_pair(raw: &str) -> Result<(String, PathBuf), String> {
     Ok((name.to_owned(), verified))
 }
 
+fn read_overflow_id(path: &str) -> u32 {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(65534)
+}
+
+fn parse_single_nonroot_identity_extent(
+    map_text: &str,
+    expected_id: u32,
+    overflow_id: u32,
+) -> bool {
+    let mut extents = map_text.lines().filter(|l| !l.trim().is_empty());
+    let Some(first) = extents.next() else {
+        return false;
+    };
+    if extents.next().is_some() {
+        return false;
+    }
+    let parts: Vec<&str> = first.split_whitespace().collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    let (Ok(inner), Ok(lower), Ok(count)) = (
+        parts[0].parse::<u32>(),
+        parts[1].parse::<u32>(),
+        parts[2].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    count == 1
+        && inner == expected_id
+        && inner != 0
+        && lower != 0
+        && inner != overflow_id
+        && lower != overflow_id
+}
+
+fn trusted_root_ids_for_maps(
+    uid_map: &str,
+    gid_map: &str,
+    caller_uid: u32,
+    caller_gid: u32,
+    overflow_uid: u32,
+    overflow_gid: u32,
+) -> (u32, u32) {
+    // Inside broker-isolated tmpfs user namespaces (`<uid> <uid> 1`), host 0:0 is unmapped and
+    // appears to `stat()` as the kernel overflow IDs rather than 0:0.
+    if parse_single_nonroot_identity_extent(uid_map, caller_uid, overflow_uid)
+        && parse_single_nonroot_identity_extent(gid_map, caller_gid, overflow_gid)
+    {
+        (overflow_uid, overflow_gid)
+    } else {
+        (0, 0)
+    }
+}
+
+fn resolve_trusted_root_owner(caller_uid: u32, caller_gid: u32) -> (u32, u32) {
+    let overflow_uid = read_overflow_id("/proc/sys/kernel/overflowuid");
+    let overflow_gid = read_overflow_id("/proc/sys/kernel/overflowgid");
+    let Ok(uid_map) = fs::read_to_string("/proc/self/uid_map") else {
+        return (0, 0);
+    };
+    let Ok(gid_map) = fs::read_to_string("/proc/self/gid_map") else {
+        return (0, 0);
+    };
+    trusted_root_ids_for_maps(
+        &uid_map,
+        &gid_map,
+        caller_uid,
+        caller_gid,
+        overflow_uid,
+        overflow_gid,
+    )
+}
+
 fn verify_nested_bwrap_tree(dir: &Path, require_root_owner: bool) -> Result<(), String> {
     let dir = validate_real_dir(dir, "nested-bwrap root")?;
     let usr = validate_real_dir(&dir.join("usr"), "nested-bwrap usr")?;
     let usr_bin = validate_real_dir(&usr.join("bin"), "nested-bwrap usr/bin")?;
     let bwrap = usr_bin.join("bwrap");
     let caller_uid = unsafe { libc::geteuid() };
+    let caller_gid = unsafe { libc::getegid() };
+    let (expected_uid, expected_gid) = if require_root_owner {
+        resolve_trusted_root_owner(caller_uid, caller_gid)
+    } else {
+        (0, 0)
+    };
+    let owner_label = if expected_uid == 0 && expected_gid == 0 {
+        "root:root".to_owned()
+    } else {
+        format!("unmapped host root ({expected_uid}:{expected_gid})")
+    };
+
+    if require_root_owner && expected_uid != 0 {
+        // When host root maps to overflow IDs inside a tmpfs userns, verify the running binary
+        // and its parent libexec directory share the same unmapped host-root ownership.
+        let exe = current_exe_path()?;
+        let parent_dir = dir
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", dir.display()))?;
+        for anchor in [exe.as_path(), parent_dir] {
+            let meta = fs::symlink_metadata(anchor)
+                .map_err(|err| format!("cannot inspect {}: {err}", anchor.display()))?;
+            if meta.uid() != expected_uid || meta.gid() != expected_gid {
+                return Err(format!(
+                    "{} must be owned by {owner_label} (found {}:{})",
+                    anchor.display(),
+                    meta.uid(),
+                    meta.gid()
+                ));
+            }
+            if meta.permissions().mode() & 0o022 != 0 {
+                return Err(format!(
+                    "{} must not be group/world writable",
+                    anchor.display()
+                ));
+            }
+        }
+    }
 
     for entry in [&dir, &usr, &usr_bin] {
         let meta = fs::symlink_metadata(entry)
             .map_err(|err| format!("cannot inspect {}: {err}", entry.display()))?;
-        if require_root_owner && (meta.uid() != 0 || meta.gid() != 0) {
+        if require_root_owner && (meta.uid() != expected_uid || meta.gid() != expected_gid) {
             return Err(format!(
-                "{} must be owned by root:root (found {}:{})",
+                "{} must be owned by {owner_label} (found {}:{})",
                 entry.display(),
                 meta.uid(),
                 meta.gid()
@@ -205,8 +319,12 @@ fn verify_nested_bwrap_tree(dir: &Path, require_root_owner: bool) -> Result<(), 
             bwrap.display()
         ));
     }
-    if require_root_owner && (bwrap_meta.uid() != 0 || bwrap_meta.gid() != 0) {
-        return Err(format!("{} must be owned by root:root", bwrap.display()));
+    if require_root_owner && (bwrap_meta.uid() != expected_uid || bwrap_meta.gid() != expected_gid)
+    {
+        return Err(format!(
+            "{} must be owned by {owner_label}",
+            bwrap.display()
+        ));
     }
     if !require_root_owner && bwrap_meta.uid() != 0 && bwrap_meta.uid() != caller_uid {
         return Err(format!(
@@ -2655,5 +2773,46 @@ mod tests {
         let parsed =
             parse_and_validate_idmap_request(std::str::from_utf8(&rx).unwrap(), 0, 0).unwrap();
         assert_eq!(parsed.pid, 123);
+    }
+
+    #[test]
+    fn trusted_root_ids_handles_init_and_tmpfs_user_namespaces() {
+        assert_eq!(
+            trusted_root_ids_for_maps(
+                "0 0 4294967295\n",
+                "0 0 4294967295\n",
+                1001,
+                1001,
+                65534,
+                65534
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            trusted_root_ids_for_maps("0 1001 1\n", "0 1001 1\n", 0, 0, 65534, 65534),
+            (0, 0)
+        );
+        assert_eq!(
+            trusted_root_ids_for_maps(
+                "      1001       1001          1\n",
+                "      1001       1001          1\n",
+                1001,
+                1001,
+                65534,
+                65534
+            ),
+            (65534, 65534)
+        );
+        assert_eq!(
+            trusted_root_ids_for_maps(
+                "1001 1001 1\n2000 2000 1\n",
+                "1001 1001 1\n",
+                1001,
+                1001,
+                65534,
+                65534
+            ),
+            (0, 0)
+        );
     }
 }
