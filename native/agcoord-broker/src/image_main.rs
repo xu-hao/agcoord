@@ -2205,13 +2205,163 @@ fn parse_and_validate_idmap_request(
     if !saw_end {
         return Err("missing END marker in idmap request".to_owned());
     }
+    let write_uid = write_uid.ok_or_else(|| "missing write_uid".to_owned())?;
+    let deny_groups = deny_groups.ok_or_else(|| "missing deny_groups".to_owned())?;
+    if write_uid && !deny_groups {
+        return Err("write_uid requires deny_groups=1".to_owned());
+    }
     Ok(ParsedIdmapRequest {
         pid: pid.ok_or_else(|| "missing pid".to_owned())?,
-        write_uid: write_uid.ok_or_else(|| "missing write_uid".to_owned())?,
+        write_uid,
         uid_map: uid_map.ok_or_else(|| "missing uid_map".to_owned())?,
-        deny_groups: deny_groups.ok_or_else(|| "missing deny_groups".to_owned())?,
+        deny_groups,
         gid_map: gid_map.ok_or_else(|| "missing gid_map".to_owned())?,
     })
+}
+
+fn open_proc_dir(pid: u32) -> Result<OwnedFd, String> {
+    let path = PathBuf::from(format!("/proc/{pid}"));
+    let c_path = path_cstr(&path)?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "cannot open /proc/{pid}: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn read_proc_file_bounded_at(
+    proc_fd: RawFd,
+    name: &str,
+    follow_symlink: bool,
+) -> Result<String, io::Error> {
+    let c_name = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in proc filename"))?;
+    let mut flags = libc::O_RDONLY | libc::O_CLOEXEC;
+    if !follow_symlink {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let fd = unsafe { libc::openat(proc_fd, c_name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let mut out = String::new();
+    file.take(64 * 1024).read_to_string(&mut out)?;
+    Ok(out)
+}
+
+fn parse_proc_status_ppid(status: &str) -> Result<u32, String> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("PPid:") {
+            return rest
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("invalid PPid in proc status: {rest:?}"));
+        }
+    }
+    Err("missing PPid in proc status".to_owned())
+}
+
+fn verify_proc_is_self_or_descendant(
+    proc_fd: RawFd,
+    req_pid: u32,
+    peer_pid: u32,
+) -> Result<(), String> {
+    if req_pid == peer_pid {
+        return Ok(());
+    }
+    let mut current_fd: Option<OwnedFd> = None;
+    for _ in 0..3 {
+        let fd = current_fd.as_ref().map_or(proc_fd, AsRawFd::as_raw_fd);
+        let status = read_proc_file_bounded_at(fd, "status", false)
+            .map_err(|err| format!("read proc status failed: {err}"))?;
+        let ppid = parse_proc_status_ppid(&status)?;
+        if ppid == peer_pid {
+            return Ok(());
+        }
+        if ppid <= 1 {
+            break;
+        }
+        current_fd = Some(open_proc_dir(ppid)?);
+    }
+    Err(format!(
+        "idmap pid {req_pid} does not match peer pid {peer_pid}"
+    ))
+}
+
+fn verify_proc_userns_matches(proc_fd: RawFd, userns3_fd: RawFd) -> Result<(), String> {
+    let fd = unsafe {
+        libc::openat(
+            proc_fd,
+            c"ns/user".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "cannot open proc ns/user: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let owned_ns = unsafe { OwnedFd::from_raw_fd(fd) };
+    verify_same_inode(
+        owned_ns.as_raw_fd(),
+        userns3_fd,
+        "idmap peer /proc/<pid>/ns/user",
+    )
+}
+
+fn open_proc_write_at(proc_fd: RawFd, name: &str) -> io::Result<OwnedFd> {
+    let c_name = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in proc filename"))?;
+    let fd = unsafe {
+        libc::openat(
+            proc_fd,
+            c_name.as_ptr(),
+            libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn write_proc_file_at(proc_fd: RawFd, name: &str, data: &[u8]) -> Result<(), String> {
+    let fd = open_proc_write_at(proc_fd, name).map_err(|err| format!("open {name}: {err}"))?;
+    write_all_fd(fd.as_raw_fd(), data)
+}
+
+fn ensure_setgroups_denied_via_proc_fd(proc_fd: RawFd, write_deny: bool) -> Result<(), String> {
+    if write_deny {
+        match open_proc_write_at(proc_fd, "setgroups") {
+            Ok(fd) => {
+                write_all_fd(fd.as_raw_fd(), b"deny\n")
+                    .map_err(|err| format!("write setgroups via proc_fd: {err}"))?;
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("open setgroups via proc_fd: {err}")),
+        }
+    } else {
+        match read_proc_file_bounded_at(proc_fd, "setgroups", false) {
+            Ok(content) if content.trim() == "deny" => Ok(()),
+            Ok(content) => Err(format!(
+                "gid_map requires setgroups=deny (found {:?})",
+                content.trim()
+            )),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("read setgroups via proc_fd: {err}")),
+        }
+    }
 }
 
 fn process_idmap_request(
@@ -2236,8 +2386,8 @@ fn process_idmap_request(
     {
         return Err(errno_err("getsockopt(SO_PEERCRED)"));
     }
-    if ucred.uid != real_uid || ucred.gid != real_gid {
-        return Err("idmap peer uid/gid mismatch".to_owned());
+    if ucred.uid != real_uid || ucred.gid != real_gid || ucred.pid <= 0 {
+        return Err("idmap peer uid/gid/pid invalid".to_owned());
     }
 
     if enforce_apparmor {
@@ -2283,22 +2433,23 @@ fn process_idmap_request(
     let text = std::str::from_utf8(&bytes).map_err(|_| "non-utf8 idmap payload".to_owned())?;
     let req = parse_and_validate_idmap_request(text, config.uid, config.gid)?;
 
+    let proc_fd = open_proc_dir(req.pid)?;
+    verify_proc_is_self_or_descendant(proc_fd.as_raw_fd(), req.pid, ucred.pid as u32)?;
+    verify_proc_userns_matches(proc_fd.as_raw_fd(), userns3_fd.as_raw_fd())?;
+
     if req.write_uid {
-        fs::write(format!("/proc/{}/uid_map", req.pid), req.uid_map.as_bytes())
+        write_proc_file_at(proc_fd.as_raw_fd(), "uid_map", req.uid_map.as_bytes())
             .map_err(|err| format!("write /proc/{}/uid_map: {err}", req.pid))?;
     }
-    if req.deny_groups {
-        match fs::write(format!("/proc/{}/setgroups", req.pid), b"deny\n") {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("write /proc/{}/setgroups: {err}", req.pid)),
-        }
-    }
-    fs::write(format!("/proc/{}/gid_map", req.pid), req.gid_map.as_bytes())
+    ensure_setgroups_denied_via_proc_fd(proc_fd.as_raw_fd(), req.deny_groups)?;
+    write_proc_file_at(proc_fd.as_raw_fd(), "gid_map", req.gid_map.as_bytes())
         .map_err(|err| format!("write /proc/{}/gid_map: {err}", req.pid))?;
 
     Ok(())
 }
+
+const MAX_REJECTED_IDMAP_LOGS: u32 = 8;
+const MAX_IDMAP_ACCEPTS_PER_POLL: usize = 4;
 
 fn handle_idmap_connection(
     conn: OwnedFd,
@@ -2307,6 +2458,7 @@ fn handle_idmap_connection(
     real_gid: u32,
     userns2_id: (libc::dev_t, libc::ino_t),
     enforce_apparmor: bool,
+    rejected_logs: &mut u32,
 ) {
     let status = match process_idmap_request(
         &conn,
@@ -2318,7 +2470,13 @@ fn handle_idmap_connection(
     ) {
         Ok(()) => 0u8,
         Err(err) => {
-            eprintln!("agcoord-image: idmap helper rejected request: {err}");
+            if *rejected_logs < MAX_REJECTED_IDMAP_LOGS {
+                eprintln!("agcoord-image: idmap helper rejected request: {err}");
+                *rejected_logs += 1;
+                if *rejected_logs == MAX_REJECTED_IDMAP_LOGS {
+                    eprintln!("agcoord-image: suppressing further idmap rejection logs");
+                }
+            }
             1u8
         }
     };
@@ -2354,6 +2512,7 @@ fn serve_idmap_supervisor(
     }
 
     let mut exit_code: Option<i32> = None;
+    let mut rejected_logs: u32 = 0;
     let mut pfds = [
         libc::pollfd {
             fd: signal_fd,
@@ -2367,41 +2526,39 @@ fn serve_idmap_supervisor(
         },
     ];
 
+    let kill_and_reap_job = || {
+        unsafe { libc::kill(job_pid, libc::SIGKILL) };
+        let mut status: libc::c_int = 0;
+        loop {
+            let waited = unsafe { libc::waitpid(job_pid, &mut status, 0) };
+            if waited >= 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    };
+
     while exit_code.is_none() {
         pfds[0].revents = 0;
         pfds[1].revents = 0;
         let pr = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
         if pr < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
+            eprintln!("agcoord-image: idmap supervisor poll failed: {err}");
+            kill_and_reap_job();
+            exit_code = Some(125);
             break;
         }
-        if (pfds[1].revents & libc::POLLIN) != 0 {
-            loop {
-                let conn_fd = unsafe {
-                    libc::accept4(
-                        listener.as_raw_fd(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        libc::SOCK_CLOEXEC,
-                    )
-                };
-                if conn_fd < 0 {
-                    break;
-                }
-                let conn = unsafe { OwnedFd::from_raw_fd(conn_fd) };
-                handle_idmap_connection(
-                    conn,
-                    config,
-                    config.uid,
-                    config.gid,
-                    userns2_id,
-                    enforce_apparmor,
-                );
-            }
+        if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            eprintln!("agcoord-image: idmap supervisor signalfd closed unexpectedly");
+            kill_and_reap_job();
+            exit_code = Some(125);
+            break;
         }
 
+        // Prioritize SIGTERM/SIGINT/SIGCHLD handling ahead of queued socket traffic.
         let mut siginfo: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
         loop {
             let n = unsafe {
@@ -2429,6 +2586,35 @@ fn serve_idmap_supervisor(
             }
             if waited <= 0 {
                 break;
+            }
+        }
+        if exit_code.is_some() {
+            break;
+        }
+
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            for _ in 0..MAX_IDMAP_ACCEPTS_PER_POLL {
+                let conn_fd = unsafe {
+                    libc::accept4(
+                        listener.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC,
+                    )
+                };
+                if conn_fd < 0 {
+                    break;
+                }
+                let conn = unsafe { OwnedFd::from_raw_fd(conn_fd) };
+                handle_idmap_connection(
+                    conn,
+                    config,
+                    config.uid,
+                    config.gid,
+                    userns2_id,
+                    enforce_apparmor,
+                    &mut rejected_logs,
+                );
             }
         }
     }
@@ -2770,6 +2956,9 @@ mod tests {
 
         let zero_pid = "AGCOORD_IDMAP_V1\npid=0\nwrite_uid=1\nuid_map=0 0 1\ndeny_groups=1\ngid_map=0 0 1\nEND\n";
         assert!(parse_and_validate_idmap_request(zero_pid, 0, 0).is_err());
+
+        let write_uid_without_deny = "AGCOORD_IDMAP_V1\npid=4321\nwrite_uid=1\nuid_map=0 0 1\ndeny_groups=0\ngid_map=0 0 1\nEND\n";
+        assert!(parse_and_validate_idmap_request(write_uid_without_deny, 0, 0).is_err());
     }
 
     #[test]
@@ -2939,6 +3128,63 @@ mod tests {
         fs::create_dir(dir.join("subdir")).expect("mkdir subdir");
         let err = ensure_regular_file_at(dir_fd.as_raw_fd(), "subdir").unwrap_err();
         assert!(err.contains("cannot overwrite directory"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idmap_proc_binding_checks_lineage_userns_and_setgroups() {
+        let self_pid = std::process::id();
+        let parent_pid = std::os::unix::process::parent_id();
+        let proc_fd = open_proc_dir(self_pid).expect("open /proc/self");
+
+        verify_proc_is_self_or_descendant(proc_fd.as_raw_fd(), self_pid, self_pid)
+            .expect("self pid matches");
+        if parent_pid > 1 {
+            verify_proc_is_self_or_descendant(proc_fd.as_raw_fd(), self_pid, parent_pid)
+                .expect("direct parent pid matches");
+        }
+        assert!(
+            verify_proc_is_self_or_descendant(proc_fd.as_raw_fd(), self_pid, u32::MAX).is_err()
+        );
+
+        let userns_fd = unsafe {
+            libc::openat(
+                proc_fd.as_raw_fd(),
+                c"ns/user".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(userns_fd >= 0);
+        let userns_fd = unsafe { OwnedFd::from_raw_fd(userns_fd) };
+        verify_proc_userns_matches(proc_fd.as_raw_fd(), userns_fd.as_raw_fd())
+            .expect("matching ns/user inode accepted");
+
+        let devnull = File::open("/dev/null").expect("open /dev/null");
+        assert!(verify_proc_userns_matches(proc_fd.as_raw_fd(), devnull.as_raw_fd()).is_err());
+
+        let dir = env::temp_dir().join(format!("agcoord-img-proc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir mock proc dir");
+        let mock_fd = open_path_fd(&dir, false).expect("open mock proc dir");
+
+        fs::write(dir.join("setgroups"), b"allow\n").expect("write allow");
+        assert!(ensure_setgroups_denied_via_proc_fd(mock_fd.as_raw_fd(), false).is_err());
+
+        ensure_setgroups_denied_via_proc_fd(mock_fd.as_raw_fd(), true)
+            .expect("write deny via proc_fd");
+        assert_eq!(
+            fs::read_to_string(dir.join("setgroups")).unwrap().trim(),
+            "deny"
+        );
+        ensure_setgroups_denied_via_proc_fd(mock_fd.as_raw_fd(), false)
+            .expect("already-denied setgroups accepted");
+
+        fs::remove_file(dir.join("setgroups")).expect("unlink setgroups");
+        let target = dir.join("sym-target");
+        fs::write(&target, b"keep").expect("write symlink target");
+        symlink(&target, dir.join("setgroups")).expect("symlink setgroups");
+        assert!(ensure_setgroups_denied_via_proc_fd(mock_fd.as_raw_fd(), true).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
         let _ = fs::remove_dir_all(&dir);
     }
 }

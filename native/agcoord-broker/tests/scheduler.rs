@@ -21100,3 +21100,515 @@ fn local_image_separates_bwrap_from_userns_and_requires_host_optin() {
     assert!(!plain_line.contains("--bwrap"), "{plain_line}");
     assert!(bwrap_line.contains("--bwrap"), "{bwrap_line}");
 }
+
+#[test]
+fn local_image_land_batching_separates_bwrap_and_uses_local_image_capabilities() {
+    let temporary = TestDirectory::new("local-image-bwrap-batching");
+    let pool_script = temporary.path().join("pool-exec.sh");
+    fs::write(
+        &pool_script,
+        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&pool_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let init_git_wt = |path: &Path| {
+        fs::create_dir_all(path).unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "AGCoord test"],
+            vec!["config", "user.email", "test@example.invalid"],
+            vec!["commit", "-q", "--allow-empty", "-m", "initial"],
+        ] {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let rev = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(rev.stdout).unwrap().trim().to_owned()
+    };
+
+    let wt_plain_1 = temporary.path().join("wt-plain-1");
+    let wt_plain_2 = temporary.path().join("wt-plain-2");
+    let wt_bwrap_1 = temporary.path().join("wt-bwrap-1");
+    let wt_bwrap_2 = temporary.path().join("wt-bwrap-2");
+    let h_plain_1 = init_git_wt(&wt_plain_1);
+    let h_plain_2 = init_git_wt(&wt_plain_2);
+    let h_bwrap_1 = init_git_wt(&wt_bwrap_1);
+    let h_bwrap_2 = init_git_wt(&wt_bwrap_2);
+
+    let fake_img_py = temporary.path().join("fake_img_py.sh");
+    write_fake_local_image_python(&fake_img_py);
+    let land_py = temporary.path().join("fake_land_worker.py");
+    fs::write(
+        &land_py,
+        format!(
+            r#"#!/bin/sh
+set -eu
+out="$1"
+shift
+run_id=""
+prev=""
+for a in "$@"; do
+    printf '%s\n' "$a" >> "$out"
+    if [ "$prev" = "--run-id" ]; then
+        run_id="$a"
+    fi
+    prev="$a"
+done
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+'{broker}' report \
+    --state-dir "$AGCOORD_STATE_DIR" \
+    --run-id "$run_id" \
+    --worker-pid $$ \
+    --worker-start-token "$token" \
+    --exit-status 0 >/dev/null
+exit 0
+"#,
+            broker = BROKER,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&land_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let submit_img_land = |state: &Path,
+                           run_id: &str,
+                           wt: &Path,
+                           head: &str,
+                           branch: &str,
+                           pr: &str,
+                           extra_env: &[(&str, &str)],
+                           argv_out: &Path| {
+        let wrapper = temporary.path().join(format!("land-wrap-{run_id}.sh"));
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexec '{}' '{}' \"$@\"\n",
+                land_py.display(),
+                argv_out.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut args = vec![
+            "submit".to_owned(),
+            "--state-dir".to_owned(),
+            state_argument(state).to_owned(),
+            "--run-id".to_owned(),
+            run_id.to_owned(),
+            "--kind".to_owned(),
+            "land".to_owned(),
+            "--label".to_owned(),
+            run_id.to_owned(),
+            "--repository-id".to_owned(),
+            "repo-img-batch".to_owned(),
+            "--repository".to_owned(),
+            "repo-img-batch".to_owned(),
+            "--worktree-id".to_owned(),
+            format!("wt-{run_id}"),
+            "--checkout".to_owned(),
+            wt.to_str().unwrap().to_owned(),
+            "--branch".to_owned(),
+            branch.to_owned(),
+            "--head".to_owned(),
+            head.to_owned(),
+            "--resource".to_owned(),
+            "jobs=1".to_owned(),
+            "--resource".to_owned(),
+            "cpu=1".to_owned(),
+            "--resource".to_owned(),
+            "disk=1048576".to_owned(),
+            "--resource".to_owned(),
+            "disk_inodes=64".to_owned(),
+            "--caller-pid".to_owned(),
+            std::process::id().to_string(),
+            "--publication-adapter".to_owned(),
+            "github".to_owned(),
+            "--publication-request-json".to_owned(),
+            pr.to_owned(),
+            "--local-image".to_owned(),
+            "--env".to_owned(),
+            format!("_AGCOORD_LOCAL_IMAGE_PYTHON={}", fake_img_py.display()),
+            "--env".to_owned(),
+            format!("_AGCOORD_LAND_PYTHON={}", wrapper.display()),
+            "--env".to_owned(),
+            "_AGCOORD_GATE_ENVIRONMENT=[\"GATE_MODE\"]".to_owned(),
+            "--env".to_owned(),
+            "GATE_MODE=shared".to_owned(),
+        ];
+        for (k, v) in extra_env {
+            args.extend(["--env".to_owned(), format!("{k}={v}")]);
+        }
+        args.extend(["--".to_owned(), "/bin/true".to_owned()]);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run(&refs);
+        assert!(
+            out.status.success(),
+            "{run_id}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // Part 1: Host opt-in OFF (--local-bwrap available, --local-image-bwrap unavailable) with a bwrap pool:
+    // broker.rs must pass local_image_capabilities ([]) rather than self.local_runtime (["bwrap", "userns"])
+    // so a plain local-image land leader never considers a bwrap follower eligible for local batching.
+    let dir_off = TestDirectory::new("local-image-bwrap-batch-off");
+    let pool_cfg = json!([{
+        "name": "priv-pool",
+        "capacities": {"jobs": 1, "cpu": 1, "disk": 64 * 1024 * 1024, "disk_inodes": 512},
+        "executor": [pool_script.to_str().unwrap()],
+        "max_runtime": 60,
+        "privileged": true
+    }]);
+    let fixture_off_raw = dir_off.path().join("quota-fs");
+    fs::create_dir(&fixture_off_raw).unwrap();
+    let fixture_off = fs::canonicalize(&fixture_off_raw).unwrap();
+    let state_off = fixture_off.join("state");
+    fs::create_dir(&state_off).unwrap();
+    fs::set_permissions(&state_off, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        state_off.join("config.json"),
+        json!({
+            "capacities": {"jobs": 1, "cpu": 1, "disk": 64 * 1024 * 1024, "disk_inodes": 512},
+            "bindings": {
+                "disk": {"kind": "storage", "unit": "bytes", "mode": "required", "backend": "project-quota"},
+                "disk_inodes": {"kind": "inodes", "unit": "inodes", "mode": "required", "backend": "project-quota"},
+            },
+            "overflow_pools": pool_cfg,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(
+        state_off.join("config.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let broker_off = RunningBroker::start_with_options(
+        &state_off,
+        &[
+            ("jobs", 1),
+            ("cpu", 1),
+            ("disk", 64 * 1024 * 1024),
+            ("disk_inodes", 512),
+        ],
+        &[
+            "--project-quota-fixture",
+            fixture_off.to_str().unwrap(),
+            "--local-userns",
+            "available",
+            "--local-bwrap",
+            "available",
+            "--local-image-bwrap",
+            "unavailable",
+        ],
+    );
+    let hold_pool_rel = dir_off.path().join("release-pool-off");
+    let hold_pool_out = run(&[
+        "submit",
+        "--state-dir",
+        state_argument(&state_off),
+        "--run-id",
+        "hold-pool-off",
+        "--kind",
+        "check",
+        "--label",
+        "hold-pool",
+        "--repository-id",
+        "repo-other-pool",
+        "--repository",
+        "repo-other-pool",
+        "--worktree-id",
+        "wt-other-pool",
+        "--checkout",
+        wt_bwrap_1.to_str().unwrap(),
+        "--branch",
+        "main",
+        "--head",
+        &h_bwrap_1,
+        "--resource",
+        "jobs=1",
+        "--resource",
+        "cpu=1",
+        "--resource",
+        "disk=1048576",
+        "--resource",
+        "disk_inodes=64",
+        "--env",
+        "_AGCOORD_OVERFLOW=1",
+        "--env",
+        "_AGCOORD_RUNTIMES=[\"priv-pool\"]",
+        "--caller-pid",
+        &std::process::id().to_string(),
+        "--",
+        "/bin/sh",
+        "-c",
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.02; done",
+            hold_pool_rel.display()
+        ),
+    ]);
+    assert!(
+        hold_pool_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hold_pool_out.stderr)
+    );
+
+    let hold_rel = dir_off.path().join("release-off");
+    let hold_out = run(&[
+        "submit",
+        "--state-dir",
+        state_argument(&state_off),
+        "--run-id",
+        "hold-off",
+        "--kind",
+        "check",
+        "--label",
+        "hold",
+        "--repository-id",
+        "repo-other",
+        "--repository",
+        "repo-other",
+        "--worktree-id",
+        "wt-other",
+        "--checkout",
+        wt_plain_1.to_str().unwrap(),
+        "--branch",
+        "main",
+        "--head",
+        &h_plain_1,
+        "--resource",
+        "jobs=1",
+        "--resource",
+        "cpu=1",
+        "--resource",
+        "disk=1048576",
+        "--resource",
+        "disk_inodes=64",
+        "--env",
+        "_AGCOORD_RUNTIMES=[\"local\"]",
+        "--caller-pid",
+        &std::process::id().to_string(),
+        "--",
+        "/bin/sh",
+        "-c",
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.02; done",
+            hold_rel.display()
+        ),
+    ]);
+    assert!(
+        hold_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hold_out.stderr)
+    );
+    let off_leader_argv = dir_off.path().join("off-leader.argv");
+    submit_img_land(
+        &state_off,
+        "off-plain-leader",
+        &wt_plain_1,
+        &h_plain_1,
+        "feat/off-1",
+        "101",
+        &[],
+        &off_leader_argv,
+    );
+    let off_bwrap_argv = dir_off.path().join("off-bwrap.argv");
+    submit_img_land(
+        &state_off,
+        "off-bwrap-follower",
+        &wt_bwrap_1,
+        &h_bwrap_1,
+        "feat/off-2",
+        "102",
+        &[
+            ("_AGCOORD_CAPABILITIES", "[\"bwrap\"]"),
+            ("_AGCOORD_OVERFLOW", "1"),
+        ],
+        &off_bwrap_argv,
+    );
+    fs::write(&hold_rel, b"").unwrap();
+    wait_status(&state_off, "off-plain-leader", "passed");
+    let off_args = fs::read_to_string(&off_leader_argv).unwrap();
+    let off_lines: Vec<&str> = off_args.lines().collect();
+    let pos = off_lines
+        .iter()
+        .position(|a| *a == "--batch-candidates-json")
+        .expect("screened off-bwrap-follower should still emit --batch-candidates-json");
+    let cands: Value = serde_json::from_str(off_lines[pos + 1]).unwrap();
+    assert!(cands.as_array().unwrap().is_empty(), "{off_args}");
+    fs::write(&hold_pool_rel, b"").unwrap();
+    wait_status(&state_off, "off-bwrap-follower", "passed");
+    drop(broker_off);
+
+    // Part 2: Host opt-in ON (--local-image-bwrap available):
+    // (a) plain leader rejects bwrap follower; (b) bwrap leader batches bwrap follower & rejects plain follower.
+    let dir_on = TestDirectory::new("local-image-bwrap-batch-on");
+    let fixture_on_raw = dir_on.path().join("quota-fs");
+    fs::create_dir(&fixture_on_raw).unwrap();
+    let fixture_on = fs::canonicalize(&fixture_on_raw).unwrap();
+    let state_on = fixture_on.join("state");
+    fs::create_dir(&state_on).unwrap();
+    fs::set_permissions(&state_on, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        state_on.join("config.json"),
+        json!({
+            "capacities": {"jobs": 1, "cpu": 1, "disk": 64 * 1024 * 1024, "disk_inodes": 512},
+            "bindings": {
+                "disk": {"kind": "storage", "unit": "bytes", "mode": "required", "backend": "project-quota"},
+                "disk_inodes": {"kind": "inodes", "unit": "inodes", "mode": "required", "backend": "project-quota"},
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(
+        state_on.join("config.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let _broker_on = RunningBroker::start_with_options(
+        &state_on,
+        &[
+            ("jobs", 1),
+            ("cpu", 1),
+            ("disk", 64 * 1024 * 1024),
+            ("disk_inodes", 512),
+        ],
+        &[
+            "--project-quota-fixture",
+            fixture_on.to_str().unwrap(),
+            "--local-userns",
+            "available",
+            "--local-bwrap",
+            "available",
+            "--local-image-bwrap",
+            "available",
+        ],
+    );
+    let hold_on_rel = dir_on.path().join("release-on");
+    let hold_on_out = run(&[
+        "submit",
+        "--state-dir",
+        state_argument(&state_on),
+        "--run-id",
+        "hold-on",
+        "--kind",
+        "check",
+        "--label",
+        "hold",
+        "--repository-id",
+        "repo-other",
+        "--repository",
+        "repo-other",
+        "--worktree-id",
+        "wt-other",
+        "--checkout",
+        wt_plain_1.to_str().unwrap(),
+        "--branch",
+        "main",
+        "--head",
+        &h_plain_1,
+        "--resource",
+        "jobs=1",
+        "--resource",
+        "cpu=1",
+        "--resource",
+        "disk=1048576",
+        "--resource",
+        "disk_inodes=64",
+        "--caller-pid",
+        &std::process::id().to_string(),
+        "--",
+        "/bin/sh",
+        "-c",
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.02; done",
+            hold_on_rel.display()
+        ),
+    ]);
+    assert!(hold_on_out.status.success());
+
+    let plain1_argv = dir_on.path().join("plain1.argv");
+    let bwrap1_argv = dir_on.path().join("bwrap1.argv");
+    let bwrap2_argv = dir_on.path().join("bwrap2.argv");
+    let plain2_argv = dir_on.path().join("plain2.argv");
+    submit_img_land(
+        &state_on,
+        "on-plain-1",
+        &wt_plain_1,
+        &h_plain_1,
+        "feat/on-p1",
+        "201",
+        &[],
+        &plain1_argv,
+    );
+    submit_img_land(
+        &state_on,
+        "on-bwrap-1",
+        &wt_bwrap_1,
+        &h_bwrap_1,
+        "feat/on-b1",
+        "202",
+        &[("_AGCOORD_CAPABILITIES", "[\"bwrap\"]")],
+        &bwrap1_argv,
+    );
+    submit_img_land(
+        &state_on,
+        "on-bwrap-2",
+        &wt_bwrap_2,
+        &h_bwrap_2,
+        "feat/on-b2",
+        "203",
+        &[("_AGCOORD_CAPABILITIES", "[\"bwrap\"]")],
+        &bwrap2_argv,
+    );
+    submit_img_land(
+        &state_on,
+        "on-plain-2",
+        &wt_plain_2,
+        &h_plain_2,
+        "feat/on-p2",
+        "204",
+        &[],
+        &plain2_argv,
+    );
+    fs::write(&hold_on_rel, b"").unwrap();
+    wait_status(&state_on, "on-plain-1", "passed");
+    wait_status(&state_on, "on-bwrap-1", "passed");
+    wait_status(&state_on, "on-bwrap-2", "passed");
+    wait_status(&state_on, "on-plain-2", "passed");
+
+    let parse_candidates = |argv_path: &Path| -> Vec<String> {
+        let raw = fs::read_to_string(argv_path).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        let pos = lines
+            .iter()
+            .position(|a| *a == "--batch-candidates-json")
+            .unwrap();
+        serde_json::from_str::<Value>(lines[pos + 1])
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["run_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // (a) Non-bwrap leader offered ONLY non-bwrap follower `on-plain-2`, NEVER `on-bwrap-*`.
+    assert_eq!(parse_candidates(&plain1_argv), vec!["on-plain-2"]);
+    // (b) Bwrap leader `on-bwrap-1` offered ONLY `on-bwrap-2`, NEVER `on-plain-2`.
+    assert_eq!(parse_candidates(&bwrap1_argv), vec!["on-bwrap-2"]);
+}

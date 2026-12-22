@@ -318,7 +318,19 @@ impl Broker {
         if is_local_image {
             command.push("--local-image".to_owned());
         }
-        let target_runtime = pool.map_or_else(|| self.local_runtime.clone(), Pool::runtime);
+        let target_runtime = pool.map_or_else(
+            || {
+                if is_local_image {
+                    overflow::Runtime::local(
+                        self.local_runtime.capacities.clone(),
+                        self.local_image_capabilities.clone(),
+                    )
+                } else {
+                    self.local_runtime.clone()
+                }
+            },
+            Pool::runtime,
+        );
         let (max_batch_size, candidates, screened) =
             select_land_batch_candidates(&self.paths, connection, run, &target_runtime)?;
         if screened {

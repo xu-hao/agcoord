@@ -6550,12 +6550,18 @@ fn resource_envelope_compatible(candidate: &RunRecord, leader: &RunRecord) -> bo
         .all(|(name, value)| leader_contract.get(name) == Some(value))
 }
 
+fn run_requires_bwrap(environment: &BTreeMap<String, String>) -> bool {
+    crate::overflow::parse_placement_constraints(environment)
+        .is_ok_and(|(_, caps)| caps.contains(crate::overflow::BWRAP_CAPABILITY))
+}
+
 struct BatchSelectionContext<'a> {
     leader: &'a RunRecord,
     /// `None` when the leader's digest is unknown, which makes no candidate eligible.
     leader_gate_environment: Option<String>,
     mode: GateEnvironmentMode<'a>,
     local_images: BTreeSet<String>,
+    leader_requires_bwrap: bool,
     leader_command: Vec<String>,
     same_active: Vec<&'a RunRecord>,
     repo_queued: Vec<&'a RunRecord>,
@@ -6576,6 +6582,7 @@ impl<'a> BatchSelectionContext<'a> {
             leader_gate_environment,
             mode,
             local_images,
+            leader_requires_bwrap: run_requires_bwrap(&leader.environment),
             leader_command: normalize_gate_command(&leader.command),
             same_active: live
                 .iter()
@@ -6617,6 +6624,12 @@ impl<'a> BatchSelectionContext<'a> {
         if !on_overflow_pool && self.local_images.contains(&candidate.run_id) != leader_local_image
         {
             return Some("execution mode differs (local image vs native)".to_owned());
+        }
+        if leader_local_image
+            && required_capabilities.contains(crate::overflow::BWRAP_CAPABILITY)
+                != self.leader_requires_bwrap
+        {
+            return Some("execution mode differs (local-image bwrap)".to_owned());
         }
         if normalize_gate_command(&candidate.command) != self.leader_command {
             return Some("gate command differs".to_owned());
@@ -7286,6 +7299,16 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
     )?;
     let live = load_live_runs(&connection)?;
     let placements = crate::overflow::live_placements(&connection)?;
+    let local_images: BTreeSet<String> = crate::local_image::load_many(
+        &connection,
+        live.iter()
+            .map(|run| run.run_id.as_str())
+            .chain(std::iter::once(leader.run_id.as_str())),
+    )?
+    .into_keys()
+    .collect();
+    let leader_local_image =
+        !placements.contains_key(&leader.run_id) && local_images.contains(&leader.run_id);
     let target_runtime = match placements.get(&leader.run_id) {
         Some(pool_name) => owner
             .overflow_pools
@@ -7301,6 +7324,10 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
                     ),
                 )
             })?,
+        None if leader_local_image => crate::overflow::Runtime::local(
+            owner.local_runtime.capacities.clone(),
+            owner.local_image_capabilities.clone(),
+        ),
         None => owner.local_runtime.clone(),
     };
     if let Some(target) = &request.target_branch
@@ -7324,16 +7351,6 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
         }
         None => adaptive_max,
     };
-    let local_images: BTreeSet<String> = crate::local_image::load_many(
-        &connection,
-        live.iter()
-            .map(|run| run.run_id.as_str())
-            .chain(std::iter::once(leader.run_id.as_str())),
-    )?
-    .into_keys()
-    .collect();
-    let leader_local_image = target_runtime.name == crate::overflow::LOCAL_RUNTIME
-        && local_images.contains(&leader.run_id);
     let gate_path: Option<String> =
         if target_runtime.name == crate::overflow::LOCAL_RUNTIME && !leader_local_image {
             Some(
@@ -7779,17 +7796,37 @@ fn try_reuse_gate_for_run(
         .map_err(map_database_error)?
         .collect::<std::result::Result<_, _>>()
         .map_err(map_database_error)?;
+    let gating_requires_bwrap = if gating_local_image {
+        let gating_run = if gating_run_id == run.run_id {
+            run.clone()
+        } else {
+            load_run(connection, &gating_run_id)?
+        };
+        let gating_bwrap = run_requires_bwrap(&gating_run.environment);
+        if gating_bwrap != run_requires_bwrap(&run.environment) {
+            return Ok(json!({"reused": false, "run_id": Value::Null, "reason": "no-receipt"}));
+        }
+        gating_bwrap
+    } else {
+        false
+    };
     let mut matched = None;
     for (cand_id, finished_at) in candidates {
         let cand_placed =
             crate::overflow::placements_for(connection, [cand_id.as_str()])?.contains_key(&cand_id);
         let cand_local = crate::local_image::load(connection, &cand_id)?;
         let ok = if gating_local_image {
-            !cand_placed
-                && cand_local.is_some_and(|record| {
+            if cand_placed
+                || !cand_local.is_some_and(|record| {
                     record.stage.as_deref() == Some("enter")
                         && record.image_id.as_deref() == image_id
                 })
+            {
+                false
+            } else {
+                let cand_run = load_run(connection, &cand_id)?;
+                run_requires_bwrap(&cand_run.environment) == gating_requires_bwrap
+            }
         } else {
             cand_placed || cand_local.is_none()
         };
@@ -9310,5 +9347,314 @@ mod tests {
         assert!(loaded.records.is_empty());
         assert!(loaded.batch_leaders.is_empty());
         assert!(loaded.batch_slices.is_empty());
+    }
+
+    #[test]
+    fn local_image_land_batching_and_reuse_enforce_bwrap_mode() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state_dir = std::env::temp_dir().join(format!(
+            "agcoord-store-bwrap-batch-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&state_dir).unwrap();
+        let paths = Paths::new(&state_dir);
+        let connection =
+            initialize_native(&paths, &BTreeMap::from([("jobs".to_owned(), 4)])).unwrap();
+        ensure_land_batch_schema(&connection).unwrap();
+        ensure_gate_environment_schema(&connection).unwrap();
+        {
+            let tx = connection.unchecked_transaction().unwrap();
+            batch_wait::ensure_schema(&tx, paths.gate_path.as_str()).unwrap();
+            tx.commit().unwrap();
+        }
+        crate::local_image::ensure_schema(&connection).unwrap();
+
+        let head_sha = "a".repeat(40);
+        let image_id = "b".repeat(64);
+        let resources = BTreeMap::from([("jobs".to_owned(), 1)]);
+        let owner_stub = OwnerInfo {
+            pid: 1,
+            implementation: "rust-native".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            build: "test".to_owned(),
+            phase: "ready".to_owned(),
+            capacities: BTreeMap::from([("jobs".to_owned(), 4)]),
+            resource_bindings: BTreeMap::new(),
+            resource_capabilities: json!({}),
+            local_runtime: crate::overflow::Runtime::local(
+                BTreeMap::from([("jobs".to_owned(), 4)]),
+                BTreeSet::from([
+                    crate::overflow::BWRAP_CAPABILITY.to_owned(),
+                    crate::overflow::USERNS_CAPABILITY.to_owned(),
+                ]),
+            ),
+            local_image: true,
+            local_image_enter: true,
+            local_image_capabilities: BTreeSet::from(
+                [crate::overflow::BWRAP_CAPABILITY.to_owned()],
+            ),
+            overflow_pools: Vec::new(),
+        };
+        let insert_via_submit =
+            |run_id: &str,
+             kind: &str,
+             worktree_id: &str,
+             branch: &str,
+             pr: Option<&str>,
+             env_map: &BTreeMap<String, String>| {
+                let req = SubmitRequest {
+                    run_id: run_id.to_owned(),
+                    kind: kind.to_owned(),
+                    label: run_id.to_owned(),
+                    agent: "agent".to_owned(),
+                    repository_id: "repo-img".to_owned(),
+                    repository: "repo-img".to_owned(),
+                    worktree_id: worktree_id.to_owned(),
+                    checkout: PathBuf::from("/tmp/wt"),
+                    branch: branch.to_owned(),
+                    head_sha: Some(head_sha.clone()),
+                    resources: resources.clone(),
+                    gate_run_id: None,
+                    publication_adapter: pr.map(|_| "github".to_owned()),
+                    publication_request: pr.map(|p| json!(p)),
+                    caller_pid: 1,
+                    command: vec!["true".to_owned()],
+                    environment: env_map.clone(),
+                    local_image: true,
+                };
+                let (effective, decision) =
+                    crate::claims::recommend(&connection, &req, &owner_stub.resource_bindings)
+                        .unwrap();
+                insert_request(&connection, &effective, &owner_stub, None).unwrap();
+                crate::claims::insert(&connection, &req.run_id, &decision).unwrap();
+                let run = load_run(&connection, run_id).unwrap();
+                record_gate_environment(&connection, &run, GateEnvironmentMode::LocalImage)
+                    .unwrap();
+                run
+            };
+        let insert_land = |run_id: &str,
+                           status: &str,
+                           phase: &str,
+                           branch: &str,
+                           pr: &str,
+                           env_map: &BTreeMap<String, String>| {
+            insert_via_submit(
+                run_id,
+                "land",
+                &format!("wt-{run_id}"),
+                branch,
+                Some(pr),
+                env_map,
+            );
+            connection
+                .execute(
+                    "UPDATE runs SET status = ?2, phase = ?3 WHERE run_id = ?1",
+                    params![run_id, status, phase],
+                )
+                .unwrap();
+            load_run(&connection, run_id).unwrap()
+        };
+
+        let plain_env = BTreeMap::from([(GATE_ENVIRONMENT_ENV.to_owned(), "[]".to_owned())]);
+        let bwrap_env = BTreeMap::from([
+            (GATE_ENVIRONMENT_ENV.to_owned(), "[]".to_owned()),
+            ("_AGCOORD_CAPABILITIES".to_owned(), "[\"bwrap\"]".to_owned()),
+        ]);
+
+        let plain_leader = insert_land(
+            "land-plain-1",
+            "running",
+            "preflight",
+            "feat/p1",
+            "1",
+            &plain_env,
+        );
+        let _plain_cand = insert_land(
+            "land-plain-2",
+            "queued",
+            "queued",
+            "feat/p2",
+            "2",
+            &plain_env,
+        );
+        let bwrap_leader = insert_land(
+            "land-bwrap-1",
+            "queued",
+            "queued",
+            "feat/b1",
+            "3",
+            &bwrap_env,
+        );
+        let _bwrap_cand = insert_land(
+            "land-bwrap-2",
+            "queued",
+            "queued",
+            "feat/b2",
+            "4",
+            &bwrap_env,
+        );
+
+        let rt_with_bwrap = crate::overflow::Runtime::local(
+            BTreeMap::from([("jobs".to_owned(), 4)]),
+            BTreeSet::from([crate::overflow::BWRAP_CAPABILITY.to_owned()]),
+        );
+        let rt_without_bwrap = crate::overflow::Runtime::local(
+            BTreeMap::from([("jobs".to_owned(), 4)]),
+            BTreeSet::new(),
+        );
+
+        // (a) Non-bwrap leader batches only plain candidate and rejects bwrap candidates.
+        let (_, plain_selected, _) =
+            select_land_batch_candidates(&paths, &connection, &plain_leader, &rt_with_bwrap)
+                .unwrap();
+        let plain_ids: Vec<&str> = plain_selected
+            .iter()
+            .map(|entry| entry["run_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(plain_ids, vec!["land-plain-2"]);
+        let rej_bwrap: String = connection
+            .query_row(
+                "SELECT pending FROM land_batch_wait WHERE run_id = 'land-bwrap-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rej_bwrap, "execution mode differs (local-image bwrap)");
+
+        // (b) Bwrap leader rejects plain candidates and batches matching bwrap candidate.
+        connection
+            .execute(
+                "UPDATE runs SET status = 'running', phase = 'preflight' WHERE run_id = 'land-bwrap-1'",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE runs SET status = 'queued', phase = 'queued' WHERE run_id = 'land-plain-1'",
+                [],
+            )
+            .unwrap();
+        let bwrap_leader = load_run(&connection, &bwrap_leader.run_id).unwrap();
+        let (_, bwrap_selected, _) =
+            select_land_batch_candidates(&paths, &connection, &bwrap_leader, &rt_with_bwrap)
+                .unwrap();
+        let bwrap_ids: Vec<&str> = bwrap_selected
+            .iter()
+            .map(|entry| entry["run_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(bwrap_ids, vec!["land-bwrap-2"]);
+        let rej_plain: String = connection
+            .query_row(
+                "SELECT pending FROM land_batch_wait WHERE run_id = 'land-plain-2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rej_plain, "execution mode differs (local-image bwrap)");
+
+        // (c) Without local-image bwrap capability, bwrap candidate is also rejected at capability check.
+        let (_, no_optin_selected, _) =
+            select_land_batch_candidates(&paths, &connection, &bwrap_leader, &rt_without_bwrap)
+                .unwrap();
+        assert!(no_optin_selected.is_empty());
+
+        // (d) `--reuse-full` must match whether the full and land both require `bwrap`.
+        let insert_passed_full = |run_id: &str, env_map: &BTreeMap<String, String>| {
+            insert_via_submit(run_id, "full", "wt-reuse", "feat/reuse", None, env_map);
+            connection
+                .execute(
+                    "UPDATE runs
+                     SET status = 'passed', phase = 'complete',
+                         finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     WHERE run_id = ?1",
+                    params![run_id],
+                )
+                .unwrap();
+            let req = crate::local_image::LocalImageStageRequest {
+                run_id: run_id.to_owned(),
+                stage: "enter".to_owned(),
+                owner_pid: 1,
+                owner_start_token: "tok".to_owned(),
+                image_id: Some(image_id.clone()),
+                step: None,
+                detail: None,
+            };
+            crate::local_image::record_stage(&connection, run_id, &req, "2026-12-22T00:00:01Z")
+                .unwrap();
+        };
+
+        insert_passed_full("full-plain", &plain_env);
+
+        insert_via_submit(
+            "land-reuse-bwrap",
+            "land",
+            "wt-reuse",
+            "feat/reuse",
+            Some("99"),
+            &bwrap_env,
+        );
+        connection
+            .execute(
+                "UPDATE runs SET status = 'running', phase = 'preflight' WHERE run_id = 'land-reuse-bwrap'",
+                [],
+            )
+            .unwrap();
+        let reuse_bwrap_run = load_run(&connection, "land-reuse-bwrap").unwrap();
+
+        // Plain full receipt must NOT be reused for a bwrap land.
+        let miss_plain_to_bwrap = try_reuse_gate_for_run(
+            &paths,
+            &connection,
+            &reuse_bwrap_run,
+            false,
+            Some(&image_id),
+        )
+        .unwrap();
+        assert_eq!(miss_plain_to_bwrap["reused"], json!(false));
+
+        // Bwrap full receipt MUST be reused for a bwrap land, and NOT for a plain land.
+        insert_passed_full("full-bwrap", &bwrap_env);
+        let hit_bwrap = try_reuse_gate_for_run(
+            &paths,
+            &connection,
+            &reuse_bwrap_run,
+            false,
+            Some(&image_id),
+        )
+        .unwrap();
+        assert_eq!(hit_bwrap["reused"], json!(true));
+        assert_eq!(hit_bwrap["run_id"], json!("full-bwrap"));
+
+        // Plain land rejects full-bwrap and selects older matching full-plain instead.
+        insert_via_submit(
+            "land-reuse-plain",
+            "land",
+            "wt-reuse",
+            "feat/reuse2",
+            Some("100"),
+            &plain_env,
+        );
+        connection
+            .execute(
+                "UPDATE runs SET status = 'running', phase = 'preflight' WHERE run_id = 'land-reuse-plain'",
+                [],
+            )
+            .unwrap();
+        let reuse_plain_run = load_run(&connection, "land-reuse-plain").unwrap();
+        let hit_plain = try_reuse_gate_for_run(
+            &paths,
+            &connection,
+            &reuse_plain_run,
+            false,
+            Some(&image_id),
+        )
+        .unwrap();
+        assert_eq!(hit_plain["reused"], json!(true));
+        assert_eq!(hit_plain["run_id"], json!("full-plain"));
+
+        let _ = fs::remove_dir_all(&state_dir);
     }
 }
