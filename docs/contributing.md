@@ -181,7 +181,9 @@ outright or silently skip host-boundary checks that this gate exists to enforce:
   `/usr/libexec/agcoord/agcoord-image*`. In-process tests get an empty host installation of
   their own (`_own_host_installation` in `tests/conftest.py`): every `agcoord` module constant
   naming a file under `/usr/libexec/agcoord` or `/var/lib/agcoord` points into it, so what the
-  workstation has installed cannot change a result.
+  workstation has installed cannot change a result. `DEFAULT_NATIVE_BROKER_PATH` and
+  `INSTALLED_BROKER` stay exempt (`HOST_INSTALLATION_NAMES_KEPT`): they are configuration that
+  tests compare as text, and the code runs that broker only through a test's subprocess double.
 - **Memory-accounted scratch.** `--local-image` requires a bounded scratch claim (`tmpfs` or
   `project-quota`) for `/tmp`, charging every `pytest` temporary directory, staged debug
   `agcoord-broker` and `agcoord-image` binary (`tests/conftest.py`), unpacked test rootfs,

@@ -573,8 +573,9 @@ installed entrypoints, and it never falls back: without a working
 and without the opt-in `/usr/libexec/agcoord/agcoord-image-bwrap` it refuses
 `--require-capability bwrap`. An
 unmanaged broker ignores them whatever the host has installed: its `--local-image` jobs run in
-`/usr/bin/bwrap` (or a development `agcoord-image` named by `AGCOORD_LOCAL_IMAGE_BIN`), and it
-accepts `--local-image` only when its own user-namespace probe passes.
+`/usr/bin/bwrap` (or a development `agcoord-image` named by `AGCOORD_LOCAL_IMAGE_BIN`), it
+accepts `--local-image` only when its own user-namespace probe passes, and it never offers nested
+`bwrap` inside them.
 
 Native `/usr/bin/bwrap` on the host itself remains optional: AGCoord neither requires nor installs
 a distro package; without host `/usr/bin/bwrap`, native `agcoord-bwrap` rules stay inert (though

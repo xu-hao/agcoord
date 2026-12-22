@@ -689,6 +689,8 @@ def _select_sandbox_runner(
     A host-managed broker's job uses only the root-owned installed entrypoints and never falls
     back. An unmanaged broker's job never uses them, whatever the host has installed: it runs a
     development ``agcoord-image`` (``--image-bin`` or ``AGCOORD_LOCAL_IMAGE_BIN``) or ``bwrap``.
+    Nested ``bwrap`` is a host-managed opt-in: ``agcoord-image-bwrap`` binds the host-installed
+    nested-bwrap tree and cannot be probed apart from it, so an unmanaged job refuses it.
     """
     if host_managed:
         if use_bwrap:
@@ -704,10 +706,6 @@ def _select_sandbox_runner(
             raise StepFailed("enter", f"{IMAGE_ENTRY} is not available or not executable")
         return "agcoord-image", IMAGE_ENTRY
     if use_bwrap:
-        if image_bin:
-            candidate = str(Path(image_bin).with_name("agcoord-image-bwrap"))
-            if os.access(candidate, os.X_OK) and _agcoord_image_can_enter(image_bin):
-                return "agcoord-image", candidate
         raise StepFailed(
             "enter",
             "--bwrap requires a host-managed broker with host opt-in "

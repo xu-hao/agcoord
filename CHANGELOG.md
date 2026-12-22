@@ -10,7 +10,10 @@ versioning; dates use ISO 8601.
   `--local-image` with `local-image-userns-unavailable` whenever the installed entrypoint
   could not enter user namespaces from its context (for example inside an admitted job), even
   when its own `bwrap` runtime worked. A host-managed broker now also never falls back to the
-  user-namespace runtime when its installed `agcoord-image` is missing or fails its probe. See
+  user-namespace runtime when its installed `agcoord-image` is missing or fails its probe:
+  `agcoord-broker submit --local-image` refuses with `local-image-userns-unavailable` even when
+  the host's own `bwrap` provides `userns`, and it no longer advertises nested `bwrap` it cannot
+  enter. An unmanaged broker's `--local-image` jobs never use nested `bwrap`. See
   [the local-image entrypoints](docs/native_host.md).
 
 ## 0.18.0 — 2026-12-22

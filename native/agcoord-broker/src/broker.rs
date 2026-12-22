@@ -4017,8 +4017,8 @@ fn local_image_runtime(
 ) -> LocalImageRuntime {
     if managed_host {
         let enter = local_userns.unwrap_or_else(|| host.image_enter());
-        let bwrap =
-            local_image_bwrap.unwrap_or_else(|| local_userns != Some(false) && host.image_bwrap());
+        // Nested bwrap is reachable only through an entrypoint that can enter at all.
+        let bwrap = local_image_bwrap.unwrap_or_else(|| enter && host.image_bwrap());
         LocalImageRuntime { enter, bwrap }
     } else {
         LocalImageRuntime {
@@ -4135,6 +4135,15 @@ mod tests {
                 },
             );
             assert_eq!(installed.probes.get(), 2);
+            let bwrap_only = InstalledHost::new(false, true);
+            assert_eq!(
+                local_image_runtime(true, None, None, userns_available, &bwrap_only),
+                LocalImageRuntime {
+                    enter: false,
+                    bwrap: false,
+                },
+                "a host-managed broker advertised nested bwrap it cannot enter",
+            );
         }
         let installed = InstalledHost::new(true, true);
         assert_eq!(
