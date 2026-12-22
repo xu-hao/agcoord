@@ -920,7 +920,7 @@ def test_state_dir_inside_checkout_is_masked_from_sandbox(tmp_path: Path):
         running.stop()
 
 
-def test_local_image_refuses_overflow_and_missing_userns_capability(tmp_path: Path):
+def test_local_image_refuses_overflow_only_runtime_and_missing_userns_capability(tmp_path: Path):
     fixture = tmp_path / "quota-fs"
     state = fixture / "state"
     state.mkdir(parents=True)
@@ -940,6 +940,16 @@ def test_local_image_refuses_overflow_and_missing_userns_capability(tmp_path: Pa
                 "unit": "inodes",
             },
         },
+        overflow_pools=[
+            {
+                "name": "pool-a",
+                "capacities": {"jobs": 1, "cpu": 1, "disk": 16 * 1024 * 1024, "disk_inodes": 512},
+                "executor": ["/bin/true"],
+                "wait_threshold": 0,
+                "max_start_wait": 30,
+                "max_runtime": 60,
+            }
+        ],
     )
     running = RunningCoordinator(
         state,
@@ -949,22 +959,50 @@ def test_local_image_refuses_overflow_and_missing_userns_capability(tmp_path: Pa
     client = running.start()
     try:
         repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        for kind in ("check", "full"):
+            with pytest.raises(CoordinatorError) as exc_info:
+                client.submit(
+                    ["/bin/true"],
+                    kind=kind,
+                    checkout=str(repo),
+                    label="conflicts with overflow-only runtime",
+                    resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+                    runtimes=["pool-a"],
+                    local_image=True,
+                )
+            assert exc_info.value.code == "local-image-placement-conflict"
+
+            with pytest.raises(CoordinatorError) as exc_info:
+                client.submit(
+                    ["/bin/true"],
+                    kind=kind,
+                    checkout=str(repo),
+                    label="no userns capability",
+                    resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+                    local_image=True,
+                )
+            assert exc_info.value.code == "local-image-userns-unavailable"
+
         with pytest.raises(CoordinatorError) as exc_info:
-            client.submit(
+            client.submit_land(
+                "github",
+                1,
                 ["/bin/true"],
                 checkout=str(repo),
-                label="conflicts with overflow",
+                label="land conflicts with overflow-only runtime",
                 resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
-                overflow=True,
+                runtimes=["pool-a"],
                 local_image=True,
             )
         assert exc_info.value.code == "local-image-placement-conflict"
 
         with pytest.raises(CoordinatorError) as exc_info:
-            client.submit(
+            client.submit_land(
+                "github",
+                1,
                 ["/bin/true"],
                 checkout=str(repo),
-                label="no userns capability",
+                label="land no userns capability",
                 resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
                 local_image=True,
             )
@@ -1231,6 +1269,1485 @@ def test_missing_and_non_executable_command_inside_image_exit_127_and_126_withou
 
         broker_log = running.stderr_path.read_text(encoding="utf-8", errors="replace")
         assert "AGCoord: incident:" not in broker_log
+    finally:
+        running.stop()
+
+
+# ---------------------------------------------------------------------------
+# Step 3 (#628): agcoord.toml local_image, [run] environment, full/land gates,
+# image-aware batching, bisection, and --reuse-full image ID checks.
+# ---------------------------------------------------------------------------
+
+IMAGE_V1 = "11" * 32
+IMAGE_V2 = "22" * 32
+
+
+def _make_dockerfile_aware_fake_docker(
+    root: Path,
+    *,
+    variants: dict[str, tuple[str, list[str]]],
+    default_tag_variant: str = "v1",
+    fail_build_after: dict[str, int] | None = None,
+) -> Path:
+    """Fake docker supporting `build -f`, `tag`, `image inspect`, `create`, `export`, `rm`.
+
+    ``variants`` maps marker names (e.g. ``"v1"``, ``"v2"``) to ``(image_id_64hex, env_list)``.
+    The active tag variant can be switched at any time by writing to ``<tool_dir>/active-tag``.
+    ``fail_build_after`` optionally maps a marker name to the number of successful builds
+    allowed before subsequent builds for that marker fail.
+    """
+    tool_dir = root / "fake-docker-multi"
+    tool_dir.mkdir(parents=True, exist_ok=True)
+    _build_minimal_rootfs_tar(tool_dir / "rootfs.tar")
+    rootfs_size = (tool_dir / "rootfs.tar").stat().st_size
+    (tool_dir / "variants.json").write_text(
+        json.dumps(
+            {
+                name: {
+                    "id": img_id,
+                    "size": rootfs_size,
+                    "env": env_list,
+                }
+                for name, (img_id, env_list) in variants.items()
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tool_dir / "fail-build-after.json").write_text(
+        json.dumps(fail_build_after or {}),
+        encoding="utf-8",
+    )
+    (tool_dir / "active-tag").write_text(default_tag_variant, encoding="utf-8")
+    (tool_dir / "tags.json").write_text("{}", encoding="utf-8")
+    docker = tool_dir / "docker"
+    docker.write_text(
+        f"""#!{sys.executable}
+import fcntl
+import json
+from pathlib import Path
+import sys
+
+HERE = Path({str(tool_dir)!r})
+VARIANTS = json.loads((HERE / "variants.json").read_text(encoding="utf-8"))
+FAIL_BUILD_AFTER = json.loads((HERE / "fail-build-after.json").read_text(encoding="utf-8"))
+BY_ID = {{entry["id"]: entry for entry in VARIANTS.values()}}
+TAGS_FILE = HERE / "tags.json"
+ACTIVE_TAG_FILE = HERE / "active-tag"
+
+args = sys.argv[1:]
+if not args:
+    raise SystemExit(1)
+
+cmd = args[0]
+if cmd == "build":
+    dockerfile = None
+    for idx, tok in enumerate(args):
+        if tok == "-f" and idx + 1 < len(args):
+            dockerfile = Path(args[idx + 1])
+            break
+    text = dockerfile.read_text(encoding="utf-8") if dockerfile and dockerfile.is_file() else ""
+    if "FAIL_BUILD" in text:
+        print("simulated dockerfile build failure", file=sys.stderr)
+        raise SystemExit(1)
+    selected = None
+    for marker, entry in VARIANTS.items():
+        if marker in text:
+            limit = FAIL_BUILD_AFTER.get(marker)
+            if limit is not None:
+                count_file = HERE / f"builds-{{marker}}"
+                seen = int(count_file.read_text(encoding="utf-8")) if count_file.exists() else 0
+                count_file.write_text(str(seen + 1), encoding="utf-8")
+                if seen >= limit:
+                    print(f"simulated build failure for {{marker}}", file=sys.stderr)
+                    raise SystemExit(1)
+            selected = entry
+            break
+    if selected is None:
+        selected = next(iter(VARIANTS.values()))
+    print(f"sha256:{{selected['id']}}")
+elif cmd == "tag":
+    img_id = args[1].removeprefix("sha256:")
+    ref = args[2]
+    with TAGS_FILE.open("r+", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        mapping = json.load(handle)
+        mapping[ref] = img_id
+        handle.seek(0)
+        handle.truncate()
+        json.dump(mapping, handle)
+elif cmd == "image" and len(args) >= 3 and args[1] == "inspect":
+    ref = args[2]
+    with TAGS_FILE.open("r", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_SH)
+        mapping = json.load(handle)
+    if ref in mapping and mapping[ref] in BY_ID:
+        entry = BY_ID[mapping[ref]]
+    elif ref.removeprefix("sha256:") in BY_ID:
+        entry = BY_ID[ref.removeprefix("sha256:")]
+    else:
+        active = ACTIVE_TAG_FILE.read_text(encoding="utf-8").strip()
+        entry = VARIANTS[active]
+    print(json.dumps([{{
+        "Id": f"sha256:{{entry['id']}}",
+        "Size": entry["size"],
+        "Config": {{
+            "Env": entry["env"],
+            "User": "builder",
+            "WorkingDir": "/",
+        }},
+    }}]))
+elif cmd == "create":
+    pass
+elif cmd == "rm":
+    pass
+elif cmd == "export":
+    if (HERE / "fail-export").exists():
+        print("simulated export failure", file=sys.stderr)
+        raise SystemExit(1)
+    sys.stdout.buffer.write((HERE / "rootfs.tar").read_bytes())
+""",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    return tool_dir
+
+
+def _setup_local_image_prs(
+    tmp_path: Path,
+    specs: list[dict[str, object]],
+    *,
+    base_files: dict[str, str] | None = None,
+):
+    """Create a bare origin remote with base files, PR branches, worktrees, and fake gh."""
+    from test_land_batch import _install_stateful_gh
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    remote = tmp_path / "origin.git"
+    subprocess.run([GIT, "init", "--bare", str(remote)], check=True, capture_output=True, text=True)
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _git(seed, "init", "-b", "main")
+    _git(seed, "config", "user.name", "AGCoord test")
+    _git(seed, "config", "user.email", "agcoord@example.invalid")
+    all_base = {"base.txt": "base\n", **(base_files or {})}
+    for rel, content in all_base.items():
+        target = seed / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        _git(seed, "add", rel)
+    _git(seed, "commit", "-m", "initial")
+    _git(seed, "remote", "add", "origin", str(remote))
+    _git(seed, "push", "-u", "origin", "main")
+
+    pr_state: dict[str, dict[str, object]] = {}
+    checkouts: dict[int, Path] = {}
+    for spec in specs:
+        pr_number = int(spec["pr"])
+        branch = str(spec["branch"])
+        wt = tmp_path / f"wt-pr-{pr_number}"
+        subprocess.run(
+            [GIT, "clone", "--branch", "main", str(remote), str(wt)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        _git(wt, "config", "user.name", "AGCoord test")
+        _git(wt, "config", "user.email", "agcoord@example.invalid")
+        _git(wt, "switch", "-c", branch)
+        files: dict[str, str] = dict(spec["files"])  # type: ignore[arg-type]
+        for rel, content in files.items():
+            target = wt / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            _git(wt, "add", rel)
+        _git(wt, "commit", "-m", f"PR #{pr_number}")
+        head_sha = _git(wt, "rev-parse", "HEAD")
+        _git(wt, "push", "-u", "origin", branch)
+        checkouts[pr_number] = wt
+        pr_state[str(pr_number)] = {
+            "number": pr_number,
+            "state": "OPEN",
+            "isDraft": False,
+            "baseRefName": "main",
+            "headRefName": branch,
+            "headRefOid": head_sha,
+            "isCrossRepository": False,
+            "title": f"PR #{pr_number}",
+            "headRepositoryOwner": {"login": "pytest"},
+        }
+    state_file = tmp_path / "pr-state.json"
+    state_file.write_text(json.dumps(pr_state, indent=2), encoding="utf-8")
+    gh_bin = _install_stateful_gh(tmp_path, remote, state_file, tmp_path / "gh.jsonl")
+    return remote, state_file, checkouts, gh_bin
+
+
+def _land_env(
+    gh_bin: Path,
+    tool_dir: Path,
+    tmp_path: Path,
+    *,
+    tag: str = "s1",
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    from conftest import ROOT, caller_environment
+
+    env = caller_environment()
+    fake_bin = tmp_path / f"fake-bin-{tag}"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    env["PATH"] = os.pathsep.join([str(gh_bin), str(tool_dir), str(fake_bin), env["PATH"]])
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, (str(ROOT / "src"), env.get("PYTHONPATH")))
+    )
+    home_dir = tmp_path / f"home-{tag}"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    env["HOME"] = str(home_dir)
+    env["PWD"] = str(tmp_path / f"pwd-{tag}")
+    env["VIRTUAL_ENV"] = str(tmp_path / f"venv-{tag}")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def test_full_and_land_local_image_refusals(tmp_path: Path, monkeypatch):
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        # 1. Missing/invalid .agcoord/overflow.json refused for full and land.
+        no_decl = _init_repo(tmp_path / "no-decl")
+        bad_decl = _init_repo(tmp_path / "bad-decl", overflow_config={"bogus": 1})
+        for repo in (no_decl, bad_decl):
+            with pytest.raises(CoordinatorError) as exc_info:
+                client.submit(
+                    ["/bin/true"],
+                    kind="full",
+                    checkout=str(repo),
+                    label="full invalid decl",
+                    resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+                    local_image=True,
+                )
+            assert exc_info.value.code == "image-declaration-invalid"
+            with pytest.raises(CoordinatorError) as exc_info:
+                client.submit_land(
+                    "github",
+                    1,
+                    ["/bin/true"],
+                    checkout=str(repo),
+                    label="land invalid decl",
+                    resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+                    local_image=True,
+                )
+            assert exc_info.value.code == "image-declaration-invalid"
+
+        # 2. Missing scratch claim refused for full and land.
+        valid_repo = _init_repo(tmp_path / "valid", overflow_config={"image": "toolchain:test"})
+        with pytest.raises(CoordinatorError) as exc_info:
+            client.submit(
+                ["/bin/true"],
+                kind="full",
+                checkout=str(valid_repo),
+                label="full missing scratch",
+                resources={"cpu": 1},
+                local_image=True,
+            )
+        assert exc_info.value.code == "local-image-scratch-required"
+        with pytest.raises(CoordinatorError) as exc_info:
+            client.submit_land(
+                "github",
+                1,
+                ["/bin/true"],
+                checkout=str(valid_repo),
+                label="land missing scratch",
+                resources={"cpu": 1},
+                local_image=True,
+            )
+        assert exc_info.value.code == "local-image-scratch-required"
+
+        # 3. Older broker without local_image=1 refused for full and land.
+        original_ensure = client._ensure_broker
+
+        def older_owner(*args, **kwargs):
+            owner = dict(original_ensure(*args, **kwargs))
+            owner.pop("local_image", None)
+            return owner
+
+        monkeypatch.setattr(client, "_ensure_broker", older_owner)
+        with pytest.raises(CoordinatorError) as exc_info:
+            client.submit(
+                ["/bin/true"],
+                kind="full",
+                checkout=str(valid_repo),
+                label="full older broker",
+                resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+                local_image=True,
+            )
+        assert exc_info.value.code == "broker-local-image-unsupported"
+        with pytest.raises(CoordinatorError) as exc_info:
+            client.submit_land(
+                "github",
+                1,
+                ["/bin/true"],
+                checkout=str(valid_repo),
+                label="land older broker",
+                resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+                local_image=True,
+            )
+        assert exc_info.value.code == "broker-local-image-unsupported"
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_run_local_image_environment_and_no_local_image_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    running, client, state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        (repo / "agcoord.toml").write_text(
+            '[run]\n'
+            'local_image = true\n'
+            'no_overflow = true\n'
+            'environment = ["CI", "PATH", "HOME", "AGCOORD_CUSTOM"]\n'
+            '[run.resources]\n'
+            'cpu = { default = 1 }\n'
+            'disk = { type = "bytes", default = "8M" }\n'
+            'disk_inodes = { default = 256 }\n',
+            encoding="utf-8",
+        )
+        _git(repo, "add", "agcoord.toml")
+        _git(repo, "commit", "-m", "add agcoord.toml")
+
+        submitter_home = tmp_path / "submitter-home"
+        submitter_home.mkdir()
+        monkeypatch.setenv("PATH", f"{tool_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+        monkeypatch.setenv("HOME", str(submitter_home))
+        monkeypatch.setenv("CI", "true-from-submitter")
+        monkeypatch.setenv("SUBMITTER_SECRET", "hidden-secret")
+        monkeypatch.setenv("AGCOORD_CUSTOM", "must-not-leak")
+
+        probe = (
+            "printf 'CI=%s\\nPATH=%s\\nHOME=%s\\nSECRET=%s\\nCUSTOM=%s\\n' "
+            '"${CI:-unset}" "$PATH" "$HOME" "${SUBMITTER_SECRET:-unset}" '
+            '"${AGCOORD_CUSTOM:-unset}"'
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli.main(
+                [
+                    "--state-dir", str(state),
+                    "--json",
+                    "run",
+                    "--checkout", str(repo),
+                    "--label", "agcoord.toml run local_image env",
+                    "--",
+                    "/bin/sh", "-c", probe,
+                ]
+            )
+        assert rc == 0, out.getvalue()
+        row = json.loads(out.getvalue())
+        log = _log_text(client, row["run_id"])
+        assert row["status"] == "passed", log
+        assert row["local_image"] is True
+        assert row["local_image_id"] == IMAGE_ID
+        assert "CI=true-from-submitter\n" in log
+        assert "PATH=/image/bin:/bin\n" in log
+        assert "HOME=/home/builder\n" in log
+        assert "SECRET=unset\n" in log
+        assert "CUSTOM=unset\n" in log
+
+        # --no-local-image overrides agcoord.toml and runs natively.
+        out_native = io.StringIO()
+        with contextlib.redirect_stdout(out_native):
+            rc_native = cli.main(
+                [
+                    "--state-dir", str(state),
+                    "--json",
+                    "run",
+                    "--checkout", str(repo),
+                    "--label", "override no-local-image",
+                    "--no-local-image",
+                    "--",
+                    "/bin/sh", "-c", probe,
+                ]
+            )
+        assert rc_native == 0, out_native.getvalue()
+        native_row = json.loads(out_native.getvalue())
+        native_log = _log_text(client, native_row["run_id"])
+        assert native_row["status"] == "passed", native_log
+        assert native_row["local_image"] is False
+        assert native_row["local_image_id"] is None
+        assert "Execution: native" in cli._format_run_show(native_row)
+        assert "SECRET=hidden-secret\n" in native_log
+        assert f"HOME={submitter_home}\n" in native_log
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_is_independent_of_no_overflow_and_overflows_when_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    fixture = tmp_path / "quota-fs"
+    state = fixture / "state"
+    state.mkdir(parents=True)
+    fake_pool_exec = tmp_path / "fake-pool-executor"
+    fake_pool_exec.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "from agcoord.overflow_image import report_stage\n"
+        "report_stage('running', lambda _m: None)\n"
+        "print('RAN_IN_OVERFLOW_POOL', flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_pool_exec.chmod(0o755)
+    write_broker_config(
+        state,
+        bindings={
+            "disk": {
+                "backend": "project-quota",
+                "kind": "storage",
+                "mode": "required",
+                "unit": "bytes",
+            },
+            "disk_inodes": {
+                "backend": "project-quota",
+                "kind": "inodes",
+                "mode": "required",
+                "unit": "inodes",
+            },
+        },
+        overflow_pools=[
+            {
+                "name": "remote-pool",
+                "capacities": {
+                    "jobs": 2,
+                    "cpu": 1,
+                    "disk": 32 * 1024 * 1024,
+                    "disk_inodes": 1024,
+                },
+                "executor": [str(fake_pool_exec)],
+                "wait_threshold": 0,
+                "max_start_wait": 30,
+                "max_runtime": 60,
+            }
+        ],
+    )
+    running = RunningCoordinator(
+        state,
+        capacities={"jobs": 1, "cpu": 1, "disk": 32 * 1024 * 1024, "disk_inodes": 1024},
+        options=["--project-quota-fixture", str(fixture), "--local-userns", "available"],
+    )
+    client = running.start()
+    try:
+        from conftest import ROOT
+
+        tool_dir = _make_fake_docker(tmp_path)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        (repo / "agcoord.toml").write_text(
+            '[run]\n'
+            'local_image = true\n'
+            '[run.resources]\n'
+            'cpu = { default = 1 }\n'
+            'disk = { type = "bytes", default = "8M" }\n'
+            'disk_inodes = { default = 256 }\n',
+            encoding="utf-8",
+        )
+        _git(repo, "add", "agcoord.toml")
+        _git(repo, "commit", "-m", "local_image without no_overflow")
+
+        # Hold the single local slot busy.
+        hold_started = tmp_path / "hold-started"
+        hold_release = tmp_path / "hold-release"
+        hold_id = client.submit(
+            [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; import sys, time\n"
+                "Path(sys.argv[1]).touch()\n"
+                "while not Path(sys.argv[2]).exists():\n"
+                "    time.sleep(0.02)\n",
+                str(hold_started),
+                str(hold_release),
+            ],
+            checkout=str(repo),
+            label="hold local cpu",
+            resources={"cpu": 1},
+            overflow=False,
+            preempt=False,
+        )
+        wait_for(hold_started.exists, "hold job did not start")
+
+        monkeypatch.setenv("PATH", f"{tool_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+        monkeypatch.setenv("PYTHONPATH", str(ROOT / "src"))
+
+        # Submit with [run] local_image = true (and NO no_overflow = true): must overflow.
+        out_overflow = io.StringIO()
+        with contextlib.redirect_stdout(out_overflow):
+            rc_ov = cli.main(
+                [
+                    "--state-dir", str(state),
+                    "--json",
+                    "run",
+                    "--checkout", str(repo),
+                    "--label", "overflow while local busy",
+                    "--",
+                    "/bin/sh", "-c", "imgtool",
+                ]
+            )
+        assert rc_ov == 0, out_overflow.getvalue()
+        ov_row = json.loads(out_overflow.getvalue())
+        assert ov_row["status"] == "passed"
+        assert ov_row["pool"] == "remote-pool"
+        assert ov_row["local_image"] is False
+        assert ov_row["local_image_id"] is None
+        assert "Execution: overflow (remote-pool)" in cli._format_run_show(ov_row)
+        assert "RAN_IN_OVERFLOW_POOL" in _log_text(client, ov_row["run_id"])
+
+        # Release local hold; the exact same command now runs locally in the image.
+        hold_release.touch()
+        assert wait(client, hold_id)["status"] == "passed"
+
+        out_local = io.StringIO()
+        with contextlib.redirect_stdout(out_local):
+            rc_loc = cli.main(
+                [
+                    "--state-dir", str(state),
+                    "--json",
+                    "run",
+                    "--checkout", str(repo),
+                    "--label", "runs locally in image when idle",
+                    "--",
+                    "/bin/sh", "-c", "imgtool",
+                ]
+            )
+        assert rc_loc == 0, out_local.getvalue()
+        loc_row = json.loads(out_local.getvalue())
+        assert loc_row["status"] == "passed"
+        assert loc_row["pool"] is None
+        assert loc_row["local_image"] is True
+        assert loc_row["local_image_id"] == IMAGE_ID
+        assert f"Execution: local image · Image: {IMAGE_ID}" in cli._format_run_show(loc_row)
+        assert "imgtool-1.2.3" in _log_text(client, loc_row["run_id"])
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_full_gate_runs_in_local_image_and_supports_no_local_image_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    running, client, state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        probe = (
+            "printf 'KEPT=%s\\nDROPPED=%s\\nPATH=%s\\nHOME=%s\\nLEAK=%s\\nTOOL=%s\\n' "
+            '"${GATE_KEPT:-unset}" "${GATE_DROPPED:-unset}" "$PATH" "$HOME" '
+            '"${AGCOORD_LEAK:-unset}" "$(imgtool 2>/dev/null || echo no-imgtool)" && '
+            '(if [ -d /workspace/.git ]; then test -z "$(ls -A /workspace/.git)"; else test ! -s /workspace/.git; fi && echo GIT_HIDDEN || echo GIT_VISIBLE)'
+        )
+        (repo / "agcoord.toml").write_text(
+            f"[gate]\n"
+            f"command = {json.dumps(['/bin/sh', '-c', probe])}\n"
+            f"local_image = true\n"
+            f"no_overflow = true\n"
+            f'environment = ["GATE_KEPT", "HOME", "PATH", "AGCOORD_LEAK"]\n'
+            f"[gate.resources]\n"
+            f"cpu = 1\n"
+            f'disk = "8M"\n'
+            f"disk_inodes = 256\n",
+            encoding="utf-8",
+        )
+        _git(repo, "add", "agcoord.toml")
+        _git(repo, "commit", "-m", "configure local-image full gate")
+
+        submitter_home = tmp_path / "submitter-home"
+        submitter_home.mkdir()
+        monkeypatch.setenv("PATH", f"{tool_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+        monkeypatch.setenv("HOME", str(submitter_home))
+        monkeypatch.setenv("GATE_KEPT", "yes-kept")
+        monkeypatch.setenv("GATE_DROPPED", "no-dropped")
+        monkeypatch.setenv("AGCOORD_LEAK", "must-not-leak")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli.main(
+                [
+                    "--state-dir", str(state),
+                    "--json",
+                    "full",
+                    "--checkout", str(repo),
+                    "--label", "local image full gate",
+                ]
+            )
+        assert rc == 0, out.getvalue()
+        row = json.loads(out.getvalue())
+        log = _log_text(client, row["run_id"])
+        assert row["status"] == "passed", log
+        assert row["local_image"] is True
+        assert row["local_image_id"] == IMAGE_ID
+        assert "KEPT=yes-kept\n" in log
+        assert "DROPPED=unset\n" in log
+        assert "PATH=/image/bin:/bin\n" in log
+        assert "HOME=/home/builder\n" in log
+        assert "LEAK=unset\n" in log
+        assert "TOOL=imgtool-1.2.3\n" in log
+        assert "GIT_HIDDEN\n" in log
+
+        # --no-local-image runs the same full gate natively.
+        out_native = io.StringIO()
+        with contextlib.redirect_stdout(out_native):
+            rc_native = cli.main(
+                [
+                    "--state-dir", str(state),
+                    "--json",
+                    "full",
+                    "--checkout", str(repo),
+                    "--label", "native full gate override",
+                    "--no-local-image",
+                ]
+            )
+        assert rc_native == 0, out_native.getvalue()
+        native_row = json.loads(out_native.getvalue())
+        native_log = _log_text(client, native_row["run_id"])
+        assert native_row["status"] == "passed", native_log
+        assert native_row["local_image"] is False
+        assert native_row["local_image_id"] is None
+        assert "KEPT=yes-kept\n" in native_log
+        assert f"HOME={submitter_home}\n" in native_log
+        assert "TOOL=no-imgtool\n" in native_log
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+@pytest.mark.parametrize(
+    "declared_env",
+    [["GATE_MODE", "HOME", "PATH"], None],
+    ids=["declared-with-path-and-home", "undeclared-image-gate"],
+)
+def test_local_image_lands_batch_across_different_path_pwd_virtualenv_and_home(
+    tmp_path: Path, declared_env
+):
+    from test_land_batch import _submit_hold
+
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        remote, _state_file, checkouts, gh_bin = _setup_local_image_prs(
+            tmp_path / "repo",
+            [
+                {"pr": 1, "branch": "feat/p1", "files": {"one.txt": "1\n"}},
+                {"pr": 2, "branch": "feat/p2", "files": {"two.txt": "2\n"}},
+            ],
+            base_files={
+                ".agcoord/overflow.json": json.dumps({"image": "toolchain:test"}),
+            },
+        )
+        gate_script = (
+            "printf 'GATE_RUN PATH=%s HOME=%s MODE=%s VENV=%s NOISE=%s TOOL=%s\\n' "
+            '"$PATH" "$HOME" "${GATE_MODE:-unset}" "${VIRTUAL_ENV:-unset}" '
+            '"${NOISE:-unset}" "$(imgtool)" && '
+            "ls -1 /workspace | sort | tr '\\n' ',' && echo '' && "
+            "env | grep '^AGCOORD_' || echo NO_AGCOORD_ENV"
+        )
+        hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "batch-img")
+        claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+
+        run_ids = {}
+        for pr in (1, 2):
+            env = _land_env(
+                gh_bin,
+                tool_dir,
+                tmp_path,
+                tag=f"pr{pr}",
+                extra={"GATE_MODE": "shared", "NOISE": f"submitter-{pr}"},
+            )
+            run_ids[pr] = client.submit_land(
+                "github",
+                pr,
+                ["/bin/sh", "-c", gate_script],
+                checkout=str(checkouts[pr]),
+                label=f"local-image land #{pr}",
+                resources=claims,
+                environment=env,
+                overflow=False,
+                gate_environment=declared_env,
+                local_image=True,
+            )
+
+        hold_release.touch()
+        assert wait(client, hold_id)["status"] == "passed"
+        rows = {pr: wait(client, rid) for pr, rid in run_ids.items()}
+        leader_log = _log_text(client, run_ids[1])
+
+        for pr, row in rows.items():
+            assert row["status"] == "passed", f"PR #{pr}: {row}\n{_log_text(client, run_ids[pr])}"
+            assert row["local_image"] is True
+            assert row["local_image_id"] == IMAGE_ID
+            assert row["batch"] is not None, f"PR #{pr} did not batch"
+            assert row["batch"]["leader_run_id"] == run_ids[1]
+            assert [m["run_id"] for m in row["batch"]["members"]] == [run_ids[1], run_ids[2]]
+
+        assert leader_log.count("GATE_RUN ") == 1, leader_log
+        expected_mode = "shared" if declared_env else "unset"
+        assert (
+            f"GATE_RUN PATH=/image/bin:/bin HOME=/home/builder MODE={expected_mode} "
+            "VENV=unset NOISE=unset TOOL=imgtool-1.2.3\n"
+        ) in leader_log
+        assert "NO_AGCOORD_ENV\n" in leader_log
+        main_files = set(
+            subprocess.run(
+                [GIT, "-C", str(remote), "ls-tree", "--name-only", "refs/heads/main"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.split()
+        )
+        assert {"base.txt", "one.txt", "two.txt"} <= main_files
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_lands_with_different_declared_env_and_native_vs_image_never_batch(
+    tmp_path: Path,
+):
+    from test_batch_screening import pause
+    from test_land_batch import _submit_hold
+
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        remote, _state_file, checkouts, gh_bin = _setup_local_image_prs(
+            tmp_path / "repo",
+            [
+                {"pr": 1, "branch": "feat/p1", "files": {"p1.txt": "1\n"}},
+                {"pr": 2, "branch": "feat/p2", "files": {"p2.txt": "2\n"}},
+                {"pr": 3, "branch": "feat/p3", "files": {"p3.txt": "3\n"}},
+                {"pr": 4, "branch": "feat/p4", "files": {"p4.txt": "4\n"}},
+                {"pr": 5, "branch": "feat/p5", "files": {"p5.txt": "5\n"}},
+                {"pr": 6, "branch": "feat/p6", "files": {"p6.txt": "6\n"}},
+            ],
+            base_files={
+                ".agcoord/overflow.json": json.dumps({"image": "toolchain:test"}),
+            },
+        )
+        claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+        gate = ["/bin/sh", "-c", "echo MODE=${GATE_MODE:-unset}"]
+
+        # 1. Native leader (PR #1) + local-image follower (PR #2) NEVER batch.
+        with pause(tmp_path, "native-leader") as (pause_code, entered_native):
+            hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "mix1")
+            env_shared = _land_env(gh_bin, tool_dir, tmp_path, tag="mix", extra={"GATE_MODE": "same"})
+            r1 = client.submit_land(
+                "github", 1, [sys.executable, "-u", "-c", pause_code],
+                checkout=str(checkouts[1]), label="native leader",
+                resources=claims, environment=env_shared, overflow=False,
+                gate_environment=["GATE_MODE"], local_image=False,
+            )
+            r2 = client.submit_land(
+                "github", 2, gate,
+                checkout=str(checkouts[2]), label="image follower",
+                resources=claims, environment=env_shared, overflow=False,
+                gate_environment=["GATE_MODE"], local_image=True,
+            )
+            hold_release.touch()
+            assert wait(client, hold_id)["status"] == "passed"
+            entered_native()
+            wait_for(
+                lambda: client.status(r2).get("not_batched") is not None,
+                "waiting image land did not record not_batched reason",
+            )
+            assert client.status(r2)["not_batched"] == "execution mode differs (local image vs native)"
+        res1 = wait(client, r1)
+        res2 = wait(client, r2)
+        assert res1["status"] == "passed" and res1["local_image"] is False and res1["batch"] is None
+        assert res2["status"] == "passed" and res2["local_image"] is True and res2["local_image_id"] == IMAGE_ID and res2["batch"] is None
+
+        # 2. Local-image leader (PR #3) + native follower (PR #4) NEVER batch.
+        hold_id2, hold_release2 = _submit_hold(client, tmp_path, checkouts[3], "mix2")
+        r3 = client.submit_land(
+            "github", 3, gate,
+            checkout=str(checkouts[3]), label="image leader",
+            resources=claims, environment=env_shared, overflow=False,
+            gate_environment=["GATE_MODE"], local_image=True,
+        )
+        r4 = client.submit_land(
+            "github", 4, gate,
+            checkout=str(checkouts[4]), label="native follower",
+            resources=claims, environment=env_shared, overflow=False,
+            gate_environment=["GATE_MODE"], local_image=False,
+        )
+        hold_release2.touch()
+        assert wait(client, hold_id2)["status"] == "passed"
+        res3 = wait(client, r3)
+        res4 = wait(client, r4)
+        assert res3["status"] == "passed" and res3["local_image"] is True and res3["local_image_id"] == IMAGE_ID and res3["batch"] is None
+        assert res4["status"] == "passed" and res4["local_image"] is False and res4["batch"] is None
+
+        # 3. Two local-image lands with DIFFERENT declared [gate] environment values NEVER batch.
+        hold_id3, hold_release3 = _submit_hold(client, tmp_path, checkouts[5], "diff-env")
+        r5 = client.submit_land(
+            "github", 5, gate,
+            checkout=str(checkouts[5]), label="image mode a",
+            resources=claims,
+            environment=_land_env(gh_bin, tool_dir, tmp_path, tag="m5", extra={"GATE_MODE": "alpha"}),
+            overflow=False, gate_environment=["GATE_MODE"], local_image=True,
+        )
+        r6 = client.submit_land(
+            "github", 6, gate,
+            checkout=str(checkouts[6]), label="image mode b",
+            resources=claims,
+            environment=_land_env(gh_bin, tool_dir, tmp_path, tag="m6", extra={"GATE_MODE": "beta"}),
+            overflow=False, gate_environment=["GATE_MODE"], local_image=True,
+        )
+        hold_release3.touch()
+        assert wait(client, hold_id3)["status"] == "passed"
+        res5 = wait(client, r5)
+        res6 = wait(client, r6)
+        assert res5["status"] == "passed" and res5["batch"] is None
+        assert res6["status"] == "passed" and res6["batch"] is None
+        assert "MODE=alpha\n" in _log_text(client, r5)
+        assert "MODE=beta\n" in _log_text(client, r6)
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_batch_editing_dockerfile_and_bisection_resolve_image_from_gated_tree(
+    tmp_path: Path,
+):
+    from test_land_batch import _submit_hold
+
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_dockerfile_aware_fake_docker(
+            tmp_path,
+            variants={
+                "TOOLCHAIN_V2": (IMAGE_V2, ["PATH=/image/bin:/bin", "TOOLCHAIN_VER=v2"]),
+                "TOOLCHAIN_V1": (IMAGE_V1, ["PATH=/image/bin:/bin", "TOOLCHAIN_VER=v1"]),
+            },
+        )
+        claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+
+        # Part A: Clean batch where PR #1 (leader, v1 worktree) + PR #2 (edits Dockerfile to v2)
+        # runs in IMAGE_V2 resolved from the merged tree being gated.
+        remote_a, _, checkouts_a, gh_a = _setup_local_image_prs(
+            tmp_path / "repo-a",
+            [
+                {"pr": 1, "branch": "feat/app", "files": {"app.txt": "hello\n"}},
+                {
+                    "pr": 2,
+                    "branch": "feat/dockerfile-v2",
+                    "files": {".agcoord/Dockerfile": "FROM scratch\n# TOOLCHAIN_V2\n"},
+                },
+            ],
+            base_files={
+                ".agcoord/overflow.json": json.dumps({"dockerfile": ".agcoord/Dockerfile"}),
+                ".agcoord/Dockerfile": "FROM scratch\n# TOOLCHAIN_V1\n",
+            },
+        )
+        gate_a = ["/bin/sh", "-c", 'echo "GATED_IN=$TOOLCHAIN_VER" && test "$TOOLCHAIN_VER" = "v2"']
+        hold_a_dir = tmp_path / "hold-a"
+        hold_a_dir.mkdir()
+        hold_a, release_a = _submit_hold(client, hold_a_dir, checkouts_a[1], "df-batch")
+        r1 = client.submit_land(
+            "github", 1, gate_a,
+            checkout=str(checkouts_a[1]), label="app pr (leader)",
+            resources=claims, environment=_land_env(gh_a, tool_dir, tmp_path, tag="a1"),
+            overflow=False, gate_environment=[], local_image=True,
+        )
+        r2 = client.submit_land(
+            "github", 2, gate_a,
+            checkout=str(checkouts_a[2]), label="dockerfile v2 pr (follower)",
+            resources=claims, environment=_land_env(gh_a, tool_dir, tmp_path, tag="a2"),
+            overflow=False, gate_environment=[], local_image=True,
+        )
+        release_a.touch()
+        assert wait(client, hold_a)["status"] == "passed"
+        row1 = wait(client, r1)
+        row2 = wait(client, r2)
+        assert row1["status"] == "passed", _log_text(client, r1)
+        assert row2["status"] == "passed", _log_text(client, r2)
+        assert row1["batch"]["leader_run_id"] == r1
+        assert row2["batch"]["leader_run_id"] == r1
+        assert row1["local_image_id"] == IMAGE_V2
+        assert row2["local_image_id"] == IMAGE_V2
+        assert "GATED_IN=v2\n" in _log_text(client, r1)
+        assert _log_text(client, r1).count("GATED_IN=") == 1
+
+        # Part B: Bisection runs every slice inside the image resolved from THAT slice's tree!
+        # PR #10 keeps v1 and passes; PR #11 switches Dockerfile to v2 AND adds broken.txt.
+        remote_b, _, checkouts_b, gh_b = _setup_local_image_prs(
+            tmp_path / "repo-b",
+            [
+                {"pr": 10, "branch": "feat/good", "files": {"good.txt": "ok\n"}},
+                {
+                    "pr": 11,
+                    "branch": "feat/broken-v2",
+                    "files": {
+                        ".agcoord/Dockerfile": "FROM scratch\n# TOOLCHAIN_V2\n",
+                        "broken.txt": "boom\n",
+                    },
+                },
+            ],
+            base_files={
+                ".agcoord/overflow.json": json.dumps({"dockerfile": ".agcoord/Dockerfile"}),
+                ".agcoord/Dockerfile": "FROM scratch\n# TOOLCHAIN_V1\n",
+            },
+        )
+        gate_b = [
+            "/bin/sh",
+            "-c",
+            'echo "SLICE_VER=$TOOLCHAIN_VER HAS_BROKEN=$(test -f /workspace/broken.txt && echo yes || echo no)" && '
+            'test ! -f /workspace/broken.txt',
+        ]
+        hold_b_dir = tmp_path / "hold-b"
+        hold_b_dir.mkdir()
+        hold_b, release_b = _submit_hold(client, hold_b_dir, checkouts_b[10], "df-bisect")
+        r10 = client.submit_land(
+            "github", 10, gate_b,
+            checkout=str(checkouts_b[10]), label="good v1 pr",
+            resources=claims, environment=_land_env(gh_b, tool_dir, tmp_path, tag="b10"),
+            overflow=False, gate_environment=[], deductive_bisect=False, local_image=True,
+        )
+        r11 = client.submit_land(
+            "github", 11, gate_b,
+            checkout=str(checkouts_b[11]), label="broken v2 pr",
+            resources=claims, environment=_land_env(gh_b, tool_dir, tmp_path, tag="b11"),
+            overflow=False, gate_environment=[], deductive_bisect=False, local_image=True,
+        )
+        release_b.touch()
+        assert wait(client, hold_b)["status"] == "passed"
+        row10 = wait(client, r10)
+        row11 = wait(client, r11)
+        log10 = _log_text(client, r10)
+        assert row10["status"] == "passed", log10
+        assert row10["local_image_id"] == IMAGE_V1
+        assert row11["status"] == "failed", _log_text(client, r11)
+        assert row11["failure_reason"] == "gate-failed"
+        assert row11["local_image_id"] == IMAGE_V2
+        # Step 1 (batch [10, 11]): v2 with broken.txt -> fails -> bisects
+        # Step 2 (left [10]): v1 without broken.txt -> passes & publishes
+        # Step 3 (right [11]): v2 with broken.txt -> fails
+        slice_lines = [line for line in log10.splitlines() if line.startswith("SLICE_VER=")]
+        assert slice_lines == [
+            "SLICE_VER=v2 HAS_BROKEN=yes",
+            "SLICE_VER=v1 HAS_BROKEN=no",
+            "SLICE_VER=v2 HAS_BROKEN=yes",
+        ], log10
+        main_b_files = set(
+            subprocess.run(
+                [GIT, "-C", str(remote_b), "ls-tree", "--name-only", "refs/heads/main"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.split()
+        )
+        assert "good.txt" in main_b_files
+        assert "broken.txt" not in main_b_files
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_reuse_full_checks_image_id_mode_and_declared_environment(tmp_path: Path):
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_dockerfile_aware_fake_docker(
+            tmp_path,
+            variants={
+                "v1": (IMAGE_V1, ["PATH=/image/bin:/bin", "TOOLCHAIN_VER=v1"]),
+                "v2": (IMAGE_V2, ["PATH=/image/bin:/bin", "TOOLCHAIN_VER=v2"]),
+            },
+            default_tag_variant="v1",
+        )
+        claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+        _remote, _state_file, checkouts, gh_bin = _setup_local_image_prs(
+            tmp_path / "repo",
+            [
+                {"pr": 1, "branch": "feat/reuse-hit", "files": {"p1.txt": "1\n"}},
+                {"pr": 2, "branch": "feat/reuse-img-change", "files": {"p2.txt": "2\n"}},
+                {"pr": 3, "branch": "feat/reuse-mode-mismatch", "files": {"p3.txt": "3\n"}},
+                {"pr": 4, "branch": "feat/reuse-native-to-img", "files": {"p4.txt": "4\n"}},
+                {"pr": 5, "branch": "feat/reuse-env-mismatch", "files": {"p5.txt": "5\n"}},
+            ],
+            base_files={
+                ".agcoord/overflow.json": json.dumps({"image": "toolchain:moving"}),
+            },
+        )
+        gate = ["/bin/sh", "-c", 'echo "RAN VER=${TOOLCHAIN_VER:-native} MODE=${GATE_MODE:-unset}"']
+
+        # 1. Reuse HIT: same head, same image ID (v1), same declared env, DIFFERENT PATH/PWD/VENV/HOME.
+        full1 = client.submit(
+            gate, kind="full", checkout=str(checkouts[1]), label="full v1",
+            resources=claims,
+            environment=_land_env(gh_bin, tool_dir, tmp_path, tag="f1", extra={"GATE_MODE": "strict"}),
+            overflow=False, gate_environment=["GATE_MODE", "PATH", "HOME"], local_image=True,
+        )
+        full1_row = wait(client, full1)
+        assert full1_row["status"] == "passed"
+        assert full1_row["local_image_id"] == IMAGE_V1
+
+        land1 = client.submit_land(
+            "github", 1, gate, checkout=str(checkouts[1]), label="land reuse hit",
+            resources=claims,
+            environment=_land_env(gh_bin, tool_dir, tmp_path, tag="l1-other-shell", extra={"GATE_MODE": "strict"}),
+            overflow=False, gate_environment=["GATE_MODE", "PATH", "HOME"],
+            reuse_full=True, local_image=True,
+        )
+        land1_row = wait(client, land1)
+        land1_log = _log_text(client, land1)
+        assert land1_row["status"] == "passed", land1_log
+        assert land1_row["gate_run_id"] == full1
+        assert land1_row["local_image"] is True
+        assert land1_row["local_image_id"] == IMAGE_V1
+        assert "RAN VER=" not in land1_log
+
+        # 2. Reuse MISS when image ID changes from v1 to v2 on the SAME commit!
+        # Rebase/reset PR #2 on top of current main first so preflight doesn't change its head.
+        _git(checkouts[2], "fetch", "origin", "main")
+        _git(checkouts[2], "merge", "--no-ff", "-m", "sync main", "origin/main")
+        _git(checkouts[2], "push", "origin", "feat/reuse-img-change")
+
+        full2 = client.submit(
+            gate, kind="full", checkout=str(checkouts[2]), label="full v1 before image update",
+            resources=claims,
+            environment=_land_env(gh_bin, tool_dir, tmp_path, tag="f2", extra={"GATE_MODE": "strict"}),
+            overflow=False, gate_environment=["GATE_MODE"], local_image=True,
+        )
+        assert wait(client, full2)["local_image_id"] == IMAGE_V1
+
+        # Now the moving tag resolves to IMAGE_V2!
+        (tool_dir / "active-tag").write_text("v2", encoding="utf-8")
+        land2 = client.submit_land(
+            "github", 2, gate, checkout=str(checkouts[2]), label="land after image changed to v2",
+            resources=claims,
+            environment=_land_env(gh_bin, tool_dir, tmp_path, tag="l2", extra={"GATE_MODE": "strict"}),
+            overflow=False, gate_environment=["GATE_MODE"],
+            reuse_full=True, local_image=True,
+        )
+        land2_row = wait(client, land2)
+        land2_log = _log_text(client, land2)
+        assert land2_row["status"] == "passed", land2_log
+        assert land2_row["gate_run_id"] is None, "must not reuse receipt from a different image ID"
+        assert land2_row["local_image_id"] == IMAGE_V2
+        assert "RAN VER=v2 MODE=strict\n" in land2_log
+
+        # 3. Reuse MISS: local-image full -> native land (--no-local-image).
+        _git(checkouts[3], "fetch", "origin", "main")
+        _git(checkouts[3], "merge", "--no-ff", "-m", "sync main", "origin/main")
+        _git(checkouts[3], "push", "origin", "feat/reuse-mode-mismatch")
+        env3 = _land_env(gh_bin, tool_dir, tmp_path, tag="m3", extra={"GATE_MODE": "strict"})
+        full3 = client.submit(
+            gate, kind="full", checkout=str(checkouts[3]), label="image full",
+            resources=claims, environment=env3, overflow=False,
+            gate_environment=["GATE_MODE"], local_image=True,
+        )
+        assert wait(client, full3)["status"] == "passed"
+        land3 = client.submit_land(
+            "github", 3, gate, checkout=str(checkouts[3]), label="native land no reuse",
+            resources=claims, environment=env3, overflow=False,
+            gate_environment=["GATE_MODE"], reuse_full=True, local_image=False,
+        )
+        land3_row = wait(client, land3)
+        assert land3_row["status"] == "passed"
+        assert land3_row["gate_run_id"] is None
+        assert land3_row["local_image"] is False
+        assert "RAN VER=native MODE=strict\n" in _log_text(client, land3)
+
+        # 4. Reuse MISS: native full -> local-image land.
+        _git(checkouts[4], "fetch", "origin", "main")
+        _git(checkouts[4], "merge", "--no-ff", "-m", "sync main", "origin/main")
+        _git(checkouts[4], "push", "origin", "feat/reuse-native-to-img")
+        env4 = _land_env(gh_bin, tool_dir, tmp_path, tag="m4", extra={"GATE_MODE": "strict"})
+        full4 = client.submit(
+            gate, kind="full", checkout=str(checkouts[4]), label="native full",
+            resources=claims, environment=env4, overflow=False,
+            gate_environment=["GATE_MODE"], local_image=False,
+        )
+        assert wait(client, full4)["status"] == "passed"
+        land4 = client.submit_land(
+            "github", 4, gate, checkout=str(checkouts[4]), label="image land no reuse of native full",
+            resources=claims, environment=env4, overflow=False,
+            gate_environment=["GATE_MODE"], reuse_full=True, local_image=True,
+        )
+        land4_row = wait(client, land4)
+        assert land4_row["status"] == "passed"
+        assert land4_row["gate_run_id"] is None
+        assert land4_row["local_image_id"] == IMAGE_V2
+        assert "RAN VER=v2 MODE=strict\n" in _log_text(client, land4)
+
+        # 5. Reuse MISS: local-image full with different declared [gate] environment value.
+        _git(checkouts[5], "fetch", "origin", "main")
+        _git(checkouts[5], "merge", "--no-ff", "-m", "sync main", "origin/main")
+        _git(checkouts[5], "push", "origin", "feat/reuse-env-mismatch")
+        full5 = client.submit(
+            gate, kind="full", checkout=str(checkouts[5]), label="image full lenient",
+            resources=claims,
+            environment=_land_env(gh_bin, tool_dir, tmp_path, tag="f5", extra={"GATE_MODE": "lenient"}),
+            overflow=False, gate_environment=["GATE_MODE"], local_image=True,
+        )
+        assert wait(client, full5)["status"] == "passed"
+        land5 = client.submit_land(
+            "github", 5, gate, checkout=str(checkouts[5]), label="image land strict",
+            resources=claims,
+            environment=_land_env(gh_bin, tool_dir, tmp_path, tag="l5", extra={"GATE_MODE": "strict"}),
+            overflow=False, gate_environment=["GATE_MODE"], reuse_full=True, local_image=True,
+        )
+        land5_row = wait(client, land5)
+        assert land5_row["status"] == "passed"
+        assert land5_row["gate_run_id"] is None
+        assert "RAN VER=v2 MODE=strict\n" in _log_text(client, land5)
+    finally:
+        running.stop()
+
+
+def test_local_image_land_preflight_failure_and_unavailable_image_classification(tmp_path: Path):
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path, fail_export=True)
+        remote, _state_file, checkouts, gh_bin = _setup_local_image_prs(
+            tmp_path / "repo",
+            [
+                {"pr": 1, "branch": "feat/stale", "files": {"stale.txt": "1\n"}},
+                {"pr": 2, "branch": "feat/broken-img", "files": {"broken.txt": "2\n"}},
+            ],
+            base_files={
+                ".agcoord/overflow.json": json.dumps({"image": "toolchain:broken"}),
+            },
+        )
+        claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+
+        # 1. Preflight failure (stale-main with synchronize_target=False) is NOT misclassified
+        # as local-image-unavailable.
+        # Advance main on origin so PR #1 is stale.
+        adv = tmp_path / "advance-main"
+        subprocess.run(
+            [GIT, "clone", "--branch", "main", str(remote), str(adv)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        _git(adv, "config", "user.name", "AGCoord test")
+        _git(adv, "config", "user.email", "agcoord@example.invalid")
+        (adv / "moved.txt").write_text("moved\n", encoding="utf-8")
+        _git(adv, "add", "moved.txt")
+        _git(adv, "commit", "-m", "advance main")
+        _git(adv, "push", "origin", "main")
+
+        from agcoord.merge import EXIT_STALE_MAIN
+
+        r1 = client.submit_land(
+            "github", 1, ["/bin/true"],
+            checkout=str(checkouts[1]), label="stale land in local_image mode",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="p1"),
+            synchronize_target=False, overflow=False, gate_environment=[], local_image=True,
+        )
+        row1 = wait(client, r1)
+        assert row1["status"] == "failed", _log_text(client, r1)
+        assert row1["exit_status"] == EXIT_STALE_MAIN
+        assert row1["failure_reason"] == "stale-main"
+
+        # 2. Image export failure during gating ends failed / exit 125 / local-image-unavailable
+        # without ever running natively or publishing.
+        marker = tmp_path / "must-not-run-natively"
+        r2 = client.submit_land(
+            "github", 2, ["/bin/sh", "-c", f"touch {marker}"],
+            checkout=str(checkouts[2]), label="broken image land",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="p2"),
+            overflow=False, gate_environment=[], local_image=True,
+        )
+        row2 = wait(client, r2)
+        log2 = _log_text(client, r2)
+        assert row2["status"] == "failed", log2
+        assert row2["exit_status"] == 125
+        assert row2["failure_reason"] == "local-image-unavailable"
+        assert "AGCoord: incident:" in log2
+        assert not marker.exists()
+        broker_log = running.stderr_path.read_text(encoding="utf-8", errors="replace")
+        assert "AGCoord: incident:" in broker_log
+        assert r2 in broker_log
+        main_files = set(
+            subprocess.run(
+                [GIT, "-C", str(remote), "ls-tree", "--name-only", "refs/heads/main"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.split()
+        )
+        assert "broken.txt" not in main_files
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_entered_gate_exit_125_bisects_leader_and_follower_slices_as_gate_failed(tmp_path: Path):
+    """A real gate exiting 125 inside an entered image must bisect and end gate-failed, not local-image-unavailable."""
+    from test_land_batch import _submit_hold
+
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        remote, _state_file, checkouts, gh_bin = _setup_local_image_prs(
+            tmp_path / "repo",
+            [
+                {"pr": 1, "branch": "feat/p1", "files": {"p1.txt": "1\n"}},
+                {"pr": 2, "branch": "feat/p2", "files": {"p2.txt": "2\n"}},
+                {"pr": 3, "branch": "feat/p3", "files": {"p3.txt": "3\n"}},
+                {"pr": 4, "branch": "feat/p4-exit125", "files": {"exit125.txt": "boom\n"}},
+            ],
+            base_files={
+                ".agcoord/overflow.json": json.dumps({"image": "toolchain:test"}),
+            },
+        )
+        claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+        gate = ["/bin/sh", "-c", "test ! -f /workspace/exit125.txt || exit 125"]
+        hold_dir = tmp_path / "hold"
+        hold_dir.mkdir()
+        hold_id, hold_release = _submit_hold(client, hold_dir, checkouts[1], "exit125")
+
+        # 4-PR batch with deductive_bisect=False exercises:
+        # 1. [1, 2, 3, 4] (leader-containing) exits 125 -> bisects 2 + 2 (does NOT abort batch)
+        # 2. [1, 2] passes -> publishes PR #1 and PR #2 (leader_outcome becomes (0, 0))
+        # 3. [3, 4] (follower-only pair!) exits 125 -> bisects 1 + 1 (does NOT mark local-image-unavailable)
+        # 4. [3] passes -> publishes PR #3
+        # 5. [4] (follower-only singleton!) exits 125 -> fails as gate-failed, NOT local-image-unavailable
+        run_ids = {}
+        for pr in (1, 2, 3, 4):
+            run_ids[pr] = client.submit_land(
+                "github",
+                pr,
+                gate,
+                checkout=str(checkouts[pr]),
+                label=f"exit-125 bisect pr #{pr}",
+                resources=claims,
+                environment=_land_env(gh_bin, tool_dir, tmp_path, tag=f"e125-{pr}"),
+                overflow=False,
+                gate_environment=[],
+                deductive_bisect=False,
+                local_image=True,
+            )
+        hold_release.touch()
+        assert wait(client, hold_id)["status"] == "passed"
+        rows = {pr: wait(client, rid) for pr, rid in run_ids.items()}
+
+        for pr in (1, 2, 3):
+            assert rows[pr]["status"] == "passed", f"PR #{pr}: {rows[pr]}\n{_log_text(client, run_ids[pr])}"
+            assert rows[pr]["local_image"] is True
+            assert rows[pr]["local_image_id"] == IMAGE_ID
+        assert rows[4]["status"] == "failed"
+        assert rows[4]["exit_status"] == 125
+        assert rows[4]["failure_reason"] == "gate-failed"
+        assert rows[4]["local_image"] is True
+        assert rows[4]["local_image_id"] == IMAGE_ID
+        step_outcomes = [step["outcome"] for step in rows[1]["batch"]["steps"]]
+        assert step_outcomes == ["bisected", "published", "bisected", "published", "gate-failed"]
+        main_files = set(
+            subprocess.run(
+                [GIT, "-C", str(remote), "ls-tree", "--name-only", "refs/heads/main"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.split()
+        )
+        assert {"p1.txt", "p2.txt", "p3.txt"} <= main_files
+        assert "exit125.txt" not in main_files
+        broker_log = running.stderr_path.read_text(encoding="utf-8", errors="replace")
+        assert "AGCoord: incident:" not in broker_log
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_follower_local_image_unavailable_keeps_image_id_none_and_logs_incident(tmp_path: Path):
+    """After leader succeeds in IMAGE_V1, a follower failing build keeps local_image_id=None and logs an incident."""
+    from test_land_batch import _submit_hold
+
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_dockerfile_aware_fake_docker(
+            tmp_path,
+            variants={
+                "TOOLCHAIN_V2": (IMAGE_V2, ["PATH=/image/bin:/bin", "TOOLCHAIN_VER=v2"]),
+                "TOOLCHAIN_V1": (IMAGE_V1, ["PATH=/image/bin:/bin", "TOOLCHAIN_VER=v1"]),
+            },
+            fail_build_after={"TOOLCHAIN_V2": 1},
+        )
+        remote, _state_file, checkouts, gh_bin = _setup_local_image_prs(
+            tmp_path / "repo",
+            [
+                {"pr": 1, "branch": "feat/leader-v1", "files": {"leader.txt": "ok\n"}},
+                {
+                    "pr": 2,
+                    "branch": "feat/follower-v2-breaks",
+                    "files": {
+                        ".agcoord/Dockerfile": "FROM scratch\n# TOOLCHAIN_V2\n",
+                        "broken.txt": "fail-batch\n",
+                    },
+                },
+            ],
+            base_files={
+                ".agcoord/overflow.json": json.dumps({"dockerfile": ".agcoord/Dockerfile"}),
+                ".agcoord/Dockerfile": "FROM scratch\n# TOOLCHAIN_V1\n",
+            },
+        )
+        claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+        # Step 1 ([1, 2]): enters IMAGE_V2, fails due to broken.txt -> bisects.
+        # Step 2 ([1]): enters IMAGE_V1, passes and publishes PR #1.
+        # Step 3 ([2]): second TOOLCHAIN_V2 build fails during `build` BEFORE obtaining any image ID,
+        #               so follower ends local-image-unavailable with local_image_id=None.
+        gate = ["/bin/sh", "-c", "test ! -f /workspace/broken.txt"]
+        hold_dir = tmp_path / "hold"
+        hold_dir.mkdir()
+        hold_id, hold_release = _submit_hold(client, hold_dir, checkouts[1], "f-unavail")
+
+        r1 = client.submit_land(
+            "github", 1, gate,
+            checkout=str(checkouts[1]), label="leader v1 passes",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="fu1"),
+            overflow=False, gate_environment=[], deductive_bisect=False, local_image=True,
+        )
+        r2 = client.submit_land(
+            "github", 2, gate,
+            checkout=str(checkouts[2]), label="follower v2 build fails",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="fu2"),
+            overflow=False, gate_environment=[], deductive_bisect=False, local_image=True,
+        )
+        hold_release.touch()
+        assert wait(client, hold_id)["status"] == "passed"
+        row1 = wait(client, r1)
+        row2 = wait(client, r2)
+
+        assert row1["status"] == "passed", _log_text(client, r1)
+        assert row1["local_image"] is True
+        assert row1["local_image_id"] == IMAGE_V1
+
+        assert row2["status"] == "failed", _log_text(client, r2)
+        assert row2["exit_status"] == 125
+        assert row2["failure_reason"] == "local-image-unavailable"
+        assert row2["local_image"] is True
+        assert row2["local_image_id"] is None, (
+            f"follower that failed before image ID must not inherit leader's image ID: {row2}"
+        )
+        broker_log = running.stderr_path.read_text(encoding="utf-8", errors="replace")
+        assert "AGCoord: incident:" in broker_log
+        assert r2 in broker_log
+        assert "step build" in broker_log
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_batch_member_reuse_full_checks_image_id(tmp_path: Path):
+    """In a bisected batch, reuse_batch_member_gate reuses only when the follower's image ID matches."""
+    from test_land_batch import _submit_hold
+
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_dockerfile_aware_fake_docker(
+            tmp_path,
+            variants={
+                "v1": (IMAGE_V1, ["PATH=/image/bin:/bin", "TOOLCHAIN_VER=v1"]),
+                "v2": (IMAGE_V2, ["PATH=/image/bin:/bin", "TOOLCHAIN_VER=v2"]),
+            },
+            default_tag_variant="v1",
+        )
+        remote, _state_file, checkouts, gh_bin = _setup_local_image_prs(
+            tmp_path / "repo",
+            [
+                {"pr": 1, "branch": "feat/bad-leader-1", "files": {"bad.txt": "boom\n"}},
+                {"pr": 2, "branch": "feat/good-follower-hit", "files": {"hit.txt": "ok\n"}},
+                {"pr": 3, "branch": "feat/bad-leader-2", "files": {"bad.txt": "boom\n"}},
+                {"pr": 4, "branch": "feat/good-follower-miss", "files": {"miss.txt": "ok\n"}},
+            ],
+            base_files={
+                ".agcoord/overflow.json": json.dumps({"image": "toolchain:moving"}),
+            },
+        )
+        claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+        gate = [
+            "/bin/sh",
+            "-c",
+            'echo "MEMBER_GATE VER=$TOOLCHAIN_VER BAD=$(test -f /workspace/bad.txt && echo yes || echo no)" && '
+            "test ! -f /workspace/bad.txt",
+        ]
+
+        # Subcase A: Follower PR #2 has a matching full receipt in IMAGE_V1 -> batch-member reuse HIT!
+        full2 = client.submit(
+            gate, kind="full", checkout=str(checkouts[2]), label="full pr2 v1",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="bm-f2"),
+            overflow=False, gate_environment=[], local_image=True,
+        )
+        assert wait(client, full2)["local_image_id"] == IMAGE_V1
+
+        hold_a = tmp_path / "hold-a"
+        hold_a.mkdir()
+        hid_a, hrel_a = _submit_hold(client, hold_a, checkouts[1], "bm-a")
+        r1 = client.submit_land(
+            "github", 1, gate, checkout=str(checkouts[1]), label="bad leader 1",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="bm-l1"),
+            overflow=False, gate_environment=[], deductive_bisect=False, local_image=True,
+        )
+        r2 = client.submit_land(
+            "github", 2, gate, checkout=str(checkouts[2]), label="follower reuse hit",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="bm-l2"),
+            overflow=False, gate_environment=[], reuse_full=True, deductive_bisect=False,
+            local_image=True,
+        )
+        hrel_a.touch()
+        assert wait(client, hid_a)["status"] == "passed"
+        row1 = wait(client, r1)
+        row2 = wait(client, r2)
+        assert row1["status"] == "failed" and row1["failure_reason"] == "gate-failed"
+        assert row2["status"] == "passed", _log_text(client, r2)
+        assert row2["gate_run_id"] == full2
+        assert row2["local_image_id"] == IMAGE_V1
+        # PR #2's solo step reused full2 without running the gate a third time!
+        reused_steps = [
+            step for step in row2["batch"]["steps"] if step.get("gate_reused_from") == full2
+        ]
+        assert len(reused_steps) == 1
+
+        # Subcase B: Follower PR #4 has a full receipt in IMAGE_V1, then image updates to IMAGE_V2
+        # -> batch-member reuse MISS, runs gate in IMAGE_V2 and publishes with IMAGE_V2!
+        for pr, br in ((3, "feat/bad-leader-2"), (4, "feat/good-follower-miss")):
+            _git(checkouts[pr], "fetch", "origin", "main")
+            _git(checkouts[pr], "merge", "--no-ff", "-m", "sync main", "origin/main")
+            _git(checkouts[pr], "push", "origin", br)
+        full4 = client.submit(
+            gate, kind="full", checkout=str(checkouts[4]), label="full pr4 v1",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="bm-f4"),
+            overflow=False, gate_environment=[], local_image=True,
+        )
+        assert wait(client, full4)["local_image_id"] == IMAGE_V1
+
+        (tool_dir / "active-tag").write_text("v2", encoding="utf-8")
+        hold_b = tmp_path / "hold-b"
+        hold_b.mkdir()
+        hid_b, hrel_b = _submit_hold(client, hold_b, checkouts[3], "bm-b")
+        r3 = client.submit_land(
+            "github", 3, gate, checkout=str(checkouts[3]), label="bad leader 2",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="bm-l3"),
+            overflow=False, gate_environment=[], deductive_bisect=False, local_image=True,
+        )
+        r4 = client.submit_land(
+            "github", 4, gate, checkout=str(checkouts[4]), label="follower reuse miss v2",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="bm-l4"),
+            overflow=False, gate_environment=[], reuse_full=True, deductive_bisect=False,
+            local_image=True,
+        )
+        hrel_b.touch()
+        assert wait(client, hid_b)["status"] == "passed"
+        row3 = wait(client, r3)
+        row4 = wait(client, r4)
+        assert row3["status"] == "failed" and row3["failure_reason"] == "gate-failed"
+        assert row4["status"] == "passed", _log_text(client, r4)
+        assert row4["gate_run_id"] is None, "batch member must not reuse receipt from old image ID"
+        assert row4["local_image_id"] == IMAGE_V2
+        assert "MEMBER_GATE VER=v2 BAD=no\n" in _log_text(client, r4)
     finally:
         running.stop()
 

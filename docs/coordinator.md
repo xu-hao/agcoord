@@ -1592,17 +1592,31 @@ them.
 
 #### Running local jobs in an unpacked image (`agc run --local-image`)
 
-`agc run --local-image` runs a local check inside the unpacked copy of the repository's declared
-toolchain image (`.agcoord/overflow.json`) using `/usr/bin/bwrap`. The broker wraps the submitted
-command through the AGCoord local-image executor (`python -m agcoord.local_image`), which prepares
-and checks the image through the image store, marks it in-use for the job's lifetime, and replaces
-itself with Bubblewrap. Because the sandboxed job remains an ordinary child of its worker, CPU,
-memory, process, scratch, and inode claims, cancellation, and preemption act on it exactly as on a
-native job and leave no process, mount, or scratch behind.
+`agc run`, `agc full`, and `agc land` can run a local job inside the unpacked copy of the
+repository's declared toolchain image (`.agcoord/overflow.json`) using `/usr/bin/bwrap`, either
+by declaring `local_image = true` in `[gate]` or `[run]` of `agcoord.toml` (`[tool.agcoord]`) or
+by passing `--local-image` on the command line (and `--no-local-image` to override a repository
+default and run one job natively). The broker wraps the submitted command through the AGCoord
+local-image executor (`python -m agcoord.local_image`), which prepares and checks the image
+through the image store, marks it in-use for the job's lifetime, and runs the command inside
+Bubblewrap. For `agc land`, the land worker itself stays native (because it needs Git and forge
+credentials); only its gate invocation — including every batch slice and bisection step — runs
+through the local-image executor, resolving the image from the exact tree being gated so a PR or
+batch that modifies `.agcoord/Dockerfile` or `.agcoord/overflow.json` is gated in the changed
+image. Because the sandboxed job remains an ordinary child of its worker, CPU, memory, process,
+scratch, and inode claims, cancellation, and preemption act on it exactly as on a native job and
+leave no process, mount, or scratch behind.
 
-- **Required claims and declaration:** `--local-image` requires a valid `.agcoord/overflow.json`
-  and a bounded scratch claim (`tmpfs` or `project-quota`) for `/tmp`. Submissions missing either
-  are refused before entering the queue, naming what to claim.
+- **Independent of `no_overflow`:** `local_image = true` controls only how a job executes when
+  placed on this machine and does not disable overflow pools. Without `no_overflow = true` (or
+  `--no-overflow`), eligible jobs may still overflow to a configured pool when this machine is
+  busy; an overflow-placed run reports `local_image: false`, `local_image_id: null`, and
+  `Execution: overflow (<pool>)`. Combining explicit `--local-image` with `--runtime` selectors
+  that exclude `local` is refused (`local-image-placement-conflict`).
+- **Required claims and declaration:** `--local-image` (or `local_image = true`) requires a valid
+  `.agcoord/overflow.json`, a local runtime advertising capability `userns`, and a bounded
+  scratch claim (`tmpfs` or `project-quota`) for `/tmp`. Submissions missing any of these are
+  refused before entering the queue, naming what to claim.
 - **Process and mount contract:**
   - The unpacked root filesystem is mounted **read-only** at `/`. Until writable overlays are added
     in a later step, the image is read-only outside `/workspace` and `/tmp`, so tools that write to
@@ -1615,8 +1629,10 @@ native job and leave no process, mount, or scratch behind.
   - Image `Env`, `User` (mapped to the broker's user), `WorkingDir` (default `/workspace`),
     `umask 0077`, `no_new_privs`, minimal `/dev`, host `/proc`, read-only `/sys`,
     `/etc/resolv.conf`, and `/etc/hosts` are applied.
-  - `PATH` and `HOME` always come from the image, never the submitter. No `AGCOORD_*` environment
-    variables and no broker control socket are exposed inside the image.
+  - Only declared variables enter the image from the submitter (`[run] environment` for checks,
+    `[gate] environment` for `full` and `land` gates); when undeclared, no submitter variables
+    enter. `PATH` and `HOME` always come from the image even if listed. No `AGCOORD_*`
+    environment variables and no broker control socket are exposed inside the image.
 - **Differences from overflow pools that remain:** host kernel and processor, the host's network,
   host processes visible in `/proc`, no container `HOSTNAME`, ignored files present in the local
   checkout, read-only image files outside `/workspace` and `/tmp`, and no nested Bubblewrap /
@@ -1627,7 +1643,9 @@ native job and leave no process, mount, or scratch behind.
   `failure_reason=local-image-unavailable`, emitting an `AGCoord: incident:` line naming the
   failing step in both the job log and the broker journal. The command never falls back to native
   execution. The broker learns this via a stage report, so a command's own exit status 125 inside
-  the image is not misclassified as `local-image-unavailable`.
+  the image is not misclassified as `local-image-unavailable`, and a land preflight refusal
+  (`head-changed`, `stale-main`, `pr-not-ready`, `merge-error`, `avoided-commit`) keeps its own
+  reason.
 - **Broker compatibility:** an older broker that does not advertise local-image support is refused
   cleanly by the client (`broker-local-image-unsupported`) rather than silently running natively.
 - **Visibility:** `agc show`, `agc --json show`, `agc --json list`, and `agc tui` report whether a
@@ -2207,7 +2225,9 @@ The only top-level tables are `gate` and `run`, and every key is optional.
 | --- | --- |
 | `[gate] command` | The gate for `agc full` and `agc land` when the command line gives none. A list is used as written. A string is split with Python's `shlex.split`; no shell interprets it, so pipes, `&&`, variables, and globs need an explicit `["bash", "-ec", "..."]`. It must name an executable. |
 | `[gate] docs_command` | The repository's documentation-only gate, in the same two forms. `agc` validates it and prints it from `agc repo-config` for people and tools that choose it; no `agc` submission selects it. |
-| `[gate] environment` | The [declared gate environment](#declared-gate-environment): a list of variable names, the only ones a `full` or `land` gate on this machine receives from the submitter. Absent, the gate receives the submitter's whole environment. |
+| `[gate] environment` | The [declared gate environment](#declared-gate-environment): a list of variable names, the only ones a `full` or `land` gate on this machine receives from the submitter. Absent, a native gate receives the submitter's whole environment, whereas a local-image gate receives no submitter variables (`PATH`, `HOME`, and `AGCOORD_*` never enter a local image even when listed). |
+| `[run] environment` | Variable names a local-image check (`agc run` with `local_image = true` or `--local-image`) receives from the submitter. `PATH` and `HOME` always come from the image even if listed, and `AGCOORD_*` is never exposed inside the image. Ignored for native `agc run`. |
+| `local_image` (`[gate]`, `[run]`) | `true` runs local jobs in the repository's unpacked `.agcoord/overflow.json` image with Bubblewrap unless `--no-local-image` is passed on the command line. `false` or absent keeps local runs native unless `--local-image` is passed. Independent of `no_overflow`. |
 | `no_overflow` (`[gate]`, `[run]`) | `true` submits as if `--no-overflow` were passed whenever neither `--overflow` nor `--no-overflow` is on the command line. `false` or absent keeps the ordinary [overflow default](#repository-opt-in-and-the-job-image). |
 | `require_capabilities` (`[gate]`, `[run]`) | Capabilities added to those from `--require-capability`. The command line cannot remove one. |
 | `[run] allow_undeclared_resources` | Defaults to `true`. `false` makes `agc run` refuse a claim on a name that `[run.resources]` does not declare. A rule there may then require only declared names. |
@@ -2246,10 +2266,13 @@ These rules only shape the request. The broker still checks every merged claim a
 configured capacities and bindings.
 
 When `agc full` or `agc land` gets no worker command (nor, for `full`, `--script`), it submits
-`[gate] command`; a command on the command line replaces it. The resource rules, `no_overflow`,
-and `require_capabilities` apply either way. `agc run` always needs its own command. Selecting
-only overflow runtimes with `--runtime` conflicts with a `no_overflow = true` default as it does
-with the flag; pass `--overflow` to override the default.
+`[gate] command`; a command on the command line replaces it. The resource rules, `local_image`,
+`no_overflow`, and `require_capabilities` apply either way. `agc run` always needs its own
+command. Pass `--no-local-image` to override `local_image = true` for one native submission, or
+`--local-image` to opt one submission into the image; passing both is refused. Selecting only
+overflow runtimes with `--runtime` conflicts with a `no_overflow = true` default as it does with
+the flag (pass `--overflow` to override); it disables a `local_image = true` default from the
+file, while combining it with explicit `--local-image` is refused (`local-image-placement-conflict`).
 
 The file is applied by the `agc` command alone, once, when it submits. The broker receives an
 ordinary command, claim set, and placement selection, plus the names of a
@@ -2350,16 +2373,27 @@ broker validates again (`broker-submission-invalid`) and never passes to a job. 
 than this key ignores it and runs the gate with the whole environment, so upgrade the client
 and the host broker together.
 
-When there is no declaration, `agc full` and `agc land` warn once on standard error that
+When there is no declaration, native `agc full` and `agc land` warn once on standard error that
 lands from different shells or worktrees do not batch. The warning also applies to a
-detached or JSON submission. An explicit empty list counts as a declaration.
+detached or JSON submission. An explicit empty list counts as a declaration, and local-image
+gates omit the warning because they never inherit undeclared submitter variables (`PATH` and
+`HOME` always come from the image, so no host gate `PATH` is needed).
 
 ### Making lands batch
 
-Build the gate's dependencies **inside the gate checkout**, from the lock file in the
-tree being gated. Have the gate script synchronize a checkout-local environment to that
-lock on every run, including when a warm checkout already has one. This lets a batch
-test a dependency change from any member without relying on a submitter's virtual environment.
+Two approaches let queued lands share a gate across different worktrees and shells:
+
+1. **Run gates in the repository's unpacked image (`[gate] local_image = true`):** declare the
+   toolchain in `.agcoord/overflow.json`, set `local_image = true` under `[gate]` with a bounded
+   scratch default (`tmpfs` or `project-quota`), and list only stable non-`PATH`/non-`HOME`
+   variables in `[gate] environment` (or omit it). Because `PATH`, `HOME`, `PWD`, and
+   `VIRTUAL_ENV` never enter the image, lands from different worktrees and shells batch
+   automatically without a host gate `PATH`, and a batch changing `.agcoord/Dockerfile` runs its
+   gate in the changed image.
+2. **Native gates:** build the gate's dependencies **inside the gate checkout**, from the lock
+   file in the tree being gated. Have the gate script synchronize a checkout-local environment to
+   that lock on every run, including when a warm checkout already has one. This lets a batch
+   test a dependency change from any member without relying on a submitter's virtual environment.
 
 This example assumes the only stable shell input the script needs is `HOME`.
 
@@ -2785,13 +2819,20 @@ only when its gate would receive exactly the submitter variables the leader's ga
 No request is ever gated under another member's environment. The broker compares, for the
 candidate and the leader:
 
-- when the request carries a [declared gate environment](#declared-gate-environment): the
-  sorted list of declared names, and the value of each declared name, where an unset name
-  differs from an empty one. Two requests that declare different lists never share a gate,
-  even with equal values, and a declared request never shares one with an undeclared request.
-  This holds on this machine and in an overflow pool, whose container receives a subset of
-  the declared names;
-- otherwise: the whole captured environment, name by name.
+- when the request runs locally in a [local image](#running-local-jobs-in-an-unpacked-image-agc-run---local-image):
+  only the declared `[gate] environment` names excluding `PATH`, `HOME`, and `AGCOORD_*` (empty
+  when `[gate] environment` is omitted), and their values. Submitter `PATH`, `HOME`, `PWD`,
+  `VIRTUAL_ENV`, and other undeclared variables are ignored, and no host gate `PATH` is added.
+  A native land and a local-image land never share a gate (the waiting land records
+  `execution mode differs (local image vs native)`). The image itself is resolved from the
+  merged tree being gated for each batch or bisection slice;
+- when the request runs natively or in an overflow pool and carries a
+  [declared gate environment](#declared-gate-environment): the sorted list of declared names,
+  and the value of each declared name, where an unset name differs from an empty one. Two
+  requests that declare different lists never share a gate, even with equal values, and a
+  declared request never shares one with an undeclared request. This holds on this machine and
+  in an overflow pool, whose container receives a subset of the declared names;
+- otherwise (an undeclared native or overflow gate): the whole captured environment, name by name.
 
 Variables that AGCoord always sets or consumes itself are left out of the whole-environment
 comparison, because the submitter's value never reaches a gate: the admission context,
@@ -2830,6 +2871,7 @@ which describes what currently prevents admission.
 | Reason | What to check |
 | --- | --- |
 | `gate environment differs (…)` | Compare the declarations and named inputs. Only names appear, never values. The broker shows up to 16 sorted names of at most 64 ASCII letters, digits or underscores each. An ellipsis marks omissions. |
+| `execution mode differs (local image vs native)` | One land opted into `local_image` and the other runs natively; they never share a gate. |
 | `gate command differs` | Compare the normalized commands. |
 | `resource envelope differs` | Check that the leader covers the claims, resource contracts and runtime requirements. |
 | `merge or readiness screening failed` | Check the request's state, head, mergeability, target synchronization, avoided commits and queue conflicts. |
@@ -2888,8 +2930,12 @@ verdict the durable record already holds. A candidate must satisfy every one of:
 - an identical gate environment, by the
   [same comparison that forms a batch](#one-gate-environment-per-batch): a verdict reached
   under `GATE_MODE=lenient` is not reused by a land submitted with `GATE_MODE=strict` when the
-  repository declares `GATE_MODE`, and an undeclared repository reuses only a receipt from an
-  identical shell. A receipt recorded by a broker that kept no digest is never reused;
+  repository declares `GATE_MODE`, and an undeclared native repository reuses only a receipt
+  from an identical shell. A receipt recorded by a broker that kept no digest is never reused;
+- matching execution mode and image content ID: a native land never reuses a local-image
+  `full` receipt, a local-image land never reuses a native `full` receipt, and a local-image
+  land resolves the image content ID of the tree being gated and requires the `full` receipt's
+  recorded `local_image_id` to match it exactly;
 - `finished_at` no older than `land_gate_reuse_max_age`.
 
 On a hit the row moves to `gating` with gate exit status `0`, its `gate_run_id` names the receipt,

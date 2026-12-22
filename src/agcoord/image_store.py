@@ -44,6 +44,8 @@ from .overflow_image import (
     RepositoryOverflow,
     build_toolchain,
     container_tool,
+    load_repository_config,
+    repository_root,
 )
 from .queue import CoordinatorError, _process_start_token, _same_process
 
@@ -684,6 +686,14 @@ class ImageStore:
         finally:
             self._held_locks.discard(name)
             os.close(descriptor)
+
+
+def resolve_image_id(checkout: Path, *, timeout: float = TIME_LIMIT) -> str:
+    """Resolve the 64-hex content ID of the toolchain image declared in ``checkout``."""
+    root = repository_root(checkout)
+    config = load_repository_config(root)
+    tool = container_tool()
+    return _obtain(tool, root, config, _Deadline(timeout)).id
 
 
 def _obtain(

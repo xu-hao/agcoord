@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 /// local-image executor (`python -m agcoord.local_image`).
 pub const PYTHON_ENV: &str = "_AGCOORD_LOCAL_IMAGE_PYTHON";
 
+/// Internal submission variable carrying the sorted JSON list of declared submitter
+/// environment names for a local-image check (`[run] environment`).
+pub const ENVIRONMENT_ENV: &str = "_AGCOORD_LOCAL_IMAGE_ENVIRONMENT";
+
 /// Terminal failure reason when preparing or entering the unpacked image fails.
 pub const FAILURE_REASON: &str = "local-image-unavailable";
 
@@ -299,6 +303,29 @@ pub fn record_stage(
     }
 }
 
+pub fn record_reused(
+    connection: &Connection,
+    run_id: &str,
+    image_id: &str,
+    now: &str,
+) -> Result<()> {
+    ensure_schema(connection)?;
+    connection
+        .execute(
+            "INSERT INTO run_local_images (run_id, image_id, stage, stage_at, failed_step, failed_detail)
+             VALUES (?1, ?2, 'enter', ?3, NULL, NULL)
+             ON CONFLICT(run_id) DO UPDATE SET
+                 image_id = excluded.image_id,
+                 stage = 'enter',
+                 stage_at = excluded.stage_at,
+                 failed_step = NULL,
+                 failed_detail = NULL",
+            params![run_id, image_id, now],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
 pub fn forget_cleared(connection: &Connection) -> Result<()> {
     if !schema_present(connection)? {
         return Ok(());
@@ -396,5 +423,36 @@ mod tests {
         assert_eq!(reset.image_id, None);
         assert_eq!(reset.stage, None);
         assert_eq!(reset.failed_step, None);
+    }
+
+    #[test]
+    fn record_reused_populates_image_id_and_stage() {
+        let conn = test_conn();
+        let img_a = "a".repeat(64);
+        let img_b = "b".repeat(64);
+        record_requested(&conn, "land-1").unwrap();
+
+        record_reused(&conn, "land-1", &img_a, "2026-12-21T00:00:01Z").unwrap();
+        let leader = load(&conn, "land-1").unwrap().unwrap();
+        assert_eq!(leader.image_id.as_deref(), Some(img_a.as_str()));
+        assert_eq!(leader.stage.as_deref(), Some("enter"));
+        assert_eq!(leader.failed_step, None);
+
+        // Reuse on a later step updates image_id cleanly.
+        record_reused(&conn, "land-1", &img_b, "2026-12-21T00:00:02Z").unwrap();
+        let updated = load(&conn, "land-1").unwrap().unwrap();
+        assert_eq!(updated.image_id.as_deref(), Some(img_b.as_str()));
+        assert_eq!(updated.stage.as_deref(), Some("enter"));
+    }
+
+    #[test]
+    fn schema_absent_reads_and_resets_are_noop_for_upgraded_spools() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE runs (run_id TEXT PRIMARY KEY);")
+            .unwrap();
+        assert_eq!(load(&conn, "run-1").unwrap(), None);
+        assert!(load_many(&conn, ["run-1"]).unwrap().is_empty());
+        reset_attempt(&conn, "run-1").unwrap();
+        forget_cleared(&conn).unwrap();
     }
 }

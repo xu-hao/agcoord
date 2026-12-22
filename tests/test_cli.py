@@ -1151,6 +1151,37 @@ def test_overflow_options_are_mutually_exclusive(kind):
 
 
 @pytest.mark.parametrize("kind", ["run", "full", "land"])
+@pytest.mark.parametrize(
+    "option, expected",
+    [(None, False), ("--local-image", True), ("--no-local-image", False)],
+)
+def test_submission_local_image_options_reach_client(fake_client, tmp_path, kind, option, expected):
+    arguments = [kind] + (["123"] if kind == "land" else [])
+    arguments += ["--label", "local image option", "--checkout", str(tmp_path)]
+    if option:
+        arguments.append(option)
+    arguments += ["--", "true"]
+    cli.run(_args(*arguments), out=StringIO())
+    entry = fake_client["landed"][-1][3] if kind == "land" else fake_client["submitted"][-1][1]
+    assert entry["local_image"] is expected
+
+
+@pytest.mark.parametrize("kind", ["run", "full", "land"])
+def test_local_image_options_are_mutually_exclusive(kind):
+    arguments = [kind] + (["123"] if kind == "land" else [])
+    with pytest.raises(SystemExit):
+        _args(
+            *arguments,
+            "--label",
+            "conflicting local image",
+            "--local-image",
+            "--no-local-image",
+            "--",
+            "true",
+        )
+
+
+@pytest.mark.parametrize("kind", ["run", "full", "land"])
 def test_runtime_and_capability_selectors_reach_client(fake_client, tmp_path, kind):
     arguments = [kind] + (["123"] if kind == "land" else [])
     arguments += [

@@ -82,7 +82,8 @@ The [repository opt-in and image contract](coordinator.md#repository-opt-in-and-
 defines valid paths, context, source selection, and image behavior.
 
 To build the declared image and look at its files before you register a pool, unpack it on this
-machine, or run one check directly inside the unpacked image with `--local-image`:
+machine, or run checks and gates directly inside the unpacked image with `--local-image` (or
+`local_image = true` under `[gate]` / `[run]` in `agcoord.toml`):
 
 ```bash
 agc image prepare
@@ -90,11 +91,17 @@ agc image list
 agc run --local-image --label "Smoke test in local image" --resource cpu=1 --resource tmpfs=1073741824 --resource tmpfs_inodes=65536 --resource memory=2147483648 -- python3 --version
 ```
 
-The first command prints the directory that holds the files. `--local-image` requires a bounded
-scratch claim (`tmpfs` or `project-quota`) for `/tmp`, mounts the unpacked image read-only outside
-`/workspace` and `/tmp`, hides `.git`, and takes `PATH` and `HOME` from the image. Differences that
-remain from overflow pools (host kernel, processor, network, host `/proc`, no `HOSTNAME`, local
-ignored files, read-only rootfs outside `/workspace` and `/tmp`, and no nested Bubblewrap / user
+The first command prints the directory that holds the files. `--local-image` (and
+`local_image = true`) works on `agc run`, `agc full`, and `agc land` (pass `--no-local-image`
+to override a repository default and run one job natively), stays independent of `no_overflow`,
+requires a bounded scratch claim (`tmpfs` or `project-quota`) for `/tmp`, mounts the unpacked
+image read-only outside `/workspace` and `/tmp`, hides `.git`, and takes `PATH` and `HOME` from
+the image (even if listed in `[gate] environment` or `[run] environment`). For `agc land`, the
+land worker itself stays native for Git and forge access while its gate — including every batch
+and bisection slice — runs in the image resolved from the tree being gated, allowing lands from
+different worktrees and shells to batch without a host gate `PATH`. Differences that remain from
+overflow pools (host kernel, processor, network, host `/proc`, no `HOSTNAME`, local ignored
+files, read-only rootfs outside `/workspace` and `/tmp`, and no nested Bubblewrap / user
 namespaces inside the image until a later step) are documented under
 [unpacked repository images](coordinator.md#unpacked-repository-images).
 

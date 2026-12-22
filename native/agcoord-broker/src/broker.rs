@@ -6,14 +6,16 @@ use crate::platform::{
     signal_process_group, worker_identity_conflicts,
 };
 use crate::store::{
-    LAND_GATE_ENVIRONMENT_ENV, LiveSchedulerState, OVERFLOW_GATE_ENVIRONMENT_ENV, Paths, RunRecord,
-    configured_preempt_after, configured_stop_grace, connect, has_running_work_to_stop,
-    initialize_native, load_live_runs, load_live_scheduler_state, load_run, load_running_state,
-    load_runs, local_allocations, local_blockers, maintain_child_cpu_leases, maintenance_record,
+    GateEnvironmentMode, LAND_GATE_ENVIRONMENT_ENV, LiveSchedulerState,
+    OVERFLOW_GATE_ENVIRONMENT_ENV, Paths, RunRecord, configured_preempt_after,
+    configured_stop_grace, connect, has_running_work_to_stop, initialize_native, load_live_runs,
+    load_live_scheduler_state, load_run, load_running_state, load_runs, local_allocations,
+    local_blockers, local_image_declared_names, maintain_child_cpu_leases, maintenance_record,
     map_database_error, mark_maintenance_drained, narrow_gate_environment, now,
-    parse_gate_environment, parse_land_options, publication_failure_reason,
-    reconcile_batch_on_leader_exit, record_gate_environment, retry_pending_batch_logs,
-    select_land_batch_candidates, starving_row, validate_child_cpu_leases, within_busy_bound,
+    parse_gate_environment, parse_land_options, parse_local_image_environment,
+    publication_failure_reason, reconcile_batch_on_leader_exit, record_gate_environment,
+    retry_pending_batch_logs, select_land_batch_candidates, starving_row,
+    validate_child_cpu_leases, within_busy_bound,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
 use crate::{cgroup, overflow, preempt, project_quota, resources, socket};
@@ -191,6 +193,8 @@ impl Broker {
         run: &RunRecord,
         pool: Option<&Pool>,
     ) -> Result<Vec<String>> {
+        let is_local_image =
+            pool.is_none() && crate::local_image::load(connection, &run.run_id)?.is_some();
         let submitted = match pool {
             Some(pool) => {
                 let mut command = pool.executor.clone();
@@ -198,7 +202,7 @@ impl Broker {
                 command.extend(run.command.clone());
                 command
             }
-            None if crate::local_image::load(connection, &run.run_id)?.is_some() => {
+            None if is_local_image => {
                 let python = run
                     .environment
                     .get(crate::local_image::PYTHON_ENV)
@@ -209,6 +213,13 @@ impl Broker {
                             "local-image executor Python is missing or no longer an absolute file",
                         )
                     })?;
+                let declared = match run.kind.as_str() {
+                    "check" => parse_local_image_environment(&run.environment)?.unwrap_or_default(),
+                    "full" | "land" => {
+                        parse_gate_environment(&run.environment)?.unwrap_or_default()
+                    }
+                    _ => BTreeSet::new(),
+                };
                 let mut command = vec![
                     python.clone(),
                     "-m".to_owned(),
@@ -219,8 +230,12 @@ impl Broker {
                     self.paths.state_dir.to_string_lossy().into_owned(),
                     "--checkout".to_owned(),
                     run.checkout.to_string_lossy().into_owned(),
-                    "--".to_owned(),
                 ];
+                for name in local_image_declared_names(&declared) {
+                    command.push("--env".to_owned());
+                    command.push(name);
+                }
+                command.push("--".to_owned());
                 command.extend(run.command.clone());
                 command
             }
@@ -276,6 +291,9 @@ impl Broker {
             })?,
         ]);
         command.extend(land_request_options(run)?);
+        if is_local_image {
+            command.push("--local-image".to_owned());
+        }
         let target_runtime = pool.map_or_else(|| self.local_runtime.clone(), Pool::runtime);
         let (max_batch_size, candidates, screened) =
             select_land_batch_candidates(&self.paths, connection, run, &target_runtime)?;
@@ -1275,8 +1293,18 @@ impl Broker {
             let executor_failed =
                 placed && completed.is_none() && overflow::executor_failed(&run, exit_status);
             let local_image_failed = if !placed && completed.is_none() {
-                crate::local_image::load(connection, &run.run_id)?
-                    .filter(|record| record.stage.as_deref() != Some("enter"))
+                crate::local_image::load(connection, &run.run_id)?.filter(|record| {
+                    if record.stage.as_deref() == Some("enter") {
+                        return false;
+                    }
+                    if run.kind == "land" {
+                        run.phase != "publishing"
+                            && (record.failed_step.is_some()
+                                || (run.phase == "gating" && run.gate_run_id.is_none()))
+                    } else {
+                        true
+                    }
+                })
             } else {
                 None
             };
@@ -1387,8 +1415,18 @@ impl Broker {
         let run = load_run(connection, &run.run_id)?;
         let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
         let local_image_failed = if !placed && completed.is_none() {
-            crate::local_image::load(connection, &run.run_id)?
-                .filter(|record| record.stage.as_deref() != Some("enter"))
+            crate::local_image::load(connection, &run.run_id)?.filter(|record| {
+                if record.stage.as_deref() == Some("enter") {
+                    return false;
+                }
+                if run.kind == "land" {
+                    run.phase != "publishing"
+                        && (record.failed_step.is_some()
+                            || (run.phase == "gating" && run.gate_run_id.is_none()))
+                } else {
+                    true
+                }
+            })
         } else {
             None
         };
@@ -3183,19 +3221,30 @@ impl Broker {
                 )
             })?;
         // A gate whose repository declares its environment receives only those submitter
-        // variables. On this machine a full gate is the worker itself, while a land worker
-        // keeps the whole environment for its Git and forge commands and is handed the
-        // gate's. In a pool the executor keeps the whole environment, which holds its own
-        // credentials, and is told the declared names so that it passes on no others.
+        // variables. On this machine a native full gate is the worker itself, while a land
+        // worker keeps the whole environment for its Git and forge commands and is handed
+        // the gate's. In an overflow pool or a local image, the executor keeps the host
+        // environment (for container tools and credentials) and is told the declared names
+        // so that it passes on no others.
         let declared_gate = match current.kind.as_str() {
             "full" | "land" => parse_gate_environment(&current.environment)?,
             _ => None,
         };
-        let local_gate_path = pool.is_none().then_some(self.paths.gate_path.as_str());
-        let narrowed = declared_gate
-            .as_ref()
-            .filter(|_names| pool.is_none())
-            .map(|names| narrow_gate_environment(&current.environment, names, local_gate_path));
+        let is_local_image =
+            pool.is_none() && crate::local_image::load(&connection, &current.run_id)?.is_some();
+        let gate_mode = if pool.is_some() {
+            GateEnvironmentMode::OverflowPool
+        } else if is_local_image {
+            GateEnvironmentMode::LocalImage
+        } else {
+            GateEnvironmentMode::NativeLocal(self.paths.gate_path.as_str())
+        };
+        let narrowed = match (declared_gate.as_ref(), gate_mode) {
+            (Some(names), GateEnvironmentMode::NativeLocal(gate_path)) => Some(
+                narrow_gate_environment(&current.environment, names, Some(gate_path)),
+            ),
+            _ => None,
+        };
         let mut memory_environment = BTreeMap::new();
         if pool.is_some() {
             crate::overflow_memory::environment(
@@ -3297,7 +3346,7 @@ impl Broker {
             }
         };
         if matches!(current.kind.as_str(), "full" | "land") {
-            record_gate_environment(&connection, &current, local_gate_path)?;
+            record_gate_environment(&connection, &current, gate_mode)?;
         }
         crate::local_image::reset_attempt(&connection, &current.run_id)?;
         let worker_command = self.worker_command(&connection, &current, pool)?;

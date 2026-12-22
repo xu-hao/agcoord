@@ -606,6 +606,24 @@ class _BatchMember:
     title: str = ""
 
 
+def _resolve_local_image_id(checkout: Path, *, err: TextIO | None = None) -> str | None:
+    """Resolve the 64-hex content ID for ``checkout``'s declared image, or None on error."""
+    from .image_store import resolve_image_id
+    from .overflow_image import ExecutorError
+
+    try:
+        return resolve_image_id(checkout)
+    except (ExecutorError, OSError, subprocess.TimeoutExpired) as exc:
+        if err is not None:
+            print(
+                f"Land coordinator: cannot resolve local image ID for --reuse-full ({exc}); "
+                "running gate instead",
+                file=err,
+                flush=True,
+            )
+        return None
+
+
 class _BatchRunner:
     """Coordinate batch formation, combined gating, atomic publication, and binary bisect."""
 
@@ -622,6 +640,7 @@ class _BatchRunner:
         publisher: MergePublisher,
         out: TextIO,
         err: TextIO,
+        local_image: bool = False,
     ) -> None:
         self.client = client
         self.leader_run_id = leader_run_id
@@ -633,9 +652,28 @@ class _BatchRunner:
         self.publisher = publisher
         self.out = out
         self.err = err
+        self.local_image = local_image
         self.leader_cancelled = False
         self.batch_aborted = False
         self.leader_outcome: tuple[int, int | None] | None = None
+
+    def _slice_local_image_entered(self, members: list[_BatchMember]) -> bool:
+        """Whether the broker recorded ``stage == "enter"`` for every member of this slice."""
+        if not self.local_image or not members:
+            return False
+        try:
+            payload = self.client.batch_status(
+                self.leader_run_id,
+                worker_pid=self.worker_pid,
+            )
+        except Exception:
+            return False
+        stages = {
+            str(entry["run_id"]): entry.get("local_image_stage")
+            for entry in payload.get("members", ())
+            if isinstance(entry, dict) and "run_id" in entry
+        }
+        return all(stages.get(member.run_id) == "enter" for member in members)
 
     def _poll_cancellations(
         self, members: list[_BatchMember]
@@ -1251,17 +1289,25 @@ class _BatchRunner:
             self.checkout, t0_sha, merged[0][0].expected_head_sha
         ):
             singleton = merged[0][0]
-            if singleton.is_leader:
-                reused_source = self.client.reuse_gate(
-                    self.leader_run_id,
-                    worker_pid=self.worker_pid,
-                )
-            else:
-                reused_source = self.client.reuse_batch_member_gate(
-                    self.leader_run_id,
-                    member_run_id=singleton.run_id,
-                    worker_pid=self.worker_pid,
-                )
+            reuse_image_id: str | None = None
+            can_check_reuse = True
+            if self.local_image:
+                reuse_image_id = _resolve_local_image_id(self.checkout, err=self.err)
+                can_check_reuse = reuse_image_id is not None
+            if can_check_reuse:
+                if singleton.is_leader:
+                    reused_source = self.client.reuse_gate(
+                        self.leader_run_id,
+                        worker_pid=self.worker_pid,
+                        image_id=reuse_image_id,
+                    )
+                else:
+                    reused_source = self.client.reuse_batch_member_gate(
+                        self.leader_run_id,
+                        member_run_id=singleton.run_id,
+                        worker_pid=self.worker_pid,
+                        image_id=reuse_image_id,
+                    )
 
         if reused_source is not None:
             parsed_attribution = None
@@ -1356,7 +1402,35 @@ class _BatchRunner:
                 target_branch, t0_sha, merged, step=step, dropped=dropped
             )
 
-        if gate_status in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+        if gate_status in {EXIT_NOT_STARTED, EXIT_NO_VERDICT} and not (
+            self.local_image
+            and gate_status == EXIT_NO_VERDICT
+            and self._slice_local_image_entered([member for member, _tree in merged])
+        ):
+            if (
+                self.local_image
+                and gate_status == EXIT_NO_VERDICT
+                and self.leader_outcome is not None
+                and all(not member.is_leader for member, _tree in merged)
+            ):
+                try:
+                    self.client.record_batch_step(
+                        self.leader_run_id,
+                        worker_pid=self.worker_pid,
+                        step=step,
+                        gate_exit_status=gate_status,
+                        outcome="interrupted",
+                    )
+                except Exception:
+                    pass
+                for member, _tree in merged:
+                    self._finalize_member(
+                        member,
+                        gate_status,
+                        "local-image-unavailable",
+                        gate_status,
+                    )
+                return False
             for member, _tree in merged:
                 if member.is_leader:
                     try:
@@ -1773,6 +1847,7 @@ def _execute_batch_if_applicable(
         publisher=publisher,
         out=sys.stdout,
         err=sys.stderr,
+        local_image=bool(getattr(args, "local_image", False)),
     )
     runner.bisect_and_land(target_branch, batch_members)
     if runner.leader_cancelled:
@@ -1795,6 +1870,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-target-sync", action="store_true")
     parser.add_argument("--reuse-full", action="store_true")
     parser.add_argument("--no-deductive-bisect", action="store_true")
+    parser.add_argument("--local-image", action="store_true")
     parser.add_argument("--avoid", action="append", default=[])
     parser.add_argument("--batch-max-size", type=int, default=None)
     parser.add_argument("--batch-candidates-json", default=None)
@@ -1912,7 +1988,19 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         def reuse_gate() -> str | None:
-            return client.reuse_gate(args.run_id, worker_pid=os.getpid())
+            image_id: str | None = None
+            if args.local_image:
+                image_id = _resolve_local_image_id(
+                    Path(args.checkout).expanduser().resolve(),
+                    err=sys.stderr,
+                )
+                if image_id is None:
+                    return None
+            return client.reuse_gate(
+                args.run_id,
+                worker_pid=os.getpid(),
+                image_id=image_id,
+            )
 
         metadata_client = GitHubMetadataClient(args.checkout)
         publisher = GitHubMergePublisher(args.checkout)
