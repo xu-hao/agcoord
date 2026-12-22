@@ -1287,11 +1287,14 @@ def _make_dockerfile_aware_fake_docker(
     *,
     variants: dict[str, tuple[str, list[str]]],
     default_tag_variant: str = "v1",
+    fail_build_after: dict[str, int] | None = None,
 ) -> Path:
     """Fake docker supporting `build -f`, `tag`, `image inspect`, `create`, `export`, `rm`.
 
     ``variants`` maps marker names (e.g. ``"v1"``, ``"v2"``) to ``(image_id_64hex, env_list)``.
     The active tag variant can be switched at any time by writing to ``<tool_dir>/active-tag``.
+    ``fail_build_after`` optionally maps a marker name to the number of successful builds
+    allowed before subsequent builds for that marker fail.
     """
     tool_dir = root / "fake-docker-multi"
     tool_dir.mkdir(parents=True, exist_ok=True)
@@ -1310,6 +1313,10 @@ def _make_dockerfile_aware_fake_docker(
         ),
         encoding="utf-8",
     )
+    (tool_dir / "fail-build-after.json").write_text(
+        json.dumps(fail_build_after or {}),
+        encoding="utf-8",
+    )
     (tool_dir / "active-tag").write_text(default_tag_variant, encoding="utf-8")
     (tool_dir / "tags.json").write_text("{}", encoding="utf-8")
     docker = tool_dir / "docker"
@@ -1322,6 +1329,7 @@ import sys
 
 HERE = Path({str(tool_dir)!r})
 VARIANTS = json.loads((HERE / "variants.json").read_text(encoding="utf-8"))
+FAIL_BUILD_AFTER = json.loads((HERE / "fail-build-after.json").read_text(encoding="utf-8"))
 BY_ID = {{entry["id"]: entry for entry in VARIANTS.values()}}
 TAGS_FILE = HERE / "tags.json"
 ACTIVE_TAG_FILE = HERE / "active-tag"
@@ -1338,9 +1346,20 @@ if cmd == "build":
             dockerfile = Path(args[idx + 1])
             break
     text = dockerfile.read_text(encoding="utf-8") if dockerfile and dockerfile.is_file() else ""
+    if "FAIL_BUILD" in text:
+        print("simulated dockerfile build failure", file=sys.stderr)
+        raise SystemExit(1)
     selected = None
     for marker, entry in VARIANTS.items():
         if marker in text:
+            limit = FAIL_BUILD_AFTER.get(marker)
+            if limit is not None:
+                count_file = HERE / f"builds-{{marker}}"
+                seen = int(count_file.read_text(encoding="utf-8")) if count_file.exists() else 0
+                count_file.write_text(str(seen + 1), encoding="utf-8")
+                if seen >= limit:
+                    print(f"simulated build failure for {{marker}}", file=sys.stderr)
+                    raise SystemExit(1)
             selected = entry
             break
     if selected is None:
@@ -2460,6 +2479,275 @@ def test_local_image_land_preflight_failure_and_unavailable_image_classification
             ).stdout.split()
         )
         assert "broken.txt" not in main_files
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_entered_gate_exit_125_bisects_leader_and_follower_slices_as_gate_failed(tmp_path: Path):
+    """A real gate exiting 125 inside an entered image must bisect and end gate-failed, not local-image-unavailable."""
+    from test_land_batch import _submit_hold
+
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        remote, _state_file, checkouts, gh_bin = _setup_local_image_prs(
+            tmp_path / "repo",
+            [
+                {"pr": 1, "branch": "feat/p1", "files": {"p1.txt": "1\n"}},
+                {"pr": 2, "branch": "feat/p2", "files": {"p2.txt": "2\n"}},
+                {"pr": 3, "branch": "feat/p3", "files": {"p3.txt": "3\n"}},
+                {"pr": 4, "branch": "feat/p4-exit125", "files": {"exit125.txt": "boom\n"}},
+            ],
+            base_files={
+                ".agcoord/overflow.json": json.dumps({"image": "toolchain:test"}),
+            },
+        )
+        claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+        gate = ["/bin/sh", "-c", "test ! -f /workspace/exit125.txt || exit 125"]
+        hold_dir = tmp_path / "hold"
+        hold_dir.mkdir()
+        hold_id, hold_release = _submit_hold(client, hold_dir, checkouts[1], "exit125")
+
+        # 4-PR batch with deductive_bisect=False exercises:
+        # 1. [1, 2, 3, 4] (leader-containing) exits 125 -> bisects 2 + 2 (does NOT abort batch)
+        # 2. [1, 2] passes -> publishes PR #1 and PR #2 (leader_outcome becomes (0, 0))
+        # 3. [3, 4] (follower-only pair!) exits 125 -> bisects 1 + 1 (does NOT mark local-image-unavailable)
+        # 4. [3] passes -> publishes PR #3
+        # 5. [4] (follower-only singleton!) exits 125 -> fails as gate-failed, NOT local-image-unavailable
+        run_ids = {}
+        for pr in (1, 2, 3, 4):
+            run_ids[pr] = client.submit_land(
+                "github",
+                pr,
+                gate,
+                checkout=str(checkouts[pr]),
+                label=f"exit-125 bisect pr #{pr}",
+                resources=claims,
+                environment=_land_env(gh_bin, tool_dir, tmp_path, tag=f"e125-{pr}"),
+                overflow=False,
+                gate_environment=[],
+                deductive_bisect=False,
+                local_image=True,
+            )
+        hold_release.touch()
+        assert wait(client, hold_id)["status"] == "passed"
+        rows = {pr: wait(client, rid) for pr, rid in run_ids.items()}
+
+        for pr in (1, 2, 3):
+            assert rows[pr]["status"] == "passed", f"PR #{pr}: {rows[pr]}\n{_log_text(client, run_ids[pr])}"
+            assert rows[pr]["local_image"] is True
+            assert rows[pr]["local_image_id"] == IMAGE_ID
+        assert rows[4]["status"] == "failed"
+        assert rows[4]["exit_status"] == 125
+        assert rows[4]["failure_reason"] == "gate-failed"
+        assert rows[4]["local_image"] is True
+        assert rows[4]["local_image_id"] == IMAGE_ID
+        step_outcomes = [step["outcome"] for step in rows[1]["batch"]["steps"]]
+        assert step_outcomes == ["bisected", "published", "bisected", "published", "gate-failed"]
+        main_files = set(
+            subprocess.run(
+                [GIT, "-C", str(remote), "ls-tree", "--name-only", "refs/heads/main"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.split()
+        )
+        assert {"p1.txt", "p2.txt", "p3.txt"} <= main_files
+        assert "exit125.txt" not in main_files
+        broker_log = running.stderr_path.read_text(encoding="utf-8", errors="replace")
+        assert "AGCoord: incident:" not in broker_log
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_follower_local_image_unavailable_keeps_image_id_none_and_logs_incident(tmp_path: Path):
+    """After leader succeeds in IMAGE_V1, a follower failing build keeps local_image_id=None and logs an incident."""
+    from test_land_batch import _submit_hold
+
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_dockerfile_aware_fake_docker(
+            tmp_path,
+            variants={
+                "TOOLCHAIN_V2": (IMAGE_V2, ["PATH=/image/bin:/bin", "TOOLCHAIN_VER=v2"]),
+                "TOOLCHAIN_V1": (IMAGE_V1, ["PATH=/image/bin:/bin", "TOOLCHAIN_VER=v1"]),
+            },
+            fail_build_after={"TOOLCHAIN_V2": 1},
+        )
+        remote, _state_file, checkouts, gh_bin = _setup_local_image_prs(
+            tmp_path / "repo",
+            [
+                {"pr": 1, "branch": "feat/leader-v1", "files": {"leader.txt": "ok\n"}},
+                {
+                    "pr": 2,
+                    "branch": "feat/follower-v2-breaks",
+                    "files": {
+                        ".agcoord/Dockerfile": "FROM scratch\n# TOOLCHAIN_V2\n",
+                        "broken.txt": "fail-batch\n",
+                    },
+                },
+            ],
+            base_files={
+                ".agcoord/overflow.json": json.dumps({"dockerfile": ".agcoord/Dockerfile"}),
+                ".agcoord/Dockerfile": "FROM scratch\n# TOOLCHAIN_V1\n",
+            },
+        )
+        claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+        # Step 1 ([1, 2]): enters IMAGE_V2, fails due to broken.txt -> bisects.
+        # Step 2 ([1]): enters IMAGE_V1, passes and publishes PR #1.
+        # Step 3 ([2]): second TOOLCHAIN_V2 build fails during `build` BEFORE obtaining any image ID,
+        #               so follower ends local-image-unavailable with local_image_id=None.
+        gate = ["/bin/sh", "-c", "test ! -f /workspace/broken.txt"]
+        hold_dir = tmp_path / "hold"
+        hold_dir.mkdir()
+        hold_id, hold_release = _submit_hold(client, hold_dir, checkouts[1], "f-unavail")
+
+        r1 = client.submit_land(
+            "github", 1, gate,
+            checkout=str(checkouts[1]), label="leader v1 passes",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="fu1"),
+            overflow=False, gate_environment=[], deductive_bisect=False, local_image=True,
+        )
+        r2 = client.submit_land(
+            "github", 2, gate,
+            checkout=str(checkouts[2]), label="follower v2 build fails",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="fu2"),
+            overflow=False, gate_environment=[], deductive_bisect=False, local_image=True,
+        )
+        hold_release.touch()
+        assert wait(client, hold_id)["status"] == "passed"
+        row1 = wait(client, r1)
+        row2 = wait(client, r2)
+
+        assert row1["status"] == "passed", _log_text(client, r1)
+        assert row1["local_image"] is True
+        assert row1["local_image_id"] == IMAGE_V1
+
+        assert row2["status"] == "failed", _log_text(client, r2)
+        assert row2["exit_status"] == 125
+        assert row2["failure_reason"] == "local-image-unavailable"
+        assert row2["local_image"] is True
+        assert row2["local_image_id"] is None, (
+            f"follower that failed before image ID must not inherit leader's image ID: {row2}"
+        )
+        broker_log = running.stderr_path.read_text(encoding="utf-8", errors="replace")
+        assert "AGCoord: incident:" in broker_log
+        assert r2 in broker_log
+        assert "step build" in broker_log
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_batch_member_reuse_full_checks_image_id(tmp_path: Path):
+    """In a bisected batch, reuse_batch_member_gate reuses only when the follower's image ID matches."""
+    from test_land_batch import _submit_hold
+
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_dockerfile_aware_fake_docker(
+            tmp_path,
+            variants={
+                "v1": (IMAGE_V1, ["PATH=/image/bin:/bin", "TOOLCHAIN_VER=v1"]),
+                "v2": (IMAGE_V2, ["PATH=/image/bin:/bin", "TOOLCHAIN_VER=v2"]),
+            },
+            default_tag_variant="v1",
+        )
+        remote, _state_file, checkouts, gh_bin = _setup_local_image_prs(
+            tmp_path / "repo",
+            [
+                {"pr": 1, "branch": "feat/bad-leader-1", "files": {"bad.txt": "boom\n"}},
+                {"pr": 2, "branch": "feat/good-follower-hit", "files": {"hit.txt": "ok\n"}},
+                {"pr": 3, "branch": "feat/bad-leader-2", "files": {"bad.txt": "boom\n"}},
+                {"pr": 4, "branch": "feat/good-follower-miss", "files": {"miss.txt": "ok\n"}},
+            ],
+            base_files={
+                ".agcoord/overflow.json": json.dumps({"image": "toolchain:moving"}),
+            },
+        )
+        claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+        gate = [
+            "/bin/sh",
+            "-c",
+            'echo "MEMBER_GATE VER=$TOOLCHAIN_VER BAD=$(test -f /workspace/bad.txt && echo yes || echo no)" && '
+            "test ! -f /workspace/bad.txt",
+        ]
+
+        # Subcase A: Follower PR #2 has a matching full receipt in IMAGE_V1 -> batch-member reuse HIT!
+        full2 = client.submit(
+            gate, kind="full", checkout=str(checkouts[2]), label="full pr2 v1",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="bm-f2"),
+            overflow=False, gate_environment=[], local_image=True,
+        )
+        assert wait(client, full2)["local_image_id"] == IMAGE_V1
+
+        hold_a = tmp_path / "hold-a"
+        hold_a.mkdir()
+        hid_a, hrel_a = _submit_hold(client, hold_a, checkouts[1], "bm-a")
+        r1 = client.submit_land(
+            "github", 1, gate, checkout=str(checkouts[1]), label="bad leader 1",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="bm-l1"),
+            overflow=False, gate_environment=[], deductive_bisect=False, local_image=True,
+        )
+        r2 = client.submit_land(
+            "github", 2, gate, checkout=str(checkouts[2]), label="follower reuse hit",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="bm-l2"),
+            overflow=False, gate_environment=[], reuse_full=True, deductive_bisect=False,
+            local_image=True,
+        )
+        hrel_a.touch()
+        assert wait(client, hid_a)["status"] == "passed"
+        row1 = wait(client, r1)
+        row2 = wait(client, r2)
+        assert row1["status"] == "failed" and row1["failure_reason"] == "gate-failed"
+        assert row2["status"] == "passed", _log_text(client, r2)
+        assert row2["gate_run_id"] == full2
+        assert row2["local_image_id"] == IMAGE_V1
+        # PR #2's solo step reused full2 without running the gate a third time!
+        reused_steps = [
+            step for step in row2["batch"]["steps"] if step.get("gate_reused_from") == full2
+        ]
+        assert len(reused_steps) == 1
+
+        # Subcase B: Follower PR #4 has a full receipt in IMAGE_V1, then image updates to IMAGE_V2
+        # -> batch-member reuse MISS, runs gate in IMAGE_V2 and publishes with IMAGE_V2!
+        for pr, br in ((3, "feat/bad-leader-2"), (4, "feat/good-follower-miss")):
+            _git(checkouts[pr], "fetch", "origin", "main")
+            _git(checkouts[pr], "merge", "--no-ff", "-m", "sync main", "origin/main")
+            _git(checkouts[pr], "push", "origin", br)
+        full4 = client.submit(
+            gate, kind="full", checkout=str(checkouts[4]), label="full pr4 v1",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="bm-f4"),
+            overflow=False, gate_environment=[], local_image=True,
+        )
+        assert wait(client, full4)["local_image_id"] == IMAGE_V1
+
+        (tool_dir / "active-tag").write_text("v2", encoding="utf-8")
+        hold_b = tmp_path / "hold-b"
+        hold_b.mkdir()
+        hid_b, hrel_b = _submit_hold(client, hold_b, checkouts[3], "bm-b")
+        r3 = client.submit_land(
+            "github", 3, gate, checkout=str(checkouts[3]), label="bad leader 2",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="bm-l3"),
+            overflow=False, gate_environment=[], deductive_bisect=False, local_image=True,
+        )
+        r4 = client.submit_land(
+            "github", 4, gate, checkout=str(checkouts[4]), label="follower reuse miss v2",
+            resources=claims, environment=_land_env(gh_bin, tool_dir, tmp_path, tag="bm-l4"),
+            overflow=False, gate_environment=[], reuse_full=True, deductive_bisect=False,
+            local_image=True,
+        )
+        hrel_b.touch()
+        assert wait(client, hid_b)["status"] == "passed"
+        row3 = wait(client, r3)
+        row4 = wait(client, r4)
+        assert row3["status"] == "failed" and row3["failure_reason"] == "gate-failed"
+        assert row4["status"] == "passed", _log_text(client, r4)
+        assert row4["gate_run_id"] is None, "batch member must not reuse receipt from old image ID"
+        assert row4["local_image_id"] == IMAGE_V2
+        assert "MEMBER_GATE VER=v2 BAD=no\n" in _log_text(client, r4)
     finally:
         running.stop()
 

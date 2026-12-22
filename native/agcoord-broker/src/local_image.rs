@@ -326,40 +326,6 @@ pub fn record_reused(
     Ok(())
 }
 
-pub fn copy_from_leader(
-    connection: &Connection,
-    leader_run_id: &str,
-    member_run_id: &str,
-    now: &str,
-) -> Result<()> {
-    if !schema_present(connection)? {
-        return Ok(());
-    }
-    let Some(leader) = load(connection, leader_run_id)? else {
-        return Ok(());
-    };
-    let Some(image_id) = leader.image_id.as_deref() else {
-        return Ok(());
-    };
-    let Some(member) = load(connection, member_run_id)? else {
-        return Ok(());
-    };
-    if member.image_id.is_some() {
-        return Ok(());
-    }
-    connection
-        .execute(
-            "UPDATE run_local_images
-                SET image_id = ?1,
-                    stage = COALESCE(stage, 'enter'),
-                    stage_at = COALESCE(stage_at, ?2)
-              WHERE run_id = ?3",
-            params![image_id, now, member_run_id],
-        )
-        .map_err(map_database_error)?;
-    Ok(())
-}
-
 pub fn forget_cleared(connection: &Connection) -> Result<()> {
     if !schema_present(connection)? {
         return Ok(());
@@ -460,30 +426,23 @@ mod tests {
     }
 
     #[test]
-    fn record_reused_and_copy_from_leader_populate_image_id() {
+    fn record_reused_populates_image_id_and_stage() {
         let conn = test_conn();
         let img_a = "a".repeat(64);
         let img_b = "b".repeat(64);
         record_requested(&conn, "land-1").unwrap();
-        record_requested(&conn, "land-2").unwrap();
-        record_requested(&conn, "land-3").unwrap();
 
         record_reused(&conn, "land-1", &img_a, "2026-12-21T00:00:01Z").unwrap();
         let leader = load(&conn, "land-1").unwrap().unwrap();
         assert_eq!(leader.image_id.as_deref(), Some(img_a.as_str()));
         assert_eq!(leader.stage.as_deref(), Some("enter"));
+        assert_eq!(leader.failed_step, None);
 
-        // Follower without image_id inherits leader's image_id.
-        copy_from_leader(&conn, "land-1", "land-2", "2026-12-21T00:00:02Z").unwrap();
-        let follower = load(&conn, "land-2").unwrap().unwrap();
-        assert_eq!(follower.image_id.as_deref(), Some(img_a.as_str()));
-        assert_eq!(follower.stage.as_deref(), Some("enter"));
-
-        // Follower that already recorded its own reused image_id keeps it.
-        record_reused(&conn, "land-3", &img_b, "2026-12-21T00:00:03Z").unwrap();
-        copy_from_leader(&conn, "land-1", "land-3", "2026-12-21T00:00:04Z").unwrap();
-        let reused_follower = load(&conn, "land-3").unwrap().unwrap();
-        assert_eq!(reused_follower.image_id.as_deref(), Some(img_b.as_str()));
+        // Reuse on a later step updates image_id cleanly.
+        record_reused(&conn, "land-1", &img_b, "2026-12-21T00:00:02Z").unwrap();
+        let updated = load(&conn, "land-1").unwrap().unwrap();
+        assert_eq!(updated.image_id.as_deref(), Some(img_b.as_str()));
+        assert_eq!(updated.stage.as_deref(), Some("enter"));
     }
 
     #[test]
@@ -494,7 +453,6 @@ mod tests {
         assert_eq!(load(&conn, "run-1").unwrap(), None);
         assert!(load_many(&conn, ["run-1"]).unwrap().is_empty());
         reset_attempt(&conn, "run-1").unwrap();
-        copy_from_leader(&conn, "land-1", "land-2", "2026-12-21T00:00:00Z").unwrap();
         forget_cleared(&conn).unwrap();
     }
 }

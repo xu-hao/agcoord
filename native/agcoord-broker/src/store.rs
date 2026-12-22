@@ -7292,16 +7292,36 @@ pub fn batch_status(paths: &Paths, request: &BatchStatusRequest) -> Result<Value
     let mut rows = statement
         .query(params![leader.run_id])
         .map_err(map_database_error)?;
-    let mut members = Vec::new();
+    let mut member_rows: Vec<(String, String, String, bool, bool)> = Vec::new();
     while let Some(row) = rows.next().map_err(map_database_error)? {
-        members.push(json!({
-            "run_id": row.get::<_, String>(0).map_err(map_database_error)?,
-            "status": row.get::<_, String>(1).map_err(map_database_error)?,
-            "phase": row.get::<_, String>(2).map_err(map_database_error)?,
-            "cancel_requested": row.get::<_, i64>(3).map_err(map_database_error)? != 0,
-            "active": row.get::<_, i64>(4).map_err(map_database_error)? != 0,
-        }));
+        member_rows.push((
+            row.get::<_, String>(0).map_err(map_database_error)?,
+            row.get::<_, String>(1).map_err(map_database_error)?,
+            row.get::<_, String>(2).map_err(map_database_error)?,
+            row.get::<_, i64>(3).map_err(map_database_error)? != 0,
+            row.get::<_, i64>(4).map_err(map_database_error)? != 0,
+        ));
     }
+    let local_images = crate::local_image::load_many(
+        &connection,
+        member_rows.iter().map(|(run_id, ..)| run_id.as_str()),
+    )?;
+    let members: Vec<Value> = member_rows
+        .into_iter()
+        .map(|(run_id, status, phase, cancel_requested, active)| {
+            let stage = local_images
+                .get(&run_id)
+                .and_then(|record| record.stage.as_deref());
+            json!({
+                "run_id": run_id,
+                "status": status,
+                "phase": phase,
+                "cancel_requested": cancel_requested,
+                "active": active,
+                "local_image_stage": stage,
+            })
+        })
+        .collect();
     Ok(json!({
         "leader_run_id": leader.run_id,
         "cancel_requested": leader.cancel_requested,
@@ -7660,6 +7680,7 @@ pub fn finish_batch_member(
     paths: &Paths,
     request: &BatchMemberFinishRequest,
     crash_after_commit: bool,
+    report_incident: bool,
 ) -> Result<Value> {
     if !(0..=255).contains(&request.exit_status) {
         return Err(AppError::new(
@@ -7739,13 +7760,20 @@ pub fn finish_batch_member(
             ],
         )
         .map_err(map_database_error)?;
-    if member.phase != "preflight" || effective_gate.is_some() || member_status == "passed" {
-        crate::local_image::copy_from_leader(
-            &connection,
-            &request.run_id,
-            &member.run_id,
-            &finished_at,
-        )?;
+    if report_incident && failure_reason.as_deref() == Some(crate::local_image::FAILURE_REASON) {
+        let record = crate::local_image::load(&connection, &member.run_id)?;
+        let step = record
+            .as_ref()
+            .and_then(|r| r.failed_step.as_deref())
+            .unwrap_or("enter");
+        let detail = record
+            .as_ref()
+            .and_then(|r| r.failed_detail.as_deref())
+            .unwrap_or("executor exited before entering the image");
+        eprintln!(
+            "AGCoord: incident: run {} did not start, because its image is not usable (step {step}): {detail}",
+            member.run_id
+        );
     }
     connection
         .execute(

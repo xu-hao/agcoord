@@ -606,14 +606,21 @@ class _BatchMember:
     title: str = ""
 
 
-def _resolve_local_image_id(checkout: Path) -> str | None:
+def _resolve_local_image_id(checkout: Path, *, err: TextIO | None = None) -> str | None:
     """Resolve the 64-hex content ID for ``checkout``'s declared image, or None on error."""
     from .image_store import resolve_image_id
     from .overflow_image import ExecutorError
 
     try:
         return resolve_image_id(checkout)
-    except (ExecutorError, OSError, subprocess.TimeoutExpired):
+    except (ExecutorError, OSError, subprocess.TimeoutExpired) as exc:
+        if err is not None:
+            print(
+                f"Land coordinator: cannot resolve local image ID for --reuse-full ({exc}); "
+                "running gate instead",
+                file=err,
+                flush=True,
+            )
         return None
 
 
@@ -649,6 +656,24 @@ class _BatchRunner:
         self.leader_cancelled = False
         self.batch_aborted = False
         self.leader_outcome: tuple[int, int | None] | None = None
+
+    def _slice_local_image_entered(self, members: list[_BatchMember]) -> bool:
+        """Whether the broker recorded ``stage == "enter"`` for every member of this slice."""
+        if not self.local_image or not members:
+            return False
+        try:
+            payload = self.client.batch_status(
+                self.leader_run_id,
+                worker_pid=self.worker_pid,
+            )
+        except Exception:
+            return False
+        stages = {
+            str(entry["run_id"]): entry.get("local_image_stage")
+            for entry in payload.get("members", ())
+            if isinstance(entry, dict) and "run_id" in entry
+        }
+        return all(stages.get(member.run_id) == "enter" for member in members)
 
     def _poll_cancellations(
         self, members: list[_BatchMember]
@@ -1267,7 +1292,7 @@ class _BatchRunner:
             reuse_image_id: str | None = None
             can_check_reuse = True
             if self.local_image:
-                reuse_image_id = _resolve_local_image_id(self.checkout)
+                reuse_image_id = _resolve_local_image_id(self.checkout, err=self.err)
                 can_check_reuse = reuse_image_id is not None
             if can_check_reuse:
                 if singleton.is_leader:
@@ -1377,7 +1402,11 @@ class _BatchRunner:
                 target_branch, t0_sha, merged, step=step, dropped=dropped
             )
 
-        if gate_status in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+        if gate_status in {EXIT_NOT_STARTED, EXIT_NO_VERDICT} and not (
+            self.local_image
+            and gate_status == EXIT_NO_VERDICT
+            and self._slice_local_image_entered([member for member, _tree in merged])
+        ):
             if (
                 self.local_image
                 and gate_status == EXIT_NO_VERDICT
@@ -1962,7 +1991,8 @@ def main(argv: list[str] | None = None) -> int:
             image_id: str | None = None
             if args.local_image:
                 image_id = _resolve_local_image_id(
-                    Path(args.checkout).expanduser().resolve()
+                    Path(args.checkout).expanduser().resolve(),
+                    err=sys.stderr,
                 )
                 if image_id is None:
                     return None

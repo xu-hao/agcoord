@@ -1902,7 +1902,12 @@ pub(crate) fn dispatch_command(
         }
         "batch-finish" => {
             let (paths, request, crash_after_commit) = parse_batch_finish(rest)?;
-            store::finish_batch_member(&paths, &request, crash_after_commit)
+            store::finish_batch_member(
+                &paths,
+                &request,
+                crash_after_commit,
+                matches!(transport, CommandTransport::Socket),
+            )
         }
         "lease-request" => {
             let (paths, request) = parse_child_lease_request(rest)?;
