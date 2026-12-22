@@ -53,7 +53,17 @@ def _candidate_wheel(
 
 def test_script_is_executable_shipped_in_sdist_and_excluded_from_native_source_id():
     assert SCRIPT.is_file()
-    assert stat.S_IMODE(SCRIPT.stat().st_mode) & 0o111 == 0o111
+    # Coordinator gate trees check out under UMask=0077 (mode 0700), while git tracks 100755.
+    assert stat.S_IMODE(SCRIPT.stat().st_mode) & 0o111
+    if (ROOT / ".git").exists():
+        ls_files = subprocess.run(
+            ["git", "ls-files", "-s", "--", "scripts/verify-release-upgrade"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        assert ls_files.startswith("100755 "), ls_files
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     includes = set(pyproject["tool"]["flit"]["sdist"]["include"])
     assert "scripts/verify-release-upgrade" in includes
