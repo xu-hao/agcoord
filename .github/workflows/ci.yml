@@ -319,7 +319,7 @@ jobs:
           grep -Fq -- '--enable-local-image-bwrap' "$refused_out"
 
           # 2. Host opt-in ON: enable via install-native-host activate --enable-local-image-bwrap.
-          drain_json=$(agc --json drain --state-dir "$state" --reason "enable local-image bwrap" --wait)
+          drain_json=$(agc --json drain --state-dir "$state" --reason "enable local-image bwrap")
           drain_id=$(jq -er '.drain_id' <<<"$drain_json")
           systemctl --user stop agcoord-broker.service
           sudo dist/host/install-native-host activate "$state" --drain-id "$drain_id" --enable-local-image-bwrap
@@ -372,7 +372,7 @@ jobs:
           fi
 
           # 3. Host opt-in OFF again: disable and confirm removal.
-          drain2_json=$(agc --json drain --state-dir "$state" --reason "disable local-image bwrap" --wait)
+          drain2_json=$(agc --json drain --state-dir "$state" --reason "disable local-image bwrap")
           drain2_id=$(jq -er '.drain_id' <<<"$drain2_json")
           systemctl --user stop agcoord-broker.service
           sudo dist/host/install-native-host activate "$state" --drain-id "$drain2_id" --disable-local-image-bwrap
