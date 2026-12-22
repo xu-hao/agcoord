@@ -924,7 +924,6 @@ fn setup_and_exec_child(
     real_gid: libc::gid_t,
     parent_pid: libc::pid_t,
     setup_pipe_w: RawFd,
-    idmap_bridge: Option<(&str, OwnedFd)>,
 ) -> ! {
     let fail = |msg: String| -> ! {
         eprintln!("agcoord-image: {msg}");
@@ -956,24 +955,30 @@ fn setup_and_exec_child(
         fail(format!("writing /proc/self/gid_map failed: {err}"));
     }
 
-    let idmap_sock_name = if let Some((sock_name, sock_w)) = idmap_bridge {
-        let userns_fd = unsafe {
-            libc::open(
-                c"/proc/self/ns/user".as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC,
-            )
+    let idmap_supervisor =
+        if config.enable_bwrap && !config.probe_only && (config.uid == 0 || config.gid == 0) {
+            let aa_enforced = apparmor_enforcement_active().unwrap_or_else(|e| fail(e));
+            let userns_fd = unsafe {
+                libc::open(
+                    c"/proc/self/ns/user".as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                )
+            };
+            if userns_fd < 0 {
+                fail(errno_err("open(/proc/self/ns/user)"));
+            }
+            let userns_owned = unsafe { OwnedFd::from_raw_fd(userns_fd) };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(userns_owned.as_raw_fd(), &mut st) } != 0 {
+                fail(errno_err("fstat(/proc/self/ns/user)"));
+            }
+            let sock_name =
+                generate_idmap_socket_name(unsafe { libc::getpid() }).unwrap_or_else(|e| fail(e));
+            let listener = bind_abstract_idmap_listener(&sock_name).unwrap_or_else(|e| fail(e));
+            Some((sock_name, listener, (st.st_dev, st.st_ino), aa_enforced))
+        } else {
+            None
         };
-        if userns_fd < 0 {
-            fail(errno_err("open(/proc/self/ns/user)"));
-        }
-        let userns_owned = unsafe { OwnedFd::from_raw_fd(userns_fd) };
-        if let Err(err) = send_fd_with_byte(sock_w.as_raw_fd(), userns_owned.as_raw_fd()) {
-            fail(format!("handoff userns fd failed: {err}"));
-        }
-        Some(sock_name)
-    } else {
-        None
-    };
 
     let old_umask = unsafe { libc::umask(0) };
 
@@ -1136,7 +1141,7 @@ fn setup_and_exec_child(
             fail(format!("mkdir /dev/{sub} failed: {err}"));
         }
     }
-    if let Some(sock_name) = idmap_sock_name {
+    if let Some((ref sock_name, _, _, _)) = idmap_supervisor {
         let fd = unsafe {
             libc::openat(
                 dev_fd.as_raw_fd(),
@@ -1535,10 +1540,6 @@ fn setup_and_exec_child(
         fail(format!("chdir / after second pivot failed: {err}"));
     }
 
-    if let Err(err) = drop_capabilities_and_nnp() {
-        fail(err);
-    }
-
     unsafe { libc::umask(old_umask) };
     if let Err(err) = env::set_current_dir(&config.chdir) {
         fail(format!("Cannot chdir to {}: {err}", config.chdir));
@@ -1549,6 +1550,34 @@ fn setup_and_exec_child(
             let _ = write_all_fd(setup_pipe_w, &[0]);
         }
         unsafe { libc::_exit(0) };
+    }
+
+    // For opted-in rootful bwrap containers, keep a confined supervisor inside the container's
+    // user namespace (with its container caps, invisible to job processes) to write single-ID
+    // uid/gid maps for direct nested bwrap children while the job process drops all caps.
+    if let Some((_, listener, userns2_id, enforce_apparmor)) = idmap_supervisor {
+        let supervisor_pid = unsafe { libc::getpid() };
+        let job_pid = unsafe { libc::fork() };
+        if job_pid < 0 {
+            fail(errno_err("fork idmap job"));
+        }
+        if job_pid > 0 {
+            if setup_pipe_w >= 0 {
+                unsafe { libc::close(setup_pipe_w) };
+            }
+            serve_idmap_supervisor(job_pid, config, listener, userns2_id, enforce_apparmor);
+        }
+        if unsafe { libc::prctl(PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
+            fail(errno_err("prctl(PR_SET_PDEATHSIG)"));
+        }
+        if unsafe { libc::getppid() } != supervisor_pid {
+            unsafe { libc::_exit(125) };
+        }
+        drop(listener);
+    }
+
+    if let Err(err) = drop_capabilities_and_nnp() {
+        fail(err);
     }
 
     // Prepare sanitized argv and envp.
@@ -1691,6 +1720,7 @@ fn bind_abstract_idmap_listener(sock_name: &str) -> Result<OwnedFd, String> {
     Ok(owned)
 }
 
+#[cfg(test)]
 fn send_fd_with_byte(sock: RawFd, fd_to_send: RawFd) -> Result<(), String> {
     #[repr(C)]
     union CmsgBuf {
@@ -2090,6 +2120,120 @@ fn handle_idmap_connection(
     let _ = write_all_fd(conn.as_raw_fd(), &[status]);
 }
 
+fn serve_idmap_supervisor(
+    job_pid: libc::pid_t,
+    config: &Config,
+    listener: OwnedFd,
+    userns2_id: (libc::dev_t, libc::ino_t),
+    enforce_apparmor: bool,
+) -> ! {
+    // Prevent job processes from inspecting the supervisor via /proc/<pid>/.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+
+    let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGCHLD);
+        libc::sigaddset(&mut mask, libc::SIGTERM);
+        libc::sigaddset(&mut mask, libc::SIGINT);
+    }
+    let signal_fd = unsafe { libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) };
+    if signal_fd < 0 {
+        eprintln!(
+            "agcoord-image: idmap supervisor signalfd failed: {}",
+            io::Error::last_os_error()
+        );
+        unsafe { libc::kill(job_pid, libc::SIGKILL) };
+        let _ = unsafe { libc::waitpid(job_pid, std::ptr::null_mut(), 0) };
+        unsafe { libc::_exit(125) };
+    }
+
+    let mut exit_code: Option<i32> = None;
+    let mut pfds = [
+        libc::pollfd {
+            fd: signal_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+
+    while exit_code.is_none() {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        if pr < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            loop {
+                let conn_fd = unsafe {
+                    libc::accept4(
+                        listener.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC,
+                    )
+                };
+                if conn_fd < 0 {
+                    break;
+                }
+                let conn = unsafe { OwnedFd::from_raw_fd(conn_fd) };
+                handle_idmap_connection(
+                    conn,
+                    config,
+                    config.uid,
+                    config.gid,
+                    userns2_id,
+                    enforce_apparmor,
+                );
+            }
+        }
+
+        let mut siginfo: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+        loop {
+            let n = unsafe {
+                libc::read(
+                    signal_fd,
+                    (&mut siginfo as *mut libc::signalfd_siginfo).cast(),
+                    std::mem::size_of::<libc::signalfd_siginfo>(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            let signo = siginfo.ssi_signo as libc::c_int;
+            if signo == libc::SIGTERM || signo == libc::SIGINT {
+                unsafe { libc::kill(job_pid, signo) };
+            }
+        }
+
+        let mut status: libc::c_int = 0;
+        loop {
+            let waited = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+            if waited == job_pid {
+                exit_code = Some(propagate_exit_status(status));
+                break;
+            }
+            if waited <= 0 {
+                break;
+            }
+        }
+    }
+
+    unsafe {
+        libc::close(signal_fd);
+        libc::_exit(exit_code.unwrap_or(1));
+    }
+}
+
 fn run_sandbox(config: &Config) -> Result<i32, String> {
     let real_uid = unsafe { libc::getuid() };
     let real_gid = unsafe { libc::getgid() };
@@ -2114,79 +2258,12 @@ fn run_sandbox(config: &Config) -> Result<i32, String> {
     }
 
     let parent_pid = unsafe { libc::getpid() };
-    let (idmap_sock_name, mut idmap_listener, mut userns_sock_r, userns_sock_w, enforce_apparmor) =
-        if config.enable_bwrap && (config.uid == 0 || config.gid == 0) {
-            let aa_enforced = match apparmor_enforcement_active() {
-                Ok(v) => v,
-                Err(err) => {
-                    unsafe {
-                        libc::close(setup_read_fd);
-                        libc::close(setup_write_fd);
-                        libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
-                    }
-                    return Err(err);
-                }
-            };
-            let sock_name = match generate_idmap_socket_name(parent_pid) {
-                Ok(name) => name,
-                Err(err) => {
-                    unsafe {
-                        libc::close(setup_read_fd);
-                        libc::close(setup_write_fd);
-                        libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
-                    }
-                    return Err(err);
-                }
-            };
-            let listener = match bind_abstract_idmap_listener(&sock_name) {
-                Ok(fd) => fd,
-                Err(err) => {
-                    unsafe {
-                        libc::close(setup_read_fd);
-                        libc::close(setup_write_fd);
-                        libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
-                    }
-                    return Err(err);
-                }
-            };
-            let mut sp = [-1 as RawFd; 2];
-            if unsafe {
-                libc::socketpair(
-                    libc::AF_UNIX,
-                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-                    0,
-                    sp.as_mut_ptr(),
-                )
-            } != 0
-            {
-                let err = errno_err("socketpair");
-                unsafe {
-                    libc::close(setup_read_fd);
-                    libc::close(setup_write_fd);
-                    libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
-                }
-                return Err(err);
-            }
-            (
-                Some(sock_name),
-                Some(listener),
-                Some(unsafe { OwnedFd::from_raw_fd(sp[0]) }),
-                Some(unsafe { OwnedFd::from_raw_fd(sp[1]) }),
-                aa_enforced,
-            )
-        } else {
-            (None, None, None, None, false)
-        };
-
     let clone_flags = (libc::SIGCHLD | libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWIPC)
         as libc::c_ulong;
     // SAFETY: fork-like clone with null child stack returns 0 in child and child PID in parent.
     let child_pid = unsafe { libc::syscall(libc::SYS_clone, clone_flags, 0usize) } as libc::pid_t;
     if child_pid < 0 {
         let err = io::Error::last_os_error();
-        drop(idmap_listener);
-        drop(userns_sock_r);
-        drop(userns_sock_w);
         unsafe {
             libc::close(setup_read_fd);
             libc::close(setup_write_fd);
@@ -2198,8 +2275,6 @@ fn run_sandbox(config: &Config) -> Result<i32, String> {
     }
 
     if child_pid == 0 {
-        drop(idmap_listener);
-        drop(userns_sock_r);
         unsafe { libc::close(setup_read_fd) };
         if let Some(status_fd) = config.json_status_fd {
             unsafe { libc::close(status_fd) };
@@ -2211,11 +2286,9 @@ fn run_sandbox(config: &Config) -> Result<i32, String> {
             real_gid,
             parent_pid,
             setup_write_fd,
-            idmap_sock_name.as_deref().zip(userns_sock_w),
         );
     }
 
-    drop(userns_sock_w);
     unsafe { libc::close(setup_write_fd) };
     drop(host_fds);
 
@@ -2227,104 +2300,27 @@ fn run_sandbox(config: &Config) -> Result<i32, String> {
     let signal_fd = unsafe { libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) };
     if signal_fd < 0 {
         let err = errno_err("signalfd");
-        drop(idmap_listener);
-        drop(userns_sock_r);
         unsafe { libc::kill(child_pid, libc::SIGKILL) };
         let _ = unsafe { libc::waitpid(child_pid, std::ptr::null_mut(), 0) };
         unsafe { libc::close(setup_read_fd) };
         return Err(err);
     }
 
-    let mut userns2_id: Option<(libc::dev_t, libc::ino_t)> = None;
     let mut exit_code: Option<i32> = None;
+    let mut pfd = libc::pollfd {
+        fd: signal_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
 
     while exit_code.is_none() {
-        let mut pfds = Vec::with_capacity(2);
-        pfds.push(libc::pollfd {
-            fd: signal_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        let userns_slot = if let Some(ref sock_r) = userns_sock_r {
-            let idx = pfds.len();
-            pfds.push(libc::pollfd {
-                fd: sock_r.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            Some(idx)
-        } else {
-            None
-        };
-        let idmap_slot = if userns_sock_r.is_none()
-            && userns2_id.is_some()
-            && let Some(ref listener) = idmap_listener
-        {
-            let idx = pfds.len();
-            pfds.push(libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            Some(idx)
-        } else {
-            None
-        };
-
-        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        let pr = unsafe { libc::poll(&mut pfd, 1, -1) };
         if pr < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
-
-        if let Some(idx) = userns_slot
-            && pfds[idx].revents != 0
-            && let Some(sock_r) = userns_sock_r.take()
-        {
-            match recv_message_with_fd(sock_r.as_raw_fd(), 16, None) {
-                Ok((_, Some(ns2_fd))) => {
-                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                    if unsafe { libc::fstat(ns2_fd.as_raw_fd(), &mut st) } == 0 {
-                        userns2_id = Some((st.st_dev, st.st_ino));
-                    } else {
-                        eprintln!(
-                            "agcoord-image: fstat on container userns fd failed: {}",
-                            io::Error::last_os_error()
-                        );
-                    }
-                }
-                Ok((_, None)) => {
-                    eprintln!("agcoord-image: container userns handoff closed without fd");
-                }
-                Err(err) => {
-                    eprintln!("agcoord-image: container userns handoff failed: {err}");
-                }
-            }
-        }
-
-        if let Some(idx) = idmap_slot
-            && (pfds[idx].revents & libc::POLLIN) != 0
-            && let (Some(ns2_id), Some(listener)) = (userns2_id, idmap_listener.as_ref())
-        {
-            loop {
-                let conn_fd = unsafe {
-                    libc::accept4(
-                        listener.as_raw_fd(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        libc::SOCK_CLOEXEC,
-                    )
-                };
-                if conn_fd < 0 {
-                    break;
-                }
-                let conn = unsafe { OwnedFd::from_raw_fd(conn_fd) };
-                handle_idmap_connection(conn, config, real_uid, real_gid, ns2_id, enforce_apparmor);
-            }
-        }
-
         let mut siginfo: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
         loop {
             let n = unsafe {
@@ -2355,8 +2351,6 @@ fn run_sandbox(config: &Config) -> Result<i32, String> {
         }
     }
 
-    drop(idmap_listener.take());
-    drop(userns_sock_r);
     unsafe {
         libc::close(signal_fd);
         libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
