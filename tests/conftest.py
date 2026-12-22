@@ -119,6 +119,57 @@ def _own_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Monk
     )
 
 
+#: Where a host installation of AGCoord keeps its root-owned files.
+HOST_INSTALLATION_ROOTS = (Path("/usr/libexec/agcoord"), Path("/var/lib/agcoord"))
+#: Host-installed paths a test may still name: the default broker path is configuration that
+#: tests compare as text, and the code runs it only through the test's own subprocess double.
+HOST_INSTALLATION_NAMES_KEPT = frozenset({"DEFAULT_NATIVE_BROKER_PATH", "INSTALLED_BROKER"})
+
+
+def host_installation_paths() -> list[tuple[object, str, Path]]:
+    """Return each AGCoord module constant that names a file of a live host installation."""
+    import importlib
+    import pkgutil
+
+    import agcoord
+
+    found: list[tuple[object, str, Path]] = []
+    for info in pkgutil.iter_modules(agcoord.__path__, "agcoord."):
+        if info.name == "agcoord.__main__":
+            continue
+        module = importlib.import_module(info.name)
+        for name, value in vars(module).items():
+            if name in HOST_INSTALLATION_NAMES_KEPT or not isinstance(value, (str, Path)):
+                continue
+            path = Path(value)
+            if any(path == root or root in path.parents for root in HOST_INSTALLATION_ROOTS):
+                found.append((module, name, path))
+    return found
+
+
+#: Captured at import, before any test replaces them.
+HOST_INSTALLATION_PATHS = host_installation_paths()
+
+
+@pytest.fixture(autouse=True)
+def _own_host_installation(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """Give each test an empty host installation of its own.
+
+    Every module constant naming a file under ``/usr/libexec/agcoord`` or ``/var/lib/agcoord``
+    points into a fresh, empty directory instead, so what this workstation has installed (an
+    upgraded broker, the ``agcoord-image`` entrypoints, the nested-bwrap opt-in) cannot change
+    a result. A test that needs an installed file creates it there or patches the constant.
+    """
+    root = tmp_path_factory.mktemp("host-installation")
+    for module, name, path in HOST_INSTALLATION_PATHS:
+        stand_in = root / path.relative_to("/")
+        value = getattr(module, name)
+        monkeypatch.setattr(module, name, str(stand_in) if isinstance(value, str) else stand_in)
+    return root
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_setup(item: pytest.Item):
     with STATE_DIRECTORY_GUARD.watching():

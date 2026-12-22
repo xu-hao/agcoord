@@ -177,6 +177,11 @@ outright or silently skip host-boundary checks that this gate exists to enforce:
   with `apparmor_parser` and verify `agcoord-broker.service` with `systemd-analyze` (skipping
   when absent), and test-owned `agcoord-broker` instances started without `--local-userns`
   probe the host's native `bwrap` and `userns` runtime (`native/agcoord-broker/src/overflow.rs`).
+  They are unmanaged, so neither they nor their `--local-image` jobs probe or run an installed
+  `/usr/libexec/agcoord/agcoord-image*`. In-process tests get an empty host installation of
+  their own (`_own_host_installation` in `tests/conftest.py`): every `agcoord` module constant
+  naming a file under `/usr/libexec/agcoord` or `/var/lib/agcoord` points into it, so what the
+  workstation has installed cannot change a result.
 - **Memory-accounted scratch.** `--local-image` requires a bounded scratch claim (`tmpfs` or
   `project-quota`) for `/tmp`, charging every `pytest` temporary directory, staged debug
   `agcoord-broker` and `agcoord-image` binary (`tests/conftest.py`), unpacked test rootfs,

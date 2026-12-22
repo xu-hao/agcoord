@@ -245,6 +245,10 @@ impl Broker {
                 {
                     command.push("--bwrap".to_owned());
                 }
+                if !self.managed_host {
+                    // Without this flag the wrapper uses only the host-installed entrypoints.
+                    command.push("--unmanaged".to_owned());
+                }
                 if !self.managed_host
                     && cfg!(debug_assertions)
                     && let Some(image_bin) = std::env::current_exe()
@@ -395,21 +399,17 @@ impl Broker {
             local_capabilities.insert(overflow::BWRAP_CAPABILITY.to_owned());
         }
         let local_runtime = overflow::Runtime::local(capacities.clone(), local_capabilities);
-        let local_image_enter = match options.local_userns {
-            Some(explicit) => explicit,
-            None if Path::new("/usr/libexec/agcoord/agcoord-image").exists() => {
-                overflow::probe_local_image_enter()
-            }
-            None => userns_available || overflow::probe_local_image_enter(),
-        };
+        let LocalImageRuntime {
+            enter: local_image_enter,
+            bwrap: image_bwrap_available,
+        } = local_image_runtime(
+            managed_host,
+            options.local_userns,
+            options.local_image_bwrap,
+            userns_available,
+            &InstalledImageProbes,
+        );
         let mut local_image_capabilities = BTreeSet::new();
-        let image_bwrap_available = options.local_image_bwrap.unwrap_or_else(|| {
-            if options.local_userns == Some(false) {
-                false
-            } else {
-                overflow::probe_local_image_bwrap()
-            }
-        });
         if image_bwrap_available {
             local_image_capabilities.insert(overflow::BWRAP_CAPABILITY.to_owned());
         }
@@ -3979,6 +3979,55 @@ fn retry_bounded_database_commit(
 /// Only the managed service waits by default: its service manager ends what is left in the
 /// service once the broker exits.  A broker a client started leaves them running, so it exits
 /// at once and releases the state directory for a host install that follows a drain.
+/// Whether `--local-image` jobs can enter their sandbox, and whether they may use nested bwrap.
+#[derive(Debug, PartialEq, Eq)]
+struct LocalImageRuntime {
+    enter: bool,
+    bwrap: bool,
+}
+
+/// Probes of the root-owned host-installed local-image entrypoints.
+trait HostImageProbes {
+    fn image_enter(&self) -> bool;
+    fn image_bwrap(&self) -> bool;
+}
+
+struct InstalledImageProbes;
+
+impl HostImageProbes for InstalledImageProbes {
+    fn image_enter(&self) -> bool {
+        overflow::probe_local_image_enter()
+    }
+    fn image_bwrap(&self) -> bool {
+        overflow::probe_local_image_bwrap()
+    }
+}
+
+/// Decide the local-image runtime from the broker's mode alone, never from what the host has
+/// installed. A host-managed broker accepts only its installed entrypoints and never falls back
+/// to the user-namespace runtime. An unmanaged broker never probes or uses the host-installed
+/// entrypoints: its wrapper runs a development `agcoord-image` or `bwrap`, so it enters only
+/// with user namespaces, and nested bwrap stays a host-managed opt-in.
+fn local_image_runtime(
+    managed_host: bool,
+    local_userns: Option<bool>,
+    local_image_bwrap: Option<bool>,
+    userns_available: bool,
+    host: &dyn HostImageProbes,
+) -> LocalImageRuntime {
+    if managed_host {
+        let enter = local_userns.unwrap_or_else(|| host.image_enter());
+        let bwrap =
+            local_image_bwrap.unwrap_or_else(|| local_userns != Some(false) && host.image_bwrap());
+        LocalImageRuntime { enter, bwrap }
+    } else {
+        LocalImageRuntime {
+            enter: local_userns.unwrap_or(userns_available),
+            bwrap: local_image_bwrap.unwrap_or(false),
+        }
+    }
+}
+
 fn cleanup_grace(managed_host: bool, requested: Option<Duration>) -> Option<Duration> {
     requested.or(managed_host.then_some(CLEANUP_GRACE))
 }
@@ -4003,10 +4052,100 @@ fn describe_processes(processes: &[GroupMember]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CLEANUP_GRACE, cleanup_grace, retry_bounded_database_commit};
+    use super::{
+        CLEANUP_GRACE, HostImageProbes, LocalImageRuntime, cleanup_grace, local_image_runtime,
+        retry_bounded_database_commit,
+    };
     use crate::error::AppError;
     use std::cell::Cell;
     use std::time::Duration;
+
+    /// Stands in for a host with root-owned image entrypoints installed and counts each probe.
+    struct InstalledHost {
+        enter: bool,
+        bwrap: bool,
+        probes: Cell<u32>,
+    }
+
+    impl InstalledHost {
+        fn new(enter: bool, bwrap: bool) -> Self {
+            Self {
+                enter,
+                bwrap,
+                probes: Cell::new(0),
+            }
+        }
+    }
+
+    impl HostImageProbes for InstalledHost {
+        fn image_enter(&self) -> bool {
+            self.probes.set(self.probes.get() + 1);
+            self.enter
+        }
+        fn image_bwrap(&self) -> bool {
+            self.probes.set(self.probes.get() + 1);
+            self.bwrap
+        }
+    }
+
+    #[test]
+    fn unmanaged_broker_ignores_host_installed_image_entrypoints() {
+        for (installed_enter, installed_bwrap) in [(false, false), (true, true)] {
+            for userns_available in [false, true] {
+                let host = InstalledHost::new(installed_enter, installed_bwrap);
+                assert_eq!(
+                    local_image_runtime(false, None, None, userns_available, &host),
+                    LocalImageRuntime {
+                        enter: userns_available,
+                        bwrap: false,
+                    },
+                );
+                assert_eq!(host.probes.get(), 0, "an unmanaged broker probed the host");
+            }
+        }
+        let host = InstalledHost::new(true, true);
+        assert_eq!(
+            local_image_runtime(false, Some(false), Some(true), true, &host),
+            LocalImageRuntime {
+                enter: false,
+                bwrap: true,
+            },
+        );
+        assert_eq!(host.probes.get(), 0);
+    }
+
+    #[test]
+    fn host_managed_broker_uses_only_installed_image_entrypoints() {
+        for userns_available in [false, true] {
+            let missing = InstalledHost::new(false, false);
+            assert_eq!(
+                local_image_runtime(true, None, None, userns_available, &missing),
+                LocalImageRuntime {
+                    enter: false,
+                    bwrap: false,
+                },
+                "a host-managed broker fell back to the user-namespace runtime",
+            );
+            let installed = InstalledHost::new(true, true);
+            assert_eq!(
+                local_image_runtime(true, None, None, userns_available, &installed),
+                LocalImageRuntime {
+                    enter: true,
+                    bwrap: true,
+                },
+            );
+            assert_eq!(installed.probes.get(), 2);
+        }
+        let installed = InstalledHost::new(true, true);
+        assert_eq!(
+            local_image_runtime(true, Some(false), None, true, &installed),
+            LocalImageRuntime {
+                enter: false,
+                bwrap: false,
+            },
+        );
+        assert_eq!(installed.probes.get(), 0);
+    }
 
     #[test]
     fn identity_commit_retries_transient_busy_then_succeeds() {
