@@ -612,6 +612,12 @@ enum LocalProbeKind {
 }
 
 fn prepare_admitted_probe_child() -> Option<bool> {
+    prepare_admitted_probe_child_with_stderr(None)
+}
+
+fn prepare_admitted_probe_child_with_stderr(
+    stderr_fd: Option<std::os::unix::io::RawFd>,
+) -> Option<bool> {
     const APPARMOR_CURRENT: &str = "/proc/self/attr/current";
     const APPARMOR_BROKER: &str = "agcoord-broker (enforce)";
     const APPARMOR_ADMITTED: &str = "agcoord-admitted (enforce)";
@@ -640,12 +646,22 @@ fn prepare_admitted_probe_child() -> Option<bool> {
     unsafe {
         let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
         if devnull >= 0 {
-            for target in [0, 1, 2] {
+            let null_targets: &[libc::c_int] = if stderr_fd.is_some() {
+                &[0, 1]
+            } else {
+                &[0, 1, 2]
+            };
+            for &target in null_targets {
                 let _ = libc::dup2(devnull, target);
+            }
+            if let Some(err_fd) = stderr_fd {
+                let _ = libc::dup2(err_fd, 2);
             }
             if devnull > 2 {
                 let _ = libc::close(devnull);
             }
+        } else if let Some(err_fd) = stderr_fd {
+            let _ = libc::dup2(err_fd, 2);
         }
         let _ = libc::syscall(libc::SYS_close_range, 3_u32, u32::MAX, 0);
     }
@@ -703,19 +719,99 @@ fn prepare_admitted_probe_child() -> Option<bool> {
 }
 
 fn wait_probe_child(pid: libc::pid_t) -> bool {
+    wait_probe_child_outcome(pid, None).0
+}
+
+fn drain_nonblocking_stderr(pipe: &mut Option<std::os::unix::io::OwnedFd>, captured: &mut Vec<u8>) {
+    const MAX_CAPTURE_BYTES: usize = 4096;
+    let Some(file) = pipe.as_mut() else {
+        return;
+    };
+    let fd = std::os::unix::io::AsRawFd::as_raw_fd(file);
+    let mut chunk = [0u8; 512];
+    loop {
+        // SAFETY: `fd` is a valid open pipe read descriptor with `O_NONBLOCK`.
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n > 0 {
+            let take = (n as usize).min(MAX_CAPTURE_BYTES.saturating_sub(captured.len()));
+            captured.extend_from_slice(&chunk[..take]);
+            continue;
+        }
+        if n == 0 {
+            *pipe = None;
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            *pipe = None;
+        }
+        break;
+    }
+}
+
+fn format_probe_failure(reason: String, captured: &[u8]) -> String {
+    let text = String::from_utf8_lossy(captured);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        reason
+    } else {
+        format!("{reason}: {trimmed}")
+    }
+}
+
+fn wait_probe_child_outcome(
+    pid: libc::pid_t,
+    mut stderr_pipe: Option<std::os::unix::io::OwnedFd>,
+) -> (bool, Option<String>) {
+    if let Some(fd) = stderr_pipe
+        .as_ref()
+        .map(std::os::unix::io::AsRawFd::as_raw_fd)
+    {
+        // SAFETY: `fd` is our valid open read end of the probe pipe.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+    let mut captured = Vec::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut status: libc::c_int = 0;
     loop {
+        drain_nonblocking_stderr(&mut stderr_pipe, &mut captured);
         // SAFETY: `status` is a valid out-pointer for `waitpid` on our child `pid`.
         let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
         if waited == pid {
-            return libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+            drain_nonblocking_stderr(&mut stderr_pipe, &mut captured);
+            if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                return (true, None);
+            }
+            let reason = if libc::WIFEXITED(status) {
+                format!("exit status {}", libc::WEXITSTATUS(status))
+            } else if libc::WIFSIGNALED(status) {
+                format!("signal {}", libc::WTERMSIG(status))
+            } else {
+                format!("raw status {status}")
+            };
+            return (false, Some(format_probe_failure(reason, &captured)));
         }
         if waited < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return false;
+            drain_nonblocking_stderr(&mut stderr_pipe, &mut captured);
+            return (
+                false,
+                Some(format_probe_failure(
+                    format!("waitpid failed: {err}"),
+                    &captured,
+                )),
+            );
         }
         if std::time::Instant::now() >= deadline {
             // SAFETY: `pid` is our still-unreaped child process.
@@ -723,7 +819,14 @@ fn wait_probe_child(pid: libc::pid_t) -> bool {
                 let _ = libc::kill(pid, libc::SIGKILL);
                 let _ = libc::waitpid(pid, &mut status, 0);
             }
-            return false;
+            drain_nonblocking_stderr(&mut stderr_pipe, &mut captured);
+            return (
+                false,
+                Some(format_probe_failure(
+                    "timed out after 5s".to_owned(),
+                    &captured,
+                )),
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -922,25 +1025,49 @@ fn run_local_image_bwrap_probe() -> bool {
 }
 
 fn run_probe_exec(executable: &Path, args: &[String]) -> bool {
+    let (ok, diagnostic) = run_probe_exec_with_diagnostic(executable, args);
+    if !ok && let Some(diag) = diagnostic {
+        eprintln!(
+            "agcoord-broker: startup probe {} failed: {diag}",
+            executable.display()
+        );
+    }
+    ok
+}
+
+fn run_probe_exec_with_diagnostic(executable: &Path, args: &[String]) -> (bool, Option<String>) {
+    use std::os::unix::io::FromRawFd;
     let Ok(c_exe) = std::ffi::CString::new(executable.as_os_str().as_encoded_bytes()) else {
-        return false;
+        return (false, Some("executable path contains NUL".to_owned()));
     };
     let Ok(c_args) = args
         .iter()
         .map(|arg| std::ffi::CString::new(arg.as_str()))
         .collect::<std::result::Result<Vec<_>, _>>()
     else {
-        return false;
+        return (false, Some("probe argument contains NUL".to_owned()));
     };
+    let mut pipe_fds = [-1 as libc::c_int; 2];
+    // SAFETY: `pipe_fds` is a valid two-element buffer.
+    let has_pipe = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0;
     // SAFETY: `fork` runs during single-threaded broker startup; child closes fds, drops privs
     // matching admitted jobs, and execs `executable`.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        return false;
+        let err = std::io::Error::last_os_error();
+        if has_pipe {
+            unsafe {
+                let _ = libc::close(pipe_fds[0]);
+                let _ = libc::close(pipe_fds[1]);
+            }
+        }
+        return (false, Some(format!("fork failed: {err}")));
     }
     if pid == 0 {
         let code = (|| -> i32 {
-            if prepare_admitted_probe_child().is_none() {
+            let err_fd = has_pipe.then_some(pipe_fds[1]);
+            if prepare_admitted_probe_child_with_stderr(err_fd).is_none() {
+                eprintln!("probe child could not drop privileges or transition AppArmor profile");
                 return 1;
             }
             let mut argv_ptrs = Vec::with_capacity(c_args.len() + 2);
@@ -953,12 +1080,23 @@ fn run_probe_exec(executable: &Path, args: &[String]) -> bool {
             unsafe {
                 libc::execv(c_exe.as_ptr(), argv_ptrs.as_ptr());
             }
+            let err = std::io::Error::last_os_error();
+            eprintln!("execv({}) failed: {err}", executable.display());
             1
         })();
         // SAFETY: `_exit` terminates forked child on failure.
         unsafe { libc::_exit(code) };
     }
-    wait_probe_child(pid)
+    let read_fd = if has_pipe {
+        // SAFETY: parent closes write end and owns read end via `OwnedFd`.
+        unsafe {
+            let _ = libc::close(pipe_fds[1]);
+            Some(std::os::unix::io::OwnedFd::from_raw_fd(pipe_fds[0]))
+        }
+    } else {
+        None
+    };
+    wait_probe_child_outcome(pid, read_fd)
 }
 
 fn rollover_text(minutes: u32) -> String {
@@ -3675,5 +3813,27 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn run_probe_exec_captures_stderr_and_exit_code_on_failure() {
+        let (ok, diag) = run_probe_exec_with_diagnostic(
+            Path::new("/bin/sh"),
+            &["-c".to_owned(), "exit 0".to_owned()],
+        );
+        assert!(ok, "unexpected failure: {diag:?}");
+        assert!(diag.is_none());
+
+        let (ok, diag) = run_probe_exec_with_diagnostic(
+            Path::new("/bin/sh"),
+            &[
+                "-c".to_owned(),
+                "echo probe-diag-marker >&2; exit 7".to_owned(),
+            ],
+        );
+        assert!(!ok);
+        let msg = diag.expect("failure should return stderr diagnostic");
+        assert!(msg.contains("exit status 7"), "unexpected msg: {msg}");
+        assert!(msg.contains("probe-diag-marker"), "unexpected msg: {msg}");
     }
 }

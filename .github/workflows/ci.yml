@@ -339,7 +339,7 @@ jobs:
           if ! jq -e '.local_image_capabilities == ["bwrap"]' img-list-optin.json >/dev/null; then
               cat img-list-optin.json >&2 || true
               journalctl --user --unit agcoord-broker.service -n 120 --no-pager >&2 || true
-              sudo journalctl --dmesg --no-pager | grep -iE 'apparmor|agcoord|bwrap' | tail -n 80 >&2 || true
+              sudo dmesg | grep -iE 'apparmor|agcoord|bwrap' | tail -n 80 >&2 || true
               exit 1
           fi
 
@@ -374,7 +374,7 @@ jobs:
           if ! jq -e '.status == "passed" and .local_image == true' img-bwrap-on.json >/dev/null; then
               cat img-bwrap-on.json >&2
               jq -r '.run_id // empty' img-bwrap-on.json | xargs -r agc log >&2 || true
-              sudo journalctl --dmesg --no-pager | grep -iE 'apparmor|agcoord|bwrap' | tail -n 50 >&2 || true
+              sudo dmesg | grep -iE 'apparmor|agcoord|bwrap' | tail -n 80 >&2 || true
               exit 1
           fi
 
