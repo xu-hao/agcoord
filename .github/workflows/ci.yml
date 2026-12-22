@@ -295,6 +295,7 @@ jobs:
           #    --local-image --require-capability bwrap is refused cleanly.
           test ! -e /usr/libexec/agcoord/agcoord-image-bwrap
           test ! -e /usr/libexec/agcoord/nested-bwrap
+          agc --json list --state-dir "$state" | jq -e '.local_image_capabilities == []' >/dev/null
           agc --json run --checkout "$probe_repo" --local-image --label "overlay writable and unshare/bwrap denied" \
             -- /bin/sh -c 'set -eu; touch "$HOME/ok" /var/tmp/ok; ! unshare -U true 2>/dev/null; ! /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>/dev/null' >img-off.json || true
           if ! jq -e '.status == "passed" and .local_image == true' img-off.json >/dev/null; then
@@ -334,7 +335,13 @@ jobs:
           done
           test -x /usr/libexec/agcoord/agcoord-image-bwrap
           test -x /usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap
-          agc --json list --state-dir "$state" | jq -e '.local_image_capabilities == ["bwrap"]' >/dev/null
+          agc --json list --state-dir "$state" >img-list-optin.json
+          if ! jq -e '.local_image_capabilities == ["bwrap"]' img-list-optin.json >/dev/null; then
+              cat img-list-optin.json >&2 || true
+              journalctl --user --unit agcoord-broker.service -n 120 --no-pager >&2 || true
+              sudo journalctl --dmesg --no-pager | grep -iE 'apparmor|agcoord|bwrap' | tail -n 80 >&2 || true
+              exit 1
+          fi
 
           # Ordinary --local-image (without bwrap capability) STILL denies unshare -U and bwrap.
           agc --json run --checkout "$probe_repo" --local-image --label "ordinary local-image denies unshare and bwrap" \
@@ -387,6 +394,7 @@ jobs:
           done
           test ! -e /usr/libexec/agcoord/agcoord-image-bwrap
           test ! -e /usr/libexec/agcoord/nested-bwrap
+          agc --json list --state-dir "$state" | jq -e '.local_image_capabilities == []' >/dev/null
       - name: Rehearse guarded recovery with retained queued work
         env:
           AGCOORD_CI_DISPOSABLE_HOST: "1"

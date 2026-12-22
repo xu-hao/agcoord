@@ -232,7 +232,8 @@ profile agcoord-image-job flags=(enforce,attach_disconnected,attach_disconnected
 # Opt-in nested-bwrap image entry, installed and enabled only via
 # `agc host install --enable-local-image-bwrap` / `agc host upgrade --enable-local-image-bwrap`.
 # Merges root-owned /usr/libexec/agcoord/nested-bwrap as top read-only lowerdir and locks /usr
-# and /usr/bin immutable via VFS bind-mounts before transitioning into agcoord-image-bwrap-job.
+# and /usr/bin immutable via VFS bind-mounts before transitioning into agcoord-image-bwrap-job
+# (or directly into agcoord-bwrap if the submitted command itself is immutable /usr/bin/bwrap).
 profile agcoord-image-bwrap flags=(enforce,attach_disconnected,mediate_deleted) {
   allow capability,
   allow network,
@@ -253,6 +254,7 @@ profile agcoord-image-bwrap flags=(enforce,attach_disconnected,mediate_deleted) 
   deny /proc/self/attr/{,apparmor/}{current,exec} w,
   deny /proc/thread-self/attr/{,apparmor/}{current,exec} w,
 
+  /usr/bin/bwrap px -> agcoord-admitted//&agcoord-bwrap,
   /** px -> agcoord-admitted//&agcoord-job//&agcoord-image-bwrap-job,
 }
 

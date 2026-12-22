@@ -399,6 +399,7 @@ def test_native_apparmor_transitions_are_safe_after_no_new_privileges():
         in optin_job
     )
     assert "allow userns create," in optin_image_bwrap
+    assert "/usr/bin/bwrap px -> agcoord-admitted//&agcoord-bwrap," in optin_image_bwrap
     assert "/** px -> agcoord-admitted//&agcoord-job//&agcoord-image-bwrap-job," in optin_image_bwrap
     assert "deny userns," in optin_image_bwrap_job
     assert "deny capability," in optin_image_bwrap_job
