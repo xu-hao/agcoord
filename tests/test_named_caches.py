@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import stat
 import subprocess
@@ -1326,5 +1327,82 @@ def test_live_cache_scan_handles_concurrent_mutation_and_hardlink_growth(
             mp.setattr(cache_store.os, "scandir", growing_scandir)
             measured = cache_store._entry_size(entry_path, allow_live_mutation=True)
             assert measured == (dir_blocks + grown_blocks) * 512
+
+
+def test_wide_and_nested_unreadable_caches_stay_within_rlimit_nofile(tmp_path: Path):
+    """Ensure 1,200+ sibling subdirectories never trigger EMFILE during release, measurement, or eviction."""
+    state = tmp_path / "state"
+    store = cache_store.CacheStore(state, limit=1024**3, say=lambda _m: None)
+    deadline = image_store._Deadline(30.0)
+
+    # 1. Create > 1,024 wide sibling directories (plus nested chmod-000 dirs) in a single cache.
+    sibling_count = 1250
+    with store.acquire("wide-repo", ["pip"], deadline) as mounts:
+        root = mounts["pip"]
+        for i in range(sibling_count):
+            sub = root / f"sub-{i:04d}"
+            sub.mkdir()
+            if i % 250 == 0:
+                (sub / "data.bin").write_bytes(b"w" * 4096)
+                os.chmod(sub, 0o000)
+        nested = root / "deep"
+        cur = nested
+        for depth in range(10):
+            cur = cur / f"lvl-{depth}"
+            cur.mkdir(parents=True)
+            if depth in (3, 9):
+                (cur / "leaf.bin").write_bytes(b"d" * 2048)
+        os.chmod(nested / "lvl-0" / "lvl-1" / "lvl-2" / "lvl-3", 0o000)
+
+    # 2. Lease released, permissions restored, entry measurable & another repo acquires without EMFILE.
+    entries = store.listed()
+    assert len(entries) == 1
+    assert entries[0].processes == []
+    assert (entries[0].bytes or 0) > 0
+    with store.acquire("other-repo", ["pip"], deadline) as mounts:
+        (mounts["pip"] / "ok.txt").write_text("ok\n", encoding="utf-8")
+
+    # 3. Removal cleanly deletes the 1,250+ subdir tree.
+    removed = store.remove("pip", repository_id="wide-repo")
+    assert removed.name == "pip"
+
+    # 4. Also prove O(1) open descriptors in a fresh child process capped at RLIMIT_NOFILE=64.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    cap = min(64, soft if soft > 0 else 64)
+    script = f"""
+import os, resource, tempfile
+from pathlib import Path
+from agcoord import cache_store, image_store
+
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, ({cap}, hard))
+with tempfile.TemporaryDirectory() as tmp:
+    state = Path(tmp) / "state"
+    store = cache_store.CacheStore(state, limit=1024**3, say=lambda _m: None)
+    deadline = image_store._Deadline(30.0)
+    with store.acquire("capped-repo", ["pip"], deadline) as mounts:
+        for i in range(200):
+            sub = mounts["pip"] / f"dir-{{i:03d}}"
+            sub.mkdir()
+            if i % 20 == 0:
+                (sub / "f").write_bytes(b"z" * 4096)
+                os.chmod(sub, 0o000)
+    with store.acquire("peer-repo", ["pip"], deadline) as mounts:
+        (mounts["pip"] / "p").write_text("ok\\n", encoding="utf-8")
+    tiny = cache_store.CacheStore(state, limit=1, say=lambda _m: None)
+    with tiny._locked("store", deadline):
+        tiny._enforce_post_run_limit()
+    assert store.listed() == []
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}\nstdout={proc.stdout!r}"
 
 

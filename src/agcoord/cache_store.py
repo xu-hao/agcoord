@@ -23,6 +23,7 @@ or tamper with ownership, locking, or usage records.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -136,6 +137,69 @@ def _ensure_owned_dir(path: Path, *, mode: int = 0o700, parents: bool = False) -
         os.close(fd)
 
 
+def _open_rel_dir_accessible(
+    root_fd: int,
+    rel_parts: tuple[str, ...],
+    *,
+    uid: int,
+    min_mode: int,
+) -> int | None:
+    """Resolve ``rel_parts`` below ``root_fd`` with O(1) descriptors and no symlink follows."""
+    if not rel_parts:
+        return os.dup(root_fd)
+    cur_fd: int | None = None
+    try:
+        for idx, part in enumerate(rel_parts):
+            base_fd = root_fd if cur_fd is None else cur_fd
+            is_last = idx == len(rel_parts) - 1
+            try:
+                path_fd = os.open(
+                    part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base_fd
+                )
+            except OSError as error:
+                if (
+                    isinstance(error, (FileNotFoundError, NotADirectoryError))
+                    or error.errno == errno.ELOOP
+                ):
+                    return None
+                raise
+            try:
+                details = os.fstat(path_fd)
+                if details.st_uid != uid:
+                    os.close(path_fd)
+                    return None
+                mode = stat.S_IMODE(details.st_mode)
+                if mode & min_mode != min_mode:
+                    os.chmod(f"/proc/self/fd/{path_fd}", mode | min_mode)
+                if not is_last:
+                    if cur_fd is not None:
+                        os.close(cur_fd)
+                    cur_fd = path_fd
+                    continue
+                read_fd = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base_fd
+                )
+                os.close(path_fd)
+                return read_fd
+            except OSError as error:
+                with contextlib.suppress(OSError):
+                    os.close(path_fd)
+                if (
+                    isinstance(error, (FileNotFoundError, NotADirectoryError))
+                    or error.errno == errno.ELOOP
+                ):
+                    return None
+                raise
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(path_fd)
+                raise
+    finally:
+        if cur_fd is not None:
+            os.close(cur_fd)
+    return None
+
+
 def _ensure_dir_tree_accessible(
     entry_path: Path,
     child_name: str,
@@ -144,6 +208,7 @@ def _ensure_dir_tree_accessible(
     child_mode: int = 0o500,
 ) -> None:
     """Restore owner access on ``entry_path/child_name`` and subdirectories without following symlinks."""
+    uid = os.geteuid()
     parent_fd = os.open(entry_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         root_path_fd = os.open(
@@ -151,7 +216,7 @@ def _ensure_dir_tree_accessible(
         )
         try:
             details = os.fstat(root_path_fd)
-            if details.st_uid != os.geteuid():
+            if details.st_uid != uid:
                 raise StepFailed(
                     "cache", f"cache data directory {entry_path / child_name} is not owned by user"
                 )
@@ -166,45 +231,25 @@ def _ensure_dir_tree_accessible(
     finally:
         os.close(parent_fd)
 
-    pending = [root_fd]
+    pending: list[tuple[str, ...]] = [()]
     try:
         while pending:
-            dir_fd = pending.pop()
+            rel_parts = pending.pop()
+            target_fd = _open_rel_dir_accessible(
+                root_fd, rel_parts, uid=uid, min_mode=child_mode
+            )
+            if target_fd is None:
+                continue
             try:
-                with os.scandir(dir_fd) as scan:
+                with os.scandir(target_fd) as scan:
                     subdirs = [
                         entry.name for entry in scan if entry.is_dir(follow_symlinks=False)
                     ]
-                for sub_name in subdirs:
-                    try:
-                        sub_path_fd = os.open(
-                            sub_name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
-                        )
-                    except (FileNotFoundError, NotADirectoryError):
-                        continue
-                    try:
-                        sub_stat = os.fstat(sub_path_fd)
-                        if sub_stat.st_uid != os.geteuid():
-                            continue
-                        sub_mode = stat.S_IMODE(sub_stat.st_mode)
-                        if sub_mode & child_mode != child_mode:
-                            os.chmod(f"/proc/self/fd/{sub_path_fd}", sub_mode | child_mode)
-                    finally:
-                        os.close(sub_path_fd)
-                    with contextlib.suppress(FileNotFoundError, NotADirectoryError):
-                        pending.append(
-                            os.open(
-                                sub_name,
-                                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                                dir_fd=dir_fd,
-                            )
-                        )
             finally:
-                os.close(dir_fd)
+                os.close(target_fd)
+            pending.extend((*rel_parts, sub_name) for sub_name in subdirs)
     finally:
-        for leftover in pending:
-            with contextlib.suppress(OSError):
-                os.close(leftover)
+        os.close(root_fd)
 
 
 @dataclass(frozen=True)
