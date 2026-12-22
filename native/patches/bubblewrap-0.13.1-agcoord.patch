@@ -1,6 +1,6 @@
 diff -ruN a/bind-mount.c b/bind-mount.c
 --- a/bind-mount.c	2026-10-14 12:13:57.000000000 +0000
-+++ b/bind-mount.c	2026-12-22 09:26:58.863169900 +0000
++++ b/bind-mount.c	2026-12-22 10:06:34.177163934 +0000
 @@ -721,6 +721,26 @@
            debug ("-> success");
            return BIND_MOUNT_SUCCESS;
@@ -30,7 +30,7 @@ diff -ruN a/bind-mount.c b/bind-mount.c
            if (failing_path != NULL)
 diff -ruN a/bubblewrap.c b/bubblewrap.c
 --- a/bubblewrap.c	2026-10-14 12:13:57.000000000 +0000
-+++ b/bubblewrap.c	2026-12-22 09:26:58.863169900 +0000
++++ b/bubblewrap.c	2026-12-22 10:06:34.177163934 +0000
 @@ -26,7 +26,9 @@
  #include <grp.h>
  #include <ctype.h>
@@ -49,7 +49,7 @@ diff -ruN a/bubblewrap.c b/bubblewrap.c
  
  #define CAP_TO_MASK_0(x) (1L << ((x) & 31))
  #define CAP_TO_MASK_1(x) CAP_TO_MASK_0(x - 32)
-@@ -868,6 +871,170 @@
+@@ -868,6 +871,195 @@
    return safe_openat (root_fd, root, path, flags, 0);
  }
  
@@ -91,18 +91,28 @@ diff -ruN a/bubblewrap.c b/bubblewrap.c
 +  nread = TEMP_FAILURE_RETRY (read (name_fd, sock_name, sizeof (sock_name) - 1));
 +  close (name_fd);
 +  if (nread <= 0)
-+    return -1;
++    {
++      fprintf (stderr, "agcoord-idmap: read(/dev/.agcoord-bwrap-idmap) failed: %s\n",
++               nread < 0 ? strerror (errno) : "empty");
++      return -1;
++    }
 +
 +  sock_name[nread] = '\0';
 +  while (nread > 0 && (sock_name[nread - 1] == '\n' || sock_name[nread - 1] == '\r'))
 +    sock_name[--nread] = '\0';
 +  name_len = (size_t) nread;
 +  if (name_len == 0 || name_len >= sizeof (addr.sun_path) - 1)
-+    return -1;
++    {
++      fprintf (stderr, "agcoord-idmap: invalid socket name length %zu\n", name_len);
++      return -1;
++    }
 +
 +  sfd = socket (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 +  if (sfd < 0)
-+    return -1;
++    {
++      fprintf (stderr, "agcoord-idmap: socket(AF_UNIX) failed: %s\n", strerror (errno));
++      return -1;
++    }
 +
 +  memset (&addr, 0, sizeof (addr));
 +  addr.sun_family = AF_UNIX;
@@ -112,6 +122,7 @@ diff -ruN a/bubblewrap.c b/bubblewrap.c
 +
 +  if (TEMP_FAILURE_RETRY (connect (sfd, (const struct sockaddr *) &addr, addr_len)) != 0)
 +    {
++      fprintf (stderr, "agcoord-idmap: connect(%s) failed: %s\n", sock_name, strerror (errno));
 +      close (sfd);
 +      return -1;
 +    }
@@ -178,16 +189,25 @@ diff -ruN a/bubblewrap.c b/bubblewrap.c
 +  ssize_t r;
 +
 +  if (agcoord_idmap_fd < 0)
-+    return false;
++    {
++      fprintf (stderr, "agcoord-idmap: helper socket not available (fd=%d)\n", agcoord_idmap_fd);
++      return false;
++    }
 +
 +  pid_len = readlinkat (proc_fd, "self", pid_buf, sizeof (pid_buf) - 1);
 +  if (pid_len <= 0 || (size_t) pid_len >= sizeof (pid_buf))
-+    return false;
++    {
++      fprintf (stderr, "agcoord-idmap: readlinkat(proc/self) failed: %s\n", strerror (errno));
++      return false;
++    }
 +  pid_buf[pid_len] = '\0';
 +
 +  userns_fd = TEMP_FAILURE_RETRY (openat (dir_fd, "ns/user", O_RDONLY | O_CLOEXEC));
 +  if (userns_fd < 0)
-+    return false;
++    {
++      fprintf (stderr, "agcoord-idmap: openat(ns/user) failed: %s\n", strerror (errno));
++      return false;
++    }
 +
 +  req = xasprintf ("AGCOORD_IDMAP_V1\n"
 +                   "pid=%s\n"
@@ -205,6 +225,7 @@ diff -ruN a/bubblewrap.c b/bubblewrap.c
 +
 +  if (agcoord_send_all (agcoord_idmap_fd, req, req_len, userns_fd) != 0)
 +    {
++      fprintf (stderr, "agcoord-idmap: sendmsg failed: %s\n", strerror (errno));
 +      close (userns_fd);
 +      return false;
 +    }
@@ -212,7 +233,11 @@ diff -ruN a/bubblewrap.c b/bubblewrap.c
 +
 +  r = TEMP_FAILURE_RETRY (read (agcoord_idmap_fd, &status, 1));
 +  if (r != 1 || status != 0)
-+    return false;
++    {
++      fprintf (stderr, "agcoord-idmap: helper rejected request (r=%zd status=%u errno=%s)\n",
++               r, (unsigned) status, r < 0 ? strerror (errno) : "rejected");
++      return false;
++    }
 +
 +  return true;
 +}
@@ -220,7 +245,7 @@ diff -ruN a/bubblewrap.c b/bubblewrap.c
  static void
  write_uid_gid_map (uid_t sandbox_uid,
                     uid_t parent_uid,
-@@ -904,7 +1071,14 @@
+@@ -904,7 +1096,14 @@
      gid_map = xasprintf ("%d %d 1\n", sandbox_gid, parent_gid);
  
    if (write_file_at (dir_fd, "uid_map", uid_map) != 0)
@@ -236,7 +261,7 @@ diff -ruN a/bubblewrap.c b/bubblewrap.c
  
    if (deny_groups &&
        write_file_at (dir_fd, "setgroups", "deny\n") != 0)
-@@ -919,7 +1093,14 @@
+@@ -919,7 +1118,14 @@
      }
  
    if (write_file_at (dir_fd, "gid_map", gid_map) != 0)
@@ -252,7 +277,7 @@ diff -ruN a/bubblewrap.c b/bubblewrap.c
  }
  
  static void
-@@ -3112,6 +3293,10 @@
+@@ -3112,6 +3318,10 @@
        create_pid_socketpair (intermediate_pids_sockets);
      }
  
@@ -263,7 +288,7 @@ diff -ruN a/bubblewrap.c b/bubblewrap.c
    pid = raw_clone (clone_flags, NULL);
    if (pid == -1)
      {
-@@ -3136,6 +3321,12 @@
+@@ -3136,6 +3346,12 @@
      {
        /* Parent, outside sandbox, privileged (initially) */
  
@@ -276,7 +301,7 @@ diff -ruN a/bubblewrap.c b/bubblewrap.c
        if (intermediate_pids_sockets[0] != -1)
          {
            close (intermediate_pids_sockets[1]);
-@@ -3267,6 +3458,11 @@
+@@ -3267,6 +3483,11 @@
        write_uid_gid_map (ns_uid, real_uid,
                           ns_gid, real_gid,
                           -1, true, false);

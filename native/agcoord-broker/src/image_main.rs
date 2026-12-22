@@ -2082,7 +2082,10 @@ fn handle_idmap_connection(
         enforce_apparmor,
     ) {
         Ok(()) => 0u8,
-        Err(_) => 1u8,
+        Err(err) => {
+            eprintln!("agcoord-image: idmap helper rejected request: {err}");
+            1u8
+        }
     };
     let _ = write_all_fd(conn.as_raw_fd(), &[status]);
 }
@@ -2279,11 +2282,25 @@ fn run_sandbox(config: &Config) -> Result<i32, String> {
         if let Some(idx) = userns_slot
             && pfds[idx].revents != 0
             && let Some(sock_r) = userns_sock_r.take()
-            && let Ok((_, Some(ns2_fd))) = recv_message_with_fd(sock_r.as_raw_fd(), 16, None)
         {
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(ns2_fd.as_raw_fd(), &mut st) } == 0 {
-                userns2_id = Some((st.st_dev, st.st_ino));
+            match recv_message_with_fd(sock_r.as_raw_fd(), 16, None) {
+                Ok((_, Some(ns2_fd))) => {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::fstat(ns2_fd.as_raw_fd(), &mut st) } == 0 {
+                        userns2_id = Some((st.st_dev, st.st_ino));
+                    } else {
+                        eprintln!(
+                            "agcoord-image: fstat on container userns fd failed: {}",
+                            io::Error::last_os_error()
+                        );
+                    }
+                }
+                Ok((_, None)) => {
+                    eprintln!("agcoord-image: container userns handoff closed without fd");
+                }
+                Err(err) => {
+                    eprintln!("agcoord-image: container userns handoff failed: {err}");
+                }
             }
         }
 
@@ -2554,5 +2571,95 @@ mod tests {
 
         let zero_pid = "AGCOORD_IDMAP_V1\npid=0\nwrite_uid=1\nuid_map=0 0 1\ndeny_groups=1\ngid_map=0 0 1\nEND\n";
         assert!(parse_and_validate_idmap_request(zero_pid, 0, 0).is_err());
+    }
+
+    #[test]
+    fn idmap_socket_roundtrip_transfers_fd_and_payload() {
+        let mut sp = [-1 as RawFd; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sp.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let sock_r = unsafe { OwnedFd::from_raw_fd(sp[0]) };
+        let sock_w = unsafe { OwnedFd::from_raw_fd(sp[1]) };
+        let sample = File::open("/dev/null").expect("open /dev/null");
+        let mut sample_st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::fstat(sample.as_raw_fd(), &mut sample_st) },
+            0
+        );
+
+        send_fd_with_byte(sock_w.as_raw_fd(), sample.as_raw_fd()).expect("send_fd_with_byte");
+        drop(sock_w);
+        let (bytes, recv_fd) =
+            recv_message_with_fd(sock_r.as_raw_fd(), 16, None).expect("recv_message_with_fd");
+        assert_eq!(bytes, b"U");
+        let recv_fd = recv_fd.expect("received fd");
+        let mut recv_st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(recv_fd.as_raw_fd(), &mut recv_st) }, 0);
+        assert_eq!(
+            (recv_st.st_dev, recv_st.st_ino),
+            (sample_st.st_dev, sample_st.st_ino)
+        );
+
+        let sock_name = generate_idmap_socket_name(unsafe { libc::getpid() }).expect("socket name");
+        let listener = bind_abstract_idmap_listener(&sock_name).expect("bind abstract socket");
+        let client =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(client >= 0);
+        let client = unsafe { OwnedFd::from_raw_fd(client) };
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (idx, &b) in sock_name.as_bytes().iter().enumerate() {
+            addr.sun_path[1 + idx] = b as libc::c_char;
+        }
+        let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + sock_name.len())
+            as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::connect(
+                    client.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_un).cast(),
+                    addr_len,
+                )
+            },
+            0
+        );
+
+        let conn_raw = unsafe {
+            libc::accept4(
+                listener.as_raw_fd(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC,
+            )
+        };
+        assert!(conn_raw >= 0);
+        let conn = unsafe { OwnedFd::from_raw_fd(conn_raw) };
+        let payload = b"AGCOORD_IDMAP_V1\npid=123\nwrite_uid=1\nuid_map=0 0 1\ndeny_groups=1\ngid_map=0 0 1\nEND\n";
+        assert_eq!(
+            unsafe {
+                libc::send(
+                    client.as_raw_fd(),
+                    payload.as_ptr().cast(),
+                    payload.len(),
+                    0,
+                )
+            },
+            payload.len() as isize
+        );
+        let (rx, _) =
+            recv_message_with_fd(conn.as_raw_fd(), IDMAP_MAX_REQUEST_BYTES, Some(b"\nEND\n"))
+                .expect("recv payload");
+        let parsed =
+            parse_and_validate_idmap_request(std::str::from_utf8(&rx).unwrap(), 0, 0).unwrap();
+        assert_eq!(parsed.pid, 123);
     }
 }
