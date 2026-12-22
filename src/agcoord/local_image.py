@@ -681,33 +681,48 @@ def _agcoord_image_can_enter(image_bin: str) -> bool:
         return completed.returncode == 0
 
 
-def _select_sandbox_runner(*, use_bwrap: bool, image_bin: str | None = None) -> tuple[str, str]:
-    """Select the fixed sandbox entrypoint for a ``--local-image`` run."""
-    managed = os.path.exists(IMAGE_ENTRY)
-    if use_bwrap:
-        if os.access(IMAGE_BWRAP_ENTRY, os.X_OK):
-            return "agcoord-image", IMAGE_BWRAP_ENTRY
-        if not managed and image_bin:
-            candidate = str(Path(image_bin).with_name("agcoord-image-bwrap"))
-            if os.access(candidate, os.X_OK) and _agcoord_image_can_enter(image_bin):
-                return "agcoord-image", candidate
-        raise StepFailed(
-            "enter",
-            f"--bwrap requires host opt-in ({IMAGE_BWRAP_ENTRY} is not installed; "
-            "enable with 'agc host install --enable-local-image-bwrap' or "
-            "'agc host upgrade --enable-local-image-bwrap')",
-        )
-    if managed:
+def _select_sandbox_runner(
+    *, use_bwrap: bool, image_bin: str | None = None, host_managed: bool = True
+) -> tuple[str, str]:
+    """Select the fixed sandbox entrypoint for a ``--local-image`` run.
+
+    A host-managed broker's job uses only the root-owned installed entrypoints and never falls
+    back. An unmanaged broker's job never uses them, whatever the host has installed: it runs a
+    development ``agcoord-image`` (``--image-bin`` or ``AGCOORD_LOCAL_IMAGE_BIN``) or ``bwrap``.
+    Nested ``bwrap`` is a host-managed opt-in: ``agcoord-image-bwrap`` binds the host-installed
+    nested-bwrap tree and cannot be probed apart from it, so an unmanaged job refuses it.
+    """
+    if host_managed:
+        if use_bwrap:
+            if os.access(IMAGE_BWRAP_ENTRY, os.X_OK):
+                return "agcoord-image", IMAGE_BWRAP_ENTRY
+            raise StepFailed(
+                "enter",
+                f"--bwrap requires host opt-in ({IMAGE_BWRAP_ENTRY} is not installed; "
+                "enable with 'agc host install --enable-local-image-bwrap' or "
+                "'agc host upgrade --enable-local-image-bwrap')",
+            )
         if not os.access(IMAGE_ENTRY, os.X_OK):
             raise StepFailed("enter", f"{IMAGE_ENTRY} is not available or not executable")
         return "agcoord-image", IMAGE_ENTRY
+    if use_bwrap:
+        raise StepFailed(
+            "enter",
+            "--bwrap requires a host-managed broker with host opt-in "
+            "('agc host install --enable-local-image-bwrap' or "
+            "'agc host upgrade --enable-local-image-bwrap')",
+        )
     candidates = [path for path in (image_bin, os.environ.get("AGCOORD_LOCAL_IMAGE_BIN")) if path]
     for candidate in candidates:
         if os.access(candidate, os.X_OK) and _agcoord_image_can_enter(candidate):
             return "agcoord-image", candidate
     if os.access(BWRAP, os.X_OK):
         return "bwrap", BWRAP
-    raise StepFailed("enter", f"{IMAGE_ENTRY} is not available or not executable")
+    raise StepFailed(
+        "enter",
+        f"an unmanaged broker needs {BWRAP} or a development agcoord-image that can enter "
+        "user namespaces",
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -719,6 +734,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--env", action="append", default=[], metavar="NAME")
     parser.add_argument("--bwrap", action="store_true")
     parser.add_argument("--image-bin", default=None)
+    parser.add_argument("--unmanaged", action="store_true")
     words = list(sys.argv[1:] if argv is None else argv)
     split = words.index("--") if "--" in words else len(words)
     options = parser.parse_args(words[:split])
@@ -778,6 +794,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     runner_kind, runner_bin = _select_sandbox_runner(
                         use_bwrap=options.bwrap,
                         image_bin=options.image_bin,
+                        host_managed=not options.unmanaged,
                     )
                     declared = {
                         name: os.environ[name] for name in options.env if name in os.environ

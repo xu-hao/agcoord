@@ -427,7 +427,9 @@ def test_local_image_process_contract_hides_git_and_matches_container(tmp_path: 
         assert "NoNewPrivs:\t1\n" in log
         assert "GIT_HIDDEN\n" in log
         image_bin = str(native_broker_executable().with_name("agcoord-image"))
-        runner_kind, _ = local_image._select_sandbox_runner(use_bwrap=False, image_bin=image_bin)
+        runner_kind, _ = local_image._select_sandbox_runner(
+            use_bwrap=False, image_bin=image_bin, host_managed=False
+        )
         if runner_kind == "agcoord-image":
             assert "ROOT_WRITABLE\n" in log
         else:
@@ -3207,6 +3209,102 @@ def test_local_image_runner_selection_and_agcoord_image_command(tmp_path: Path, 
     assert "--bwrap" in cmd
     assert "--env" in cmd and "KEEP=yes" in cmd
     assert not any("AGCOORD_BAD" in part for part in cmd)
+
+
+def _executable(path: Path) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_unmanaged_runner_never_uses_host_installed_entrypoints(tmp_path: Path, monkeypatch):
+    # A host with both installed entrypoints, as after 'agc host upgrade --enable-local-image-bwrap'.
+    _executable(Path(local_image.IMAGE_ENTRY))
+    _executable(Path(local_image.IMAGE_BWRAP_ENTRY))
+    bwrap = _executable(tmp_path / "bin" / "bwrap")
+    monkeypatch.setattr(local_image, "BWRAP", bwrap)
+    monkeypatch.delenv("AGCOORD_LOCAL_IMAGE_BIN", raising=False)
+
+    assert local_image._select_sandbox_runner(use_bwrap=False, host_managed=False) == ("bwrap", bwrap)
+    with pytest.raises(image_store.StepFailed, match="host-managed broker"):
+        local_image._select_sandbox_runner(use_bwrap=True, host_managed=False)
+
+    development = _executable(tmp_path / "dev" / "agcoord-image")
+    _executable(tmp_path / "dev" / "agcoord-image-bwrap")
+    monkeypatch.setattr(local_image, "_agcoord_image_can_enter", lambda _image_bin: True)
+    assert local_image._select_sandbox_runner(
+        use_bwrap=False, image_bin=development, host_managed=False
+    ) == ("agcoord-image", development)
+    # Even a development agcoord-image-bwrap would bind the host's nested-bwrap tree.
+    with pytest.raises(image_store.StepFailed, match="host-managed broker"):
+        local_image._select_sandbox_runner(use_bwrap=True, image_bin=development, host_managed=False)
+
+
+def test_host_managed_runner_never_falls_back_from_installed_entrypoints(tmp_path: Path, monkeypatch):
+    # Every unmanaged runtime is present; the host-installed entrypoints are not.
+    bwrap = _executable(tmp_path / "bin" / "bwrap")
+    development = _executable(tmp_path / "dev" / "agcoord-image")
+    _executable(tmp_path / "dev" / "agcoord-image-bwrap")
+    monkeypatch.setattr(local_image, "BWRAP", bwrap)
+    monkeypatch.setattr(local_image, "_agcoord_image_can_enter", lambda _image_bin: True)
+    monkeypatch.setenv("AGCOORD_LOCAL_IMAGE_BIN", development)
+
+    for image_bin in (None, development):
+        with pytest.raises(image_store.StepFailed, match="is not available or not executable"):
+            local_image._select_sandbox_runner(use_bwrap=False, image_bin=image_bin)
+        with pytest.raises(image_store.StepFailed, match="--enable-local-image-bwrap"):
+            local_image._select_sandbox_runner(use_bwrap=True, image_bin=image_bin)
+
+
+def test_local_image_cli_without_unmanaged_runs_only_installed_entrypoints(tmp_path: Path, monkeypatch):
+    # Every unmanaged runtime records its use; the host-installed entrypoints are absent.
+    used = tmp_path / "used"
+    used.mkdir()
+
+    def recording(name: str) -> str:
+        path = tmp_path / "bin" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\n: > '{used / name}'\nexit 0\n", encoding="utf-8")
+        path.chmod(0o755)
+        return str(path)
+
+    monkeypatch.setenv("AGCOORD_LOCAL_IMAGE_BIN", recording("agcoord-image"))
+    monkeypatch.setattr(local_image, "BWRAP", recording("bwrap"))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    rootfs = tmp_path / "rootfs"
+    rootfs.mkdir()
+
+    class PreparedImageStore:
+        def __init__(self, *_arguments, **_options):
+            pass
+
+        def prepare_once(self, *_arguments):
+            return {"image": IMAGE_ID, "path": str(rootfs)}, {"user": "0", "environment": []}
+
+    stages: list[dict] = []
+    monkeypatch.setattr(local_image, "ImageStore", PreparedImageStore)
+    monkeypatch.setattr(
+        local_image, "_report_stage", lambda _state, stage, **fields: stages.append({"stage": stage, **fields})
+    )
+    monkeypatch.setattr(local_image.time, "sleep", lambda _seconds: None)
+    repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    arguments = ["--run-id", "img-cli", "--state-dir", str(state), "--checkout", str(repo)]
+
+    assert local_image.main([*arguments, "--", "/bin/true"]) == local_image.EXIT_UNAVAILABLE
+    assert sorted(path.name for path in used.iterdir()) == []
+    assert stages[-1]["stage"] == "unavailable"
+    assert stages[-1]["step"] == "enter"
+    assert local_image.IMAGE_ENTRY in stages[-1]["detail"]
+
+    # The same invocation from an unmanaged broker reaches its own runtime instead.
+    stages.clear()
+    local_image.main([*arguments, "--unmanaged", "--", "/bin/true"])
+    assert "agcoord-image" in {path.name for path in used.iterdir()}
 
 
 def test_local_image_separates_bwrap_and_userns_capabilities(tmp_path: Path):

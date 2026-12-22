@@ -20301,6 +20301,9 @@ report() {{
         --owner-start-token "$token" \
         "$@"
 }}
+if [ -n "${{ARGV_OUT:-}}" ]; then
+    printf '%s\n' "$@" > "$ARGV_OUT"
+fi
 if [ -n "${{PREP_ENTERED:-}}" ]; then
     printf '%s\n' "$$" > "$PREP_ENTERED"
 fi
@@ -20394,6 +20397,60 @@ fn wait_for_path_while_live(state: &Path, run_id: &str, path: &Path) {
         }
         false
     });
+}
+
+#[test]
+fn unmanaged_broker_keeps_its_local_image_wrapper_off_host_installed_entrypoints() {
+    let directory = TestDirectory::new("local-image-unmanaged-wrapper");
+    let checkout = directory.path().join("repo");
+    fs::create_dir_all(&checkout).unwrap();
+    let fake_py = directory.path().join("fake-local-image-python");
+    write_fake_local_image_python(&fake_py);
+    let argv = directory.path().join("wrapper-argv");
+    let (state, _broker) = start_local_image_broker(
+        &directory,
+        &[
+            ("jobs", 2),
+            ("cpu", 2),
+            ("memory", 4096),
+            ("disk", 64 * 1024 * 1024),
+            ("disk_inodes", 4096),
+        ],
+        None,
+    );
+    let submitted = submit_local_image(
+        &state,
+        "img-unmanaged",
+        "repo",
+        &checkout,
+        &[
+            ("cpu", 1),
+            ("memory", 1024),
+            ("disk", 8 * 1024 * 1024),
+            ("disk_inodes", 256),
+        ],
+        &[
+            ("_AGCOORD_LOCAL_IMAGE_PYTHON", fake_py.to_str().unwrap()),
+            ("ARGV_OUT", argv.to_str().unwrap()),
+        ],
+        vec!["true".to_owned()],
+    );
+    assert!(submitted.status.success(), "{submitted:?}");
+    wait_status(&state, "img-unmanaged", "passed");
+    let words: Vec<String> = fs::read_to_string(&argv)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let separator = words.iter().position(|word| word == "--").unwrap();
+    assert_eq!(&words[..2], ["-m", "agcoord.local_image"], "{words:?}");
+    // Without `--unmanaged` the wrapper runs only the host-installed entrypoints, which an
+    // unmanaged broker's jobs must never use, whatever the host has installed.
+    assert!(
+        words[..separator].iter().any(|word| word == "--unmanaged"),
+        "{words:?}"
+    );
+    assert_eq!(&words[separator + 1..], ["true"], "{words:?}");
 }
 
 #[test]
