@@ -201,6 +201,10 @@ export)
         echo "simulated export failure" >&2
         exit 1
     fi
+    if [ -e "$here/fail-export-run" ] && [ "${AGCOORD_RUN_ID:-}" = "$(cat "$here/fail-export-run")" ]; then
+        echo "simulated export failure for $AGCOORD_RUN_ID" >&2
+        exit 1
+    fi
     cat "$here/rootfs.tar"
     ;;
 *)
@@ -2778,6 +2782,10 @@ export)
         echo "simulated export failure" >&2
         exit 1
     fi
+    if [ -e "$here/fail-export-run" ] && [ "${AGCOORD_RUN_ID:-}" = "$(cat "$here/fail-export-run")" ]; then
+        echo "simulated export failure for $AGCOORD_RUN_ID" >&2
+        exit 1
+    fi
     cat "$here/rootfs.tar"
     ;;
 *)
@@ -2994,7 +3002,7 @@ def test_local_image_prepare_hold_clears_on_failure_cancellation_and_sigkill(
         name=f"fake-docker-{mode}",
         image_id="cc" * 32,
         gate_export=True,
-        fail_export=(mode == "unavailable"),
+        fail_export=False,
     )
     repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:c"})
     claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
@@ -3007,6 +3015,10 @@ def test_local_image_prepare_hold_clears_on_failure_cancellation_and_sigkill(
             environment=_submit_env(tool_dir),
             local_image=True,
         )
+        if mode == "unavailable":
+            # Key the simulated failure to `first_id` only, so `second_id` succeeds on
+            # attempt 1 with zero timing race against `first_id` exiting.
+            (tool_dir / "fail-export-run").write_text(f"{first_id}\n", encoding="utf-8")
         wait_for(lambda: (tool_dir / "export-started").exists(), "first job did not start export")
 
         second_id = client.submit(
@@ -3023,14 +3035,11 @@ def test_local_image_prepare_hold_clears_on_failure_cancellation_and_sigkill(
         )
 
         if mode == "unavailable":
-            # Let all 3 attempts fail quickly, then repair export so second job succeeds.
             (tool_dir / "export-gate").unlink()
             (tool_dir / "export-release").write_text("fail\n", encoding="utf-8")
             first_row = wait(client, first_id)
             assert first_row["status"] == "failed"
             assert first_row["failure_reason"] == "local-image-unavailable"
-            # Wait briefly or remove fail-export before/as second retries.
-            (tool_dir / "fail-export").unlink(missing_ok=True)
         elif mode == "cancel":
             (tool_dir / "export-gate").unlink()
             client.cancel(first_id, reason="abort prepare")

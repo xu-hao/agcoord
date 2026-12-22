@@ -2485,12 +2485,124 @@ pub struct LiveSchedulerState {
     pub placed: BTreeMap<String, String>,
     pub batch_followers: BTreeMap<String, String>,
     pub batch_owners: BTreeMap<String, String>,
-    pub local_images: BTreeMap<String, crate::local_image::RunLocalImage>,
+    pub local_images: LocalImageState,
     pub preemption: crate::preempt::Live,
     /// What the preemption that is still stopping its victims holds back.
     pub hold: Option<crate::preempt::Hold>,
     /// Whether a guarded recovery limits which queued rows may start.
     pub recovery: bool,
+}
+
+/// Live local-image preparation state for one scheduler or snapshot instant.
+#[derive(Clone, Debug, Default)]
+pub struct LocalImageState {
+    pub records: BTreeMap<String, crate::local_image::RunLocalImage>,
+    /// Active land-batch leader run IDs (`land_batch_members WHERE active = 1`).
+    pub batch_leaders: BTreeSet<String>,
+    /// Active land-batch gating slice members keyed by `leader_run_id`.
+    pub batch_slices: BTreeMap<String, Vec<String>>,
+}
+
+impl LocalImageState {
+    pub fn load<'a>(
+        connection: &Connection,
+        run_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self> {
+        let (batch_leaders, batch_slices) = load_active_batch_slices(connection)?;
+        let mut all_ids: BTreeSet<String> = run_ids.into_iter().map(str::to_owned).collect();
+        for members in batch_slices.values() {
+            for member in members {
+                all_ids.insert(member.clone());
+            }
+        }
+        let records =
+            crate::local_image::load_many(connection, all_ids.iter().map(String::as_str))?;
+        Ok(Self {
+            records,
+            batch_leaders,
+            batch_slices,
+        })
+    }
+
+    pub fn is_local_image(&self, run_id: &str) -> bool {
+        self.records.contains_key(run_id)
+    }
+
+    /// True while `candidate` is actively preparing a local image on this machine.
+    ///
+    /// For `check` and `full` runs, preparation runs from admission until the executor
+    /// reports `prepared`, `enter`, or `unavailable`.  For a single `land`, the worker runs
+    /// native preflight/publication and only prepares an image during `phase == "gating"`
+    /// when not reusing a full receipt.  For a batched `land`, preparation is active iff its
+    /// current gating slice in `land_batch_slices` has any member whose stage is still unset
+    /// (covering both leader-dropped batches and follower-only bisection slices).
+    pub fn is_actively_preparing(
+        &self,
+        candidate: &RunRecord,
+        placed: &BTreeMap<String, String>,
+        batch_followers: &BTreeMap<String, String>,
+    ) -> bool {
+        if placed.contains_key(&candidate.run_id) || batch_followers.contains_key(&candidate.run_id)
+        {
+            return false;
+        }
+        if candidate.kind != "land" {
+            return self
+                .records
+                .get(&candidate.run_id)
+                .is_some_and(crate::local_image::RunLocalImage::is_preparing);
+        }
+        if self.batch_leaders.contains(&candidate.run_id) {
+            return self
+                .batch_slices
+                .get(&candidate.run_id)
+                .is_some_and(|members| {
+                    members.iter().any(|member_id| {
+                        self.records
+                            .get(member_id)
+                            .is_some_and(crate::local_image::RunLocalImage::is_preparing)
+                    })
+                });
+        }
+        candidate.phase == "gating"
+            && candidate.gate_run_id.is_none()
+            && self
+                .records
+                .get(&candidate.run_id)
+                .is_some_and(crate::local_image::RunLocalImage::is_preparing)
+    }
+}
+
+type ActiveBatchSlices = (BTreeSet<String>, BTreeMap<String, Vec<String>>);
+
+fn load_active_batch_slices(connection: &Connection) -> Result<ActiveBatchSlices> {
+    if !land_batch_schema_present(connection)? {
+        return Ok((BTreeSet::new(), BTreeMap::new()));
+    }
+    let mut leaders = BTreeSet::new();
+    let mut leader_stmt = connection
+        .prepare("SELECT DISTINCT leader_run_id FROM land_batch_members WHERE active = 1")
+        .map_err(map_database_error)?;
+    let mut leader_rows = leader_stmt.query([]).map_err(map_database_error)?;
+    while let Some(row) = leader_rows.next().map_err(map_database_error)? {
+        leaders.insert(row.get::<_, String>(0).map_err(map_database_error)?);
+    }
+
+    let mut slices = BTreeMap::new();
+    let mut slice_stmt = connection
+        .prepare("SELECT leader_run_id, slice_member_ids_json FROM land_batch_slices")
+        .map_err(map_database_error)?;
+    let mut slice_rows = slice_stmt.query([]).map_err(map_database_error)?;
+    while let Some(row) = slice_rows.next().map_err(map_database_error)? {
+        let leader_id: String = row.get(0).map_err(map_database_error)?;
+        let raw: String = row.get(1).map_err(map_database_error)?;
+        if let Ok(members) = serde_json::from_str::<Vec<String>>(&raw)
+            && !members.is_empty()
+        {
+            slices.insert(leader_id, members);
+        }
+    }
+    Ok((leaders, slices))
 }
 
 /// The running rows and what each one holds, without the queue behind them.
@@ -2570,7 +2682,7 @@ pub fn load_live_scheduler_state(connection: &Connection) -> Result<LiveSchedule
         let placed = crate::overflow::live_placements(connection)?;
         let batch_followers = active_batch_followers(connection)?;
         let batch_owners = active_batch_owners(connection)?;
-        let local_images = crate::local_image::load_many(
+        let local_images = LocalImageState::load(
             connection,
             active.iter().chain(&queued).map(|run| run.run_id.as_str()),
         )?;
@@ -2673,7 +2785,7 @@ pub fn blocked_by(
     local_runtime: &crate::overflow::Runtime,
     placed: &BTreeMap<String, String>,
     batch_followers: &BTreeMap<String, String>,
-    local_images: &BTreeMap<String, crate::local_image::RunLocalImage>,
+    local_images: &LocalImageState,
     hold: Option<&crate::preempt::Hold>,
 ) -> Vec<String> {
     // Pool placements keep their repository exclusions but consume no local capacity.
@@ -2775,7 +2887,7 @@ fn reported_blockers(
     pools: &[Pool],
     placed: &BTreeMap<String, String>,
     batch_followers: &BTreeMap<String, String>,
-    local_images: &BTreeMap<String, crate::local_image::RunLocalImage>,
+    local_images: &LocalImageState,
     hold: Option<&crate::preempt::Hold>,
     now: &str,
 ) -> Result<Vec<String>> {
@@ -2811,7 +2923,7 @@ pub fn local_blockers(
     used: &BTreeMap<String, u64>,
     placed: &BTreeMap<String, String>,
     batch_followers: &BTreeMap<String, String>,
-    local_images: &BTreeMap<String, crate::local_image::RunLocalImage>,
+    local_images: &LocalImageState,
     hold: Option<&crate::preempt::Hold>,
 ) -> Vec<String> {
     let mut reasons = row_blockers(
@@ -2842,7 +2954,7 @@ pub fn starving_row<'a>(
     used: &BTreeMap<String, u64>,
     placed: &BTreeMap<String, String>,
     batch_followers: &BTreeMap<String, String>,
-    local_images: &BTreeMap<String, crate::local_image::RunLocalImage>,
+    local_images: &LocalImageState,
 ) -> Option<&'a RunRecord> {
     queued
         .iter()
@@ -2887,7 +2999,7 @@ fn row_blockers(
     used: &BTreeMap<String, u64>,
     placed: &BTreeMap<String, String>,
     batch_followers: &BTreeMap<String, String>,
-    local_images: &BTreeMap<String, crate::local_image::RunLocalImage>,
+    local_images: &LocalImageState,
 ) -> Vec<String> {
     if run.status != "queued" {
         return Vec::new();
@@ -2956,13 +3068,9 @@ fn row_blockers(
     // While an admitted local-image job for this repository is still preparing its image,
     // keep subsequent local-image jobs for the same repository queued without holding local
     // claims.  Native jobs and other repositories are unaffected.
-    if local_images.contains_key(&run.run_id)
+    if local_images.is_local_image(&run.run_id)
         && let Some(preparer) = same_active.iter().copied().find(|candidate| {
-            !placed.contains_key(&candidate.run_id)
-                && !batch_followers.contains_key(&candidate.run_id)
-                && local_images
-                    .get(&candidate.run_id)
-                    .is_some_and(crate::local_image::RunLocalImage::is_preparing)
+            local_images.is_actively_preparing(candidate, placed, batch_followers)
         })
     {
         reasons.push(format!("local-image-prepare:{}", preparer.run_id));
@@ -3349,7 +3457,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             .chain(recent_runs.iter().copied())
             .map(|run| run.run_id.as_str()),
     )?;
-    let local_images = crate::local_image::load_many(
+    let local_images = LocalImageState::load(
         &connection,
         all_active
             .iter()
@@ -3371,7 +3479,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
             crate::claims::decision(&connection, run)?,
-            local_images.get(&run.run_id),
+            local_images.records.get(&run.run_id),
         );
         row["memory_learning"] =
             crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
@@ -3404,7 +3512,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
             crate::claims::decision(&connection, run)?,
-            local_images.get(&run.run_id),
+            local_images.records.get(&run.run_id),
         );
         row["memory_learning"] =
             crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
@@ -3425,7 +3533,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
             crate::claims::decision(&connection, run)?,
-            local_images.get(&run.run_id),
+            local_images.records.get(&run.run_id),
         );
         row["memory_learning"] =
             crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
@@ -3533,7 +3641,7 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
     let mut batch_cache = BTreeMap::new();
     let batch = batch_for_run_cached(connection, &run, &mut batch_cache)?;
     let overflow_clock = crate::overflow::clock(connection, &paths.state_dir)?;
-    let local_images = crate::local_image::load_many(
+    let local_images = LocalImageState::load(
         connection,
         active
             .iter()
@@ -3562,7 +3670,7 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
         Some(&attempts),
         &crate::overflow::placement_scopes(connection, [run.run_id.as_str()])?[&run.run_id],
         crate::claims::decision(connection, &run)?,
-        local_images.get(&run.run_id),
+        local_images.records.get(&run.run_id),
     );
     result["memory_learning"] =
         crate::overflow_memory::row_state(connection, &result, &overflow_pools)?;
@@ -4060,7 +4168,7 @@ fn verified_overflow_executor(
     Ok(pool.unwrap())
 }
 
-/// Record a local-image executor's stage report (`enter` or `unavailable`) for the run it carries.
+/// Record a local-image executor's stage report (`prepared`, `enter`, or `unavailable`) for the run it carries.
 pub fn report_local_image_stage(
     paths: &Paths,
     request: &crate::local_image::LocalImageStageRequest,
@@ -8902,5 +9010,220 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    fn make_test_run(
+        run_id: &str,
+        sequence: i64,
+        kind: &str,
+        status: &str,
+        phase: &str,
+        worktree_id: &str,
+        gate_run_id: Option<&str>,
+    ) -> RunRecord {
+        RunRecord {
+            run_id: run_id.to_owned(),
+            sequence,
+            status: status.to_owned(),
+            kind: kind.to_owned(),
+            label: format!("{run_id} label"),
+            agent: "agent".to_owned(),
+            repository_id: "repo-a".to_owned(),
+            repository: "repo-a".to_owned(),
+            worktree_id: worktree_id.to_owned(),
+            checkout: PathBuf::from("/tmp/repo-a"),
+            branch: "main".to_owned(),
+            head_sha: None,
+            barrier: matches!(kind, "land" | "merge"),
+            resources: BTreeMap::from([("jobs".to_owned(), 1), ("cpu".to_owned(), 1)]),
+            resource_contract: json!({}),
+            resource_state: BTreeMap::new(),
+            resource_receipt: json!({}),
+            gate_run_id: gate_run_id.map(str::to_owned),
+            publication_adapter: None,
+            publication_request: None,
+            failure_reason: None,
+            phase: phase.to_owned(),
+            gate_exit_status: None,
+            reported_exit_status: None,
+            caller_pid: 1,
+            command: vec!["true".to_owned()],
+            environment: BTreeMap::new(),
+            created_at: "2026-12-22T00:00:00Z".to_owned(),
+            started_at: Some("2026-12-22T00:00:01Z".to_owned()),
+            finished_at: None,
+            exit_status: None,
+            worker_pid: Some(2),
+            worker_start_token: Some("tok".to_owned()),
+            cancel_requested: false,
+            cancellation_reason: None,
+        }
+    }
+
+    #[test]
+    fn local_image_state_scopes_land_preflight_reuse_leader_dropped_and_bisection_slice() {
+        let local_runtime = crate::overflow::Runtime::local(
+            BTreeMap::from([("jobs".to_owned(), 4), ("cpu".to_owned(), 4)]),
+            BTreeSet::new(),
+        );
+        let placed = BTreeMap::new();
+        let used = BTreeMap::from([("jobs".to_owned(), 1), ("cpu".to_owned(), 1)]);
+        let queued_check = make_test_run("check-q", 10, "check", "queued", "queued", "wt-q", None);
+        let preparing_rec = crate::local_image::RunLocalImage::default();
+        let entered_rec = crate::local_image::RunLocalImage {
+            image_id: Some("a".repeat(64)),
+            stage: Some("enter".to_owned()),
+            ..Default::default()
+        };
+
+        // 1. Single land in `preflight` must NOT block queued local-image check in another worktree.
+        let land_preflight =
+            make_test_run("land-1", 1, "land", "running", "preflight", "wt-1", None);
+        let state_preflight = LocalImageState {
+            records: BTreeMap::from([
+                ("land-1".to_owned(), preparing_rec.clone()),
+                ("check-q".to_owned(), preparing_rec.clone()),
+            ]),
+            batch_leaders: BTreeSet::new(),
+            batch_slices: BTreeMap::new(),
+        };
+        assert_eq!(
+            row_blockers(
+                &queued_check,
+                std::slice::from_ref(&land_preflight),
+                std::slice::from_ref(&queued_check),
+                &local_runtime,
+                &used,
+                &placed,
+                &BTreeMap::new(),
+                &state_preflight,
+            ),
+            Vec::<String>::new()
+        );
+
+        // 2. Single land with `--reuse-full` (`gate_run_id = Some(...)`) must NOT block even in gating.
+        let land_reused = make_test_run(
+            "land-1",
+            1,
+            "land",
+            "running",
+            "gating",
+            "wt-1",
+            Some("full-1"),
+        );
+        assert_eq!(
+            row_blockers(
+                &queued_check,
+                std::slice::from_ref(&land_reused),
+                std::slice::from_ref(&queued_check),
+                &local_runtime,
+                &used,
+                &placed,
+                &BTreeMap::new(),
+                &state_preflight,
+            ),
+            Vec::<String>::new()
+        );
+
+        // 3. Single land actively in `gating` without receipt reuse DOES block while stage is None.
+        let land_gating = make_test_run("land-1", 1, "land", "running", "gating", "wt-1", None);
+        assert_eq!(
+            row_blockers(
+                &queued_check,
+                std::slice::from_ref(&land_gating),
+                std::slice::from_ref(&queued_check),
+                &local_runtime,
+                &used,
+                &placed,
+                &BTreeMap::new(),
+                &state_preflight,
+            ),
+            vec!["local-image-prepare:land-1".to_owned()]
+        );
+
+        // 4. Leader-dropped batch: `land-1` stays `running`/`preflight`/`stage=None`, slice is `["land-2"]`.
+        //    Blocks while `land-2` is preparing, unblocks as soon as `land-2` enters (despite `land-1.stage == None`).
+        let land_follower = make_test_run("land-2", 2, "land", "running", "gating", "wt-2", None);
+        let batch_followers = BTreeMap::from([("land-2".to_owned(), "land-1".to_owned())]);
+        let batch_active = vec![land_preflight.clone(), land_follower.clone()];
+        let state_leader_dropped_prep = LocalImageState {
+            records: BTreeMap::from([
+                ("land-1".to_owned(), preparing_rec.clone()),
+                ("land-2".to_owned(), preparing_rec.clone()),
+                ("check-q".to_owned(), preparing_rec.clone()),
+            ]),
+            batch_leaders: BTreeSet::from(["land-1".to_owned()]),
+            batch_slices: BTreeMap::from([("land-1".to_owned(), vec!["land-2".to_owned()])]),
+        };
+        assert_eq!(
+            row_blockers(
+                &queued_check,
+                &batch_active,
+                std::slice::from_ref(&queued_check),
+                &local_runtime,
+                &used,
+                &placed,
+                &batch_followers,
+                &state_leader_dropped_prep,
+            ),
+            vec!["local-image-prepare:land-1".to_owned()]
+        );
+
+        let state_leader_dropped_entered = LocalImageState {
+            records: BTreeMap::from([
+                ("land-1".to_owned(), preparing_rec.clone()),
+                ("land-2".to_owned(), entered_rec.clone()),
+                ("check-q".to_owned(), preparing_rec.clone()),
+            ]),
+            batch_leaders: BTreeSet::from(["land-1".to_owned()]),
+            batch_slices: BTreeMap::from([("land-1".to_owned(), vec!["land-2".to_owned()])]),
+        };
+        assert_eq!(
+            row_blockers(
+                &queued_check,
+                &batch_active,
+                std::slice::from_ref(&queued_check),
+                &local_runtime,
+                &used,
+                &placed,
+                &batch_followers,
+                &state_leader_dropped_entered,
+            ),
+            Vec::<String>::new()
+        );
+
+        // 5. Follower-only bisection slice: `land-1` already has `stage=Some("enter")`,
+        //    `set_batch_slice` resets `land-2.stage=None` -> MUST block with `local-image-prepare:land-1`.
+        let state_follower_bisect = LocalImageState {
+            records: BTreeMap::from([
+                ("land-1".to_owned(), entered_rec),
+                ("land-2".to_owned(), preparing_rec.clone()),
+                ("check-q".to_owned(), preparing_rec),
+            ]),
+            batch_leaders: BTreeSet::from(["land-1".to_owned()]),
+            batch_slices: BTreeMap::from([("land-1".to_owned(), vec!["land-2".to_owned()])]),
+        };
+        assert_eq!(
+            row_blockers(
+                &queued_check,
+                &batch_active,
+                std::slice::from_ref(&queued_check),
+                &local_runtime,
+                &used,
+                &placed,
+                &batch_followers,
+                &state_follower_bisect,
+            ),
+            vec!["local-image-prepare:land-1".to_owned()]
+        );
+
+        // 6. Schema-absent 0.17.1 spool loads cleanly without creating tables.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE runs (run_id TEXT PRIMARY KEY);")
+            .unwrap();
+        let loaded = LocalImageState::load(&conn, ["check-q"]).unwrap();
+        assert!(loaded.records.is_empty());
+        assert!(loaded.batch_leaders.is_empty());
+        assert!(loaded.batch_slices.is_empty());
     }
 }

@@ -2999,7 +2999,7 @@ class CoordinatorClient:
         step: str | None = None,
         detail: str | None = None,
     ) -> str | None:
-        """Report that a local-image executor reached ``enter`` or ``unavailable``."""
+        """Report that a local-image executor reached ``prepared``, ``enter``, or ``unavailable``."""
         run_id = self._admitted_callback_run_id()
         self._ensure_broker(admitted_callback=True)
         owner_pid = os.getpid()
