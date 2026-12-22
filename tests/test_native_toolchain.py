@@ -380,6 +380,7 @@ def test_the_toolchain_declaration_is_part_of_the_native_source_identity(tmp_pat
         shutil.copy2(ROOT / relative, copy / relative)
     shutil.copytree(ROOT / "native/agcoord-broker/src", copy / "native/agcoord-broker/src")
     shutil.copy2(ROOT / "native/agcoord-broker/Cargo.toml", copy / "native/agcoord-broker/Cargo.toml")
+    shutil.copytree(ROOT / "native/patches", copy / "native/patches")
     (copy / "scripts").mkdir()
     for script in (ROOT / "scripts").glob("*native*"):
         shutil.copy2(script, copy / "scripts" / script.name)

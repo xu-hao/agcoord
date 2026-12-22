@@ -44,6 +44,10 @@ const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
 const AT_EMPTY_PATH: libc::c_uint = 0x1000;
 const AT_RECURSIVE: libc::c_uint = 0x8000;
 const SYS_MOUNT_SETATTR: libc::c_long = 442;
+const NS_GET_PARENT: libc::Ioctl = 0xb702;
+const NS_GET_NSTYPE: libc::Ioctl = 0xb703;
+const IDMAP_DEV_FILE_BYTES: &[u8] = b".agcoord-bwrap-idmap\0";
+const IDMAP_MAX_REQUEST_BYTES: usize = 512;
 
 #[repr(C)]
 struct MountAttr {
@@ -920,6 +924,7 @@ fn setup_and_exec_child(
     real_gid: libc::gid_t,
     parent_pid: libc::pid_t,
     setup_pipe_w: RawFd,
+    idmap_bridge: Option<(&str, OwnedFd)>,
 ) -> ! {
     let fail = |msg: String| -> ! {
         eprintln!("agcoord-image: {msg}");
@@ -950,6 +955,25 @@ fn setup_and_exec_child(
     ) {
         fail(format!("writing /proc/self/gid_map failed: {err}"));
     }
+
+    let idmap_sock_name = if let Some((sock_name, sock_w)) = idmap_bridge {
+        let userns_fd = unsafe {
+            libc::open(
+                c"/proc/self/ns/user".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        if userns_fd < 0 {
+            fail(errno_err("open(/proc/self/ns/user)"));
+        }
+        let userns_owned = unsafe { OwnedFd::from_raw_fd(userns_fd) };
+        if let Err(err) = send_fd_with_byte(sock_w.as_raw_fd(), userns_owned.as_raw_fd()) {
+            fail(format!("handoff userns fd failed: {err}"));
+        }
+        Some(sock_name)
+    } else {
+        None
+    };
 
     let old_umask = unsafe { libc::umask(0) };
 
@@ -1110,6 +1134,25 @@ fn setup_and_exec_child(
     for sub in ["shm", "pts"] {
         if let Err(err) = fs::create_dir(Path::new("/newroot/dev").join(sub)) {
             fail(format!("mkdir /dev/{sub} failed: {err}"));
+        }
+    }
+    if let Some(sock_name) = idmap_sock_name {
+        let fd = unsafe {
+            libc::openat(
+                dev_fd.as_raw_fd(),
+                IDMAP_DEV_FILE_BYTES.as_ptr().cast(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o444,
+            )
+        };
+        if fd < 0 {
+            fail(errno_err("create /dev/.agcoord-bwrap-idmap"));
+        }
+        let payload = format!("{sock_name}\n");
+        let write_res = write_all_fd(fd, payload.as_bytes());
+        unsafe { libc::close(fd) };
+        if let Err(err) = write_res {
+            fail(format!("write /dev/.agcoord-bwrap-idmap failed: {err}"));
         }
     }
 
@@ -1592,6 +1635,458 @@ fn propagate_exit_status(status: libc::c_int) -> i32 {
     }
 }
 
+fn generate_idmap_socket_name(parent_pid: libc::pid_t) -> Result<String, String> {
+    let mut entropy = [0u8; 16];
+    let mut file = File::open("/dev/urandom")
+        .map_err(|err| format!("cannot open /dev/urandom for idmap socket: {err}"))?;
+    file.read_exact(&mut entropy)
+        .map_err(|err| format!("cannot read /dev/urandom for idmap socket: {err}"))?;
+    let mut hex = String::with_capacity(32);
+    for b in entropy {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(format!("agcoord-bwrap-idmap-{parent_pid}-{hex}"))
+}
+
+fn bind_abstract_idmap_listener(sock_name: &str) -> Result<OwnedFd, String> {
+    let name_bytes = sock_name.as_bytes();
+    if name_bytes.is_empty() || name_bytes.len() >= 107 {
+        return Err("invalid idmap socket name length".to_owned());
+    }
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(errno_err("socket(AF_UNIX)"));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    // Abstract Unix socket: leading NUL byte followed by name bytes.
+    for (idx, &byte) in name_bytes.iter().enumerate() {
+        addr.sun_path[1 + idx] = byte as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + name_bytes.len())
+        as libc::socklen_t;
+
+    if unsafe {
+        libc::bind(
+            owned.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            addr_len,
+        )
+    } != 0
+    {
+        return Err(errno_err("bind(idmap abstract socket)"));
+    }
+    if unsafe { libc::listen(owned.as_raw_fd(), 16) } != 0 {
+        return Err(errno_err("listen(idmap abstract socket)"));
+    }
+    Ok(owned)
+}
+
+fn send_fd_with_byte(sock: RawFd, fd_to_send: RawFd) -> Result<(), String> {
+    #[repr(C)]
+    union CmsgBuf {
+        buf: [u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize],
+        _align: libc::cmsghdr,
+    }
+    let mut byte = [b'U'];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: byte.len(),
+    };
+    let mut cmsg_u = CmsgBuf {
+        buf: [0u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize],
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = unsafe { cmsg_u.buf.as_mut_ptr().cast() };
+    msg.msg_controllen = std::mem::size_of::<CmsgBuf>() as _;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::copy_nonoverlapping(&fd_to_send as *const RawFd, libc::CMSG_DATA(cmsg).cast(), 1);
+    }
+    loop {
+        let n = unsafe { libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) };
+        if n > 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(format!("sendmsg: {err}"));
+        }
+    }
+}
+
+fn recv_message_with_fd(
+    sock: RawFd,
+    max_bytes: usize,
+    stop_marker: Option<&[u8]>,
+) -> Result<(Vec<u8>, Option<OwnedFd>), String> {
+    #[repr(C)]
+    union CmsgBuf {
+        buf: [u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32 * 4) } as usize],
+        _align: libc::cmsghdr,
+    }
+    let mut data = Vec::new();
+    let mut received_fd: Option<OwnedFd> = None;
+    let mut extra_fd_error = false;
+    let mut chunk = [0u8; 256];
+
+    loop {
+        let remaining = max_bytes.saturating_sub(data.len());
+        if remaining == 0 {
+            break;
+        }
+        let read_cap = remaining.min(chunk.len());
+        let mut iov = libc::iovec {
+            iov_base: chunk.as_mut_ptr().cast(),
+            iov_len: read_cap,
+        };
+        let mut cmsg_u = CmsgBuf {
+            buf: [0u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32 * 4) }
+                as usize],
+        };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = unsafe { cmsg_u.buf.as_mut_ptr().cast() };
+        msg.msg_controllen = std::mem::size_of::<CmsgBuf>() as _;
+
+        let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("recvmsg: {err}"));
+        }
+
+        let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+        while !cmsg.is_null() {
+            unsafe {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let data_len = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                    let fd_count = data_len / std::mem::size_of::<RawFd>();
+                    let ptr = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                    for i in 0..fd_count {
+                        let fd = std::ptr::read_unaligned(ptr.add(i));
+                        if received_fd.is_none() && !extra_fd_error {
+                            received_fd = Some(OwnedFd::from_raw_fd(fd));
+                        } else {
+                            extra_fd_error = true;
+                            libc::close(fd);
+                        }
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        if extra_fd_error || (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+            return Err("unexpected ancillary file descriptors in idmap message".to_owned());
+        }
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n as usize]);
+        match stop_marker {
+            Some(marker) => {
+                if data.ends_with(marker) {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    Ok((data, received_fd))
+}
+
+fn verify_peer_apparmor_label(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim_end_matches(['\0', '\n', '\r', ' ']);
+    let whole = trimmed.strip_suffix(" (enforce)").unwrap_or(trimmed);
+    let mut parts: Vec<&str> = whole
+        .split("//&")
+        .map(|part| part.strip_suffix(" (enforce)").unwrap_or(part))
+        .collect();
+    parts.sort_unstable();
+    if parts == ["agcoord-admitted", "agcoord-bwrap"] {
+        Ok(())
+    } else {
+        Err(format!(
+            "refusing idmap peer with disallowed AppArmor label {trimmed:?}"
+        ))
+    }
+}
+
+fn apparmor_enforcement_active() -> Result<bool, String> {
+    let enabled = match fs::read_to_string("/sys/module/apparmor/parameters/enabled") {
+        Ok(content) => content.trim_start().starts_with(['Y', 'y']),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("read apparmor enabled state: {err}")),
+    };
+    if !enabled {
+        return Ok(false);
+    }
+    let current = fs::read_to_string("/proc/self/attr/current")
+        .map_err(|err| format!("read /proc/self/attr/current: {err}"))?;
+    let trimmed = current.trim_end_matches(['\0', '\n', '\r', ' ']);
+    Ok(trimmed != "unconfined")
+}
+
+fn verify_namespace_is_direct_child(
+    ns_fd: RawFd,
+    expected_parent: (libc::dev_t, libc::ino_t),
+) -> Result<(), String> {
+    let nstype = unsafe { libc::ioctl(ns_fd, NS_GET_NSTYPE) };
+    if nstype < 0 {
+        return Err(errno_err("ioctl(NS_GET_NSTYPE)"));
+    }
+    if nstype != libc::CLONE_NEWUSER {
+        return Err(format!("unexpected namespace type {nstype:#x}"));
+    }
+    let parent_fd = unsafe { libc::ioctl(ns_fd, NS_GET_PARENT) };
+    if parent_fd < 0 {
+        return Err(errno_err("ioctl(NS_GET_PARENT)"));
+    }
+    let owned_parent = unsafe { OwnedFd::from_raw_fd(parent_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned_parent.as_raw_fd(), &mut st) } != 0 {
+        return Err(errno_err("fstat(parent_userns)"));
+    }
+    if (st.st_dev, st.st_ino) != expected_parent {
+        return Err("userns is not a direct child of container userns".to_owned());
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedIdmapRequest {
+    pid: u32,
+    write_uid: bool,
+    uid_map: String,
+    deny_groups: bool,
+    gid_map: String,
+}
+
+fn parse_single_id_mapping(
+    line: &str,
+    expected_lower_id: u32,
+    label: &str,
+) -> Result<String, String> {
+    let parts: Vec<&str> = line.split(' ').collect();
+    if parts.len() != 3 {
+        return Err(format!("invalid {label} syntax: {line:?}"));
+    }
+    let inner_id: u32 = parts[0]
+        .parse()
+        .map_err(|_| format!("invalid {label} inner id: {:?}", parts[0]))?;
+    let lower_id: u32 = parts[1]
+        .parse()
+        .map_err(|_| format!("invalid {label} lower id: {:?}", parts[1]))?;
+    let count: u32 = parts[2]
+        .parse()
+        .map_err(|_| format!("invalid {label} count: {:?}", parts[2]))?;
+    if count != 1 {
+        return Err(format!("disallowed {label} count {count}"));
+    }
+    if lower_id != expected_lower_id {
+        return Err(format!(
+            "disallowed {label} lower id {lower_id} (expected {expected_lower_id})"
+        ));
+    }
+    Ok(format!("{inner_id} {lower_id} 1\n"))
+}
+
+fn parse_and_validate_idmap_request(
+    payload: &str,
+    expected_uid: u32,
+    expected_gid: u32,
+) -> Result<ParsedIdmapRequest, String> {
+    let mut lines = payload.lines();
+    if lines.next() != Some("AGCOORD_IDMAP_V1") || !payload.ends_with("\nEND\n") {
+        return Err("malformed idmap request framing".to_owned());
+    }
+
+    let mut pid: Option<u32> = None;
+    let mut write_uid: Option<bool> = None;
+    let mut uid_map: Option<String> = None;
+    let mut deny_groups: Option<bool> = None;
+    let mut gid_map: Option<String> = None;
+    let mut saw_end = false;
+
+    for line in lines {
+        if line == "END" {
+            saw_end = true;
+            break;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            return Err(format!("malformed idmap field: {line:?}"));
+        };
+        match key {
+            "pid" if pid.is_none() => {
+                let parsed: u32 = val
+                    .parse()
+                    .map_err(|_| format!("invalid pid value: {val:?}"))?;
+                if parsed == 0 {
+                    return Err("pid must be positive".to_owned());
+                }
+                pid = Some(parsed);
+            }
+            "write_uid" if write_uid.is_none() => {
+                write_uid = Some(match val {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(format!("invalid write_uid value: {val:?}")),
+                });
+            }
+            "uid_map" if uid_map.is_none() => {
+                uid_map = Some(parse_single_id_mapping(val, expected_uid, "uid_map")?);
+            }
+            "deny_groups" if deny_groups.is_none() => {
+                deny_groups = Some(match val {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(format!("invalid deny_groups value: {val:?}")),
+                });
+            }
+            "gid_map" if gid_map.is_none() => {
+                gid_map = Some(parse_single_id_mapping(val, expected_gid, "gid_map")?);
+            }
+            _ => return Err(format!("unexpected or duplicate idmap field: {key:?}")),
+        }
+    }
+
+    if !saw_end {
+        return Err("missing END marker in idmap request".to_owned());
+    }
+    Ok(ParsedIdmapRequest {
+        pid: pid.ok_or_else(|| "missing pid".to_owned())?,
+        write_uid: write_uid.ok_or_else(|| "missing write_uid".to_owned())?,
+        uid_map: uid_map.ok_or_else(|| "missing uid_map".to_owned())?,
+        deny_groups: deny_groups.ok_or_else(|| "missing deny_groups".to_owned())?,
+        gid_map: gid_map.ok_or_else(|| "missing gid_map".to_owned())?,
+    })
+}
+
+fn process_idmap_request(
+    conn: &OwnedFd,
+    config: &Config,
+    real_uid: u32,
+    real_gid: u32,
+    userns2_id: (libc::dev_t, libc::ino_t),
+    enforce_apparmor: bool,
+) -> Result<(), String> {
+    let mut ucred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut ucred_len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut ucred as *mut libc::ucred).cast(),
+            &mut ucred_len,
+        )
+    } != 0
+    {
+        return Err(errno_err("getsockopt(SO_PEERCRED)"));
+    }
+    if ucred.uid != real_uid || ucred.gid != real_gid {
+        return Err("idmap peer uid/gid mismatch".to_owned());
+    }
+
+    if enforce_apparmor {
+        let mut peersec = [0u8; 256];
+        let mut peersec_len = peersec.len() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                conn.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERSEC,
+                peersec.as_mut_ptr().cast(),
+                &mut peersec_len,
+            )
+        } != 0
+        {
+            return Err(errno_err("getsockopt(SO_PEERSEC)"));
+        }
+        let used = (peersec_len as usize).min(peersec.len());
+        let label = std::str::from_utf8(&peersec[..used])
+            .map_err(|_| "non-utf8 SO_PEERSEC label".to_owned())?;
+        verify_peer_apparmor_label(label)?;
+    }
+
+    let timeout = libc::timeval {
+        tv_sec: 1,
+        tv_usec: 0,
+    };
+    let _ = unsafe {
+        libc::setsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&timeout as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+
+    let (bytes, userns3_opt) =
+        recv_message_with_fd(conn.as_raw_fd(), IDMAP_MAX_REQUEST_BYTES, Some(b"\nEND\n"))?;
+    let userns3_fd = userns3_opt.ok_or_else(|| "missing userns fd in idmap request".to_owned())?;
+    verify_namespace_is_direct_child(userns3_fd.as_raw_fd(), userns2_id)?;
+
+    let text = std::str::from_utf8(&bytes).map_err(|_| "non-utf8 idmap payload".to_owned())?;
+    let req = parse_and_validate_idmap_request(text, config.uid, config.gid)?;
+
+    if req.write_uid {
+        fs::write(format!("/proc/{}/uid_map", req.pid), req.uid_map.as_bytes())
+            .map_err(|err| format!("write /proc/{}/uid_map: {err}", req.pid))?;
+    }
+    if req.deny_groups {
+        match fs::write(format!("/proc/{}/setgroups", req.pid), b"deny\n") {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("write /proc/{}/setgroups: {err}", req.pid)),
+        }
+    }
+    fs::write(format!("/proc/{}/gid_map", req.pid), req.gid_map.as_bytes())
+        .map_err(|err| format!("write /proc/{}/gid_map: {err}", req.pid))?;
+
+    Ok(())
+}
+
+fn handle_idmap_connection(
+    conn: OwnedFd,
+    config: &Config,
+    real_uid: u32,
+    real_gid: u32,
+    userns2_id: (libc::dev_t, libc::ino_t),
+    enforce_apparmor: bool,
+) {
+    let status = match process_idmap_request(
+        &conn,
+        config,
+        real_uid,
+        real_gid,
+        userns2_id,
+        enforce_apparmor,
+    ) {
+        Ok(()) => 0u8,
+        Err(_) => 1u8,
+    };
+    let _ = write_all_fd(conn.as_raw_fd(), &[status]);
+}
+
 fn run_sandbox(config: &Config) -> Result<i32, String> {
     let real_uid = unsafe { libc::getuid() };
     let real_gid = unsafe { libc::getgid() };
@@ -1616,12 +2111,79 @@ fn run_sandbox(config: &Config) -> Result<i32, String> {
     }
 
     let parent_pid = unsafe { libc::getpid() };
+    let (idmap_sock_name, mut idmap_listener, mut userns_sock_r, userns_sock_w, enforce_apparmor) =
+        if config.enable_bwrap && (config.uid == 0 || config.gid == 0) {
+            let aa_enforced = match apparmor_enforcement_active() {
+                Ok(v) => v,
+                Err(err) => {
+                    unsafe {
+                        libc::close(setup_read_fd);
+                        libc::close(setup_write_fd);
+                        libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
+                    }
+                    return Err(err);
+                }
+            };
+            let sock_name = match generate_idmap_socket_name(parent_pid) {
+                Ok(name) => name,
+                Err(err) => {
+                    unsafe {
+                        libc::close(setup_read_fd);
+                        libc::close(setup_write_fd);
+                        libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
+                    }
+                    return Err(err);
+                }
+            };
+            let listener = match bind_abstract_idmap_listener(&sock_name) {
+                Ok(fd) => fd,
+                Err(err) => {
+                    unsafe {
+                        libc::close(setup_read_fd);
+                        libc::close(setup_write_fd);
+                        libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
+                    }
+                    return Err(err);
+                }
+            };
+            let mut sp = [-1 as RawFd; 2];
+            if unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sp.as_mut_ptr(),
+                )
+            } != 0
+            {
+                let err = errno_err("socketpair");
+                unsafe {
+                    libc::close(setup_read_fd);
+                    libc::close(setup_write_fd);
+                    libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
+                }
+                return Err(err);
+            }
+            (
+                Some(sock_name),
+                Some(listener),
+                Some(unsafe { OwnedFd::from_raw_fd(sp[0]) }),
+                Some(unsafe { OwnedFd::from_raw_fd(sp[1]) }),
+                aa_enforced,
+            )
+        } else {
+            (None, None, None, None, false)
+        };
+
     let clone_flags = (libc::SIGCHLD | libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWIPC)
         as libc::c_ulong;
     // SAFETY: fork-like clone with null child stack returns 0 in child and child PID in parent.
     let child_pid = unsafe { libc::syscall(libc::SYS_clone, clone_flags, 0usize) } as libc::pid_t;
     if child_pid < 0 {
         let err = io::Error::last_os_error();
+        drop(idmap_listener);
+        drop(userns_sock_r);
+        drop(userns_sock_w);
         unsafe {
             libc::close(setup_read_fd);
             libc::close(setup_write_fd);
@@ -1633,6 +2195,8 @@ fn run_sandbox(config: &Config) -> Result<i32, String> {
     }
 
     if child_pid == 0 {
+        drop(idmap_listener);
+        drop(userns_sock_r);
         unsafe { libc::close(setup_read_fd) };
         if let Some(status_fd) = config.json_status_fd {
             unsafe { libc::close(status_fd) };
@@ -1644,9 +2208,11 @@ fn run_sandbox(config: &Config) -> Result<i32, String> {
             real_gid,
             parent_pid,
             setup_write_fd,
+            idmap_sock_name.as_deref().zip(userns_sock_w),
         );
     }
 
+    drop(userns_sock_w);
     unsafe { libc::close(setup_write_fd) };
     drop(host_fds);
 
@@ -1658,27 +2224,90 @@ fn run_sandbox(config: &Config) -> Result<i32, String> {
     let signal_fd = unsafe { libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) };
     if signal_fd < 0 {
         let err = errno_err("signalfd");
+        drop(idmap_listener);
+        drop(userns_sock_r);
         unsafe { libc::kill(child_pid, libc::SIGKILL) };
         let _ = unsafe { libc::waitpid(child_pid, std::ptr::null_mut(), 0) };
         unsafe { libc::close(setup_read_fd) };
         return Err(err);
     }
 
+    let mut userns2_id: Option<(libc::dev_t, libc::ino_t)> = None;
     let mut exit_code: Option<i32> = None;
-    let mut pfd = libc::pollfd {
-        fd: signal_fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
 
     while exit_code.is_none() {
-        let pr = unsafe { libc::poll(&mut pfd, 1, -1) };
+        let mut pfds = Vec::with_capacity(2);
+        pfds.push(libc::pollfd {
+            fd: signal_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let userns_slot = if let Some(ref sock_r) = userns_sock_r {
+            let idx = pfds.len();
+            pfds.push(libc::pollfd {
+                fd: sock_r.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            Some(idx)
+        } else {
+            None
+        };
+        let idmap_slot = if userns_sock_r.is_none()
+            && userns2_id.is_some()
+            && let Some(ref listener) = idmap_listener
+        {
+            let idx = pfds.len();
+            pfds.push(libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            Some(idx)
+        } else {
+            None
+        };
+
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
         if pr < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
+
+        if let Some(idx) = userns_slot
+            && pfds[idx].revents != 0
+            && let Some(sock_r) = userns_sock_r.take()
+            && let Ok((_, Some(ns2_fd))) = recv_message_with_fd(sock_r.as_raw_fd(), 16, None)
+        {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(ns2_fd.as_raw_fd(), &mut st) } == 0 {
+                userns2_id = Some((st.st_dev, st.st_ino));
+            }
+        }
+
+        if let Some(idx) = idmap_slot
+            && (pfds[idx].revents & libc::POLLIN) != 0
+            && let (Some(ns2_id), Some(listener)) = (userns2_id, idmap_listener.as_ref())
+        {
+            loop {
+                let conn_fd = unsafe {
+                    libc::accept4(
+                        listener.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC,
+                    )
+                };
+                if conn_fd < 0 {
+                    break;
+                }
+                let conn = unsafe { OwnedFd::from_raw_fd(conn_fd) };
+                handle_idmap_connection(conn, config, real_uid, real_gid, ns2_id, enforce_apparmor);
+            }
+        }
+
         let mut siginfo: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
         loop {
             let n = unsafe {
@@ -1709,6 +2338,8 @@ fn run_sandbox(config: &Config) -> Result<i32, String> {
         }
     }
 
+    drop(idmap_listener.take());
+    drop(userns_sock_r);
     unsafe {
         libc::close(signal_fd);
         libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
@@ -1874,5 +2505,54 @@ mod tests {
         let out = identity_json();
         assert!(out.contains("\"name\":\"agcoord-image\""));
         assert!(out.contains("\"implementation\":\"rust-native\""));
+    }
+
+    #[test]
+    fn verify_peer_apparmor_label_accepts_only_agcoord_bwrap_stack() {
+        assert!(verify_peer_apparmor_label("agcoord-admitted//&agcoord-bwrap (enforce)").is_ok());
+        assert!(verify_peer_apparmor_label("agcoord-admitted//&agcoord-bwrap").is_ok());
+        assert!(
+            verify_peer_apparmor_label("agcoord-admitted (enforce)//&agcoord-bwrap (enforce)\0")
+                .is_ok()
+        );
+        assert!(
+            verify_peer_apparmor_label("agcoord-admitted//&agcoord-bwrap-child (enforce)").is_err()
+        );
+        assert!(
+            verify_peer_apparmor_label(
+                "agcoord-admitted//&agcoord-job//&agcoord-image-bwrap-job (enforce)"
+            )
+            .is_err()
+        );
+        assert!(verify_peer_apparmor_label("agcoord-admitted//&agcoord-bwrap (complain)").is_err());
+        assert!(verify_peer_apparmor_label("unconfined").is_err());
+    }
+
+    #[test]
+    fn parse_and_validate_idmap_request_enforces_exact_single_id_mapping() {
+        let valid = "AGCOORD_IDMAP_V1\npid=4321\nwrite_uid=1\nuid_map=0 0 1\ndeny_groups=1\ngid_map=0 0 1\nEND\n";
+        let parsed = parse_and_validate_idmap_request(valid, 0, 0).expect("valid request");
+        assert_eq!(parsed.pid, 4321);
+        assert!(parsed.write_uid);
+        assert!(parsed.deny_groups);
+        assert_eq!(parsed.uid_map, "0 0 1\n");
+        assert_eq!(parsed.gid_map, "0 0 1\n");
+
+        // Sub-mapping another inner UID (e.g. `bwrap --uid 1000` inside `User: "0:0"`) is valid
+        // because lower_first is still strictly the container's own `uid=0`.
+        let remapped = "AGCOORD_IDMAP_V1\npid=4321\nwrite_uid=1\nuid_map=1000 0 1\ndeny_groups=1\ngid_map=1000 0 1\nEND\n";
+        let parsed_remap =
+            parse_and_validate_idmap_request(remapped, 0, 0).expect("remap to lower 0");
+        assert_eq!(parsed_remap.uid_map, "1000 0 1\n");
+
+        // Disallow range > 1, mismatched lower UID, zero PID, or extra fields.
+        let wide = "AGCOORD_IDMAP_V1\npid=4321\nwrite_uid=1\nuid_map=0 0 2\ndeny_groups=1\ngid_map=0 0 1\nEND\n";
+        assert!(parse_and_validate_idmap_request(wide, 0, 0).is_err());
+
+        let wrong_lower = "AGCOORD_IDMAP_V1\npid=4321\nwrite_uid=1\nuid_map=0 1000 1\ndeny_groups=1\ngid_map=0 0 1\nEND\n";
+        assert!(parse_and_validate_idmap_request(wrong_lower, 0, 0).is_err());
+
+        let zero_pid = "AGCOORD_IDMAP_V1\npid=0\nwrite_uid=1\nuid_map=0 0 1\ndeny_groups=1\ngid_map=0 0 1\nEND\n";
+        assert!(parse_and_validate_idmap_request(zero_pid, 0, 0).is_err());
     }
 }

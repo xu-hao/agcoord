@@ -11,6 +11,7 @@ mapfile -t inputs < <(
             native/THIRD_PARTY_LICENSES.tsv native/build-toolchain.json \
             native/bwrap-source.json rust-toolchain.toml
         find native/agcoord-broker -type f -print
+        find native/patches -type f -print
         find scripts -maxdepth 1 -type f -name '*native*' -print
     } | LC_ALL=C sort -u
 )

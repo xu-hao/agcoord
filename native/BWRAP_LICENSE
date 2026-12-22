@@ -6,6 +6,15 @@ License: LGPL-2.0-or-later
 Upstream source: https://github.com/containers/bubblewrap/releases/download/v0.13.1/bubblewrap-0.13.1.tar.xz
 Upstream source SHA-256: 0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d
 
+Local modifications carried in AGCoord build (LGPL-2.0-or-later):
+  - Patch file: native/patches/bubblewrap-0.13.1-agcoord.patch (2026-12-22)
+    * bubblewrap.c: opt-in external single-ID uid/gid map helper bridge via
+      abstract Unix domain socket read from /dev/.agcoord-bwrap-idmap when
+      invoked inside agcoord-image-bwrap as uid/gid 0 without CAP_SETFCAP.
+    * bind-mount.c: fall back to per-submount remounting when recursive
+      mount_setattr(2) fails on ancestor-locked submounts and non-recursive
+      mount_setattr(2) on the destination succeeds.
+
 Statically linked C libraries included in the standalone bwrap binary:
   - libcap (BSD-3-Clause)
   - musl (MIT)

@@ -19,8 +19,9 @@ fi
 
 source_manifest="$repository/native/bwrap-source.json"
 license_notice="$repository/native/BWRAP_LICENSE"
-if [[ ! -f "$source_manifest" ]] || [[ ! -f "$license_notice" ]]; then
-    printf 'bubblewrap source manifest or license notice is missing\n' >&2
+bwrap_patch="$repository/native/patches/bubblewrap-0.13.1-agcoord.patch"
+if [[ ! -f "$source_manifest" ]] || [[ ! -f "$license_notice" ]] || [[ ! -f "$bwrap_patch" ]]; then
+    printf 'bubblewrap source manifest, license notice, or patch is missing\n' >&2
     exit 1
 fi
 
@@ -78,6 +79,8 @@ staging=$(mktemp -d)
 trap 'rm -rf -- "$staging"' EXIT
 cp "$tarball" "$staging/source.tar.xz"
 cp "$license_notice" "$staging/BWRAP_LICENSE"
+cp "$bwrap_patch" "$staging/agcoord.patch"
+patch_sha256=$(sha256sum "$bwrap_patch" | awk '{print $1}')
 
 source_id=$("$repository/scripts/native-source-id")
 build_id="sha256:$source_id"
@@ -95,7 +98,7 @@ caller_gid=$(id -g)
     --env LC_ALL=C \
     --env TZ=UTC \
     -- sh -eu -c '
-apk add --no-cache linux-headers libcap-dev libcap-static meson ninja pkgconf >/work/apk.log
+apk add --no-cache linux-headers libcap-dev libcap-static meson ninja patch pkgconf >/work/apk.log
 rm -rf /tmp/src /tmp/build
 mkdir -p /tmp/src
 tar --strip-components=1 -C /tmp/src -xJf /work/source.tar.xz
@@ -109,6 +112,7 @@ if copying not in notice:
     printf "native/BWRAP_LICENSE does not contain upstream bubblewrap COPYING verbatim\n" >&2
     exit 1
 fi
+patch -d /tmp/src -p1 < /work/agcoord.patch
 cd /tmp/src
 meson setup /tmp/build \
     --buildtype=release \
@@ -153,6 +157,8 @@ jq -n \
     --arg license "$license_id" \
     --arg source_url "$source_url" \
     --arg source_sha256 "$expected_source_sha" \
+    --arg patch_name "bubblewrap-0.13.1-agcoord.patch" \
+    --arg patch_sha256 "$patch_sha256" \
     --arg native_source_sha256 "$source_id" \
     --arg source_date_epoch "$source_date_epoch" \
     --arg target "$target" \
@@ -175,6 +181,8 @@ jq -n \
         meson_package: $meson_pkg,
         musl_version: $toolchain.musl_version,
         package: $package,
+        patch: $patch_name,
+        patch_sha256: $patch_sha256,
         source_date_epoch: $source_date_epoch,
         source_sha256: $native_source_sha256,
         static_dependencies: $static_dependencies,
