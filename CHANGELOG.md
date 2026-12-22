@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.18.0 — 2026-12-22
+
+- **Upgrade:** crossing from 0.17.x to 0.18.0 crosses a release line: drain the running 0.17
+  broker with the installed 0.17 client (`agc drain`) until `drained`, upgrade the Python
+  client to `agcoord==0.18.0`, then run `agc host upgrade --download` (passing
+  `--enable-local-image-bwrap` only if opting into nested Bubblewrap inside `--local-image`
+  jobs). See [upgrading across release lines](docs/native_host.md#upgrading-across-release-lines).
+
 - New: `--local-image` jobs now enter via AGCoord's dedicated static Rust binary
   (`/usr/libexec/agcoord/agcoord-image`) with an always-on writable memory-accounted `overlayfs`
   (`userxattr` backed by cgroup-v2-accounted `tmpfs`), allowing writes to `$HOME`, `/var`,
