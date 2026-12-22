@@ -30,9 +30,9 @@ the body runs as bash -ec by default, or sh -ec / python3 -c when its first line
 that interpreter in a shebang. An inline `bash -ec '...'` command also works. Do not create
 host-local wrapper scripts. Keep fast documentation and lint checks that read .git separate,
 submitted with --no-overflow and small resources; do not bundle them with heavy test commands,
-so a heavy suite can overflow cleanly. Declare scratch resources when needed, and pass
---require-capability userns when a command needs unprivileged user namespaces or bubblewrap
-(and --runtime NAME when targeting specific runtimes). Use --no-overflow
+so a heavy suite can overflow cleanly. Declare scratch resources when needed, and pass `--require-capability bwrap` when a command
+needs Bubblewrap (`bwrap`), `--require-capability userns` when it needs raw unprivileged user
+namespaces (`unshare -U`), and `--runtime NAME` when targeting specific runtimes. Use --no-overflow
 for checks needing host files or venvs, .git, local services or daemons, or unbundled extras,
 and on agc full and agc land when gate scripts verify local admission.
 Land a pull request only through one gate-and-publish request; never merge directly:
@@ -68,9 +68,9 @@ bash -ec by default; a first-line shebang can select sh -ec, bash -ec, or python
 An inline `bash -ec '...'` command also works. Do not create host-local wrapper scripts.
 Keep fast documentation and lint checks that read .git separate, submitted with
 --no-overflow and small resources; do not bundle them with heavy test commands, so a
-heavy suite can overflow cleanly. Declare scratch resources when needed, and pass
---require-capability userns when a command needs unprivileged user namespaces or
-bubblewrap (and --runtime NAME when targeting specific runtimes). Use
+heavy suite can overflow cleanly. Declare scratch resources when needed, and pass `--require-capability bwrap` when a command
+needs Bubblewrap (`bwrap`), `--require-capability userns` when it needs raw unprivileged user
+namespaces (`unshare -U`), and `--runtime NAME` when targeting specific runtimes. Use
 --no-overflow for checks needing host files or venvs, .git, local services or daemons,
 or unbundled extras, and on agc full and agc land when gate scripts verify local
 admission.
@@ -168,12 +168,13 @@ when needed; AGCoord does not provide `TMPDIR` without a scratch policy.
 
 Fast documentation and lint checks that inspect `.git` are local checks: submit them separately
 with `--no-overflow` and small resource claims. Keep them out of a heavy test command so that
-suite remains eligible to overflow cleanly. Pass `--require-capability userns` when a check or
-gate needs unprivileged user namespaces or `bwrap`: the coordinator runs it on `local` when the
-host startup probe found user-namespace support, or overflows it to a pool that provides
-`userns` (such as a `"privileged": true` pool) when `local` cannot. Repeat `--require-capability
-NAME` or `--runtime NAME` (`local` or configured pool names) on `agc run`, `agc full`, and
-`agc land` when a job depends on specific runtime capabilities or targets. Pass `--no-overflow`
+suite remains eligible to overflow cleanly. Pass `--require-capability bwrap` when a check or
+gate needs `bwrap` (satisfied on opted-in `--local-image` hosts, capable native hosts, or
+capable overflow pools), or `--require-capability userns` when it needs raw unprivileged user
+namespaces (`local` when supported, or a `"privileged": true` / `userns` overflow pool). Repeat
+`--require-capability NAME` or `--runtime NAME` (`local` or configured pool names) on `agc run`,
+`agc full`, and `agc land` when a job depends on specific runtime capabilities or targets. Pass
+`--no-overflow`
 for checks needing host files or venvs, `.git`, local services or daemons, or extras not bundled
 in the toolchain image, and on `agc full` and `agc land` when gate scripts verify local
 admission.

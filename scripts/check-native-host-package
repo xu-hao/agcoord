@@ -27,11 +27,22 @@ expected=$(printf '%s\n' \
     ./usr/libexec/agcoord/ \
     ./usr/libexec/agcoord/agcoord-broker \
     ./usr/libexec/agcoord/agcoord-broker.sha256 \
+    ./usr/libexec/agcoord/agcoord-image \
+    ./usr/libexec/agcoord/agcoord-image.sha256 \
+    ./usr/libexec/agcoord/nested-bwrap/ \
+    ./usr/libexec/agcoord/nested-bwrap/usr/ \
+    ./usr/libexec/agcoord/nested-bwrap/usr/bin/ \
+    ./usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap \
     ./usr/share/ \
+    ./usr/share/agcoord/ \
+    ./usr/share/agcoord/apparmor/ \
+    ./usr/share/agcoord/apparmor/usr.libexec.agcoord.agcoord-broker.local-image-bwrap \
     ./usr/share/doc/ \
     ./usr/share/doc/agcoord/ \
     ./usr/share/doc/agcoord/AGCOORD_LICENSE \
+    ./usr/share/doc/agcoord/BWRAP_LICENSE \
     ./usr/share/doc/agcoord/THIRD_PARTY_LICENSES.tsv \
+    ./usr/share/doc/agcoord/bwrap.provenance.json \
     ./usr/share/doc/agcoord/native-host-manifest.json)
 observed=$(tar -tzf "$package")
 if [[ "$observed" != "$expected" ]]; then
@@ -50,10 +61,16 @@ trap 'rm -rf -- "$temporary"' EXIT
 tar -xzf "$package" --no-same-owner --same-permissions -C "$temporary"
 binary="$temporary/usr/libexec/agcoord/agcoord-broker"
 sidecar="$temporary/usr/libexec/agcoord/agcoord-broker.sha256"
+image_bin="$temporary/usr/libexec/agcoord/agcoord-image"
+image_sidecar="$temporary/usr/libexec/agcoord/agcoord-image.sha256"
+bwrap_bin="$temporary/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap"
 unit="$temporary/usr/lib/systemd/user/agcoord-broker.service"
 profile="$temporary/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker"
+optin_profile="$temporary/usr/share/agcoord/apparmor/usr.libexec.agcoord.agcoord-broker.local-image-bwrap"
+bwrap_license="$temporary/usr/share/doc/agcoord/BWRAP_LICENSE"
+bwrap_prov="$temporary/usr/share/doc/agcoord/bwrap.provenance.json"
 manifest="$temporary/usr/share/doc/agcoord/native-host-manifest.json"
-for path in "$binary" "$sidecar" "$unit" "$profile" "$manifest"; do
+for path in "$binary" "$sidecar" "$image_bin" "$image_sidecar" "$bwrap_bin" "$unit" "$profile" "$optin_profile" "$bwrap_license" "$bwrap_prov" "$manifest"; do
     if [[ ! -f "$path" ]] || [[ -L "$path" ]]; then
         printf 'host package contains an invalid regular file: %s\n' "$path" >&2
         exit 1
@@ -61,8 +78,14 @@ for path in "$binary" "$sidecar" "$unit" "$profile" "$manifest"; do
 done
 if [[ $(stat -c '%a' "$binary") != 755 ]] \
     || [[ $(stat -c '%a' "$sidecar") != 644 ]] \
+    || [[ $(stat -c '%a' "$image_bin") != 755 ]] \
+    || [[ $(stat -c '%a' "$image_sidecar") != 644 ]] \
+    || [[ $(stat -c '%a' "$bwrap_bin") != 755 ]] \
     || [[ $(stat -c '%a' "$unit") != 644 ]] \
     || [[ $(stat -c '%a' "$profile") != 644 ]] \
+    || [[ $(stat -c '%a' "$optin_profile") != 644 ]] \
+    || [[ $(stat -c '%a' "$bwrap_license") != 644 ]] \
+    || [[ $(stat -c '%a' "$bwrap_prov") != 644 ]] \
     || [[ $(stat -c '%a' "$manifest") != 644 ]]; then
     printf 'host package contains an invalid file mode\n' >&2
     exit 1
@@ -70,14 +93,25 @@ fi
 (
     cd "$(dirname -- "$binary")"
     sha256sum --check "$(basename -- "$sidecar")"
+    sha256sum --check "$(basename -- "$image_sidecar")"
 )
 
 identity=$(env -i "$binary" identity --json)
 binary_sha=$(sha256sum "$binary" | awk '{print $1}')
+image_sha=$(sha256sum "$image_bin" | awk '{print $1}')
+bwrap_sha=$(sha256sum "$bwrap_bin" | awk '{print $1}')
 unit_sha=$(sha256sum "$unit" | awk '{print $1}')
 profile_sha=$(sha256sum "$profile" | awk '{print $1}')
+optin_profile_sha=$(sha256sum "$optin_profile" | awk '{print $1}')
+bwrap_license_sha=$(sha256sum "$bwrap_license" | awk '{print $1}')
+bwrap_prov_sha=$(sha256sum "$bwrap_prov" | awk '{print $1}')
 if ! jq -e \
     --arg binary "$binary_sha" \
+    --arg bwrap "$bwrap_sha" \
+    --arg bwrap_license "$bwrap_license_sha" \
+    --arg bwrap_prov "$bwrap_prov_sha" \
+    --arg image "$image_sha" \
+    --arg optin_profile "$optin_profile_sha" \
     --arg profile "$profile_sha" \
     --arg unit "$unit_sha" \
     --argjson identity "$identity" \
@@ -85,8 +119,13 @@ if ! jq -e \
      and (.development | type == "boolean")
      and .identity == $identity
      and .files["/usr/libexec/agcoord/agcoord-broker"] == $binary
+     and .files["/usr/libexec/agcoord/agcoord-image"] == $image
+     and .files["/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap"] == $bwrap
      and .files["/usr/lib/systemd/user/agcoord-broker.service"] == $unit
-     and .files["/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker"] == $profile' \
+     and .files["/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker"] == $profile
+     and .files["/usr/share/agcoord/apparmor/usr.libexec.agcoord.agcoord-broker.local-image-bwrap"] == $optin_profile
+     and .files["/usr/share/doc/agcoord/BWRAP_LICENSE"] == $bwrap_license
+     and .files["/usr/share/doc/agcoord/bwrap.provenance.json"] == $bwrap_prov' \
     "$manifest" >/dev/null; then
     printf 'host package manifest does not match its files or identity\n' >&2
     exit 1
@@ -97,24 +136,55 @@ if [[ -n "$parser" ]]; then
     profile_names=$("$parser" --skip-kernel-load --skip-cache --names "$profile" | LC_ALL=C sort)
     expected_profiles=$(printf '%s\n' \
         agcoord-admitted agcoord-broker agcoord-broker-client \
-        agcoord-bwrap agcoord-bwrap-child agcoord-gate-git agcoord-job)
+        agcoord-bwrap agcoord-bwrap-child agcoord-gate-git \
+        agcoord-image agcoord-image-job agcoord-job)
     if [[ "$profile_names" != "$expected_profiles" ]]; then
-        printf 'host package has an unexpected AppArmor profile set\n' >&2
+        printf 'host package has an unexpected base AppArmor profile set\n' >&2
         exit 1
     fi
-    profile_debug=$("$parser" --skip-kernel-load --skip-cache --debug "$profile" 2>&1)
+    if ! profile_debug=$("$parser" --skip-kernel-load --skip-cache --debug "$profile" 2>&1); then
+        printf '%s\n' "$profile_debug" >&2
+        exit 1
+    fi
     # A domain with an extra flag such as attach_disconnected.path prints
     # "Mode: enforce, <flags>", so match the enforce prefix rather than the whole line.
     enforce_modes=$(awk '$0 == "Mode: enforce" || $0 ~ /^Mode: enforce,/ { count += 1 } \
         END { print count + 0 }' <<<"$profile_debug")
-    if [[ "$enforce_modes" != 7 ]] || grep -q '^Mode: default_allow$' <<<"$profile_debug"; then
-        printf 'host package AppArmor domains are not all in enforce mode\n' >&2
+    if [[ "$enforce_modes" != 9 ]] || grep -q '^Mode: default_allow$' <<<"$profile_debug"; then
+        printf 'host package base AppArmor domains are not all in enforce mode\n' >&2
         printf '%s\n' "$profile_debug" >&2
         exit 1
     fi
     "$parser" --skip-kernel-load --skip-cache --ofile "$temporary/apparmor.bin" "$profile"
     if [[ ! -s "$temporary/apparmor.bin" ]]; then
         printf 'host package AppArmor binary compilation produced no output\n' >&2
+        exit 1
+    fi
+
+    optin_names=$("$parser" --skip-kernel-load --skip-cache --names "$optin_profile" | LC_ALL=C sort)
+    expected_optin=$(printf '%s\n' \
+        agcoord-admitted agcoord-broker agcoord-broker-client \
+        agcoord-bwrap agcoord-bwrap-child agcoord-gate-git \
+        agcoord-image agcoord-image-bwrap agcoord-image-bwrap-job \
+        agcoord-image-job agcoord-job)
+    if [[ "$optin_names" != "$expected_optin" ]]; then
+        printf 'host package has an unexpected opt-in AppArmor profile set\n' >&2
+        exit 1
+    fi
+    if ! optin_debug=$("$parser" --skip-kernel-load --skip-cache --debug "$optin_profile" 2>&1); then
+        printf '%s\n' "$optin_debug" >&2
+        exit 1
+    fi
+    optin_enforce=$(awk '$0 == "Mode: enforce" || $0 ~ /^Mode: enforce,/ { count += 1 } \
+        END { print count + 0 }' <<<"$optin_debug")
+    if [[ "$optin_enforce" != 11 ]] || grep -q '^Mode: default_allow$' <<<"$optin_debug"; then
+        printf 'host package opt-in AppArmor domains are not all in enforce mode\n' >&2
+        printf '%s\n' "$optin_debug" >&2
+        exit 1
+    fi
+    "$parser" --skip-kernel-load --skip-cache --ofile "$temporary/apparmor-optin.bin" "$optin_profile"
+    if [[ ! -s "$temporary/apparmor-optin.bin" ]]; then
+        printf 'host package opt-in AppArmor binary compilation produced no output\n' >&2
         exit 1
     fi
 fi

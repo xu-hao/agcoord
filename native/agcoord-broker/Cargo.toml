@@ -20,5 +20,9 @@ signal-hook = { version = "=0.4.4", default-features = false }
 name = "agcoord-broker"
 path = "src/main.rs"
 
+[[bin]]
+name = "agcoord-image"
+path = "src/image_main.rs"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

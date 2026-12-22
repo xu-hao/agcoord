@@ -32,6 +32,8 @@ pub const OVERFLOW_PRIVILEGED_ENV: &str = "AGCOORD_OVERFLOW_PRIVILEGED";
 pub const LOCAL_RUNTIME: &str = "local";
 /// Standard capability indicating user-namespace / unprivileged sandbox creation support.
 pub const USERNS_CAPABILITY: &str = "userns";
+/// Capability indicating Bubblewrap (`/usr/bin/bwrap`) execution support.
+pub const BWRAP_CAPABILITY: &str = "bwrap";
 /// The resource whose claim a budget counts.
 pub const BUDGET_RESOURCE: &str = "cpu";
 pub const RUNTIME_EXCEEDED: &str = "overflow-runtime-exceeded";
@@ -286,6 +288,21 @@ pub fn local_runtime_json(runtime: &Runtime) -> String {
         "capabilities": runtime.capabilities,
     })
     .to_string()
+}
+
+pub fn local_image_capabilities_json(capabilities: &BTreeSet<String>) -> String {
+    json!(capabilities).to_string()
+}
+
+pub fn parse_local_image_capabilities_json(value: &str) -> Result<BTreeSet<String>> {
+    let invalid = || {
+        AppError::new(
+            "broker-owner-metadata-invalid",
+            "live owner local image capabilities metadata is invalid",
+        )
+    };
+    let parsed: Value = serde_json::from_str(value).map_err(|_| invalid())?;
+    parse_capabilities_field(Some(&parsed), "local image").map_err(|_| invalid())
 }
 
 pub fn parse_local_runtime_json(
@@ -565,10 +582,42 @@ pub fn parse_local_environment(
 /// (either via `/usr/bin/bwrap` under the admitted AppArmor stack or direct `CLONE_NEWUSER`).
 pub fn probe_local_userns() -> bool {
     static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PROBED.get_or_init(run_local_userns_probe)
+    *PROBED.get_or_init(|| run_admitted_probe(LocalProbeKind::Userns))
 }
 
-fn run_local_userns_probe() -> bool {
+/// Probe whether admitted native local jobs can execute `/usr/bin/bwrap --unshare-user`.
+pub fn probe_local_bwrap() -> bool {
+    static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(|| run_admitted_probe(LocalProbeKind::NativeBwrap))
+}
+
+/// Probe whether the managed host's `/usr/libexec/agcoord/agcoord-image` enters user/mount
+/// namespaces with memory-accounted overlayfs cleanly.
+pub fn probe_local_image_enter() -> bool {
+    static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(run_local_image_enter_probe)
+}
+
+/// Probe whether the managed host has opted in and `/usr/libexec/agcoord/agcoord-image-bwrap`
+/// + root-owned static `/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap` pass end-to-end.
+pub fn probe_local_image_bwrap() -> bool {
+    static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(run_local_image_bwrap_probe)
+}
+
+#[derive(Clone, Copy)]
+enum LocalProbeKind {
+    Userns,
+    NativeBwrap,
+}
+
+fn prepare_admitted_probe_child() -> Option<bool> {
+    prepare_admitted_probe_child_with_stderr(None)
+}
+
+fn prepare_admitted_probe_child_with_stderr(
+    stderr_fd: Option<std::os::unix::io::RawFd>,
+) -> Option<bool> {
     const APPARMOR_CURRENT: &str = "/proc/self/attr/current";
     const APPARMOR_BROKER: &str = "agcoord-broker (enforce)";
     const APPARMOR_ADMITTED: &str = "agcoord-admitted (enforce)";
@@ -592,6 +641,198 @@ fn run_local_userns_probe() -> bool {
         inheritable: u32,
     }
 
+    // SAFETY: `/dev/null` is a static C string and `dup2`/`close`/`syscall`
+    // operate only on this forked child's file descriptor table.
+    unsafe {
+        let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        if devnull >= 0 {
+            let null_targets: &[libc::c_int] = if stderr_fd.is_some() {
+                &[0, 1]
+            } else {
+                &[0, 1, 2]
+            };
+            for &target in null_targets {
+                let _ = libc::dup2(devnull, target);
+            }
+            if let Some(err_fd) = stderr_fd {
+                let _ = libc::dup2(err_fd, 2);
+            }
+            if devnull > 2 {
+                let _ = libc::close(devnull);
+            }
+        } else if let Some(err_fd) = stderr_fd {
+            let _ = libc::dup2(err_fd, 2);
+        }
+        let _ = libc::syscall(libc::SYS_close_range, 3_u32, u32::MAX, 0);
+    }
+
+    let was_broker_profile =
+        fs::read_to_string(APPARMOR_CURRENT).is_ok_and(|current| current.trim() == APPARMOR_BROKER);
+    if was_broker_profile {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let changed = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(APPARMOR_CURRENT)
+            .and_then(|mut file| file.write_all(APPARMOR_CHANGE_ADMITTED));
+        if changed.is_err() {
+            return None;
+        }
+        let verified = fs::read_to_string(APPARMOR_CURRENT)
+            .is_ok_and(|current| current.trim() == APPARMOR_ADMITTED);
+        if !verified {
+            return None;
+        }
+    }
+
+    let header = CapabilityHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [CapabilityData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: `prctl` and `capset` receive valid scalar arguments and stack-allocated
+    // version-3 capability structures matching admitted worker privilege drop.
+    let dropped = unsafe {
+        libc::prctl(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_CLEAR_ALL,
+            0_u64,
+            0_u64,
+            0_u64,
+        ) == 0
+            && libc::syscall(
+                libc::SYS_capset,
+                &header as *const CapabilityHeader,
+                data.as_ptr(),
+            ) == 0
+            && libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+    };
+    if !dropped {
+        return None;
+    }
+    Some(was_broker_profile)
+}
+
+fn wait_probe_child(pid: libc::pid_t) -> bool {
+    wait_probe_child_outcome(pid, None).0
+}
+
+fn drain_nonblocking_stderr(pipe: &mut Option<std::os::unix::io::OwnedFd>, captured: &mut Vec<u8>) {
+    const MAX_CAPTURE_BYTES: usize = 4096;
+    let Some(file) = pipe.as_mut() else {
+        return;
+    };
+    let fd = std::os::unix::io::AsRawFd::as_raw_fd(file);
+    let mut chunk = [0u8; 512];
+    loop {
+        // SAFETY: `fd` is a valid open pipe read descriptor with `O_NONBLOCK`.
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n > 0 {
+            let take = (n as usize).min(MAX_CAPTURE_BYTES.saturating_sub(captured.len()));
+            captured.extend_from_slice(&chunk[..take]);
+            continue;
+        }
+        if n == 0 {
+            *pipe = None;
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            *pipe = None;
+        }
+        break;
+    }
+}
+
+fn format_probe_failure(reason: String, captured: &[u8]) -> String {
+    let text = String::from_utf8_lossy(captured);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        reason
+    } else {
+        format!("{reason}: {trimmed}")
+    }
+}
+
+fn wait_probe_child_outcome(
+    pid: libc::pid_t,
+    mut stderr_pipe: Option<std::os::unix::io::OwnedFd>,
+) -> (bool, Option<String>) {
+    if let Some(fd) = stderr_pipe
+        .as_ref()
+        .map(std::os::unix::io::AsRawFd::as_raw_fd)
+    {
+        // SAFETY: `fd` is our valid open read end of the probe pipe.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+    let mut captured = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut status: libc::c_int = 0;
+    loop {
+        drain_nonblocking_stderr(&mut stderr_pipe, &mut captured);
+        // SAFETY: `status` is a valid out-pointer for `waitpid` on our child `pid`.
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if waited == pid {
+            drain_nonblocking_stderr(&mut stderr_pipe, &mut captured);
+            if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                return (true, None);
+            }
+            let reason = if libc::WIFEXITED(status) {
+                format!("exit status {}", libc::WEXITSTATUS(status))
+            } else if libc::WIFSIGNALED(status) {
+                format!("signal {}", libc::WTERMSIG(status))
+            } else {
+                format!("raw status {status}")
+            };
+            return (false, Some(format_probe_failure(reason, &captured)));
+        }
+        if waited < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            drain_nonblocking_stderr(&mut stderr_pipe, &mut captured);
+            return (
+                false,
+                Some(format_probe_failure(
+                    format!("waitpid failed: {err}"),
+                    &captured,
+                )),
+            );
+        }
+        if std::time::Instant::now() >= deadline {
+            // SAFETY: `pid` is our still-unreaped child process.
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGKILL);
+                let _ = libc::waitpid(pid, &mut status, 0);
+            }
+            drain_nonblocking_stderr(&mut stderr_pipe, &mut captured);
+            return (
+                false,
+                Some(format_probe_failure(
+                    "timed out after 5s".to_owned(),
+                    &captured,
+                )),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn run_admitted_probe(kind: LocalProbeKind) -> bool {
     // SAFETY: `fork` runs during single-threaded broker startup; the child performs only
     // bounded kernel probes and terminates via `_exit`.
     let pid = unsafe { libc::fork() };
@@ -600,70 +841,9 @@ fn run_local_userns_probe() -> bool {
     }
     if pid == 0 {
         let code = (|| -> i32 {
-            // SAFETY: `/dev/null` is a static C string and `dup2`/`close`/`close_range`
-            // operate only on this forked child's file descriptor table.
-            unsafe {
-                let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
-                if devnull >= 0 {
-                    for target in [0, 1, 2] {
-                        let _ = libc::dup2(devnull, target);
-                    }
-                    if devnull > 2 {
-                        let _ = libc::close(devnull);
-                    }
-                }
-                let _ = libc::syscall(libc::SYS_close_range, 3_u32, u32::MAX, 0);
-            }
-
-            let was_broker_profile = fs::read_to_string(APPARMOR_CURRENT)
-                .is_ok_and(|current| current.trim() == APPARMOR_BROKER);
-            if was_broker_profile {
-                use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-                let changed = fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-                    .open(APPARMOR_CURRENT)
-                    .and_then(|mut file| file.write_all(APPARMOR_CHANGE_ADMITTED));
-                if changed.is_err() {
-                    return 1;
-                }
-                let verified = fs::read_to_string(APPARMOR_CURRENT)
-                    .is_ok_and(|current| current.trim() == APPARMOR_ADMITTED);
-                if !verified {
-                    return 1;
-                }
-            }
-
-            let header = CapabilityHeader {
-                version: LINUX_CAPABILITY_VERSION_3,
-                pid: 0,
-            };
-            let data = [CapabilityData {
-                effective: 0,
-                permitted: 0,
-                inheritable: 0,
-            }; 2];
-            // SAFETY: `prctl` and `capset` receive valid scalar arguments and stack-allocated
-            // version-3 capability structures matching admitted worker privilege drop.
-            let dropped = unsafe {
-                libc::prctl(
-                    PR_CAP_AMBIENT,
-                    PR_CAP_AMBIENT_CLEAR_ALL,
-                    0_u64,
-                    0_u64,
-                    0_u64,
-                ) == 0
-                    && libc::syscall(
-                        libc::SYS_capset,
-                        &header as *const CapabilityHeader,
-                        data.as_ptr(),
-                    ) == 0
-                    && libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-            };
-            if !dropped {
+            let Some(was_broker_profile) = prepare_admitted_probe_child() else {
                 return 1;
-            }
+            };
 
             // SAFETY: `access` inspects static NUL-terminated paths.
             let bwrap_available =
@@ -692,7 +872,7 @@ fn run_local_userns_probe() -> bool {
                 return 1;
             }
 
-            if was_broker_profile {
+            if matches!(kind, LocalProbeKind::NativeBwrap) || was_broker_profile {
                 return 1;
             }
 
@@ -718,31 +898,205 @@ fn run_local_userns_probe() -> bool {
         // SAFETY: `_exit` terminates the forked probe child immediately.
         unsafe { libc::_exit(code) };
     }
+    wait_probe_child(pid)
+}
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut status: libc::c_int = 0;
-    loop {
-        // SAFETY: `status` is a valid out-pointer for `waitpid` on our child `pid`.
-        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if waited == pid {
-            return libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-        }
-        if waited < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return false;
-        }
-        if std::time::Instant::now() >= deadline {
-            // SAFETY: `pid` is our still-unreaped child process.
-            unsafe {
-                let _ = libc::kill(pid, libc::SIGKILL);
-                let _ = libc::waitpid(pid, &mut status, 0);
-            }
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+fn is_root_owned_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta.uid() == 0
+        && meta.gid() == 0
+        && (meta.permissions().mode() & 0o022 == 0)
+        && (meta.permissions().mode() & 0o111 != 0)
+}
+
+fn is_root_owned_dir(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && meta.uid() == 0
+        && meta.gid() == 0
+        && (meta.permissions().mode() & 0o022 == 0)
+}
+
+fn create_image_probe_dir(
+    prefix: &str,
+) -> Option<(
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+)> {
+    let base = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let rootfs = base.join("rootfs");
+    let workspace = base.join("workspace");
+    let scratch = base.join("scratch");
+    for sub in ["dev", "etc", "proc", "sys", "tmp", "usr/bin", "workspace"] {
+        fs::create_dir_all(rootfs.join(sub)).ok()?;
     }
+    fs::create_dir_all(&workspace).ok()?;
+    fs::create_dir_all(&scratch).ok()?;
+    Some((base, rootfs, workspace, scratch))
+}
+
+fn run_local_image_enter_probe() -> bool {
+    let exe = Path::new("/usr/libexec/agcoord/agcoord-image");
+    if !is_root_owned_executable_file(exe) {
+        return false;
+    }
+    let Some((base, rootfs, workspace, scratch)) = create_image_probe_dir("agcoord-img-probe")
+    else {
+        return false;
+    };
+    let ok = run_probe_exec(
+        exe,
+        &[
+            "--rootfs".to_owned(),
+            rootfs.display().to_string(),
+            "--workspace".to_owned(),
+            workspace.display().to_string(),
+            "--scratch".to_owned(),
+            scratch.display().to_string(),
+            "--uid".to_owned(),
+            "0".to_owned(),
+            "--gid".to_owned(),
+            "0".to_owned(),
+            "--chdir".to_owned(),
+            "/workspace".to_owned(),
+            "--probe".to_owned(),
+        ],
+    );
+    let _ = fs::remove_dir_all(&base);
+    ok
+}
+
+fn run_local_image_bwrap_probe() -> bool {
+    let exe = Path::new("/usr/libexec/agcoord/agcoord-image-bwrap");
+    let nested = Path::new("/usr/libexec/agcoord/nested-bwrap");
+    if !is_root_owned_executable_file(exe)
+        || !is_root_owned_dir(nested)
+        || !is_root_owned_dir(&nested.join("usr"))
+        || !is_root_owned_dir(&nested.join("usr/bin"))
+        || !is_root_owned_executable_file(&nested.join("usr/bin/bwrap"))
+    {
+        return false;
+    }
+    let Some((base, rootfs, workspace, scratch)) =
+        create_image_probe_dir("agcoord-img-bwrap-probe")
+    else {
+        return false;
+    };
+    let ok = run_probe_exec(
+        exe,
+        &[
+            "--rootfs".to_owned(),
+            rootfs.display().to_string(),
+            "--workspace".to_owned(),
+            workspace.display().to_string(),
+            "--scratch".to_owned(),
+            scratch.display().to_string(),
+            "--uid".to_owned(),
+            "0".to_owned(),
+            "--gid".to_owned(),
+            "0".to_owned(),
+            "--chdir".to_owned(),
+            "/workspace".to_owned(),
+            "--bwrap".to_owned(),
+            "--".to_owned(),
+            "/usr/bin/bwrap".to_owned(),
+            "--unshare-user".to_owned(),
+            "--ro-bind".to_owned(),
+            "/".to_owned(),
+            "/".to_owned(),
+            "/usr/bin/bwrap".to_owned(),
+            "--version".to_owned(),
+        ],
+    );
+    let _ = fs::remove_dir_all(&base);
+    ok
+}
+
+fn run_probe_exec(executable: &Path, args: &[String]) -> bool {
+    let (ok, diagnostic) = run_probe_exec_with_diagnostic(executable, args);
+    if !ok && let Some(diag) = diagnostic {
+        eprintln!(
+            "agcoord-broker: startup probe {} failed: {diag}",
+            executable.display()
+        );
+    }
+    ok
+}
+
+fn run_probe_exec_with_diagnostic(executable: &Path, args: &[String]) -> (bool, Option<String>) {
+    use std::os::unix::io::FromRawFd;
+    let Ok(c_exe) = std::ffi::CString::new(executable.as_os_str().as_encoded_bytes()) else {
+        return (false, Some("executable path contains NUL".to_owned()));
+    };
+    let Ok(c_args) = args
+        .iter()
+        .map(|arg| std::ffi::CString::new(arg.as_str()))
+        .collect::<std::result::Result<Vec<_>, _>>()
+    else {
+        return (false, Some("probe argument contains NUL".to_owned()));
+    };
+    let mut pipe_fds = [-1 as libc::c_int; 2];
+    // SAFETY: `pipe_fds` is a valid two-element buffer.
+    let has_pipe = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0;
+    // SAFETY: `fork` runs during single-threaded broker startup; child closes fds, drops privs
+    // matching admitted jobs, and execs `executable`.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let err = std::io::Error::last_os_error();
+        if has_pipe {
+            unsafe {
+                let _ = libc::close(pipe_fds[0]);
+                let _ = libc::close(pipe_fds[1]);
+            }
+        }
+        return (false, Some(format!("fork failed: {err}")));
+    }
+    if pid == 0 {
+        let code = (|| -> i32 {
+            let err_fd = has_pipe.then_some(pipe_fds[1]);
+            if prepare_admitted_probe_child_with_stderr(err_fd).is_none() {
+                eprintln!("probe child could not drop privileges or transition AppArmor profile");
+                return 1;
+            }
+            let mut argv_ptrs = Vec::with_capacity(c_args.len() + 2);
+            argv_ptrs.push(c_exe.as_ptr());
+            for arg in &c_args {
+                argv_ptrs.push(arg.as_ptr());
+            }
+            argv_ptrs.push(std::ptr::null());
+            // SAFETY: pointers remain valid until execv replaces the image.
+            unsafe {
+                libc::execv(c_exe.as_ptr(), argv_ptrs.as_ptr());
+            }
+            let err = std::io::Error::last_os_error();
+            eprintln!("execv({}) failed: {err}", executable.display());
+            1
+        })();
+        // SAFETY: `_exit` terminates forked child on failure.
+        unsafe { libc::_exit(code) };
+    }
+    let read_fd = if has_pipe {
+        // SAFETY: parent closes write end and owns read end via `OwnedFd`.
+        unsafe {
+            let _ = libc::close(pipe_fds[1]);
+            Some(std::os::unix::io::OwnedFd::from_raw_fd(pipe_fds[0]))
+        }
+    } else {
+        None
+    };
+    wait_probe_child_outcome(pid, read_fd)
 }
 
 fn rollover_text(minutes: u32) -> String {
@@ -953,6 +1307,9 @@ impl Pool {
             parse_capabilities_field(object.get("capabilities"), &format!("overflow pool {name}"))?;
         if privileged {
             capabilities.insert(USERNS_CAPABILITY.to_owned());
+        }
+        if capabilities.contains(USERNS_CAPABILITY) {
+            capabilities.insert(BWRAP_CAPABILITY.to_owned());
         }
         let failure_threshold = match object.get("failure_threshold") {
             None => DEFAULT_FAILURE_THRESHOLD,
@@ -3353,13 +3710,26 @@ mod tests {
                 "max_runtime": 1800,
                 "privileged": true,
                 "capabilities": ["ssd", "userns"],
+            },
+            {
+                "name": "userns-explicit",
+                "capacities": {"jobs": 1, "cpu": 4},
+                "executor": ["agc", "overflow-ssh"],
+                "max_runtime": 1800,
+                "privileged": false,
+                "capabilities": ["userns"],
             }
         ])))
         .unwrap();
         assert!(pools[0].privileged);
         assert_eq!(
             pools[0].capabilities,
-            BTreeSet::from(["ssd".to_owned(), "userns".to_owned()])
+            BTreeSet::from(["bwrap".to_owned(), "ssd".to_owned(), "userns".to_owned()])
+        );
+        assert!(!pools[1].privileged);
+        assert_eq!(
+            pools[1].capabilities,
+            BTreeSet::from(["bwrap".to_owned(), "userns".to_owned()])
         );
         assert_eq!(parse_pools_json(&pools_json(&pools)).unwrap(), pools);
 
@@ -3443,5 +3813,27 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn run_probe_exec_captures_stderr_and_exit_code_on_failure() {
+        let (ok, diag) = run_probe_exec_with_diagnostic(
+            Path::new("/bin/sh"),
+            &["-c".to_owned(), "exit 0".to_owned()],
+        );
+        assert!(ok, "unexpected failure: {diag:?}");
+        assert!(diag.is_none());
+
+        let (ok, diag) = run_probe_exec_with_diagnostic(
+            Path::new("/bin/sh"),
+            &[
+                "-c".to_owned(),
+                "echo probe-diag-marker >&2; exit 7".to_owned(),
+            ],
+        );
+        assert!(!ok);
+        let msg = diag.expect("failure should return stderr diagnostic");
+        assert!(msg.contains("exit status 7"), "unexpected msg: {msg}");
+        assert!(msg.contains("probe-diag-marker"), "unexpected msg: {msg}");
     }
 }

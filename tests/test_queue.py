@@ -103,6 +103,7 @@ SNAPSHOT_KEYS = {
     "resource_capabilities",
     "gate_path",
     "local_runtime",
+    "local_image_capabilities",
     "overflow_pools",
     "maintenance",
     "available_filters",
@@ -1218,7 +1219,7 @@ def test_unified_runtime_capabilities_and_privileged_pool_propagation(tmp_path: 
         assert cloud_run_pool["privileged"] is False
         assert cloud_run_pool["capabilities"] == []
         assert batch_priv_pool["privileged"] is True
-        assert batch_priv_pool["capabilities"] == ["ssd", "userns"]
+        assert batch_priv_pool["capabilities"] == ["bwrap", "ssd", "userns"]
 
         # Selecting an overflow pool without .agcoord/overflow.json fails closed before queuing.
         with pytest.raises(CoordinatorError, match="overflow.json"):

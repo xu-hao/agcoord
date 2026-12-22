@@ -2565,3 +2565,55 @@ def test_show_displays_the_prior_memory_limit_hit_receipt():
     assert "Memory retry receipt:" in shown
     assert '"code": "memory-max-hit"' in shown
     assert '"peak": {"memory": 2147483648}' in shown
+
+
+def test_host_install_and_upgrade_forward_local_image_bwrap_opt_in(monkeypatch, tmp_path: Path):
+    package = tmp_path / "agcoord-native-host-x86_64-linux.tar.gz"
+    package.write_bytes(b"pkg")
+    state_dir = tmp_path / "state"
+    seen_install: list[dict[str, object]] = []
+    seen_upgrade: list[dict[str, object]] = []
+
+    def fake_install(package_path, **kwargs):
+        seen_install.append({"package": package_path, **kwargs})
+        return {
+            "state": "complete",
+            "version": cli.__version__,
+            "service": "active",
+            "proof_run_id": "check-proof",
+        }
+
+    def fake_upgrade(package_path, **kwargs):
+        seen_upgrade.append({"package": package_path, **kwargs})
+        return {
+            "state": "complete",
+            "version": cli.__version__,
+            "active_version": cli.__version__,
+            "drain_id": "drain-0123456789ab",
+            "service": "active",
+            "proof_run_id": "check-proof",
+        }
+
+    monkeypatch.setattr(cli, "install_native_host", fake_install)
+    monkeypatch.setattr(cli, "upgrade_native_host", fake_upgrade)
+
+    assert cli.run(
+        _args("--json", "--state-dir", str(state_dir), "host", "install", str(package), "--enable-local-image-bwrap"),
+        out=StringIO(),
+    ) == 0
+    assert seen_install[-1]["enable_local_image_bwrap"] is True
+
+    assert cli.run(
+        _args("--json", "--state-dir", str(state_dir), "host", "upgrade", str(package), "--enable-local-image-bwrap"),
+        out=StringIO(),
+    ) == 0
+    assert seen_upgrade[-1]["enable_local_image_bwrap"] is True
+
+    assert cli.run(
+        _args("--json", "--state-dir", str(state_dir), "host", "upgrade", str(package), "--disable-local-image-bwrap"),
+        out=StringIO(),
+    ) == 0
+    assert seen_upgrade[-1]["enable_local_image_bwrap"] is False
+
+    with pytest.raises(SystemExit):
+        _args("host", "upgrade", str(package), "--enable-local-image-bwrap", "--disable-local-image-bwrap")

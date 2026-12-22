@@ -100,9 +100,12 @@ agc host install --download
 This command:
 1. Downloads the verified native host release bundle matching the client version.
 2. Stages the package and prompts for `sudo` to perform privileged activation.
-3. Installs the broker binary to `/usr/libexec/agcoord/agcoord-broker` owned by `root:root`.
-4. Installs and enforces the AppArmor profile at
-   `/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker`.
+3. Installs root-owned `/usr/libexec/agcoord/agcoord-broker` and `/usr/libexec/agcoord/agcoord-image`
+   (and, when `--enable-local-image-bwrap` is passed, `/usr/libexec/agcoord/agcoord-image-bwrap`
+   plus AGCoord's static `/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap`).
+4. Installs and enforces the AppArmor policy at
+   `/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker` (plus the opt-in snippet when
+   `--enable-local-image-bwrap` is passed).
 5. Installs and starts the systemd user service `agcoord-broker.service`.
 6. Executes an internal verification probe that verifies AppArmor confinement, user-namespace
    delegation, and cgroup v2 CPU throttling before reporting success.
@@ -166,6 +169,12 @@ command, which by default waits for all accepted work to finish:
 agc host upgrade --download
 ```
 
+Pass `--enable-local-image-bwrap` or `--disable-local-image-bwrap` to opt `--local-image` runs
+with `--require-capability bwrap` into or out of AGCoord's immutable static `/usr/bin/bwrap`
+layer; plain `agc host upgrade` preserves the host's existing opt-in state. Passing either flag
+when the active broker is already at the client's release applies the toggle when it differs from
+the active host state.
+
 Pass `--cancel-queued` to cancel jobs that are still queued when the drain starts and let
 running jobs finish. This requires support in the outgoing broker. If it rejects the flag,
 rerun the upgrade without it to wait for all accepted work.
@@ -193,6 +202,8 @@ on its first output line, then compares the client's release against the active 
 staging or draining:
 
 - **Same release**: prints that the active broker is already at that release, installs no drain
+  (unless `--enable-local-image-bwrap` or `--disable-local-image-bwrap` explicitly changes the
+  current nested-`bwrap` opt-in state)
   guard, does not drain, and exits `0`.
 - **Older release**: refuses before draining, naming both versions and pointing to the
   [rollback instructions](native_host.md#normal-restart-and-rollback), unless `--allow-downgrade`

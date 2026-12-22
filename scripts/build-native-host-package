@@ -9,6 +9,38 @@ output_directory=${2:-"$repository/dist/host"}
 mkdir -p "$output_directory"
 output_directory=$(CDPATH= cd -- "$output_directory" && pwd)
 
+artifact_dir=$(dirname -- "$artifact")
+artifact_name=$(basename -- "$artifact")
+if [[ "$artifact_name" == agcoord-broker-* ]]; then
+    target_suffix=${artifact_name#agcoord-broker-}
+    default_image="$artifact_dir/agcoord-image-$target_suffix"
+else
+    target_suffix=x86_64-unknown-linux-musl
+    default_image="$artifact_dir/agcoord-image"
+fi
+image_artifact=${AGCOORD_IMAGE_BIN:-"$default_image"}
+if [[ ! -e "$image_artifact" ]]; then
+    printf 'agcoord-image artifact is missing: %s\n' "$image_artifact" >&2
+    exit 2
+fi
+image_artifact=$(readlink -f "$image_artifact")
+
+bwrap_artifact=${AGCOORD_BWRAP_BIN:-"$artifact_dir/bwrap-x86_64-unknown-linux-musl"}
+if [[ ! -e "$bwrap_artifact" ]]; then
+    printf 'static bwrap artifact is missing: %s\n' "$bwrap_artifact" >&2
+    exit 2
+fi
+bwrap_artifact=$(readlink -f "$bwrap_artifact")
+bwrap_provenance=${AGCOORD_BWRAP_PROVENANCE:-"$bwrap_artifact.provenance.json"}
+bwrap_license=${AGCOORD_BWRAP_LICENSE:-"$artifact_dir/BWRAP_LICENSE"}
+if [[ ! -f "$bwrap_license" ]]; then
+    bwrap_license="$repository/native/BWRAP_LICENSE"
+fi
+if [[ ! -f "$bwrap_provenance" ]]; then
+    printf 'bwrap provenance is missing: %s\n' "$bwrap_provenance" >&2
+    exit 2
+fi
+
 identity=$(env -i "$artifact" identity --json)
 development=false
 if [[ ${AGCOORD_HOST_ALLOW_DEVELOPMENT:-0} == 1 ]]; then
@@ -23,38 +55,71 @@ if [[ ${AGCOORD_HOST_ALLOW_DEVELOPMENT:-0} == 1 ]]; then
         printf 'development host artifact has an incompatible identity\n' >&2
         exit 1
     fi
+    image_identity=$(env -i "$image_artifact" identity --json)
+    if ! jq -e \
+        --arg version "$(jq -er '.version // ""' <<<"$identity")" \
+        '.name == "agcoord-image" and ((.version // "") == $version) and .build == "development"' \
+        <<<"$image_identity" >/dev/null; then
+        printf 'development agcoord-image artifact has an incompatible identity\n' >&2
+        exit 1
+    fi
     development=true
 else
     "$repository/scripts/audit-native-broker" "$artifact"
+    "$repository/scripts/audit-native-broker" "$image_artifact"
+    "$repository/scripts/audit-native-broker" "$bwrap_artifact"
     "$repository/scripts/check-native-licenses" "$artifact"
+    "$repository/scripts/check-native-licenses" "$image_artifact"
+    "$repository/scripts/check-native-licenses" --bwrap "$bwrap_artifact"
 fi
 
 temporary=$(mktemp -d)
 trap 'rm -rf -- "$temporary"' EXIT
 root="$temporary/root"
 install -D -m 0755 "$artifact" "$root/usr/libexec/agcoord/agcoord-broker"
+install -D -m 0755 "$image_artifact" "$root/usr/libexec/agcoord/agcoord-image"
+install -D -m 0755 "$bwrap_artifact" "$root/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap"
 install -D -m 0644 \
     "$repository/packaging/systemd/agcoord-broker.service" \
     "$root/usr/lib/systemd/user/agcoord-broker.service"
 install -D -m 0644 \
     "$repository/packaging/apparmor/usr.libexec.agcoord.agcoord-broker" \
     "$root/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker"
+install -D -m 0644 \
+    "$repository/packaging/apparmor/usr.libexec.agcoord.agcoord-broker.local-image-bwrap" \
+    "$root/usr/share/agcoord/apparmor/usr.libexec.agcoord.agcoord-broker.local-image-bwrap"
 install -D -m 0644 "$repository/LICENSE" "$root/usr/share/doc/agcoord/AGCOORD_LICENSE"
+install -D -m 0644 "$bwrap_license" "$root/usr/share/doc/agcoord/BWRAP_LICENSE"
+install -D -m 0644 "$bwrap_provenance" "$root/usr/share/doc/agcoord/bwrap.provenance.json"
 install -D -m 0644 \
     "$repository/native/THIRD_PARTY_LICENSES.tsv" \
     "$root/usr/share/doc/agcoord/THIRD_PARTY_LICENSES.tsv"
 
 binary_sha=$(sha256sum "$root/usr/libexec/agcoord/agcoord-broker" | awk '{print $1}')
+image_sha=$(sha256sum "$root/usr/libexec/agcoord/agcoord-image" | awk '{print $1}')
+bwrap_sha=$(sha256sum "$root/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap" | awk '{print $1}')
 unit_sha=$(sha256sum "$root/usr/lib/systemd/user/agcoord-broker.service" | awk '{print $1}')
 profile_sha=$(sha256sum "$root/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker" | awk '{print $1}')
+optin_profile_sha=$(sha256sum "$root/usr/share/agcoord/apparmor/usr.libexec.agcoord.agcoord-broker.local-image-bwrap" | awk '{print $1}')
+bwrap_license_sha=$(sha256sum "$root/usr/share/doc/agcoord/BWRAP_LICENSE" | awk '{print $1}')
+bwrap_prov_sha=$(sha256sum "$root/usr/share/doc/agcoord/bwrap.provenance.json" | awk '{print $1}')
+
 printf '%s  agcoord-broker\n' "$binary_sha" \
     >"$root/usr/libexec/agcoord/agcoord-broker.sha256"
 chmod 0644 "$root/usr/libexec/agcoord/agcoord-broker.sha256"
+printf '%s  agcoord-image\n' "$image_sha" \
+    >"$root/usr/libexec/agcoord/agcoord-image.sha256"
+chmod 0644 "$root/usr/libexec/agcoord/agcoord-image.sha256"
 
 jq -n \
     --arg binary_sha256 "$binary_sha" \
+    --arg bwrap_license_sha256 "$bwrap_license_sha" \
+    --arg bwrap_prov_sha256 "$bwrap_prov_sha" \
+    --arg bwrap_sha256 "$bwrap_sha" \
     --argjson development "$development" \
     --argjson identity "$identity" \
+    --arg image_sha256 "$image_sha" \
+    --arg optin_profile_sha256 "$optin_profile_sha" \
     --arg profile_sha256 "$profile_sha" \
     --arg unit_sha256 "$unit_sha" \
     '{
@@ -64,7 +129,12 @@ jq -n \
         files: {
             "/etc/apparmor.d/usr.libexec.agcoord.agcoord-broker": $profile_sha256,
             "/usr/lib/systemd/user/agcoord-broker.service": $unit_sha256,
-            "/usr/libexec/agcoord/agcoord-broker": $binary_sha256
+            "/usr/libexec/agcoord/agcoord-broker": $binary_sha256,
+            "/usr/libexec/agcoord/agcoord-image": $image_sha256,
+            "/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap": $bwrap_sha256,
+            "/usr/share/agcoord/apparmor/usr.libexec.agcoord.agcoord-broker.local-image-bwrap": $optin_profile_sha256,
+            "/usr/share/doc/agcoord/BWRAP_LICENSE": $bwrap_license_sha256,
+            "/usr/share/doc/agcoord/bwrap.provenance.json": $bwrap_prov_sha256
         }
     }' >"$root/usr/share/doc/agcoord/native-host-manifest.json"
 chmod 0644 "$root/usr/share/doc/agcoord/native-host-manifest.json"

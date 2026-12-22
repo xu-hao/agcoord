@@ -755,10 +755,15 @@ pub fn retry(
         serde_json::from_str(&environment).map_err(|_| invalid())?;
     record(connection, run, status, reason, true)?;
     let submitted = resource_map(&decision["submitted"]).ok_or_else(invalid)?;
+    let is_local_image = crate::local_image::load(connection, &run.run_id)?.is_some();
     let owner = crate::store::owner_info(paths)?;
-    if let Err(error) =
-        crate::store::validate_claim_placement(&submitted, &run.kind, &environment_values, &owner)
-    {
+    if let Err(error) = crate::store::validate_claim_placement(
+        &submitted,
+        &run.kind,
+        &environment_values,
+        is_local_image,
+        &owner,
+    ) {
         if error.code != "broker-resource-unavailable" {
             return Err(error);
         }

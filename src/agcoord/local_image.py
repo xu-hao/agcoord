@@ -51,6 +51,8 @@ from .overflow_image import (
 )
 from .queue import CoordinatorClient, CoordinatorError, discover_repository
 
+IMAGE_ENTRY = "/usr/libexec/agcoord/agcoord-image"
+IMAGE_BWRAP_ENTRY = "/usr/libexec/agcoord/agcoord-image-bwrap"
 BWRAP = "/usr/bin/bwrap"
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 #: Variables decided by the image or the sandbox, never overridden by the submitter.
@@ -181,6 +183,7 @@ def _check_sandbox_command(
     path_env: str,
     program: str,
     cache_mounts: Mapping[str, Path] | None = None,
+    has_nested_bwrap: bool = False,
 ) -> tuple[int | None, str | None]:
     """Check whether ``program`` exists and is executable in the sandbox view.
 
@@ -196,6 +199,8 @@ def _check_sandbox_command(
         return None, None
     if "/" in program:
         target = _normalize_sandbox_path(program, chdir_norm)
+        if has_nested_bwrap and target in {"/usr/bin/bwrap", "/bin/bwrap"}:
+            return None, None
         details = _stat_sandbox_path(
             rootfs, workspace, scratch, target, cache_mounts=cache_mounts
         )
@@ -208,6 +213,8 @@ def _check_sandbox_command(
     for entry in path_env.split(":"):
         directory = entry or chdir_norm
         candidate = _normalize_sandbox_path(f"{directory}/{program}", chdir_norm)
+        if has_nested_bwrap and candidate in {"/usr/bin/bwrap", "/bin/bwrap"}:
+            return None, None
         details = _stat_sandbox_path(
             rootfs, workspace, scratch, candidate, cache_mounts=cache_mounts
         )
@@ -260,20 +267,38 @@ def image_user(root: Path, user: str) -> tuple[int, int, str]:
     return uid, gid, home
 
 
-def sandbox_command(
+def _validate_cache_dir_mounts(
+    rootfs: Path,
+    cache_mounts: Mapping[str, Path] | None,
+) -> dict[str, Path]:
+    if not cache_mounts:
+        return {}
+    cache_names = validate_cache_names(list(cache_mounts), subject="sandbox caches")
+    cache_root = rootfs / "cache"
+    try:
+        cache_root_stat = os.lstat(cache_root)
+    except OSError as exc:
+        raise StepFailed("enter", f"image rootfs {CACHE_DIR} is missing: {exc}") from exc
+    if stat.S_ISLNK(cache_root_stat.st_mode) or not stat.S_ISDIR(cache_root_stat.st_mode):
+        raise StepFailed("enter", f"image rootfs {CACHE_DIR} is not a real directory")
+    validated: dict[str, Path] = {}
+    for cache_name in sorted(cache_names):
+        host_cache = cache_mounts[cache_name]
+        try:
+            host_stat = os.lstat(host_cache)
+        except OSError as exc:
+            raise StepFailed("enter", f"cache directory {host_cache} is missing: {exc}") from exc
+        if stat.S_ISLNK(host_stat.st_mode) or not stat.S_ISDIR(host_stat.st_mode):
+            raise StepFailed("enter", f"cache directory {host_cache} is not a real directory")
+        validated[cache_name] = host_cache
+    return validated
+
+
+def _sandbox_environment_and_chdir(
     rootfs: Path,
     record: Mapping[str, object],
-    *,
-    workspace: Path,
-    scratch: Path,
     declared: Mapping[str, str],
-    command: Sequence[str],
-    state_dir: Path | None = None,
-    cache_mounts: Mapping[str, Path] | None = None,
-    bwrap: str = BWRAP,
-    json_status_fd: int | None = None,
-) -> list[str]:
-    """Build the Bubblewrap command line that runs ``command`` inside ``rootfs``."""
+) -> tuple[int, int, dict[str, str], str]:
     uid, gid, home = image_user(rootfs, str(record.get("user") or ""))
     environment: dict[str, str] = {"PATH": DEFAULT_PATH, "HOME": home}
     raw_env = record.get("environment")
@@ -291,9 +316,78 @@ def sandbox_command(
     environment["TMPDIR"] = "/tmp"
     environment["TMP"] = "/tmp"
     environment["TEMP"] = "/tmp"
-
     raw_workdir = str(record.get("working_directory") or "").strip()
     chdir = WORKSPACE if raw_workdir in ("", "/") else raw_workdir
+    return uid, gid, environment, chdir
+
+
+def agcoord_image_command(
+    rootfs: Path,
+    record: Mapping[str, object],
+    *,
+    workspace: Path,
+    scratch: Path,
+    declared: Mapping[str, str],
+    command: Sequence[str],
+    state_dir: Path | None = None,
+    cache_mounts: Mapping[str, Path] | None = None,
+    image_bin: str | None = None,
+    use_bwrap: bool = False,
+    json_status_fd: int | None = None,
+) -> list[str]:
+    """Build the strict ``agcoord-image`` command line that runs ``command`` inside overlayfs."""
+    uid, gid, environment, chdir = _sandbox_environment_and_chdir(rootfs, record, declared)
+    workspace_resolved = workspace.resolve()
+    entry = IMAGE_ENTRY if image_bin is None else image_bin
+    arguments = [
+        entry,
+        "--rootfs",
+        str(rootfs),
+        "--workspace",
+        str(workspace_resolved),
+        "--scratch",
+        str(scratch),
+        "--uid",
+        str(uid),
+        "--gid",
+        str(gid),
+        "--chdir",
+        chdir,
+        "--die-with-parent",
+    ]
+    if json_status_fd is not None:
+        arguments.extend(["--json-status-fd", str(json_status_fd)])
+    if use_bwrap:
+        arguments.append("--bwrap")
+    if state_dir is not None:
+        state_resolved = state_dir.resolve()
+        if state_resolved == workspace_resolved:
+            raise StepFailed("enter", "broker state directory cannot be the repository checkout")
+        if workspace_resolved in state_resolved.parents:
+            rel = state_resolved.relative_to(workspace_resolved).as_posix()
+            arguments.extend(["--mask-workspace", rel])
+    for cache_name, host_cache in _validate_cache_dir_mounts(rootfs, cache_mounts).items():
+        arguments.extend(["--cache", f"{cache_name}={host_cache}"])
+    for name, value in sorted(environment.items()):
+        arguments.extend(["--env", f"{name}={value}"])
+    return [*arguments, "--", *command]
+
+
+def sandbox_command(
+    rootfs: Path,
+    record: Mapping[str, object],
+    *,
+    workspace: Path,
+    scratch: Path,
+    declared: Mapping[str, str],
+    command: Sequence[str],
+    state_dir: Path | None = None,
+    cache_mounts: Mapping[str, Path] | None = None,
+    bwrap: str = BWRAP,
+    json_status_fd: int | None = None,
+) -> list[str]:
+    """Build the Bubblewrap command line that runs ``command`` inside ``rootfs``."""
+    uid, gid, environment, chdir = _sandbox_environment_and_chdir(rootfs, record, declared)
 
     workspace_resolved = workspace.resolve()
     arguments = [bwrap]
@@ -548,6 +642,74 @@ def _run_bwrap(
     return entered, normalized
 
 
+def _agcoord_image_can_enter(image_bin: str) -> bool:
+    """Return whether ``image_bin`` can enter user+mount namespaces and mount overlayfs."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="agcoord-img-probe-") as tmp:
+        base = Path(tmp)
+        rootfs = base / "rootfs"
+        workspace = base / "workspace"
+        scratch = base / "scratch"
+        for sub in ("dev", "etc", "proc", "sys", "tmp", "usr/bin", "workspace"):
+            (rootfs / sub).mkdir(parents=True, exist_ok=True)
+        workspace.mkdir()
+        scratch.mkdir()
+        completed = subprocess.run(
+            [
+                image_bin,
+                "--rootfs",
+                str(rootfs),
+                "--workspace",
+                str(workspace),
+                "--scratch",
+                str(scratch),
+                "--uid",
+                "0",
+                "--gid",
+                "0",
+                "--chdir",
+                WORKSPACE,
+                "--probe",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return completed.returncode == 0
+
+
+def _select_sandbox_runner(*, use_bwrap: bool, image_bin: str | None = None) -> tuple[str, str]:
+    """Select the fixed sandbox entrypoint for a ``--local-image`` run."""
+    managed = os.path.exists(IMAGE_ENTRY)
+    if use_bwrap:
+        if os.access(IMAGE_BWRAP_ENTRY, os.X_OK):
+            return "agcoord-image", IMAGE_BWRAP_ENTRY
+        if not managed and image_bin:
+            candidate = str(Path(image_bin).with_name("agcoord-image-bwrap"))
+            if os.access(candidate, os.X_OK) and _agcoord_image_can_enter(image_bin):
+                return "agcoord-image", candidate
+        raise StepFailed(
+            "enter",
+            f"--bwrap requires host opt-in ({IMAGE_BWRAP_ENTRY} is not installed; "
+            "enable with 'agc host install --enable-local-image-bwrap' or "
+            "'agc host upgrade --enable-local-image-bwrap')",
+        )
+    if managed:
+        if not os.access(IMAGE_ENTRY, os.X_OK):
+            raise StepFailed("enter", f"{IMAGE_ENTRY} is not available or not executable")
+        return "agcoord-image", IMAGE_ENTRY
+    candidates = [path for path in (image_bin, os.environ.get("AGCOORD_LOCAL_IMAGE_BIN")) if path]
+    for candidate in candidates:
+        if os.access(candidate, os.X_OK) and _agcoord_image_can_enter(candidate):
+            return "agcoord-image", candidate
+    if os.access(BWRAP, os.X_OK):
+        return "bwrap", BWRAP
+    raise StepFailed("enter", f"{IMAGE_ENTRY} is not available or not executable")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m agcoord.local_image", allow_abbrev=False)
     parser.add_argument("--run-id", required=True)
@@ -555,6 +717,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--checkout", required=True, type=Path)
     parser.add_argument("--repository-id", default=None)
     parser.add_argument("--env", action="append", default=[], metavar="NAME")
+    parser.add_argument("--bwrap", action="store_true")
+    parser.add_argument("--image-bin", default=None)
     words = list(sys.argv[1:] if argv is None else argv)
     split = words.index("--") if "--" in words else len(words)
     options = parser.parse_args(words[:split])
@@ -611,40 +775,52 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             with cache_ctx as cache_mounts:
                 with _step("enter"):
-                    if not os.access(BWRAP, os.X_OK):
-                        raise StepFailed("enter", f"{BWRAP} is not available or not executable")
+                    runner_kind, runner_bin = _select_sandbox_runner(
+                        use_bwrap=options.bwrap,
+                        image_bin=options.image_bin,
+                    )
                     declared = {
                         name: os.environ[name] for name in options.env if name in os.environ
                     }
                     status_r, status_w = os.pipe()
                     try:
-                        arguments = sandbox_command(
-                            rootfs,
-                            record,
-                            workspace=root.resolve(),
-                            scratch=scratch,
-                            declared=declared,
-                            command=command,
-                            state_dir=state_dir,
-                            cache_mounts=cache_mounts,
-                            bwrap=BWRAP,
-                            json_status_fd=status_w,
-                        )
+                        if runner_kind == "agcoord-image":
+                            arguments = agcoord_image_command(
+                                rootfs,
+                                record,
+                                workspace=root.resolve(),
+                                scratch=scratch,
+                                declared=declared,
+                                command=command,
+                                state_dir=state_dir,
+                                cache_mounts=cache_mounts,
+                                image_bin=runner_bin,
+                                use_bwrap=options.bwrap,
+                                json_status_fd=status_w,
+                            )
+                        else:
+                            arguments = sandbox_command(
+                                rootfs,
+                                record,
+                                workspace=root.resolve(),
+                                scratch=scratch,
+                                declared=declared,
+                                command=command,
+                                state_dir=state_dir,
+                                cache_mounts=cache_mounts,
+                                bwrap=runner_bin,
+                                json_status_fd=status_w,
+                            )
                     except BaseException:
                         os.close(status_r)
                         os.close(status_w)
                         raise
                     raw_workdir = str(record.get("working_directory") or "").strip()
                     chdir = WORKSPACE if raw_workdir in ("", "/") else raw_workdir
-                    sandbox_path_env = DEFAULT_PATH
-                    for idx, token in enumerate(arguments):
-                        if (
-                            token == "--setenv"
-                            and idx + 2 < len(arguments)
-                            and arguments[idx + 1] == "PATH"
-                        ):
-                            sandbox_path_env = arguments[idx + 2]
-                            break
+                    _, _, sandbox_env, _ = _sandbox_environment_and_chdir(
+                        rootfs, record, declared
+                    )
+                    sandbox_path_env = sandbox_env["PATH"]
                     cmd_rc, cmd_error = _check_sandbox_command(
                         rootfs,
                         root.resolve(),
@@ -653,6 +829,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         path_env=sandbox_path_env,
                         program=command[0],
                         cache_mounts=cache_mounts,
+                        has_nested_bwrap=options.bwrap,
                     )
                     if cmd_rc is not None:
                         os.close(status_r)
@@ -668,7 +845,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         arguments,
                         status_r,
                         status_w,
-                        bwrap=BWRAP,
+                        bwrap=runner_bin,
                         on_entered=lambda: _report_stage(
                             state_dir, "enter", image_id=image_id, say=say, retries=5
                         ),
@@ -676,7 +853,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if not entered:
                         raise StepFailed(
                             "enter",
-                            f"Bubblewrap exited {exit_code} before starting the command",
+                            f"{Path(runner_bin).name} exited {exit_code} before starting the command",
                         )
                     return exit_code
         except StepFailed as failure:

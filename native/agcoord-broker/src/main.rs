@@ -448,6 +448,8 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
     let mut cgroup_fixture = None;
     let mut project_quota_fixture = None;
     let mut local_userns = None;
+    let mut local_bwrap = None;
+    let mut local_image_bwrap = None;
     let mut cleanup_grace = None;
     let mut cleanup_cgroup = None;
     let mut cgroup_cleanup_retry_base = None;
@@ -612,6 +614,36 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
                     }
                 };
             }
+            "--local-bwrap" => {
+                if !cfg!(debug_assertions) {
+                    return Err(AppError::usage("unknown option: --local-bwrap"));
+                }
+                let value = option_value(arguments, &mut index, "--local-bwrap")?;
+                local_bwrap = match value.as_str() {
+                    "available" => Some(true),
+                    "unavailable" => Some(false),
+                    _ => {
+                        return Err(AppError::usage(
+                            "--local-bwrap must be available or unavailable",
+                        ));
+                    }
+                };
+            }
+            "--local-image-bwrap" => {
+                if !cfg!(debug_assertions) {
+                    return Err(AppError::usage("unknown option: --local-image-bwrap"));
+                }
+                let value = option_value(arguments, &mut index, "--local-image-bwrap")?;
+                local_image_bwrap = match value.as_str() {
+                    "available" => Some(true),
+                    "unavailable" => Some(false),
+                    _ => {
+                        return Err(AppError::usage(
+                            "--local-image-bwrap must be available or unavailable",
+                        ));
+                    }
+                };
+            }
             option => return Err(AppError::usage(format!("unknown option: {option}"))),
         }
         index += 1;
@@ -654,6 +686,8 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
         cgroup_fixture,
         project_quota_fixture,
         local_userns,
+        local_bwrap,
+        local_image_bwrap,
         cleanup_grace,
         cleanup_cgroup,
         cgroup_cleanup_retry_base,

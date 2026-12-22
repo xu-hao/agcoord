@@ -83,6 +83,7 @@ RUNTIMES_ENV = "_AGCOORD_RUNTIMES"
 LOCAL_ENVIRONMENT_ENV = "_AGCOORD_LOCAL_ENVIRONMENT"
 LOCAL_RUNTIME = "local"
 USERNS_CAPABILITY = "userns"
+BWRAP_CAPABILITY = "bwrap"
 LAND_AVOID_ENV = "_AGCOORD_LAND_AVOID"
 LAND_REUSE_ENV = "_AGCOORD_LAND_REUSE_FULL"
 LAND_DEDUCTIVE_BISECT_ENV = "_AGCOORD_LAND_DEDUCTIVE_BISECT"
@@ -1008,6 +1009,7 @@ def _validate_resources(
     require_capabilities: Sequence[str] = (),
     runtimes: Sequence[str] = (),
     defer_memory: bool = False,
+    local_image: bool = False,
 ) -> dict[str, int]:
     """Validate claims, required capabilities, and runtime selectors jointly.
 
@@ -1051,6 +1053,18 @@ def _validate_resources(
             cap in set(pool.get("capabilities", ())) for pool in allowed_pools
         )
         if not available:
+            if local_image and cap == BWRAP_CAPABILITY:
+                raise CoordinatorError(
+                    "capability 'bwrap' is unavailable for --local-image on any allowed "
+                    "runtime (enable host opt-in with 'agc host install "
+                    "--enable-local-image-bwrap' or 'agc host upgrade "
+                    "--enable-local-image-bwrap')"
+                )
+            if local_image and cap == USERNS_CAPABILITY:
+                raise CoordinatorError(
+                    "capability 'userns' is unavailable for --local-image on any allowed "
+                    "runtime (--local-image never exposes raw userns)"
+                )
             raise CoordinatorError(
                 f"capability {cap!r} is not available on any allowed runtime"
             )
@@ -1104,6 +1118,8 @@ def _owner_capability_names(
         raise ValueError("runtime capabilities must be valid names")
     if implied_userns:
         names.add(USERNS_CAPABILITY)
+    if USERNS_CAPABILITY in names:
+        names.add(BWRAP_CAPABILITY)
     return sorted(names)
 
 
@@ -1580,6 +1596,14 @@ class CoordinatorClient:
                 {"privileged": False, "capabilities": []},
             ),
             "local_image": bool(owner.get("local_image", False)),
+            "local_image_enter": bool(
+                owner.get(
+                    "local_image_enter",
+                    USERNS_CAPABILITY
+                    in owner.get("local_runtime", {}).get("capabilities", ()),
+                )
+            ),
+            "local_image_capabilities": list(owner.get("local_image_capabilities", ())),
             "overflow_pools": owner.get("overflow_pools", []),
             "resource_bindings": owner["resource_bindings"],
             "resource_capabilities": owner["resource_capabilities"],
@@ -2047,9 +2071,14 @@ class CoordinatorClient:
                 "the running broker does not support --local-image; upgrade the broker first",
                 code="broker-local-image-unsupported",
             )
-        if local_image and USERNS_CAPABILITY not in owner.get("local_runtime", {}).get(
-            "capabilities", ()
-        ):
+        has_local_image_enter = bool(
+            owner.get(
+                "local_image_enter",
+                USERNS_CAPABILITY
+                in owner.get("local_runtime", {}).get("capabilities", ()),
+            )
+        )
+        if local_image and not has_local_image_enter:
             raise CoordinatorError(
                 "--local-image requires unprivileged user namespaces (capability 'userns'), "
                 "which this broker does not advertise",
@@ -2075,10 +2104,15 @@ class CoordinatorClient:
             owner["capacities"],
             owner.get("overflow_pools", ()) if effective_overflow else (),
             bindings=owner["resource_bindings"],
-            local_capabilities=owner.get("local_runtime", {}).get("capabilities", ()),
+            local_capabilities=(
+                owner.get("local_image_capabilities", ())
+                if local_image
+                else owner.get("local_runtime", {}).get("capabilities", ())
+            ),
             require_capabilities=require_capabilities,
             runtimes=runtimes,
             defer_memory=learned_claims,
+            local_image=local_image,
         )
         if local_image:
             _validate_local_image_scratch(selected_resources, owner["resource_bindings"])
@@ -2402,9 +2436,14 @@ class CoordinatorClient:
                 "the running broker does not support --local-image; upgrade the broker first",
                 code="broker-local-image-unsupported",
             )
-        if local_image and USERNS_CAPABILITY not in owner.get("local_runtime", {}).get(
-            "capabilities", ()
-        ):
+        has_local_image_enter = bool(
+            owner.get(
+                "local_image_enter",
+                USERNS_CAPABILITY
+                in owner.get("local_runtime", {}).get("capabilities", ()),
+            )
+        )
+        if local_image and not has_local_image_enter:
             raise CoordinatorError(
                 "--local-image requires unprivileged user namespaces (capability 'userns'), "
                 "which this broker does not advertise",
@@ -2459,10 +2498,15 @@ class CoordinatorClient:
             owner["capacities"],
             owner.get("overflow_pools", ()) if effective_overflow else (),
             bindings=owner["resource_bindings"],
-            local_capabilities=owner.get("local_runtime", {}).get("capabilities", ()),
+            local_capabilities=(
+                owner.get("local_image_capabilities", ())
+                if local_image
+                else owner.get("local_runtime", {}).get("capabilities", ())
+            ),
             require_capabilities=require_capabilities,
             runtimes=runtimes,
             defer_memory=learned_claims,
+            local_image=local_image,
         )
         if local_image:
             _validate_local_image_scratch(selected_resources, owner["resource_bindings"])

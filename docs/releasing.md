@@ -65,22 +65,35 @@ the native CI and tag jobs, run:
 
 ```bash
 ./scripts/build-native-broker
+./scripts/build-native-bwrap
 ./scripts/audit-native-broker \
   dist/native/agcoord-broker-x86_64-unknown-linux-musl
+./scripts/audit-native-broker \
+  dist/native/agcoord-image-x86_64-unknown-linux-musl
+./scripts/audit-native-broker \
+  dist/native/bwrap-x86_64-unknown-linux-musl
 ./scripts/check-native-licenses \
-  dist/native/agcoord-broker-x86_64-unknown-linux-musl
+  dist/native/agcoord-broker-x86_64-unknown-linux-musl \
+  --bwrap dist/native/bwrap-x86_64-unknown-linux-musl
 ./scripts/check-native-reproducible
 ./scripts/build-native-host-package \
-  dist/native/agcoord-broker-x86_64-unknown-linux-musl
+  dist/native/agcoord-broker-x86_64-unknown-linux-musl \
+  dist/host \
+  --image-bin dist/native/agcoord-image-x86_64-unknown-linux-musl \
+  --bwrap-bin dist/native/bwrap-x86_64-unknown-linux-musl \
+  --bwrap-provenance dist/native/bwrap-x86_64-unknown-linux-musl.provenance.json
 ```
 
-The build emits the executable, a SHA-256 sidecar, and JSON provenance recording the artifact
-and source digests, Rust and Cargo versions, C compiler and musl versions, target, protocol, and
-source epoch. The
-audit requires a static or static-PIE ELF, no program interpreter, no `DT_NEEDED` entry, a valid
-checksum, and an exact release identity from an empty environment. Bundled SQLite is part of
-that ELF. The dependency graph must exactly match `native/THIRD_PARTY_LICENSES.tsv`, use only
-the crates.io registry or workspace source, and contain only the reviewed license expressions.
+The broker build emits both static Rust executables (`agcoord-broker` and `agcoord-image`),
+SHA-256 sidecars, and JSON provenance recording artifact and source digests, Rust and Cargo
+versions, C compiler and musl versions, target, protocol, and source epoch; `build-native-bwrap`
+builds the isolated static `bubblewrap` executable separately under pinned `musl`/`libcap`
+sources with a separate `BWRAP_LICENSE` notice. The audit requires a static or static-PIE ELF,
+no program interpreter, no `DT_NEEDED` entry, a valid checksum, and an exact identity from an
+empty environment. Bundled SQLite is part of `agcoord-broker`. The Rust dependency graph must
+exactly match `native/THIRD_PARTY_LICENSES.tsv`, use only the crates.io registry or workspace
+source, and contain only permissive reviewed license expressions (separate from the standalone
+`LGPL-2.0-or-later` `bwrap` notice).
 
 Reproducibility CI builds two fresh checkout copies with separate Cargo target directories and
 crate downloads, disabled incremental compilation, a fixed source epoch, and the declared
@@ -191,13 +204,22 @@ version set in step 1; there is no separate setting to move.
    python -m build --outdir dist/python
    python -m twine check dist/python/*
    ./scripts/build-native-broker dist/native
+   ./scripts/build-native-bwrap dist/native
    ./scripts/audit-native-broker \
      dist/native/agcoord-broker-x86_64-unknown-linux-musl
+   ./scripts/audit-native-broker \
+     dist/native/agcoord-image-x86_64-unknown-linux-musl
+   ./scripts/audit-native-broker \
+     dist/native/bwrap-x86_64-unknown-linux-musl
    ./scripts/check-native-licenses \
-     dist/native/agcoord-broker-x86_64-unknown-linux-musl
+     dist/native/agcoord-broker-x86_64-unknown-linux-musl \
+     --bwrap dist/native/bwrap-x86_64-unknown-linux-musl
    ./scripts/check-native-reproducible
    ./scripts/build-native-host-package \
-     dist/native/agcoord-broker-x86_64-unknown-linux-musl dist/host
+     dist/native/agcoord-broker-x86_64-unknown-linux-musl dist/host \
+     --image-bin dist/native/agcoord-image-x86_64-unknown-linux-musl \
+     --bwrap-bin dist/native/bwrap-x86_64-unknown-linux-musl \
+     --bwrap-provenance dist/native/bwrap-x86_64-unknown-linux-musl.provenance.json
    ```
 
 5. Confirm the release commit's native-host pin names the broker just built:

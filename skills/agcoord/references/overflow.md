@@ -12,9 +12,10 @@ jobs local. Pass `--overflow` to override that default for one submission and re
 valid declaration. Use `--no-overflow` to keep an individual check local.
 
 The broker prefers local capacity. Use `--runtime <name>` to select `local` or a
-configured pool and `--require-capability <name>` to request a capability. Both flags
-are repeatable. A single allowed runtime must offer the complete resource claim and
-every required capability.
+configured pool and `--require-capability <name>` to request a capability (for example
+`bwrap` for Bubblewrap across opted-in `--local-image` hosts and capable pools, or
+`userns` for raw unprivileged user namespaces). Both flags are repeatable. A single
+allowed runtime must offer the complete resource claim and every required capability.
 
 ## Write portable commands
 

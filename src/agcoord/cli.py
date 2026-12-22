@@ -389,6 +389,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="fetch this client's release broker into ~/.local/libexec/agcoord and configure "
         "an unmanaged user-owned spool; needs no privileges",
     )
+    host_install.add_argument(
+        "--enable-local-image-bwrap",
+        action="store_true",
+        help="opt this managed host into nested static /usr/bin/bwrap inside --local-image "
+        "jobs requiring capability 'bwrap' (requires sudo / managed service)",
+    )
     host_upgrade = state(
         host_commands.add_parser(
             "upgrade",
@@ -396,6 +402,23 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
     _bundle_source(host_upgrade)
+    host_upgrade_bwrap = host_upgrade.add_mutually_exclusive_group()
+    host_upgrade_bwrap.add_argument(
+        "--enable-local-image-bwrap",
+        dest="local_image_bwrap",
+        action="store_const",
+        const=True,
+        default=None,
+        help="opt this managed host into nested static /usr/bin/bwrap inside --local-image "
+        "jobs requiring capability 'bwrap'",
+    )
+    host_upgrade_bwrap.add_argument(
+        "--disable-local-image-bwrap",
+        dest="local_image_bwrap",
+        action="store_const",
+        const=False,
+        help="remove nested static bwrap opt-in for --local-image jobs",
+    )
     host_upgrade.add_argument(
         "--allow-downgrade",
         action="store_true",
@@ -1011,6 +1034,12 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
     )
 
     if args.command == "host" and args.host_command == "install" and args.user:
+        if args.enable_local_image_bwrap:
+            raise CoordinatorError(
+                "--enable-local-image-bwrap requires the managed host installer and cannot "
+                "be combined with --user",
+                code="native-host-bundle-source-conflict",
+            )
         if args.download or args.package is not None:
             raise CoordinatorError(
                 "agc host install --user fetches this client's release broker itself and "
@@ -1076,28 +1105,32 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
             _emit_client_banner(out=out)
         package = _bundle_path(args)
         if args.host_command == "upgrade":
-            result = upgrade_native_host(
-                package,
-                state_dir=args.state_dir,
-                checkout=checkout,
-                require_pin=args.download,
-                broker_sha256=args.broker_sha256,
-                allow_downgrade=args.allow_downgrade,
-                cancel_queued=args.cancel_queued,
-                progress=(
+            upgrade_kwargs: dict[str, Any] = {
+                "state_dir": args.state_dir,
+                "checkout": checkout,
+                "require_pin": args.download,
+                "broker_sha256": args.broker_sha256,
+                "allow_downgrade": args.allow_downgrade,
+                "cancel_queued": args.cancel_queued,
+                "progress": (
                     None
                     if emit is not None
                     else (lambda line: print(line, file=out, flush=True))
                 ),
-            )
+            }
+            if args.local_image_bwrap is not None:
+                upgrade_kwargs["enable_local_image_bwrap"] = args.local_image_bwrap
+            result = upgrade_native_host(package, **upgrade_kwargs)
         elif args.host_command == "install":
-            result = install_native_host(
-                package,
-                state_dir=args.state_dir,
-                checkout=checkout,
-                require_pin=args.download,
-                broker_sha256=args.broker_sha256,
-            )
+            install_kwargs: dict[str, Any] = {
+                "state_dir": args.state_dir,
+                "checkout": checkout,
+                "require_pin": args.download,
+                "broker_sha256": args.broker_sha256,
+            }
+            if args.enable_local_image_bwrap:
+                install_kwargs["enable_local_image_bwrap"] = True
+            result = install_native_host(package, **install_kwargs)
         else:
             result = recover_native_host(
                 package,

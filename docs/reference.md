@@ -11,7 +11,8 @@
 | `agc image remove IMAGE` | Delete one unpacked image, given the start of its content ID. An image in use is refused. |
 | `agc cache list` | Show each named repository cache with its repository key prefix, size, last use, and whether a process uses it. |
 | `agc cache remove NAME [--checkout PATH \| --repo PREFIX]` | Delete one idle named cache for the selected checkout or repository key prefix. A cache in use is refused. |
-| `agc host upgrade --download [--cancel-queued]` | Stage and activate the managed broker. Within a release line it drains the outgoing broker itself, and the optional queue cancellation requires support in that broker. Across release lines it continues from a drain completed before the client changed and refuses `--cancel-queued`; cancel queued work with `agc drain --cancel-queued` instead. |
+| `agc host install --download [--enable-local-image-bwrap]` | Install the managed broker (and optionally enable static nested `/usr/bin/bwrap` for `--local-image` jobs requiring capability `bwrap`). |
+| `agc host upgrade --download [--cancel-queued] [--enable-local-image-bwrap \| --disable-local-image-bwrap]` | Stage and activate the managed broker (preserving or toggling nested-`bwrap` opt-in state). Within a release line it drains the outgoing broker itself, and the optional queue cancellation requires support in that broker. Across release lines it continues from a drain completed before the client changed and refuses `--cancel-queued`; cancel queued work with `agc drain --cancel-queued` instead. |
 
 Use `agc drain --cancel-queued --json` to read `cancelled_queued_ids` and
 `cancelled_queued_count`, and `agc show --json RUN_ID` to read an individual run's
