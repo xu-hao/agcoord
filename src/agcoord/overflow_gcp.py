@@ -606,7 +606,7 @@ def publish_job_image(
     at ``images``' next tidy, which keeps the toolchain pushed here as the pool's current one.
     """
     image = registry.job_image(attempt)
-    count = build_job_image(registry.tool, root, toolchain, image)
+    count = build_job_image(registry.tool, root, toolchain, image, caches=config.caches)
     with registry.login() as environment:
         if config.dockerfile is None:
             images.keep(root, [])

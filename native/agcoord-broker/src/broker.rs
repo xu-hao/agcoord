@@ -230,6 +230,8 @@ impl Broker {
                     self.paths.state_dir.to_string_lossy().into_owned(),
                     "--checkout".to_owned(),
                     run.checkout.to_string_lossy().into_owned(),
+                    "--repository-id".to_owned(),
+                    run.repository_id.clone(),
                 ];
                 for name in local_image_declared_names(&declared) {
                     command.push("--env".to_owned());

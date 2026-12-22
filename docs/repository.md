@@ -80,11 +80,14 @@ tmpfs_inodes = { default = 65536, requires = ["tmpfs"] }
 jobs overflow to configured pools when this machine is busy while still using the unpacked image
 locally. Inside the image, `PATH` and `HOME` always come from the image (even if listed in
 `environment`), `AGCOORD_*` never enters, and a bounded scratch claim (`tmpfs` or
-`project-quota`) is required for `/tmp`. Two queued local-image lands batch whenever their
-declared `[gate] environment` values match (excluding `PATH` and `HOME`), even from different
-worktrees and shells. Pass `--no-local-image` to run a single `agc run`, `agc full`, or
-`agc land` natively (for example, a check that talks to a host daemon), or `--local-image` to
-opt one submission in.
+`project-quota`) is required for `/tmp`. If `.agcoord/overflow.json` also declares
+`"caches": ["pip", ...]`, local-image checks and gates reuse repository-scoped `/cache/NAME`
+directories across worktrees, `full`, and `land` (while distinct repositories remain isolated),
+and overflow pools start with empty writable `/cache/NAME` directories. Two queued local-image
+lands batch whenever their declared `[gate] environment` values match (excluding `PATH` and
+`HOME`), even from different worktrees and shells. Pass `--no-local-image` to run a single
+`agc run`, `agc full`, or `agc land` natively (for example, a check that talks to a host daemon),
+or `--local-image` to opt one submission in.
 
 If you prefer `pyproject.toml`, use `[tool.agcoord.gate]`,
 `[tool.agcoord.gate.resources]`, `[tool.agcoord.run]`, and

@@ -662,6 +662,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     image_remove.add_argument("image", help="content ID from agc image list, or its start")
 
+    cache = commands.add_parser(
+        "cache", help="manage this machine's repository-scoped named caches"
+    )
+    cache_commands = cache.add_subparsers(dest="cache_command", required=True)
+    state(
+        cache_commands.add_parser(
+            "list",
+            help="show each named cache, its repository, size, last use, and whether it is in use",
+        )
+    )
+    cache_remove = state(
+        cache_commands.add_parser("remove", help="delete one named cache that nothing uses")
+    )
+    cache_remove.add_argument(
+        "name",
+        help="cache name from .agcoord/overflow.json or agc cache list",
+    )
+    cache_target = cache_remove.add_mutually_exclusive_group()
+    cache_target.add_argument(
+        "--checkout",
+        default=None,
+        help="working tree whose repository owns the cache (default: current directory)",
+    )
+    cache_target.add_argument(
+        "--repo",
+        default=None,
+        help="repository key prefix or repository ID from agc cache list",
+    )
+
     repo_config = state(
         commands.add_parser(
             "repo-config",
@@ -844,6 +873,76 @@ def _image(
     return 0
 
 
+def _cache(
+    args: argparse.Namespace,
+    *,
+    checkout: Path,
+    emit: Callable[[object], None] | None,
+    out: TextIO,
+) -> int:
+    from .cache_store import CacheStore, load_cache_store_limit
+    from .image_store import size_text
+    from .queue import discover_repository
+
+    state_dir = queue_paths(state_dir=args.state_dir).state_dir
+    store = CacheStore(
+        state_dir,
+        limit=load_cache_store_limit(state_dir),
+        say=lambda line: print(f"AGCoord: {line}", file=sys.stderr, flush=True),
+    )
+    if args.cache_command == "remove":
+        if args.repo is not None:
+            removed = store.remove(args.name, repo_prefix=args.repo)
+        else:
+            target_checkout = (
+                Path(args.checkout).expanduser().resolve()
+                if args.checkout is not None
+                else checkout
+            )
+            identity = discover_repository(target_checkout)
+            removed = store.remove(args.name, repository_id=identity.repository_id)
+        if emit:
+            emit(
+                {
+                    "repo_key": removed.repo_key,
+                    "repository_id": removed.repository_id,
+                    "name": removed.name,
+                    "removed": True,
+                }
+            )
+        else:
+            print(
+                f"AGCoord: removed cache {removed.name} ({removed.repo_key[:12]})",
+                file=out,
+            )
+        return 0
+    entries = store.listed()
+    if emit:
+        emit({"caches": [entry.as_dict() for entry in entries]})
+    elif not entries:
+        print("AGCoord: no named caches", file=out)
+    else:
+        print(
+            f"{'REPO':<12}  {'CACHE':<16}  {'SIZE':>10}  {'LAST USED':<25}  IN USE",
+            file=out,
+        )
+        for entry in entries:
+            pids = ", ".join(str(pid) for pid in entry.processes)
+            size = size_text(entry.bytes) if entry.bytes is not None else "unknown"
+            if entry.size_source == "recorded":
+                size += " (recorded)"
+            if entry.processes:
+                in_use = f"yes ({pids})" if entry.published else f"yes, removing ({pids})"
+            else:
+                in_use = "no"
+            print(
+                f"{entry.repo_key[:12]}  {entry.name:<16}  {size:>10}  "
+                f"{entry.as_dict()['last_used']}  {in_use}",
+                file=out,
+            )
+    return 0
+
+
 def _repo_config_text(config: RepoConfig) -> str:
     if config.source is None:
         return (
@@ -904,7 +1003,7 @@ def _bundle_path(args: argparse.Namespace) -> Path:
 
 
 def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
-    checkout = Path(getattr(args, "checkout", ".")).expanduser().resolve()
+    checkout = Path(getattr(args, "checkout", None) or ".").expanduser().resolve()
     emit = (
         (lambda value: print(json.dumps(value, indent=2, sort_keys=True), file=out))
         if args.json
@@ -1048,6 +1147,9 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
 
     if args.command == "image":
         return _image(args, checkout=checkout, emit=emit, out=out)
+
+    if args.command == "cache":
+        return _cache(args, checkout=checkout, emit=emit, out=out)
 
     if args.command == "repo-config":
         config = load_repo_config(checkout)
