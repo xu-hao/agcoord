@@ -5,6 +5,15 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: repositories can declare named caches in `.agcoord/overflow.json`
+  (`"caches": ["pip", ...]`) mounted writable at `/cache/NAME` for local-image jobs and created
+  as empty writable `/cache/NAME` directories in overflow containers (including images with a
+  non-root `USER`). Local-image caches live under `<state_dir>/caches/<repo_key>/<name>` owned
+  by AGCoord, shared across worktrees, `full`, and `land` of the same repository and strictly
+  isolated between repositories, with symlink-confined `/cache` mounts, live process/lease
+  protection, LRU eviction enforcing `cache_store_limit` in `caches.json` (20 GiB default) and
+  the 89% disk fullness bound, and `agc cache list` / `agc cache remove` management commands.
+  #630 — Add per-repository named caches (`/cache/NAME`) for local-image and overflow jobs.
 - New: while one admitted local-image job for a repository is still preparing its image (before
   reporting `prepared`, `enter`, or `unavailable`), subsequent local-image jobs for that same
   repository on this machine remain `queued` without holding CPU, memory, or scratch claims.

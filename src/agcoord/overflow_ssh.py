@@ -343,7 +343,14 @@ class SshExecutor:
             f"{shlex.join(remove)} >/dev/null 2>&1; exit $status",
         ]
 
-    def build_run_image(self, root: Path, toolchain: str, image: str) -> None:
+    def build_run_image(
+        self,
+        root: Path,
+        toolchain: str,
+        image: str,
+        *,
+        caches: Sequence[str] | None = None,
+    ) -> None:
         """Build the job's image on the destination from a streamed build context."""
         build = self.remote(
             [self.remote_tool, "build", "-q", "-t", image, "-"],
@@ -352,7 +359,7 @@ class SshExecutor:
         )
         assert build.stdin is not None
         try:
-            count = write_build_context(root, toolchain, build.stdin)
+            count = write_build_context(root, toolchain, build.stdin, caches=caches)
             build.stdin.close()
         except BrokenPipeError:
             count = 0
@@ -651,7 +658,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             except (OSError, ExecutorError):
                 pass
         executor.prepare_memory(name, placed.limits, placed.max_start_wait + placed.max_runtime + STOP_GRACE)
-        executor.build_run_image(root, toolchain, image)
+        executor.build_run_image(root, toolchain, image, caches=config.caches)
         report_stage("image-pushed", _say)
         # The broker counts the runtime from this report and the destination's own limit
         # from the container's start, which follows it, so the broker ends the job first.

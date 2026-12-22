@@ -273,6 +273,12 @@ Use a JSON object with at most one key, `image_store_limit`: a positive whole nu
 [unpacked repository images](#unpacked-repository-images) use together. Unknown keys, `null`, and
 non-positive or non-integer values are refused with `image-config-invalid`.
 
+Likewise, `agc cache` and local-image cache preparation read the optional owner-only
+**`caches.json`** beside `config.json`. Use a JSON object with at most one key,
+`cache_store_limit`: a positive whole number of bytes (default `21474836480`, 20 GiB) that bounds
+the disk that [named repository caches](#named-repository-caches) use together. Unknown keys,
+`null`, and non-positive or non-integer values are refused with `cache-config-invalid`.
+
 `agc host config` prints the configuration this host would be given, and writes it with
 `--write`; it refuses to replace an existing file without `--force`, because a live owner keeps
 the configuration it acquired the spool with. The same derivation writes the configuration an
@@ -1102,6 +1108,10 @@ A repository declares that its jobs can run away from this machine with one file
 ```
 
 ```json
+{"dockerfile": ".agcoord/Dockerfile", "caches": ["pip", "cargo"]}
+```
+
+```json
 {"image": "registry.example/team/toolchain:2026-11"}
 ```
 
@@ -1111,12 +1121,20 @@ repository (or the Dockerfile's directory when `context` is omitted) as build co
 tool's own layer cache. The container tool reads `context` directly (honoring `.dockerignore` or
 `.containerignore`), so a toolchain Dockerfile with a wider context should `COPY` only specific
 tracked files such as a dependency lockfile rather than `.`. `image` names a prebuilt image
-instead and cannot be combined with `context`. Because the file is part of the
-checkout, a branch that changes its toolchain changes it in the same commit. An absent file keeps
-default submissions local. A present but invalid file, including a broken symlink or missing
-Dockerfile, refuses default submissions before anything is queued. `--overflow` also refuses an
-absent file; `--no-overflow` skips the file entirely. The Python client exposes the same choices
-as `overflow=None` (default), `True`, and `False` on `submit` and `submit_land`.
+instead and cannot be combined with `context`.
+
+The optional `caches` field is a JSON array of unique cache names mounted at `/cache/NAME`. Each
+cache name must be 1 to 64 ASCII letters, digits, `.`, `_`, or `-`, starting with an ASCII
+letter or digit (`.`, `..`, `/`, `\`, whitespace, NUL, non-ASCII characters, duplicates, and empty
+strings are refused before anything starts). In an overflow pool, the job's build context creates
+empty writable `/cache/NAME` directories inside `/cache` (working even when the toolchain image
+uses a non-root `USER`), so commands succeed with an empty cache and only run faster when a
+local-image run has warmed them. Because the file is part of the checkout, a branch that changes
+its toolchain or cache list changes it in the same commit. An absent file keeps default
+submissions local. A present but invalid file, including a broken symlink or missing Dockerfile,
+refuses default submissions before anything is queued. `--overflow` also refuses an absent file;
+`--no-overflow` skips the file entirely. The Python client exposes the same choices as
+`overflow=None` (default), `True`, and `False` on `submit` and `submit_land`.
 
 The built-in executors run a job from an image made of that toolchain plus the job's source as
 one copied layer at `/workspace`, which is also the working directory. Nothing is compiled when
@@ -1590,6 +1608,39 @@ Invalid `images.json` content, including invalid UTF-8, is refused with `image-c
 The images that the container tool itself keeps are separate, and none of these commands removes
 them.
 
+#### Named repository caches
+
+When `.agcoord/overflow.json` declares `"caches": ["pip", ...]`, local-image jobs mount each
+declared cache writable at `/cache/NAME` from an AGCoord-owned, owner-only directory under
+`<state-dir>/caches/<repo_key>/<name>/data/`. `<repo_key>` is derived from the canonical
+repository identity (matching the broker's `repository_id`), so every worktree, check, `full`,
+and `land` gate tree of one repository shares the same caches while distinct repositories never
+share or read one another's caches.
+
+Inside the Bubblewrap sandbox, `/cache` itself is mounted as an empty `tmpfs` (shadowing any
+image `/cache` entries or symlinks) with only the declared `/cache/NAME` bind mounts writable and
+`/cache` remounted read-only so jobs cannot create undeclared entries or escape `/cache`. While a
+local-image job runs, `use.json` records its PID, process start token, and lease token so active
+caches cannot be evicted mid-run; crash-killed processes drop their pin automatically once they
+exit.
+
+All named caches together are bounded by `cache_store_limit` in the optional owner-only
+`caches.json` beside `config.json` (default 20 GiB) and by the 89% filesystem fullness bound.
+Eviction runs both before starting a job and after a job releases its caches, removing the least
+recently used idle entries until both bounds hold (or refusing `room` if pinned in-use caches
+alone exceed a bound). Idle caches that grow beyond `cache_store_limit` are evicted cleanly so
+caches cannot grow unboundedly.
+
+```bash
+agc cache list [--state-dir PATH] [--json]
+agc cache remove NAME [--checkout PATH | --repo PREFIX] [--state-dir PATH] [--json]
+```
+
+**`list`** shows each cache entry's repository key prefix, cache name, measured size, last use,
+and whether live processes use it (`--json` emits `caches`). **`remove`** deletes one idle cache
+entry for the selected checkout or `--repo` prefix/repository ID, refusing active caches with
+`cache-in-use`. Invalid `caches.json` content is refused with `cache-config-invalid`.
+
 #### Running local jobs in an unpacked image (`agc run --local-image`)
 
 `agc run`, `agc full`, and `agc land` can run a local job inside the unpacked copy of the
@@ -1626,6 +1677,9 @@ leave no process, mount, or scratch behind.
     directory, or `/dev/null` for a `.git` worktree file) so Git sees no repository, matching
     overflow pools.
   - The job's bounded scratch is bound at `/tmp` with `TMPDIR=/tmp`, `TMP=/tmp`, and `TEMP=/tmp`.
+  - Any caches declared in `.agcoord/overflow.json` (`"caches"`) are bound writable at
+    `/cache/NAME` from `<state-dir>/caches/<repo_key>/<name>/data/`, inside a read-only `/cache`
+    `tmpfs` that shadows any image `/cache` entries or symlinks.
   - Image `Env`, `User` (mapped to the broker's user), `WorkingDir` (default `/workspace`),
     `umask 0077`, `no_new_privs`, minimal `/dev`, host `/proc`, read-only `/sys`,
     `/etc/resolv.conf`, and `/etc/hosts` are applied.

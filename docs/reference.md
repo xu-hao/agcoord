@@ -9,6 +9,8 @@
 | `agc image prepare [--checkout PATH]` | Build or fetch the image that the repository declares for overflow, and unpack it on this machine unless a complete copy is there. |
 | `agc image list` | Show each unpacked image with its size, last use, and whether a process uses it. |
 | `agc image remove IMAGE` | Delete one unpacked image, given the start of its content ID. An image in use is refused. |
+| `agc cache list` | Show each named repository cache with its repository key prefix, size, last use, and whether a process uses it. |
+| `agc cache remove NAME [--checkout PATH \| --repo PREFIX]` | Delete one idle named cache for the selected checkout or repository key prefix. A cache in use is refused. |
 | `agc host upgrade --download [--cancel-queued]` | Stage and activate the managed broker. Within a release line it drains the outgoing broker itself, and the optional queue cancellation requires support in that broker. Across release lines it continues from a drain completed before the client changed and refuses `--cancel-queued`; cancel queued work with `agc drain --cancel-queued` instead. |
 
 Use `agc drain --cancel-queued --json` to read `cancelled_queued_ids` and

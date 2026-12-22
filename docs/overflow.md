@@ -78,8 +78,21 @@ it. Alternatively, `{"image": "registry.example/team/toolchain:2026-11"}` select
 existing image. For SSH it must be available to the local container tool for `save`;
 the remote host receives it over SSH without logging into a registry.
 
+To reuse dependency or build caches across local-image runs without breaking overflow
+portability, add an optional `"caches"` list of safe single-component names:
+
+```json
+{"dockerfile": ".agcoord/Dockerfile", "caches": ["pip", "cargo"]}
+```
+
+Each declared name is mounted writable at `/cache/NAME` in local-image runs (scoped one set per
+repository, bounded by `cache_store_limit`, and inspected with `agc cache list`), while in an
+overflow pool container `/cache/NAME` starts as an empty writable directory (including under a
+non-root `USER`). Write commands so they succeed when `/cache/NAME` starts empty and only run
+faster when warm.
+
 The [repository opt-in and image contract](coordinator.md#repository-opt-in-and-the-job-image)
-defines valid paths, context, source selection, and image behavior.
+defines valid paths, context, source selection, cache names, and image behavior.
 
 To build the declared image and look at its files before you register a pool, unpack it on this
 machine, or run checks and gates directly inside the unpacked image with `--local-image` (or

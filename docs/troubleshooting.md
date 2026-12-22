@@ -119,6 +119,9 @@ error.
 | Step `export` or `unpack` with another reason | The container tool could not write out the image's files, or `tar` could not write them to disk. | Check the container tool's daemon and the disk. |
 | `the copy of image <id> is damaged and will be unpacked again` | Files of the copy changed after it was unpacked. | Nothing. If it happens again, find out what writes below `<state-dir>/images/`. |
 | `image-config-invalid` | `images.json` beside `config.json` is unreadable, invalid JSON, has an unknown key, or gives a non-positive, `null`, or non-integer `image_store_limit`. | Fix or remove `images.json` against the [image store configuration contract](coordinator.md#coordinator-owned-gate-trees). |
+| `cache-config-invalid` | `caches.json` beside `config.json` is unreadable, invalid JSON, has an unknown key, or gives a non-positive, `null`, or non-integer `cache_store_limit`. | Fix or remove `caches.json` against the [cache store configuration contract](coordinator.md#coordinator-owned-gate-trees). |
+| `cache-in-use` | `agc cache remove` was asked for a cache that a live local-image job uses. | Wait for the processes named in the message or `agc cache list`. |
+| `cache-unknown`, `cache-ambiguous` | `agc cache remove` found no matching cache entry or matched more than one repository prefix. | Check `agc cache list` and pass the exact cache name and a longer `--repo` prefix or `--checkout`. |
 | `image-declaration-invalid` | The checkout is not in a Git working tree, or its `.agcoord/overflow.json` is missing or invalid. | Correct the [declaration](coordinator.md#repository-opt-in-and-the-job-image). |
 | `image-in-use` | `agc image remove` was asked for an image that a live process uses, checks or unpacks. | Wait for the processes the message names. |
 | `image-unknown`, `image-ambiguous` | No image, or more than one, starts with the given text. | Copy more of the content ID from `agc --json image list`. |

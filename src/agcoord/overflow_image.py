@@ -27,6 +27,8 @@ from typing import IO, Callable, Mapping, Sequence
 
 REPOSITORY_CONFIG = ".agcoord/overflow.json"
 WORKSPACE = "/workspace"
+CACHE_DIR = "/cache"
+CACHE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 #: The exit status with which an executor reports that nothing started remotely,
 #: so the job can keep its queue position and the pool can count a pre-start failure.
 EXIT_NOT_STARTED = 123
@@ -210,6 +212,30 @@ class RepositoryOverflow:
     dockerfile: Path | None
     image: str | None
     context: Path | None = None
+    caches: tuple[str, ...] = ()
+
+
+def validate_cache_names(
+    raw: object,
+    *,
+    subject: str = f"{REPOSITORY_CONFIG} caches",
+) -> tuple[str, ...]:
+    """Validate an array of unique safe single-component cache names."""
+    if not isinstance(raw, list):
+        raise PlacementRefused(f"{subject} must be a JSON array of unique cache names")
+    seen: set[str] = set()
+    names: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or CACHE_NAME_PATTERN.fullmatch(item) is None:
+            raise PlacementRefused(
+                f"{subject} entry {item!r} must be 1..64 ASCII letters, digits, '.', '_', or '-' "
+                "starting with a letter or digit"
+            )
+        if item in seen:
+            raise PlacementRefused(f"{subject} declares {item!r} more than once")
+        seen.add(item)
+        names.append(item)
+    return tuple(names)
 
 
 @dataclass(frozen=True)
@@ -368,10 +394,11 @@ def load_repository_config(root: Path) -> RepositoryOverflow:
         ) from exc
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise PlacementRefused(f"cannot read {REPOSITORY_CONFIG}: {exc}") from exc
-    if not isinstance(document, dict) or set(document) - {"dockerfile", "context", "image"}:
+    if not isinstance(document, dict) or set(document) - {"dockerfile", "context", "image", "caches"}:
         raise PlacementRefused(
-            f"{REPOSITORY_CONFIG} must be an object with only dockerfile, context, or image"
+            f"{REPOSITORY_CONFIG} must be an object with only dockerfile, context, image, or caches"
         )
+    caches = validate_cache_names(document["caches"]) if "caches" in document else ()
     dockerfile = document.get("dockerfile")
     image = document.get("image")
     if (dockerfile is None) == (image is None):
@@ -414,12 +441,14 @@ def load_repository_config(root: Path) -> RepositoryOverflow:
                 )
         else:
             selected_context = selected.parent
-        return RepositoryOverflow(dockerfile=selected, image=None, context=selected_context)
+        return RepositoryOverflow(
+            dockerfile=selected, image=None, context=selected_context, caches=caches
+        )
     if "context" in document:
         raise PlacementRefused(f"{REPOSITORY_CONFIG} context is allowed only with dockerfile")
     if not isinstance(image, str) or not image.strip() or any(c.isspace() for c in image):
         raise PlacementRefused(f"{REPOSITORY_CONFIG} image must be one image reference")
-    return RepositoryOverflow(dockerfile=None, image=image, context=None)
+    return RepositoryOverflow(dockerfile=None, image=image, context=None, caches=caches)
 
 
 def source_files(root: Path) -> list[str]:
@@ -448,15 +477,36 @@ def source_files(root: Path) -> list[str]:
     return sorted(name for name in set(names) if os.path.lexists(root / name))
 
 
-def write_build_context(root: Path, toolchain: str, stream: IO[bytes]) -> int:
+def write_build_context(
+    root: Path,
+    toolchain: str,
+    stream: IO[bytes],
+    *,
+    caches: Sequence[str] | None = None,
+) -> int:
     """Write a build context that adds the source as one layer on the toolchain image.
 
     The image only copies files: nothing is compiled at build time, because a job
-    overflows exactly when this machine's CPUs are busy.  Returns the number of source
-    files written.
+    overflows exactly when this machine's CPUs are busy.  When the repository declares
+    named caches, empty writable ``/cache/<NAME>`` directories are also copied into the
+    image so overflow jobs see the same paths as local-image runs.  Returns the number of
+    source files written.
     """
+    if caches is None:
+        selected_caches = (
+            load_repository_config(root).caches
+            if os.path.lexists(root / REPOSITORY_CONFIG)
+            else ()
+        )
+    else:
+        selected_caches = validate_cache_names(list(caches), subject="build context caches")
+    sorted_caches = sorted(selected_caches)
+    cache_instruction = f"COPY cache {CACHE_DIR}\n" if sorted_caches else ""
     dockerfile = (
-        f"FROM {toolchain}\nCOPY workspace {WORKSPACE}\nWORKDIR {WORKSPACE}\n"
+        f"FROM {toolchain}\n"
+        f"COPY workspace {WORKSPACE}\n"
+        f"{cache_instruction}"
+        f"WORKDIR {WORKSPACE}\n"
     ).encode()
     names = source_files(root)
     with tarfile.open(fileobj=stream, mode="w|") as archive:
@@ -470,6 +520,17 @@ def write_build_context(root: Path, toolchain: str, stream: IO[bytes]) -> int:
         archive.addfile(directory)
         for name in names:
             archive.add(root / name, arcname=f"workspace/{name}", recursive=False)
+        if sorted_caches:
+            cache_root = tarfile.TarInfo("cache")
+            cache_root.type = tarfile.DIRTYPE
+            cache_root.mode = 0o755
+            archive.addfile(cache_root)
+            for cache_name in sorted_caches:
+                entry = tarfile.TarInfo(f"cache/{cache_name}")
+                entry.type = tarfile.DIRTYPE
+                # Non-root USER images need writable /cache/<NAME> without changing USER.
+                entry.mode = 0o777
+                archive.addfile(entry)
     return len(names)
 
 
@@ -689,7 +750,14 @@ def build_toolchain(
     return reference
 
 
-def build_job_image(tool: str, root: Path, toolchain: str, image: str) -> int:
+def build_job_image(
+    tool: str,
+    root: Path,
+    toolchain: str,
+    image: str,
+    *,
+    caches: Sequence[str] | None = None,
+) -> int:
     """Build the job's image on this machine and return the number of source files in it."""
     build = subprocess.Popen(
         [tool, "build", "-q", "-t", image, "-"],
@@ -698,7 +766,7 @@ def build_job_image(tool: str, root: Path, toolchain: str, image: str) -> int:
     )
     assert build.stdin is not None
     try:
-        count = write_build_context(root, toolchain, build.stdin)
+        count = write_build_context(root, toolchain, build.stdin, caches=caches)
         build.stdin.close()
     except BrokenPipeError:
         count = 0

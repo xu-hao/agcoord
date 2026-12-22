@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+import contextlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -30,6 +31,7 @@ import sys
 import time
 from typing import Callable, Mapping, Sequence
 
+from .cache_store import CacheStore, load_cache_store_limit
 from .image_store import (
     ATTEMPTS,
     RETRY_PAUSE,
@@ -41,11 +43,13 @@ from .image_store import (
     load_image_store_limit,
 )
 from .overflow_image import (
+    CACHE_DIR,
     WORKSPACE,
     load_repository_config,
     repository_root,
+    validate_cache_names,
 )
-from .queue import CoordinatorClient, CoordinatorError
+from .queue import CoordinatorClient, CoordinatorError, discover_repository
 
 BWRAP = "/usr/bin/bwrap"
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -137,8 +141,10 @@ def _stat_sandbox_path(
     workspace: Path,
     scratch: Path,
     sandbox_path: str,
+    *,
+    cache_mounts: Mapping[str, Path] | None = None,
 ) -> os.stat_result | None:
-    """Stat a normalized sandbox path across ``/workspace``, ``/tmp``, and ``rootfs``."""
+    """Stat a normalized sandbox path across ``/workspace``, ``/tmp``, ``/cache``, and ``rootfs``."""
     if sandbox_path == WORKSPACE or sandbox_path.startswith(f"{WORKSPACE}/"):
         rel = sandbox_path[len(WORKSPACE) :].lstrip("/")
         if rel == ".git" or rel.startswith(".git/"):
@@ -148,6 +154,19 @@ def _stat_sandbox_path(
     if sandbox_path == "/tmp" or sandbox_path.startswith("/tmp/"):
         rel = sandbox_path[len("/tmp") :].lstrip("/")
         _, details = _resolve_in_rootfs(scratch, rel)
+        return details
+    if cache_mounts and (sandbox_path == CACHE_DIR or sandbox_path.startswith(f"{CACHE_DIR}/")):
+        if sandbox_path == CACHE_DIR:
+            try:
+                return os.lstat(rootfs / "cache")
+            except OSError:
+                return None
+        rel = sandbox_path[len(CACHE_DIR) :].lstrip("/")
+        cache_name, _, subpath = rel.partition("/")
+        host_cache = cache_mounts.get(cache_name)
+        if host_cache is None:
+            return None
+        _, details = _resolve_in_rootfs(host_cache, subpath)
         return details
     _, details = _resolve_in_rootfs(rootfs, sandbox_path.lstrip("/"))
     return details
@@ -161,6 +180,7 @@ def _check_sandbox_command(
     chdir: str,
     path_env: str,
     program: str,
+    cache_mounts: Mapping[str, Path] | None = None,
 ) -> tuple[int | None, str | None]:
     """Check whether ``program`` exists and is executable in the sandbox view.
 
@@ -169,12 +189,16 @@ def _check_sandbox_command(
     found, or ``(126, detail)`` when found but not executable.
     """
     chdir_norm = _normalize_sandbox_path(chdir, "/")
-    chdir_stat = _stat_sandbox_path(rootfs, workspace, scratch, chdir_norm)
+    chdir_stat = _stat_sandbox_path(
+        rootfs, workspace, scratch, chdir_norm, cache_mounts=cache_mounts
+    )
     if chdir_stat is None or not stat.S_ISDIR(chdir_stat.st_mode):
         return None, None
     if "/" in program:
         target = _normalize_sandbox_path(program, chdir_norm)
-        details = _stat_sandbox_path(rootfs, workspace, scratch, target)
+        details = _stat_sandbox_path(
+            rootfs, workspace, scratch, target, cache_mounts=cache_mounts
+        )
         if details is None:
             return 127, f"{program}: command not found in image"
         if not stat.S_ISREG(details.st_mode) or (details.st_mode & 0o111) == 0:
@@ -184,7 +208,9 @@ def _check_sandbox_command(
     for entry in path_env.split(":"):
         directory = entry or chdir_norm
         candidate = _normalize_sandbox_path(f"{directory}/{program}", chdir_norm)
-        details = _stat_sandbox_path(rootfs, workspace, scratch, candidate)
+        details = _stat_sandbox_path(
+            rootfs, workspace, scratch, candidate, cache_mounts=cache_mounts
+        )
         if details is None:
             continue
         if stat.S_ISREG(details.st_mode) and (details.st_mode & 0o111) != 0:
@@ -243,6 +269,7 @@ def sandbox_command(
     declared: Mapping[str, str],
     command: Sequence[str],
     state_dir: Path | None = None,
+    cache_mounts: Mapping[str, Path] | None = None,
     bwrap: str = BWRAP,
     json_status_fd: int | None = None,
 ) -> list[str]:
@@ -324,6 +351,37 @@ def sandbox_command(
             rel = state_resolved.relative_to(workspace_resolved).as_posix()
             masked = f"{WORKSPACE}/{rel}"
             arguments.extend(["--tmpfs", masked, "--remount-ro", masked])
+
+    if cache_mounts:
+        cache_names = validate_cache_names(list(cache_mounts), subject="sandbox caches")
+        cache_root = rootfs / "cache"
+        try:
+            cache_root_stat = os.lstat(cache_root)
+        except OSError as exc:
+            raise StepFailed("enter", f"image rootfs {CACHE_DIR} is missing: {exc}") from exc
+        if stat.S_ISLNK(cache_root_stat.st_mode) or not stat.S_ISDIR(cache_root_stat.st_mode):
+            raise StepFailed("enter", f"image rootfs {CACHE_DIR} is not a real directory")
+        # Shadow any image /cache entries (including symlinks) with a tmpfs, bind only
+        # declared repository cache directories writable, then remount /cache read-only.
+        arguments.extend(["--tmpfs", CACHE_DIR])
+        for cache_name in sorted(cache_names):
+            host_cache = cache_mounts[cache_name]
+            try:
+                host_stat = os.lstat(host_cache)
+            except OSError as exc:
+                raise StepFailed("enter", f"cache directory {host_cache} is missing: {exc}") from exc
+            if stat.S_ISLNK(host_stat.st_mode) or not stat.S_ISDIR(host_stat.st_mode):
+                raise StepFailed("enter", f"cache directory {host_cache} is not a real directory")
+            arguments.extend(
+                [
+                    "--dir",
+                    f"{CACHE_DIR}/{cache_name}",
+                    "--bind",
+                    str(host_cache),
+                    f"{CACHE_DIR}/{cache_name}",
+                ]
+            )
+        arguments.extend(["--remount-ro", CACHE_DIR])
 
     arguments.extend(["--chdir", chdir, "--clearenv"])
     for name, value in sorted(environment.items()):
@@ -495,6 +553,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--checkout", required=True, type=Path)
+    parser.add_argument("--repository-id", default=None)
     parser.add_argument("--env", action="append", default=[], metavar="NAME")
     words = list(sys.argv[1:] if argv is None else argv)
     split = words.index("--") if "--" in words else len(words)
@@ -522,8 +581,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config = load_repository_config(root)
                 try:
                     limit = load_image_store_limit(state_dir)
+                    cache_limit = load_cache_store_limit(state_dir) if config.caches else None
                 except CoordinatorError as error:
                     raise StepFailed("enter", str(error)) from error
+                repo_id: str | None = None
+                if config.caches:
+                    if options.repository_id is not None:
+                        if not options.repository_id.strip():
+                            raise StepFailed("enter", "--repository-id must not be empty")
+                        repo_id = options.repository_id.strip()
+                    else:
+                        try:
+                            repo_id = discover_repository(root).repository_id
+                        except CoordinatorError as error:
+                            raise StepFailed("enter", str(error)) from error
 
             store = ImageStore(state_dir, limit=limit, say=say)
             summary, record = store.prepare_once(root, config, deadline)
@@ -531,67 +602,83 @@ def main(argv: Sequence[str] | None = None) -> int:
             last_image_id = image_id
             rootfs = Path(str(summary["path"]))
 
-            with _step("enter"):
-                if not os.access(BWRAP, os.X_OK):
-                    raise StepFailed("enter", f"{BWRAP} is not available or not executable")
-                declared = {
-                    name: os.environ[name] for name in options.env if name in os.environ
-                }
-                status_r, status_w = os.pipe()
-                try:
-                    arguments = sandbox_command(
+            cache_ctx = (
+                CacheStore(state_dir, limit=cache_limit, say=say).acquire(
+                    repo_id, config.caches, deadline
+                )
+                if config.caches and repo_id is not None
+                else contextlib.nullcontext({})
+            )
+            with cache_ctx as cache_mounts:
+                with _step("enter"):
+                    if not os.access(BWRAP, os.X_OK):
+                        raise StepFailed("enter", f"{BWRAP} is not available or not executable")
+                    declared = {
+                        name: os.environ[name] for name in options.env if name in os.environ
+                    }
+                    status_r, status_w = os.pipe()
+                    try:
+                        arguments = sandbox_command(
+                            rootfs,
+                            record,
+                            workspace=root.resolve(),
+                            scratch=scratch,
+                            declared=declared,
+                            command=command,
+                            state_dir=state_dir,
+                            cache_mounts=cache_mounts,
+                            bwrap=BWRAP,
+                            json_status_fd=status_w,
+                        )
+                    except BaseException:
+                        os.close(status_r)
+                        os.close(status_w)
+                        raise
+                    raw_workdir = str(record.get("working_directory") or "").strip()
+                    chdir = WORKSPACE if raw_workdir in ("", "/") else raw_workdir
+                    sandbox_path_env = DEFAULT_PATH
+                    for idx, token in enumerate(arguments):
+                        if (
+                            token == "--setenv"
+                            and idx + 2 < len(arguments)
+                            and arguments[idx + 1] == "PATH"
+                        ):
+                            sandbox_path_env = arguments[idx + 2]
+                            break
+                    cmd_rc, cmd_error = _check_sandbox_command(
                         rootfs,
-                        record,
-                        workspace=root.resolve(),
-                        scratch=scratch,
-                        declared=declared,
-                        command=command,
-                        state_dir=state_dir,
+                        root.resolve(),
+                        scratch,
+                        chdir=chdir,
+                        path_env=sandbox_path_env,
+                        program=command[0],
+                        cache_mounts=cache_mounts,
+                    )
+                    if cmd_rc is not None:
+                        os.close(status_r)
+                        os.close(status_w)
+                        if not _report_stage(
+                            state_dir, "enter", image_id=image_id, say=say, retries=5
+                        ):
+                            raise StepFailed("enter", "could not report enter stage to broker")
+                        print(f"AGCoord: {cmd_error}", file=sys.stderr, flush=True)
+                        return cmd_rc
+                    _report_stage(state_dir, "prepared", image_id=image_id, say=say, retries=5)
+                    entered, exit_code = _run_bwrap(
+                        arguments,
+                        status_r,
+                        status_w,
                         bwrap=BWRAP,
-                        json_status_fd=status_w,
+                        on_entered=lambda: _report_stage(
+                            state_dir, "enter", image_id=image_id, say=say, retries=5
+                        ),
                     )
-                except BaseException:
-                    os.close(status_r)
-                    os.close(status_w)
-                    raise
-                raw_workdir = str(record.get("working_directory") or "").strip()
-                chdir = WORKSPACE if raw_workdir in ("", "/") else raw_workdir
-                sandbox_path_env = DEFAULT_PATH
-                for idx, token in enumerate(arguments):
-                    if token == "--setenv" and idx + 2 < len(arguments) and arguments[idx + 1] == "PATH":
-                        sandbox_path_env = arguments[idx + 2]
-                        break
-                cmd_rc, cmd_error = _check_sandbox_command(
-                    rootfs,
-                    root.resolve(),
-                    scratch,
-                    chdir=chdir,
-                    path_env=sandbox_path_env,
-                    program=command[0],
-                )
-                if cmd_rc is not None:
-                    os.close(status_r)
-                    os.close(status_w)
-                    if not _report_stage(state_dir, "enter", image_id=image_id, say=say, retries=5):
-                        raise StepFailed("enter", "could not report enter stage to broker")
-                    print(f"AGCoord: {cmd_error}", file=sys.stderr, flush=True)
-                    return cmd_rc
-                _report_stage(state_dir, "prepared", image_id=image_id, say=say, retries=5)
-                entered, exit_code = _run_bwrap(
-                    arguments,
-                    status_r,
-                    status_w,
-                    bwrap=BWRAP,
-                    on_entered=lambda: _report_stage(
-                        state_dir, "enter", image_id=image_id, say=say, retries=5
-                    ),
-                )
-                if not entered:
-                    raise StepFailed(
-                        "enter",
-                        f"Bubblewrap exited {exit_code} before starting the command",
-                    )
-                return exit_code
+                    if not entered:
+                        raise StepFailed(
+                            "enter",
+                            f"Bubblewrap exited {exit_code} before starting the command",
+                        )
+                    return exit_code
         except StepFailed as failure:
             say(f"attempt {attempt} of {ATTEMPTS} failed: {failure}")
             pause = RETRY_PAUSE * attempt

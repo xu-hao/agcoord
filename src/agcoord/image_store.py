@@ -70,7 +70,7 @@ _INCOMING = ".incoming-"
 _IMAGE_ID = re.compile(r"[0-9a-f]{64}")
 _COPY_NAME = re.compile(r"(?:\.removed-)?([0-9a-f]{64})(?:-[0-9a-f]+)?")
 #: Directories the local-image sandbox mounts over, which the read-only rootfs must contain.
-MOUNT_POINTS = ("workspace", "tmp", "proc", "dev", "sys", "etc")
+MOUNT_POINTS = ("workspace", "tmp", "proc", "dev", "sys", "etc", "cache")
 #: Files the local-image sandbox mounts over, so host name resolution works in the image.
 MOUNT_FILES = ("etc/resolv.conf", "etc/hosts")
 _RECORD_KEYS = {
@@ -149,46 +149,66 @@ def image_config_path(state_dir: str | os.PathLike[str]) -> Path:
     return Path(state_dir) / CONFIG_FILENAME
 
 
-def load_image_store_limit(state_dir: str | os.PathLike[str]) -> int:
-    """Read ``image_store_limit`` from ``images.json``, or return :data:`DEFAULT_LIMIT`."""
-    path = image_config_path(state_dir)
+def parse_store_limit_config(
+    state_dir: str | os.PathLike[str],
+    *,
+    filename: str,
+    key: str,
+    error_code: str,
+    subject: str,
+    default: int = DEFAULT_LIMIT,
+) -> int:
+    """Read a positive integer byte-limit key from an owner-only store JSON config file."""
+    path = Path(state_dir) / filename
     try:
         raw_text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return DEFAULT_LIMIT
+        return default
     except (OSError, UnicodeError) as error:
         raise CoordinatorError(
-            f"cannot read image store configuration {path}: {error}",
-            code="image-config-invalid",
+            f"cannot read {subject} configuration {path}: {error}",
+            code=error_code,
         ) from error
     try:
         document = json.loads(raw_text)
     except json.JSONDecodeError as error:
         raise CoordinatorError(
-            f"image store configuration {path} is not valid JSON: {error}",
-            code="image-config-invalid",
+            f"{subject} configuration {path} is not valid JSON: {error}",
+            code=error_code,
         ) from error
     if not isinstance(document, dict):
         raise CoordinatorError(
-            f"image store configuration {path} must be one JSON object",
-            code="image-config-invalid",
+            f"{subject} configuration {path} must be one JSON object",
+            code=error_code,
         )
-    unknown = sorted(set(document) - {"image_store_limit"})
+    unknown = sorted(set(document) - {key})
     if unknown:
         raise CoordinatorError(
-            f"image store configuration {path} has unknown keys: {', '.join(unknown)}",
-            code="image-config-invalid",
+            f"{subject} configuration {path} has unknown keys: {', '.join(unknown)}",
+            code=error_code,
         )
-    if "image_store_limit" not in document:
-        return DEFAULT_LIMIT
-    value = document["image_store_limit"]
+    if key not in document:
+        return default
+    value = document[key]
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value < 2**63:
         raise CoordinatorError(
-            f"image store configuration {path} image_store_limit must be "
+            f"{subject} configuration {path} {key} must be "
             "a positive whole number of bytes",
-            code="image-config-invalid",
+            code=error_code,
         )
     return value
+
+
+def load_image_store_limit(state_dir: str | os.PathLike[str]) -> int:
+    """Read ``image_store_limit`` from ``images.json``, or return :data:`DEFAULT_LIMIT`."""
+    return parse_store_limit_config(
+        state_dir,
+        filename=CONFIG_FILENAME,
+        key="image_store_limit",
+        error_code="image-config-invalid",
+        subject="image store",
+        default=DEFAULT_LIMIT,
+    )
 
 
 @dataclass(frozen=True)
@@ -625,10 +645,7 @@ class ImageStore:
 
     def _disk_room(self) -> int:
         """Return how many bytes may be written before the disk is too full."""
-        disk = os.statvfs(self.root)
-        used = disk.f_blocks - disk.f_bfree
-        usable = used + disk.f_bavail
-        return (usable * MAX_DISK_PERCENT // 100 - used) * disk.f_frsize
+        return disk_room(self.root)
 
     def _sweep(self, tool: str) -> None:
         """Delete what killed preparations and finished users of damaged copies left behind."""
@@ -641,17 +658,7 @@ class ImageStore:
 
     def _set_aside(self, path: Path) -> Path:
         """Take a copy's name away. A process that already uses the copy keeps its files."""
-        if path.name.startswith(".removed-"):
-            return path
-        aside = self.root / f".removed-{path.name}-{secrets.token_hex(4)}"
-        path.rename(aside)
-        # Otherwise a power loss could bring the name back after some files are gone.
-        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-        return aside
+        return set_aside_directory(self.root, path)
 
     # Locks
 
@@ -660,32 +667,76 @@ class ImageStore:
 
         The kernel drops the lock once every process that has the descriptor closed it or ended.
         """
-        descriptor = os.open(self.root / f"{name}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(descriptor)
-            return None
-        return descriptor
+        return try_flock(self.root, name)
 
     @contextlib.contextmanager
     def _locked(self, name: str, deadline: _Deadline) -> Iterator[int]:
         """Hold a lock, waiting for it while there is time."""
-        with _step("wait"):
-            descriptor = self._try_lock(name)
-            if descriptor is None:
-                self.say(f"waiting for another process that holds {self.root / name}.lock")
-            while descriptor is None:
-                if not deadline.left():
-                    raise StepFailed("wait", f"another process still holds {self.root / name}.lock")
-                time.sleep(LOCK_INTERVAL)
-                descriptor = self._try_lock(name)
-        self._held_locks.add(name)
-        try:
+        with locked_file(self.root, name, deadline, self.say, self._held_locks) as descriptor:
             yield descriptor
-        finally:
-            self._held_locks.discard(name)
-            os.close(descriptor)
+
+
+def disk_room(root: Path, *, max_percent: int = MAX_DISK_PERCENT) -> int:
+    """Return how many bytes may be written below ``root`` before the disk exceeds ``max_percent``."""
+    disk = os.statvfs(root)
+    used = disk.f_blocks - disk.f_bfree
+    usable = used + disk.f_bavail
+    return (usable * max_percent // 100 - used) * disk.f_frsize
+
+
+def set_aside_directory(root: Path, path: Path, *, label: str | None = None) -> Path:
+    """Atomically move ``path`` to a ``.removed-*`` name under ``root`` and fsync ``root``."""
+    if path.name.startswith(".removed-"):
+        return path
+    prefix = label if label is not None else path.name
+    aside = root / f".removed-{prefix}-{secrets.token_hex(4)}"
+    path.rename(aside)
+    # Otherwise a power loss could bring the name back after some files are gone.
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return aside
+
+
+def try_flock(root: Path, name: str) -> int | None:
+    """Return an exclusive flock descriptor on ``root/<name>.lock``, or None if contended."""
+    descriptor = os.open(root / f"{name}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
+@contextlib.contextmanager
+def locked_file(
+    root: Path,
+    name: str,
+    deadline: _Deadline,
+    say: Callable[[str], None],
+    held_locks: set[str] | None = None,
+) -> Iterator[int]:
+    """Acquire ``root/<name>.lock`` within ``deadline``, releasing it on exit."""
+    with _step("wait"):
+        descriptor = try_flock(root, name)
+        if descriptor is None:
+            say(f"waiting for another process that holds {root / name}.lock")
+        while descriptor is None:
+            if not deadline.left():
+                raise StepFailed("wait", f"another process still holds {root / name}.lock")
+            time.sleep(LOCK_INTERVAL)
+            descriptor = try_flock(root, name)
+    if held_locks is not None:
+        held_locks.add(name)
+    try:
+        yield descriptor
+    finally:
+        if held_locks is not None:
+            held_locks.discard(name)
+        os.close(descriptor)
 
 
 def resolve_image_id(checkout: Path, *, timeout: float = TIME_LIMIT) -> str:
