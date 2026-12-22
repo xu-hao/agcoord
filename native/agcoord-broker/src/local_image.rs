@@ -1,6 +1,7 @@
 //! Local unpacked-image execution state and stage reports for admitted local jobs.
 
 use crate::error::{AppError, Result};
+use crate::store::map_database_error;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 
@@ -46,13 +47,6 @@ pub struct LocalImageStageRequest {
     pub detail: Option<String>,
 }
 
-fn map_database_error(error: rusqlite::Error) -> AppError {
-    AppError::new(
-        "broker-database-error",
-        format!("coordinator database error: {error}"),
-    )
-}
-
 fn schema_present(connection: &Connection) -> Result<bool> {
     connection
         .query_row(
@@ -66,18 +60,26 @@ fn schema_present(connection: &Connection) -> Result<bool> {
 }
 
 pub fn ensure_schema(connection: &Connection) -> Result<()> {
-    connection
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS run_local_images (
-                run_id TEXT PRIMARY KEY,
-                image_id TEXT,
-                stage TEXT,
-                stage_at TEXT,
-                failed_step TEXT,
-                failed_detail TEXT
-            );",
-        )
-        .map_err(map_database_error)
+    if schema_present(connection)? {
+        return Ok(());
+    }
+    crate::store::with_immediate_transaction(connection, "local_image_upgrade", |connection| {
+        if !schema_present(connection)? {
+            connection
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS run_local_images (
+                            run_id TEXT PRIMARY KEY,
+                            image_id TEXT,
+                            stage TEXT,
+                            stage_at TEXT,
+                            failed_step TEXT,
+                            failed_detail TEXT
+                        );",
+                )
+                .map_err(map_database_error)?;
+        }
+        Ok(())
+    })
 }
 
 pub fn is_image_id(value: &str) -> bool {

@@ -858,6 +858,110 @@ pub fn connect(paths: &Paths) -> Result<Connection> {
     Ok(connection)
 }
 
+pub(crate) fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>> {
+    let mut statement = connection
+        .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+        .map_err(map_database_error)?;
+    let rows = statement
+        .query_map(params![table], |row| row.get::<_, String>(0))
+        .map_err(map_database_error)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(map_database_error)
+}
+
+/// Execute `step` while holding SQLite's write lock (`BEGIN IMMEDIATE`).
+///
+/// Schema migrations and backfills follow a two-phase discipline in WAL mode:
+/// callers first check read-only whether the target schema is already in place (taking
+/// no write lock on steady-state opens), and when work remains, enter this helper and
+/// re-check inside the write lock before executing DDL or backfill writes.
+///
+/// When `connection` is in autocommit mode, `BEGIN IMMEDIATE` waits up to the connection's
+/// `busy_timeout` for any concurrent writer to commit and then acquires the write lock on
+/// the latest committed WAL state. When the caller already holds an open write transaction,
+/// a named savepoint isolates partial changes on error without ending the outer transaction.
+pub(crate) fn with_immediate_transaction<T>(
+    connection: &Connection,
+    savepoint: &str,
+    step: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    debug_assert!(
+        !savepoint.is_empty()
+            && savepoint
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    );
+    let own_transaction = connection.is_autocommit();
+    if own_transaction {
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(map_database_error)?;
+    } else {
+        connection
+            .execute_batch(&format!("SAVEPOINT {savepoint}"))
+            .map_err(map_database_error)?;
+    }
+    match step(connection) {
+        Ok(value) => {
+            if own_transaction {
+                if let Err(error) = connection.execute_batch("COMMIT") {
+                    let _ = connection.execute_batch("ROLLBACK");
+                    return Err(map_database_error(error));
+                }
+            } else if let Err(error) =
+                connection.execute_batch(&format!("RELEASE SAVEPOINT {savepoint}"))
+            {
+                let _ = connection.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {savepoint}; RELEASE SAVEPOINT {savepoint}"
+                ));
+                return Err(map_database_error(error));
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            if own_transaction {
+                let _ = connection.execute_batch("ROLLBACK");
+            } else {
+                let _ = connection.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {savepoint}; RELEASE SAVEPOINT {savepoint}"
+                ));
+            }
+            Err(error)
+        }
+    }
+}
+
+fn snapshot_indexes_present(connection: &Connection) -> Result<bool> {
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index'
+               AND name IN (
+                   'runs_terminal_snapshot',
+                   'runs_filter_agent',
+                   'runs_filter_kind'
+               )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    Ok(count == 3)
+}
+
+fn ensure_snapshot_indexes(connection: &Connection) -> Result<()> {
+    if snapshot_indexes_present(connection)? {
+        return Ok(());
+    }
+    with_immediate_transaction(connection, "snapshot_indexes_upgrade", |connection| {
+        if !snapshot_indexes_present(connection)? {
+            connection
+                .execute_batch(SNAPSHOT_INDEXES_SCHEMA)
+                .map_err(map_database_error)?;
+        }
+        Ok(())
+    })
+}
+
 fn database_timeout(paths: &Paths) -> Result<Duration> {
     let path = paths.state_dir.join("config.json");
     let text = match fs::read_to_string(&path) {
@@ -1943,36 +2047,48 @@ fn validate_schema(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn validate_existing_protocol5(connection: &Connection) -> Result<()> {
+    let selected_protocol = protocol(connection)?;
+    if selected_protocol != PROTOCOL {
+        return Err(AppError::new(
+            "broker-protocol-unsupported",
+            format!("native broker requires protocol {PROTOCOL}; state uses {selected_protocol}"),
+        ));
+    }
+    validate_schema(connection)?;
+    if metadata(connection, "owner_implementation")?.as_deref() != Some("rust-native")
+        || metadata(connection, "schema_fingerprint")?.as_deref() != Some(SCHEMA_FINGERPRINT)
+    {
+        return Err(AppError::new(
+            "broker-schema-invalid",
+            "protocol-5 owner metadata or schema fingerprint is invalid",
+        ));
+    }
+    // Validate all client-authored rows before journal or activity metadata can change.
+    load_runs(connection)?;
+    Ok(())
+}
+
 pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> Result<Connection> {
     paths.prepare()?;
     let mut connection = connect(paths)?;
-    let tables = table_names(&connection)?;
-    if !tables.is_empty() {
-        let selected_protocol = protocol(&connection)?;
-        if selected_protocol != PROTOCOL {
-            return Err(AppError::new(
-                "broker-protocol-unsupported",
-                format!(
-                    "native broker requires protocol {PROTOCOL}; state uses {selected_protocol}"
-                ),
-            ));
+    let prevalidated = {
+        let snapshot = connection
+            .unchecked_transaction()
+            .map_err(map_database_error)?;
+        let tables = table_names(&snapshot)?;
+        if !tables.is_empty() {
+            validate_existing_protocol5(&snapshot)?;
+            true
+        } else {
+            false
         }
-        validate_schema(&connection)?;
-        if metadata(&connection, "owner_implementation")?.as_deref() != Some("rust-native")
-            || metadata(&connection, "schema_fingerprint")?.as_deref() != Some(SCHEMA_FINGERPRINT)
-        {
-            return Err(AppError::new(
-                "broker-schema-invalid",
-                "protocol-5 owner metadata or schema fingerprint is invalid",
-            ));
-        }
-        // Validate all client-authored rows before journal or activity metadata can change.
-        load_runs(&connection)?;
-    }
+    };
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_database_error)?;
-    if tables.is_empty() {
+    let current_tables = table_names(&transaction)?;
+    if current_tables.is_empty() {
         transaction
             .execute_batch(RUNS_SCHEMA)
             .map_err(map_database_error)?;
@@ -1983,6 +2099,8 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
         set_metadata(&transaction, "owner_implementation", "rust-native")?;
         set_metadata(&transaction, "schema_fingerprint", SCHEMA_FINGERPRINT)?;
         set_metadata(&transaction, "native_gate_floor", "1")?;
+    } else if !prevalidated {
+        validate_existing_protocol5(&transaction)?;
     }
     batch_wait::ensure_schema(&transaction, &paths.gate_path)?;
     transaction.commit().map_err(map_database_error)?;
@@ -1991,9 +2109,7 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
     crate::claims::ensure_schema(&connection)?;
     ensure_land_batch_schema(&connection)?;
     crate::overflow::record_missing_placement_scopes(&connection)?;
-    connection
-        .execute_batch(SNAPSHOT_INDEXES_SCHEMA)
-        .map_err(map_database_error)?;
+    ensure_snapshot_indexes(&connection)?;
     connection
         .pragma_update(None, "journal_mode", "WAL")
         .map_err(map_database_error)?;
@@ -2036,16 +2152,21 @@ pub fn open_protocol5(paths: &Paths) -> Result<Connection> {
         ));
     }
     let connection = connect(paths)?;
-    let selected = protocol(&connection)?;
-    if selected != PROTOCOL {
-        return Err(AppError::new(
-            "broker-protocol-unsupported",
-            format!("native client requires protocol {PROTOCOL}; state uses {selected}"),
-        ));
-    }
-    validate_schema(&connection)?;
-    if batch_wait::has_diagnostics(&connection)? {
-        batch_wait::validate_schema(&connection)?;
+    {
+        let snapshot = connection
+            .unchecked_transaction()
+            .map_err(map_database_error)?;
+        let selected = protocol(&snapshot)?;
+        if selected != PROTOCOL {
+            return Err(AppError::new(
+                "broker-protocol-unsupported",
+                format!("native client requires protocol {PROTOCOL}; state uses {selected}"),
+            ));
+        }
+        validate_schema(&snapshot)?;
+        if batch_wait::has_diagnostics(&snapshot)? {
+            batch_wait::validate_schema(&snapshot)?;
+        }
     }
     ensure_land_batch_schema(&connection)?;
     crate::preempt::ensure_schema(&connection)?;
@@ -5303,14 +5424,19 @@ fn cancellation_reason_column_present(connection: &Connection, schema: &str) -> 
         .map_err(map_database_error)
 }
 
-/// Add the nullable field lazily under the cancellation transaction's writer lock.
+/// Add the nullable field lazily under an immediate writer lock.
 fn ensure_cancellation_reason_column(connection: &Connection) -> Result<()> {
-    if !cancellation_reason_column_present(connection, "main")? {
-        connection
-            .execute_batch("ALTER TABLE runs ADD COLUMN cancellation_reason TEXT")
-            .map_err(map_database_error)?;
+    if cancellation_reason_column_present(connection, "main")? {
+        return Ok(());
     }
-    Ok(())
+    with_immediate_transaction(connection, "cancellation_reason_upgrade", |connection| {
+        if !cancellation_reason_column_present(connection, "main")? {
+            connection
+                .execute_batch("ALTER TABLE runs ADD COLUMN cancellation_reason TEXT")
+                .map_err(map_database_error)?;
+        }
+        Ok(())
+    })
 }
 
 fn record_cancellation_reason(connection: &Connection, run_id: &str, reason: &str) -> Result<()> {
@@ -5777,19 +5903,24 @@ fn land_batch_schema_present(connection: &Connection) -> Result<bool> {
     let count: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master
-             WHERE type = 'table'
-               AND name IN (
-                   'land_batch_members',
-                   'land_batch_slices',
-                   'land_batches',
-                   'land_batch_entries',
-                   'land_batch_steps'
-               )",
+             WHERE (type = 'table'
+                    AND name IN (
+                        'land_batch_members',
+                        'land_batch_slices',
+                        'land_batches',
+                        'land_batch_entries',
+                        'land_batch_steps'
+                    ))
+                OR (type = 'index'
+                    AND name IN (
+                        'land_batches_leader',
+                        'land_batch_entries_member'
+                    ))",
             [],
             |row| row.get(0),
         )
         .map_err(map_database_error)?;
-    if count != 5 {
+    if count != 7 {
         return Ok(false);
     }
     let has_max_size: i64 = connection
@@ -5834,94 +5965,99 @@ pub fn ensure_land_batch_schema(connection: &Connection) -> Result<()> {
     if land_batch_schema_present(connection)? {
         return Ok(());
     }
-    connection
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS land_batch_members (
-                leader_run_id TEXT NOT NULL,
-                member_run_id TEXT NOT NULL PRIMARY KEY,
-                position INTEGER NOT NULL,
-                active INTEGER NOT NULL DEFAULT 1,
-                original_checkout TEXT NOT NULL,
-                original_environment_json TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS land_batch_slices (
-                leader_run_id TEXT PRIMARY KEY,
-                gating_head_sha TEXT NOT NULL,
-                slice_member_ids_json TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS land_batches (
-                batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                leader_run_id TEXT NOT NULL,
-                target_branch TEXT,
-                max_batch_size INTEGER,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS land_batches_leader
-                ON land_batches(leader_run_id, batch_id);
-            CREATE TABLE IF NOT EXISTS land_batch_entries (
-                batch_id INTEGER NOT NULL REFERENCES land_batches(batch_id) ON DELETE CASCADE,
-                position INTEGER NOT NULL,
-                member_run_id TEXT NOT NULL,
-                branch TEXT NOT NULL,
-                head_sha TEXT NOT NULL,
-                publication_adapter TEXT,
-                publication_request TEXT,
-                requeued INTEGER NOT NULL DEFAULT 0,
-                final_status TEXT,
-                final_failure_reason TEXT,
-                PRIMARY KEY (batch_id, position),
-                UNIQUE (batch_id, member_run_id)
-            );
-            CREATE INDEX IF NOT EXISTS land_batch_entries_member
-                ON land_batch_entries(member_run_id, batch_id);
-            CREATE TABLE IF NOT EXISTS land_batch_steps (
-                batch_id INTEGER NOT NULL REFERENCES land_batches(batch_id) ON DELETE CASCADE,
-                step INTEGER NOT NULL,
-                member_run_ids_json TEXT NOT NULL,
-                gated_member_ids_json TEXT NOT NULL,
-                dropped_json TEXT NOT NULL DEFAULT '[]',
-                attributed_json TEXT NOT NULL DEFAULT '[]',
-                base_sha TEXT,
-                gating_head_sha TEXT,
-                started_at TEXT NOT NULL,
-                finished_at TEXT,
-                gate_reused_from TEXT,
-                gate_exit_status INTEGER,
-                outcome TEXT NOT NULL,
-                split_left_count INTEGER,
-                split_right_count INTEGER,
-                published_sha TEXT,
-                PRIMARY KEY (batch_id, step)
-            );",
-        )
-        .map_err(map_database_error)?;
-    let has_max_size: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('land_batches') WHERE name = 'max_batch_size'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(map_database_error)?;
-    if has_max_size == 0 {
-        connection
-            .execute_batch("ALTER TABLE land_batches ADD COLUMN max_batch_size INTEGER;")
-            .map_err(map_database_error)?;
-    }
-    let has_attributed: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('land_batch_steps') WHERE name = 'attributed_json'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(map_database_error)?;
-    if has_attributed == 0 {
+    with_immediate_transaction(connection, "land_batch_upgrade", |connection| {
+        if land_batch_schema_present(connection)? {
+            return Ok(());
+        }
         connection
             .execute_batch(
-                "ALTER TABLE land_batch_steps ADD COLUMN attributed_json TEXT NOT NULL DEFAULT '[]';",
+                "CREATE TABLE IF NOT EXISTS land_batch_members (
+                    leader_run_id TEXT NOT NULL,
+                    member_run_id TEXT NOT NULL PRIMARY KEY,
+                    position INTEGER NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    original_checkout TEXT NOT NULL,
+                    original_environment_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS land_batch_slices (
+                    leader_run_id TEXT PRIMARY KEY,
+                    gating_head_sha TEXT NOT NULL,
+                    slice_member_ids_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS land_batches (
+                    batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    leader_run_id TEXT NOT NULL,
+                    target_branch TEXT,
+                    max_batch_size INTEGER,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS land_batches_leader
+                    ON land_batches(leader_run_id, batch_id);
+                CREATE TABLE IF NOT EXISTS land_batch_entries (
+                    batch_id INTEGER NOT NULL REFERENCES land_batches(batch_id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    member_run_id TEXT NOT NULL,
+                    branch TEXT NOT NULL,
+                    head_sha TEXT NOT NULL,
+                    publication_adapter TEXT,
+                    publication_request TEXT,
+                    requeued INTEGER NOT NULL DEFAULT 0,
+                    final_status TEXT,
+                    final_failure_reason TEXT,
+                    PRIMARY KEY (batch_id, position),
+                    UNIQUE (batch_id, member_run_id)
+                );
+                CREATE INDEX IF NOT EXISTS land_batch_entries_member
+                    ON land_batch_entries(member_run_id, batch_id);
+                CREATE TABLE IF NOT EXISTS land_batch_steps (
+                    batch_id INTEGER NOT NULL REFERENCES land_batches(batch_id) ON DELETE CASCADE,
+                    step INTEGER NOT NULL,
+                    member_run_ids_json TEXT NOT NULL,
+                    gated_member_ids_json TEXT NOT NULL,
+                    dropped_json TEXT NOT NULL DEFAULT '[]',
+                    attributed_json TEXT NOT NULL DEFAULT '[]',
+                    base_sha TEXT,
+                    gating_head_sha TEXT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    gate_reused_from TEXT,
+                    gate_exit_status INTEGER,
+                    outcome TEXT NOT NULL,
+                    split_left_count INTEGER,
+                    split_right_count INTEGER,
+                    published_sha TEXT,
+                    PRIMARY KEY (batch_id, step)
+                );",
             )
             .map_err(map_database_error)?;
-    }
-    Ok(())
+        let has_max_size: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('land_batches') WHERE name = 'max_batch_size'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_database_error)?;
+        if has_max_size == 0 {
+            connection
+                .execute_batch("ALTER TABLE land_batches ADD COLUMN max_batch_size INTEGER;")
+                .map_err(map_database_error)?;
+        }
+        let has_attributed: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('land_batch_steps') WHERE name = 'attributed_json'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_database_error)?;
+        if has_attributed == 0 {
+            connection
+                .execute_batch(
+                    "ALTER TABLE land_batch_steps ADD COLUMN attributed_json TEXT NOT NULL DEFAULT '[]';",
+                )
+                .map_err(map_database_error)?;
+        }
+        Ok(())
+    })
 }
 
 fn load_batch_view(connection: &Connection, batch_id: i64) -> Result<(String, Value)> {
@@ -6134,7 +6270,9 @@ fn batch_slice(connection: &Connection, run_id: &str) -> Result<Value> {
 
 /// Active follower -> leader mapping for claimed land-batch members (excludes the leader).
 pub fn active_batch_followers(connection: &Connection) -> Result<BTreeMap<String, String>> {
-    ensure_land_batch_schema(connection)?;
+    if !land_batch_schema_present(connection)? {
+        return Ok(BTreeMap::new());
+    }
     let mut statement = connection
         .prepare(
             "SELECT member_run_id, leader_run_id
@@ -6166,7 +6304,9 @@ fn is_active_batch_follower(connection: &Connection, run_id: &str) -> Result<boo
 
 /// Active member -> leader mapping for all active members of any running land batch.
 pub fn active_batch_owners(connection: &Connection) -> Result<BTreeMap<String, String>> {
-    ensure_land_batch_schema(connection)?;
+    if !land_batch_schema_present(connection)? {
+        return Ok(BTreeMap::new());
+    }
     let mut statement = connection
         .prepare(
             "SELECT member_run_id, leader_run_id
@@ -6460,15 +6600,36 @@ fn gate_environment_digest(key: &GateEnvironmentKey) -> String {
     crate::cgroup::sha256_prefix(encoded.to_string().as_bytes(), 32)
 }
 
-fn ensure_gate_environment_schema(connection: &Connection) -> Result<()> {
+fn gate_environment_schema_present(connection: &Connection) -> Result<bool> {
     connection
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS gate_environment_digests (
-                run_id TEXT PRIMARY KEY,
-                digest TEXT NOT NULL
-            )",
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'gate_environment_digests'
+             )",
+            [],
+            |row| row.get(0),
         )
         .map_err(map_database_error)
+}
+
+fn ensure_gate_environment_schema(connection: &Connection) -> Result<()> {
+    if gate_environment_schema_present(connection)? {
+        return Ok(());
+    }
+    with_immediate_transaction(connection, "gate_environment_upgrade", |connection| {
+        if !gate_environment_schema_present(connection)? {
+            connection
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS gate_environment_digests (
+                        run_id TEXT PRIMARY KEY,
+                        digest TEXT NOT NULL
+                    )",
+                )
+                .map_err(map_database_error)?;
+        }
+        Ok(())
+    })
 }
 
 /// Record a starting gate's digest, because its row drops the environment once its worker
@@ -6502,7 +6663,9 @@ pub fn record_gate_environment(
 }
 
 fn recorded_gate_environment(connection: &Connection, run_id: &str) -> Result<Option<String>> {
-    ensure_gate_environment_schema(connection)?;
+    if !gate_environment_schema_present(connection)? {
+        return Ok(None);
+    }
     connection
         .query_row(
             "SELECT digest FROM gate_environment_digests WHERE run_id = ?1",
@@ -8731,9 +8894,7 @@ pub fn migrate(state_dir: &Path) -> Result<Value> {
     connection
         .pragma_update(None, "journal_mode", "WAL")
         .map_err(map_database_error)?;
-    connection
-        .execute_batch(SNAPSHOT_INDEXES_SCHEMA)
-        .map_err(map_database_error)?;
+    ensure_snapshot_indexes(&connection)?;
     let verified = open_protocol5(&paths)?;
     load_runs(&verified)?;
     Ok(json!({
@@ -9723,5 +9884,772 @@ mod tests {
         assert_eq!(hit_plain["run_id"], json!("full-plain"));
 
         let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    fn seed_enforced_history_run(
+        connection: &Connection,
+        run_id: &str,
+        checkout: &Path,
+        command: &[&str],
+    ) {
+        let resources = BTreeMap::from([
+            ("jobs".to_owned(), 1_u64),
+            ("cpu".to_owned(), 2_u64),
+            ("memory".to_owned(), 4 * 1024 * 1024 * 1024_u64),
+            ("tmpfs".to_owned(), 1024 * 1024 * 1024_u64),
+        ]);
+        let bindings = BTreeMap::from([
+            ("jobs".to_owned(), Binding::admission()),
+            (
+                "cpu".to_owned(),
+                Binding {
+                    backend: Some("cgroup-v2".to_owned()),
+                    kind: "cpu".to_owned(),
+                    mode: "required".to_owned(),
+                    unit: "logical-cpu".to_owned(),
+                    exec: false,
+                },
+            ),
+            (
+                "memory".to_owned(),
+                Binding {
+                    backend: Some("cgroup-v2".to_owned()),
+                    kind: "memory".to_owned(),
+                    mode: "required".to_owned(),
+                    unit: "bytes".to_owned(),
+                    exec: false,
+                },
+            ),
+            (
+                "tmpfs".to_owned(),
+                Binding {
+                    backend: Some("cgroup-v2".to_owned()),
+                    kind: "tmpfs".to_owned(),
+                    mode: "required".to_owned(),
+                    unit: "bytes".to_owned(),
+                    exec: false,
+                },
+            ),
+        ]);
+        let contract = resource_contract(&resources, &bindings).unwrap();
+        let receipt = json!({
+            "requested": resources,
+            "applied": {
+                "cpu": 2_u64,
+                "memory": 4 * 1024 * 1024 * 1024_u64,
+                "tmpfs": 1024 * 1024 * 1024_u64,
+            },
+            "peak": {
+                "cpu": 2_u64,
+                "memory": 512 * 1024 * 1024_u64,
+                "tmpfs": 128 * 1024 * 1024_u64,
+            },
+            "events": [],
+        });
+        let timestamp = now(connection).unwrap();
+        let argv: Vec<String> = command.iter().map(|part| (*part).to_owned()).collect();
+        connection
+            .execute(
+                "INSERT INTO runs (
+                    run_id, status, kind, phase, label, agent, repository_id, repository,
+                    worktree_id, checkout, branch, head_sha, barrier, resources_json,
+                    resource_contract_json, resource_receipt_json, resource_state_json,
+                    caller_pid, command_json, environment_json, created_at, started_at,
+                    finished_at, exit_status
+                 ) VALUES (
+                    ?1, 'passed', 'check', 'complete', ?1, 'agent', 'repo-upgrade', 'repo-upgrade',
+                    'wt-upgrade', ?2, 'main', NULL, 0, ?3, ?4, ?5, '{}',
+                    1, ?6, '{}', ?7, ?7, ?7, 0
+                 )",
+                params![
+                    run_id,
+                    checkout.to_string_lossy(),
+                    serde_json::to_string(&resources).unwrap(),
+                    serde_json::to_string(&contract).unwrap(),
+                    serde_json::to_string(&receipt).unwrap(),
+                    serde_json::to_string(&argv).unwrap(),
+                    timestamp,
+                ],
+            )
+            .unwrap();
+        crate::overflow::record_placement_scope(connection, run_id, "check", &BTreeMap::new())
+            .unwrap();
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn concurrent_open_protocol5_inspect_and_snapshot_migrate_pre_018_wal_spool_atomically() {
+        use std::process::Command;
+        use std::sync::mpsc;
+
+        let temp = TempDirGuard::new("agcoord-store-641-open-race");
+        let state_dir = temp.path().join("state");
+        let checkout = temp.path().join("repo");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&checkout).unwrap();
+
+        let git = |args: &[&str]| -> std::process::Output {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(&checkout)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output
+        };
+
+        git(&["init", "-q"]);
+        fs::write(checkout.join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]);
+        let commit_sha = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        assert_eq!(commit_sha.len(), 40);
+
+        let paths = Paths::new(&state_dir);
+        let setup = initialize_native(
+            &paths,
+            &BTreeMap::from([
+                ("jobs".to_owned(), 4),
+                ("cpu".to_owned(), 4),
+                ("memory".to_owned(), 8 * 1024 * 1024 * 1024),
+                ("tmpfs".to_owned(), 2 * 1024 * 1024 * 1024),
+            ]),
+        )
+        .unwrap();
+        seed_enforced_history_run(&setup, "check-literal", &checkout, &["/bin/true"]);
+        seed_enforced_history_run(
+            &setup,
+            "check-object-arg",
+            &checkout,
+            &["/bin/echo", &commit_sha],
+        );
+        drop(setup);
+
+        let drain_id = "drain-0123456789ab";
+        begin_drain(&state_dir, drain_id, Some("host upgrade"), false).unwrap();
+        let drained = drain_status(&state_dir).unwrap();
+        assert_eq!(drained["state"], json!("drained"));
+
+        // Rewind the WAL spool to the exact pre-0.18.0 schema (no run_claims or claim_samples).
+        let rewound = connect(&paths).unwrap();
+        rewound
+            .execute_batch(
+                "DROP TABLE claim_samples;
+                 DROP TABLE run_claims;
+                 DELETE FROM coordinator_meta WHERE key = 'claim_learning_floor';",
+            )
+            .unwrap();
+        drop(rewound);
+
+        // Hold the WAL write lock until both `inspect` (post-upgrade resume preflight)
+        // and `snapshot` (concurrent `agc tui` poll) have opened the WAL and parked in
+        // SQLite's busy sleep on the write lock.
+        let writer_gate = connect(&paths).unwrap();
+        writer_gate.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let (tid_tx, tid_rx) = mpsc::channel::<i64>();
+        let inspect_paths = paths.clone();
+        let inspect_tid_tx = tid_tx.clone();
+        let inspect_thread = thread::spawn(move || {
+            // SAFETY: `SYS_gettid` takes no arguments and returns the calling thread's OS TID.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            inspect_tid_tx.send(tid).unwrap();
+            inspect(&inspect_paths, false)
+        });
+
+        let snapshot_paths = paths.clone();
+        let snapshot_tid_tx = tid_tx;
+        let snapshot_thread = thread::spawn(move || {
+            // SAFETY: `SYS_gettid` takes no arguments and returns the calling thread's OS TID.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            snapshot_tid_tx.send(tid).unwrap();
+            snapshot(&snapshot_paths, &SnapshotFilter::default())
+        });
+
+        let tid_a = tid_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let tid_b = tid_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let wal_path = fs::canonicalize(&state_dir)
+            .unwrap()
+            .join("queue.sqlite3-wal");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let wal_fds = fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .filter(|entry| fs::read_link(entry.path()).ok().as_deref() == Some(&wal_path))
+                .count();
+            let both_sleeping = [tid_a, tid_b].into_iter().all(|tid| {
+                fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+                    .ok()
+                    .and_then(|raw| {
+                        raw.rsplit_once(')')
+                            .and_then(|(_, rest)| rest.split_whitespace().next())
+                            .map(str::to_owned)
+                    })
+                    .as_deref()
+                    == Some("S")
+            });
+            if wal_fds >= 3 && both_sleeping {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for concurrent openers to block on WAL write lock (wal_fds={wal_fds}, both_sleeping={both_sleeping})"
+            );
+            thread::yield_now();
+        }
+        writer_gate.execute_batch("ROLLBACK").unwrap();
+        drop(writer_gate);
+
+        let inspected = inspect_thread
+            .join()
+            .expect("inspect thread panicked")
+            .expect("concurrent inspect must succeed during schema migration");
+        let snap = snapshot_thread
+            .join()
+            .expect("snapshot thread panicked")
+            .expect("concurrent snapshot must succeed during schema migration");
+
+        assert_eq!(inspected["maintenance"]["state"], json!("drained"));
+        assert_eq!(snap["recent"].as_array().unwrap().len(), 2);
+
+        let verify = connect(&paths).unwrap();
+        let sample_count: i64 = verify
+            .query_row("SELECT COUNT(*) FROM claim_samples", [], |row| row.get(0))
+            .unwrap();
+        let decision_count: i64 = verify
+            .query_row("SELECT COUNT(*) FROM run_claims", [], |row| row.get(0))
+            .unwrap();
+        let floor: String = verify
+            .query_row(
+                "SELECT value FROM coordinator_meta WHERE key = 'claim_learning_floor'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sample_count, 2);
+        assert_eq!(decision_count, 1);
+        assert_eq!(floor, "3");
+        drop(verify);
+
+        // Once migrated, steady-state `open_protocol5` readers (`inspect`, `snapshot`) must
+        // take no write lock and succeed immediately even while a writer holds `BEGIN IMMEDIATE`.
+        fs::write(
+            state_dir.join("config.json"),
+            r#"{"database_timeout": 0.05}"#,
+        )
+        .unwrap();
+        let fast_paths = Paths::new(&state_dir).configured().unwrap();
+        let active_writer = connect(&fast_paths).unwrap();
+        active_writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(
+            inspect(&fast_paths, false).unwrap()["maintenance"]["state"],
+            json!("drained")
+        );
+        assert_eq!(
+            snapshot(&fast_paths, &SnapshotFilter::default()).unwrap()["recent"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        active_writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    /// Rewind every additive protocol-5 migration (including `runs.cancellation_reason`) to
+    /// its pre-upgrade shape so callers exercise real migration DDL and backfills rather than
+    /// unlocked fast paths.
+    fn rewind_additive_migrations(connection: &Connection) {
+        if cancellation_reason_column_present(connection, "main").unwrap() {
+            connection
+                .execute_batch("ALTER TABLE runs DROP COLUMN cancellation_reason;")
+                .unwrap();
+        }
+        connection
+            .execute_batch(
+                "DROP TABLE IF EXISTS claim_samples;
+                 DROP TABLE IF EXISTS run_claims;
+                 DELETE FROM coordinator_meta WHERE key = 'claim_learning_floor';
+                 DROP TABLE IF EXISTS run_preemptions;
+                 DROP TABLE IF EXISTS land_batch_steps;
+                 DROP TABLE IF EXISTS land_batch_entries;
+                 DROP TABLE IF EXISTS land_batches;
+                 CREATE TABLE land_batches (
+                     batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     leader_run_id TEXT NOT NULL,
+                     target_branch TEXT,
+                     created_at TEXT NOT NULL
+                 );
+                 CREATE INDEX land_batches_leader ON land_batches(leader_run_id, batch_id);
+                 CREATE TABLE land_batch_entries (
+                     batch_id INTEGER NOT NULL REFERENCES land_batches(batch_id) ON DELETE CASCADE,
+                     position INTEGER NOT NULL,
+                     member_run_id TEXT NOT NULL,
+                     branch TEXT NOT NULL,
+                     head_sha TEXT NOT NULL,
+                     publication_adapter TEXT,
+                     publication_request TEXT,
+                     requeued INTEGER NOT NULL DEFAULT 0,
+                     final_status TEXT,
+                     final_failure_reason TEXT,
+                     PRIMARY KEY (batch_id, position),
+                     UNIQUE (batch_id, member_run_id)
+                 );
+                 CREATE INDEX land_batch_entries_member ON land_batch_entries(member_run_id, batch_id);
+                 CREATE TABLE land_batch_steps (
+                     batch_id INTEGER NOT NULL REFERENCES land_batches(batch_id) ON DELETE CASCADE,
+                     step INTEGER NOT NULL,
+                     member_run_ids_json TEXT NOT NULL,
+                     gated_member_ids_json TEXT NOT NULL,
+                     dropped_json TEXT NOT NULL DEFAULT '[]',
+                     base_sha TEXT,
+                     gating_head_sha TEXT,
+                     started_at TEXT NOT NULL,
+                     finished_at TEXT,
+                     gate_reused_from TEXT,
+                     gate_exit_status INTEGER,
+                     outcome TEXT NOT NULL,
+                     split_left_count INTEGER,
+                     split_right_count INTEGER,
+                     published_sha TEXT,
+                     PRIMARY KEY (batch_id, step)
+                 );
+                 DROP TABLE IF EXISTS overflow_charge_history;
+                 DROP TABLE IF EXISTS overflow_memory_backoff;
+                 DROP TABLE IF EXISTS overflow_memory_attempts;
+                 DROP TABLE IF EXISTS overflow_placements;
+                 CREATE TABLE overflow_placements (
+                     run_id TEXT PRIMARY KEY,
+                     pool TEXT NOT NULL,
+                     budget_day TEXT NOT NULL,
+                     cpu_seconds INTEGER NOT NULL CHECK (cpu_seconds >= 0),
+                     settled INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0, 1)),
+                     placed_at TEXT NOT NULL
+                 );
+                 CREATE INDEX overflow_placements_budget ON overflow_placements(pool, budget_day);
+                 CREATE INDEX overflow_placements_live ON overflow_placements(settled);
+                 DROP TABLE IF EXISTS run_local_images;
+                 DROP TABLE IF EXISTS gate_environment_digests;
+                 DROP INDEX IF EXISTS runs_terminal_snapshot;
+                 DROP INDEX IF EXISTS runs_filter_agent;
+                 DROP INDEX IF EXISTS runs_filter_kind;
+                 DELETE FROM run_placement_scopes;",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn concurrent_schema_helpers_serialize_under_begin_immediate_without_duplicate_ddl() {
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+
+        thread_local! {
+            static BUSY_SIGNAL: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+        }
+        fn notify_busy(_attempts: i32) -> bool {
+            BUSY_SIGNAL.with(|slot| {
+                if let Some(tx) = slot.borrow_mut().take() {
+                    let _ = tx.send(());
+                }
+            });
+            thread::sleep(Duration::from_millis(2));
+            true
+        }
+
+        let temp = TempDirGuard::new("agcoord-store-641-helpers-race");
+        let state_dir = temp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let paths = Paths::new(&state_dir);
+        let setup = initialize_native(&paths, &BTreeMap::from([("jobs".to_owned(), 4)])).unwrap();
+        seed_enforced_history_run(&setup, "check-1", &state_dir, &["/bin/true"]);
+        rewind_additive_migrations(&setup);
+        drop(setup);
+
+        let run_race = |step: fn(&Connection) -> Result<()>| {
+            let holder = connect(&paths).unwrap();
+            holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+
+            let mut workers = Vec::new();
+            for _ in 0..2 {
+                let worker_paths = paths.clone();
+                let worker_tx = entered_tx.clone();
+                workers.push(thread::spawn(move || {
+                    let conn = connect(&worker_paths).unwrap();
+                    BUSY_SIGNAL.with(|slot| {
+                        *slot.borrow_mut() = Some(worker_tx);
+                    });
+                    conn.busy_handler(Some(notify_busy)).unwrap();
+                    step(&conn)
+                }));
+            }
+            drop(entered_tx);
+
+            // Wait deterministically until both threads have entered SQLite's write-lock wait.
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first worker did not reach write lock");
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("second worker did not reach write lock");
+            holder.execute_batch("ROLLBACK").unwrap();
+            drop(holder);
+
+            for worker in workers {
+                worker
+                    .join()
+                    .expect("schema worker panicked")
+                    .expect("concurrent schema helper must succeed");
+            }
+        };
+
+        run_race(ensure_cancellation_reason_column);
+        run_race(ensure_land_batch_schema);
+        run_race(crate::preempt::ensure_schema);
+        run_race(crate::claims::ensure_schema);
+        run_race(crate::overflow::ensure_schema);
+        run_race(crate::overflow::record_missing_placement_scopes);
+        run_race(crate::local_image::ensure_schema);
+        run_race(ensure_gate_environment_schema);
+        run_race(ensure_snapshot_indexes);
+
+        // Rewind again BEFORE testing nested-savepoint execution inside an already-open
+        // `BEGIN IMMEDIATE` caller transaction so every helper performs real DDL/backfill
+        // under `SAVEPOINT` rather than returning on its unlocked fast path.
+        let rewinder = connect(&paths).unwrap();
+        rewind_additive_migrations(&rewinder);
+        assert!(!cancellation_reason_column_present(&rewinder, "main").unwrap());
+        assert!(!land_batch_schema_present(&rewinder).unwrap());
+        assert!(
+            table_columns(&rewinder, "run_preemptions")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(table_columns(&rewinder, "run_claims").unwrap().is_empty());
+        assert!(
+            table_columns(&rewinder, "claim_samples")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            table_columns(&rewinder, "run_local_images")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!gate_environment_schema_present(&rewinder).unwrap());
+        assert!(!snapshot_indexes_present(&rewinder).unwrap());
+        assert_eq!(
+            crate::overflow::placement_scopes(&rewinder, ["check-1"])
+                .unwrap_err()
+                .code,
+            "broker-state-invalid"
+        );
+        drop(rewinder);
+
+        // 1. Nested savepoint DDL + outer `ROLLBACK` must undo every migration and backfill.
+        let outer = connect(&paths).unwrap();
+        outer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        ensure_cancellation_reason_column(&outer).unwrap();
+        ensure_land_batch_schema(&outer).unwrap();
+        crate::preempt::ensure_schema(&outer).unwrap();
+        crate::claims::ensure_schema(&outer).unwrap();
+        crate::overflow::ensure_schema(&outer).unwrap();
+        crate::overflow::record_missing_placement_scopes(&outer).unwrap();
+        crate::local_image::ensure_schema(&outer).unwrap();
+        ensure_gate_environment_schema(&outer).unwrap();
+        ensure_snapshot_indexes(&outer).unwrap();
+        assert!(!outer.is_autocommit());
+        assert!(cancellation_reason_column_present(&outer, "main").unwrap());
+        assert!(land_batch_schema_present(&outer).unwrap());
+        assert!(!table_columns(&outer, "run_preemptions").unwrap().is_empty());
+        assert!(!table_columns(&outer, "run_claims").unwrap().is_empty());
+        assert!(
+            !table_columns(&outer, "run_local_images")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(gate_environment_schema_present(&outer).unwrap());
+        assert!(snapshot_indexes_present(&outer).unwrap());
+        assert_eq!(
+            crate::overflow::placement_scopes(&outer, ["check-1"]).unwrap()["check-1"]
+                .allowed_runtimes,
+            Some(vec!["local".to_owned()])
+        );
+        outer.execute_batch("ROLLBACK").unwrap();
+        assert!(outer.is_autocommit());
+        drop(outer);
+
+        let rolled_back = connect(&paths).unwrap();
+        assert!(!cancellation_reason_column_present(&rolled_back, "main").unwrap());
+        assert!(!land_batch_schema_present(&rolled_back).unwrap());
+        assert!(
+            table_columns(&rolled_back, "run_preemptions")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            table_columns(&rolled_back, "run_claims")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            table_columns(&rolled_back, "claim_samples")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            table_columns(&rolled_back, "run_local_images")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!gate_environment_schema_present(&rolled_back).unwrap());
+        assert!(!snapshot_indexes_present(&rolled_back).unwrap());
+        assert_eq!(
+            crate::overflow::placement_scopes(&rolled_back, ["check-1"])
+                .unwrap_err()
+                .code,
+            "broker-state-invalid"
+        );
+
+        // 2. Injected failure mid-savepoint (after `claims::ensure_schema` has already run
+        //    `CREATE TABLE run_claims` and `CREATE TABLE claim_samples`) must return the
+        //    error, keep `!is_autocommit()`, roll back the partial DDL/writes, preserve
+        //    earlier outer-transaction writes, and allow the outer `COMMIT` to succeed.
+        rolled_back
+            .execute_batch(
+                "CREATE TRIGGER fail_claim_floor
+                 BEFORE INSERT ON coordinator_meta
+                 WHEN NEW.key = 'claim_learning_floor'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected claim floor failure');
+                 END;",
+            )
+            .unwrap();
+        drop(rolled_back);
+
+        let outer = connect(&paths).unwrap();
+        outer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        set_metadata(&outer, "outer_sentinel", "survived").unwrap();
+        let injected = crate::claims::ensure_schema(&outer).unwrap_err();
+        assert_eq!(injected.code, "broker-database-error");
+        assert!(
+            injected.message.contains("injected claim floor failure"),
+            "unexpected error: {injected:?}"
+        );
+        assert!(!outer.is_autocommit());
+        assert!(table_columns(&outer, "run_claims").unwrap().is_empty());
+        assert!(table_columns(&outer, "claim_samples").unwrap().is_empty());
+        assert_eq!(
+            metadata(&outer, "outer_sentinel").unwrap().as_deref(),
+            Some("survived")
+        );
+        outer.execute_batch("COMMIT").unwrap();
+        assert!(outer.is_autocommit());
+        drop(outer);
+
+        let after_partial_abort = connect(&paths).unwrap();
+        assert_eq!(
+            metadata(&after_partial_abort, "outer_sentinel")
+                .unwrap()
+                .as_deref(),
+            Some("survived")
+        );
+        assert!(
+            table_columns(&after_partial_abort, "run_claims")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            table_columns(&after_partial_abort, "claim_samples")
+                .unwrap()
+                .is_empty()
+        );
+        after_partial_abort
+            .execute_batch("DROP TRIGGER fail_claim_floor;")
+            .unwrap();
+        drop(after_partial_abort);
+
+        // 3. Nested savepoint DDL + outer `COMMIT` persists every migration and backfill.
+        let outer = connect(&paths).unwrap();
+        outer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        ensure_cancellation_reason_column(&outer).unwrap();
+        ensure_land_batch_schema(&outer).unwrap();
+        crate::preempt::ensure_schema(&outer).unwrap();
+        crate::claims::ensure_schema(&outer).unwrap();
+        crate::overflow::ensure_schema(&outer).unwrap();
+        crate::overflow::record_missing_placement_scopes(&outer).unwrap();
+        crate::local_image::ensure_schema(&outer).unwrap();
+        ensure_gate_environment_schema(&outer).unwrap();
+        ensure_snapshot_indexes(&outer).unwrap();
+        assert!(!outer.is_autocommit());
+        outer.execute_batch("COMMIT").unwrap();
+        drop(outer);
+
+        let verify = connect(&paths).unwrap();
+        assert!(cancellation_reason_column_present(&verify, "main").unwrap());
+        assert!(land_batch_schema_present(&verify).unwrap());
+        assert_eq!(
+            crate::overflow::placement_scopes(&verify, ["check-1"]).unwrap()["check-1"]
+                .allowed_runtimes,
+            Some(vec!["local".to_owned()])
+        );
+        let sample_count: i64 = verify
+            .query_row("SELECT COUNT(*) FROM claim_samples", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sample_count, 1);
+    }
+
+    #[test]
+    fn torn_unlocked_schema_precheck_defers_validation_to_immediate_snapshot() {
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+
+        thread_local! {
+            static ENTERED_LOCK: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+        }
+        fn notify_lock_wait(_attempts: i32) -> bool {
+            ENTERED_LOCK.with(|slot| {
+                if let Some(tx) = slot.borrow_mut().take() {
+                    let _ = tx.send(());
+                }
+            });
+            thread::sleep(Duration::from_millis(2));
+            true
+        }
+
+        let temp = TempDirGuard::new("agcoord-store-641-torn-precheck");
+        let state_dir = temp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let paths = Paths::new(&state_dir);
+        let setup = initialize_native(&paths, &BTreeMap::from([("jobs".to_owned(), 4)])).unwrap();
+        // Stage the exact torn observation a lock-free two-statement reader sees if a
+        // concurrent migration commits between `table_columns("run_claims")` (`[]`) and
+        // `table_columns("claim_samples")` (`[6 columns]`): only `claim_samples` is visible
+        // in the pre-lock snapshot while an active writer holds `BEGIN IMMEDIATE` and
+        // finishes creating `run_claims` before committing.
+        setup
+            .execute_batch(
+                "DROP TABLE run_claims;
+                 DELETE FROM coordinator_meta WHERE key = 'claim_learning_floor';",
+            )
+            .unwrap();
+        drop(setup);
+
+        let writer = connect(&paths).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let reader_paths = paths.clone();
+        let reader = thread::spawn(move || {
+            let conn = connect(&reader_paths).unwrap();
+            ENTERED_LOCK.with(|slot| {
+                *slot.borrow_mut() = Some(entered_tx);
+            });
+            conn.busy_handler(Some(notify_lock_wait)).unwrap();
+            crate::claims::ensure_schema(&conn)
+        });
+
+        // A torn unlocked observation (`runs == []`, `samples == [6 cols]`) must NOT emit
+        // spurious `broker-schema-invalid` on the fast path; it must enter `BEGIN IMMEDIATE`
+        // and wait for the writer's consistent post-commit snapshot.
+        if let Err(wait_err) = entered_rx.recv_timeout(Duration::from_secs(5)) {
+            let early = reader.join().expect("reader panicked");
+            panic!(
+                "reader returned early ({early:?}) instead of acquiring BEGIN IMMEDIATE on torn view: {wait_err}"
+            );
+        }
+
+        writer
+            .execute_batch(
+                "CREATE TABLE run_claims (
+                     run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+                     decision_json TEXT NOT NULL,
+                     environment_json TEXT,
+                     sample_state TEXT NOT NULL DEFAULT 'pending'
+                         CHECK (sample_state IN ('pending', 'recorded', 'discarded')),
+                     publication_authority INTEGER NOT NULL DEFAULT 0
+                         CHECK (publication_authority IN (0, 1))
+                 );
+                 COMMIT;",
+            )
+            .unwrap();
+        drop(writer);
+
+        reader
+            .join()
+            .expect("reader panicked")
+            .expect("claims::ensure_schema must succeed once locked re-check sees valid tables");
+
+        // Conversely, when the consistent locked snapshot itself is partial or malformed,
+        // `ensure_schema` helpers still refuse with `broker-schema-invalid` under the lock.
+        let corrupt = connect(&paths).unwrap();
+        corrupt.execute_batch("DROP TABLE run_claims;").unwrap();
+        assert_eq!(
+            crate::claims::ensure_schema(&corrupt).unwrap_err().code,
+            "broker-schema-invalid"
+        );
+        corrupt
+            .execute_batch(
+                "DROP TABLE overflow_memory_backoff;
+                 CREATE TABLE overflow_memory_backoff (destination TEXT PRIMARY KEY);",
+            )
+            .unwrap();
+        assert_eq!(
+            crate::overflow::ensure_schema(&corrupt).unwrap_err().code,
+            "broker-schema-invalid"
+        );
+        corrupt
+            .execute_batch(
+                "DROP TABLE run_preemptions;
+                 CREATE TABLE run_preemptions (run_id TEXT PRIMARY KEY);",
+            )
+            .unwrap();
+        assert_eq!(
+            crate::preempt::ensure_schema(&corrupt).unwrap_err().code,
+            "broker-schema-invalid"
+        );
     }
 }

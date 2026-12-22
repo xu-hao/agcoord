@@ -180,20 +180,7 @@ const COLUMNS: [&str; 8] = [
     "environment_json",
 ];
 
-/// Create the table, or confirm that the one this spool holds has exactly its columns.  A
-/// spool written by another development build of this table is refused rather than read.
-pub fn ensure_schema(connection: &Connection) -> Result<()> {
-    let mut statement = connection
-        .prepare("PRAGMA table_info(run_preemptions)")
-        .map_err(map_database_error)?;
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(map_database_error)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(map_database_error)?;
-    if columns.is_empty() {
-        return connection.execute_batch(SCHEMA).map_err(map_database_error);
-    }
+fn validate_schema_columns(columns: &[String]) -> Result<()> {
     if columns != COLUMNS {
         return Err(AppError::new(
             "broker-schema-invalid",
@@ -206,6 +193,21 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Create the table, or confirm that the one this spool holds has exactly its columns.  A
+/// spool written by another development build of this table is refused rather than read.
+pub fn ensure_schema(connection: &Connection) -> Result<()> {
+    if crate::store::table_columns(connection, "run_preemptions")? == COLUMNS {
+        return Ok(());
+    }
+    crate::store::with_immediate_transaction(connection, "preempt_upgrade", |connection| {
+        let columns = crate::store::table_columns(connection, "run_preemptions")?;
+        if !columns.is_empty() {
+            return validate_schema_columns(&columns);
+        }
+        connection.execute_batch(SCHEMA).map_err(map_database_error)
+    })
 }
 
 /// Bring the records an earlier owner left behind in line with the rows.

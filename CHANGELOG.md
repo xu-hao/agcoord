@@ -5,6 +5,17 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: concurrent protocol-5 spool openers (such as `agc host upgrade` resuming a drained host
+  while `agc tui` or `agc list` polls the spool in WAL mode) now serialize additive SQLite schema
+  upgrades and backfills (`run_claims`, `claim_samples`, `run_preemptions`, `land_batches`,
+  overflow tables and stage columns, local-image and gate-environment tables, snapshot indexes,
+  and placement-scope backfills) under `BEGIN IMMEDIATE` with a post-lock re-check while keeping
+  steady-state reads lock-free and deferring schema-shape refusals to the consistent locked
+  snapshot, preventing `table run_claims already exists`, duplicate-column races, and torn
+  pre-check errors, while unifying local-image SQLite busy/locked classification under
+  `broker-database-busy`. #641 — Serialize concurrent SQLite schema migrations under
+  `BEGIN IMMEDIATE`.
+
 - Fixed: an unmanaged broker on a host with AGCoord installed no longer probes or runs the
   host's `/usr/libexec/agcoord/agcoord-image` or `agcoord-image-bwrap`. It previously refused
   `--local-image` with `local-image-userns-unavailable` whenever the installed entrypoint
