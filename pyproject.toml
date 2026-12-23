@@ -102,6 +102,7 @@ include = [
   "scripts/check-conformance",
   "scripts/check-plugins.py",
   "scripts/verify-release-candidate",
+  "scripts/verify-release-upgrade",
   "tests/**/*.py",
   "plugin.json",
   ".agents/plugins/marketplace.json",

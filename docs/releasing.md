@@ -277,11 +277,25 @@ version set in step 1; there is no separate setting to move.
 7. Publishing a release requires explicit maintainer authorization; permission to implement,
    test, or land repository work does not authorize it. PyPI and GitHub Releases must carry the
    same release because `pip install agcoord==<version>` and `agc host install --download` or
-   `agc host upgrade --download` depend on both channels. Tag the exact landed release commit
-   `v<version>` and push that tag to `origin`. Before uploading to production PyPI, require both
-   the hosted `CI` workflow on `main` and the hosted `Release` tag workflow to complete green.
-   The tag workflow independently rebuilds the inputs, reruns conformance and
-   `./scripts/verify-release-candidate --tag v<version>`, and uploads a credential-free artifact.
+   `agc host upgrade --download` depend on both channels. Before tagging `v<version>`, dispatch
+   the release-only `Release` workflow against the landed release commit (`gh workflow run
+   release.yml --ref main -f require_pin=true`, adding `-f previous_version=<version>` only when
+   rehearsing an upgrade from a published stable release older than the latest; omit
+   `-f require_pin=true` only when rehearsing an unpinned pre-release branch) and require
+   `native-host-upgrade (ubuntu-24.04)` and `release-candidate` to finish green. Then tag that
+   exact landed release commit `v<version>` and push the tag to `origin`. Before uploading to
+   production PyPI in step 8, require both the hosted `CI` workflow on `main` and the hosted
+   `Release` tag workflow (including `native-host-upgrade (ubuntu-24.04)`) to complete green.
+   Ordinary pull-request and push `CI` runs test a fresh host install and never run the
+   release upgrade gate. On `workflow_dispatch` and `v*` tags alike, `Release` independently
+   rebuilds the inputs, reruns conformance, rehearses the real Ubuntu 24.04 managed-host upgrade
+   (`scripts/verify-release-upgrade`) from the previous published stable PyPI wheel and GitHub
+   Release host bundle over populated spool history while concurrently polling `agc list` and
+   `agcoord-broker inspect` (following the cross-line pre-drain sequence when `major.minor`
+   changes and the within-line upgrade sequence otherwise, and requiring exact shipped-pin
+   verification on `v*` tags), runs `./scripts/verify-release-candidate` (with
+   `--tag v<version>` on tag pushes), and blocks `release-candidate` bundle assembly whenever
+   `native-host-upgrade` fails.
 8. Upload the exact wheel and sdist named in `release-manifest.json` from `dist/release` to
    production PyPI with Twine. Twine reads an owner-only `~/.pypirc` and a project-scoped token;
    never put credentials in the repository, command line, workflow, or long-lived environment.
