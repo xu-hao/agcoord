@@ -254,7 +254,7 @@ the caller's environment has installed therefore never reaches a test.
 
 | Group | How it runs | What reruns it |
 | --- | --- | --- |
-| Pure Python modules | In a Bubblewrap sandbox that shows the module, what it imports, `src/agcoord`, and the bundles its override names. | A change to any of those files, `pyproject.toml`, the interpreter, an installed package version, or the host's system programs. |
+| Pure Python modules | In a Bubblewrap sandbox that shows the module, what it imports, `src/agcoord`, and the bundles its override names. | A change to any of those files, the module's pytest settings, the interpreter, an installed package version, or the host's system programs. |
 | Native-broker modules, which select the `broker` bundle | The same sandbox, with the staged broker binaries in it. | The same, or a Rust change that alters a staged binary. |
 | Host modules, declared `telescoped = false` | Ordinary pytest on the host, one after another, with its Docker socket, nested namespaces, `.git`, and toolchain. | They run every time. |
 
@@ -272,10 +272,11 @@ first gate reuses what an earlier branch proved. Deleting the directory only cos
 reuse; `--cache-dir` names another one, and `--force` reruns every test. The report names the
 modules it executed and the ones it reused, and prints the counts.
 
-On a host where Bubblewrap is missing or cannot create namespaces, such as a GitHub-hosted Ubuntu
-runner, the runner says so and runs every test as one plain serial pytest session, as `--plain`
-does anywhere. CI's `test` job runs `python -m pytest` directly on each supported Python version.
-Either way the same tests run; only parallelism and reuse are lost.
+On a host where Bubblewrap is missing or cannot create namespaces, the runner says so and runs
+every test as one plain serial pytest session, as `--plain` does anywhere. The same tests run;
+only parallelism and reuse are lost. CI runs the suite without a saved cache: its `test` job on
+each supported Python version, and its conformance step on Ubuntu 24.04, whose policy for
+unprivileged user namespaces can call for the plain session.
 
 The opt-in native tests (`real_cgroup_*`, block I/O, and the real ext4 project quota) return
 without exercising anything unless their variables are set, in the gate and in CI alike;

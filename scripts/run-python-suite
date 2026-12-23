@@ -263,7 +263,8 @@ def audit(result: dict[str, Any]) -> list[str]:
     skipped = Counter(
         unit["file"]
         for unit in result["units"]
-        if unit["route"] == "scoped" and unit["result_status"] == "skipped"
+        if unit["route"] == "scoped"
+        and any((phase["skip_reason"] or {}).get("kind") == "skip" for phase in unit["reports"])
     )
     problems += [
         f"{file}: {count} tests skipped inside the sandbox; declare them telescoped = false in "
