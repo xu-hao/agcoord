@@ -276,6 +276,16 @@ first gate reuses what an earlier branch proved. Deleting the directory only cos
 reuse; `--cache-dir` names another one, and `--force` reruns every test. The report names the
 modules it executed and the ones it reused, and prints the counts.
 
+Measured on one shared host with a claim of four CPUs, broker build included, when the suite was
+adopted:
+
+| Run | Time | Tests executed | Results reused |
+| --- | --- | --- | --- |
+| One plain serial pytest session, before | 1,013 s | 1,565 | 0 |
+| No cached result | 520 s | 1,573 | 0 |
+| Nothing changed | 192 s | 155, all on the host | 1,418 |
+| A comment added to a Rust source file | 340 s | 1,085 | 488 |
+
 On a host where Bubblewrap is missing or cannot create namespaces, the runner says so and runs
 every test as one plain serial pytest session, as `--plain` does anywhere. The same tests run;
 only parallelism and reuse are lost. CI runs the suite without a saved cache: its `test` job on
