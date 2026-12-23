@@ -509,6 +509,43 @@ jobs:
           fi
           agc log "$(jq -er '.run_id' img-bwrap-ro.json)" | grep -qx 'PTY_ENFORCE_OK'
 
+          # Both installed entrypoints let a job write only its batch attribution file in /run/agcoord,
+          # with a writable and with a read-only root.
+          attribution_root=$(mktemp -d "$RUNNER_TEMP/agcoord-attribution.XXXXXX")
+          trap 'rm -rf -- "$probe_repo" "$probe_repo_nonroot" "$fake_bin" "$attribution_root"' EXIT
+          mkdir -p "$attribution_root/rootfs/run/shipped" "$attribution_root/workspace"
+          tar -C "$attribution_root/rootfs" -xf "$fake_bin/rootfs.tar"
+          printf shipped >"$attribution_root/rootfs/run/shipped/file"
+          ln -s shipped/file "$attribution_root/rootfs/run/shipped-link"
+          cp tests/sandbox_attribution_probe.py "$attribution_root/workspace/probe.py"
+          for case in "agcoord-image" "agcoord-image read-only-root" \
+                      "agcoord-image-bwrap" "agcoord-image-bwrap read-only-root"; do
+              read -r entry root_mode <<<"$case"
+              options=()
+              if [[ "$entry" == agcoord-image-bwrap ]]; then options+=(--bwrap); fi
+              if [[ -n "$root_mode" ]]; then options+=(--read-only-rootfs); fi
+              agc --json run --checkout "$probe_repo" --label "attribution file in $case" \
+                -- /bin/sh -c '
+                  set -eu
+                  root=$1; entry=$2; root_mode=$3; shift 3
+                  mkdir "$TMPDIR/gate" "$TMPDIR/attribution"
+                  : >"$TMPDIR/attribution/receipt.json"
+                  "/usr/libexec/agcoord/$entry" --rootfs "$root/rootfs" --workspace "$root/workspace" \
+                    --scratch "$TMPDIR/gate" --uid 0 --gid 0 --chdir /workspace "$@" \
+                    --batch-attribution-file "$TMPDIR/attribution/receipt.json" \
+                    --env AGCOORD_BATCH_ATTRIBUTION_FILE=/run/agcoord/batch-attribution.json \
+                    -- /usr/bin/python3 -S -I /workspace/probe.py $root_mode
+                  test "$(cat "$TMPDIR/attribution/receipt.json")" = receipt
+                ' _ "$attribution_root" "$entry" "$root_mode" "${options[@]}" >img-attribution.json || true
+              if ! jq -e '.status == "passed"' img-attribution.json >/dev/null; then
+                  cat img-attribution.json >&2
+                  jq -r '.run_id // empty' img-attribution.json | xargs -r agc log >&2 || true
+                  sudo dmesg | grep -iE 'apparmor|agcoord|bwrap' | tail -n 80 >&2 || true
+                  exit 1
+              fi
+              agc log "$(jq -er '.run_id' img-attribution.json)" | grep -qx 'ATTRIBUTION_OK'
+          done
+
           # 3. Host opt-in OFF again: disable and confirm removal.
           drain2_json=$(agc --json drain --state-dir "$state" --reason "disable local-image bwrap")
           drain2_id=$(jq -er '.drain_id' <<<"$drain2_json")
