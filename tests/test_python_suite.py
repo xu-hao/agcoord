@@ -359,7 +359,7 @@ def _run_admitted(
         return row if row["status"] not in ("queued", "running") else None
 
     row = wait_for(finished, "the admitted suite did not finish", timeout=300)
-    return row["exit_code"], Path(row["log_path"]).read_text(encoding="utf-8")
+    return row["exit_status"], client.read_log(run_id)["text"]
 
 
 @needs_bubblewrap
