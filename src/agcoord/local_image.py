@@ -68,6 +68,15 @@ RUNTIME_DIR = "/run/agcoord"
 BATCH_ATTRIBUTION_MOUNT = f"{RUNTIME_DIR}/batch-attribution.json"
 EXIT_UNAVAILABLE = 125
 _MAX_SYMLINK_HOPS = 40
+_EXCLUDED_WRITABLE_HOME_PREFIXES = (
+    WORKSPACE,
+    "/tmp",
+    "/var/tmp",
+    CACHE_DIR,
+    "/dev",
+    "/proc",
+    "/sys",
+)
 
 
 def _resolve_in_rootfs(root: Path, relpath: str) -> tuple[Path | None, os.stat_result | None]:
@@ -371,6 +380,119 @@ def _sandbox_environment_and_chdir(
     return uid, gid, environment, chdir
 
 
+def _writable_home_rel_path(raw_home: str | None) -> str | None:
+    """Return normalized rootfs-relative ``$HOME`` when eligible for a writable mount."""
+    if raw_home is None or not raw_home.startswith("/") or "\0" in raw_home:
+        return None
+    if any(seg in (".", "..") for seg in raw_home.split("/")):
+        return None
+    segments = [seg for seg in raw_home.split("/") if seg]
+    if not segments:
+        return None
+    rel = "/".join(segments)
+    normalized = f"/{rel}"
+    if any(
+        normalized == prefix or normalized.startswith(f"{prefix}/")
+        for prefix in _EXCLUDED_WRITABLE_HOME_PREFIXES
+    ):
+        return None
+    return rel
+
+
+def _inspect_rootfs_dir_prefix(rootfs: Path, rel_path: str) -> tuple[list[str], int]:
+    """Verify ``rel_path`` has no symlink/non-dir segments in ``rootfs`` and return existing depth."""
+    segments = [seg for seg in rel_path.split("/") if seg]
+    current = rootfs
+    for idx, seg in enumerate(segments):
+        candidate = current / seg
+        try:
+            details = os.lstat(candidate)
+        except FileNotFoundError:
+            return segments, idx
+        except OSError as exc:
+            raise StepFailed("enter", f"cannot inspect image rootfs /{rel_path}: {exc}") from exc
+        if stat.S_ISLNK(details.st_mode) or not stat.S_ISDIR(details.st_mode):
+            raise StepFailed(
+                "enter",
+                f"image rootfs /{rel_path} has non-directory or symlink component {seg!r}",
+            )
+        current = candidate
+    return segments, len(segments)
+
+
+def _bwrap_read_only_writable_mounts(rootfs: Path, home_rel: str | None) -> list[str]:
+    """Build Bubblewrap writable ``$HOME`` and ``/var/tmp`` arguments under ``--ro-bind rootfs /``."""
+    targets: list[tuple[str, str]] = []
+    if home_rel is not None:
+        targets.append((home_rel, "0755"))
+    targets.append(("var/tmp", "01777"))
+
+    direct: list[tuple[str, str]] = []
+    by_ancestor: dict[str, list[tuple[list[str], str]]] = {}
+    mounted_exact: set[str] = set()
+
+    for rel_path, perms in targets:
+        segments, depth = _inspect_rootfs_dir_prefix(rootfs, rel_path)
+        if depth == len(segments):
+            direct.append((rel_path, perms))
+            mounted_exact.add(rel_path)
+            continue
+        if depth == 0:
+            raise StepFailed(
+                "enter",
+                f"image rootfs /{segments[0]} is missing for writable /{rel_path}",
+            )
+        anc_rel = "/".join(segments[:depth])
+        if anc_rel in mounted_exact:
+            # Ancestor itself (e.g. HOME=/var) is already mounted as a writable tmpfs.
+            direct.append((rel_path, perms))
+            continue
+        by_ancestor.setdefault(anc_rel, []).append((segments[depth:], perms))
+
+    arguments: list[str] = []
+    # Reconstruct read-only ancestors shallowest-first before direct tmpfs mounts so re-binding
+    # existing sibling entries never shadows a direct writable target or deeper ancestor.
+    for anc_rel in sorted(by_ancestor, key=lambda path: (path.count("/"), path)):
+        children = by_ancestor[anc_rel]
+        anc_host = rootfs / anc_rel
+        arguments.extend(["--tmpfs", f"/{anc_rel}"])
+        with os.scandir(anc_host) as scan:
+            entries = sorted(scan, key=lambda entry: entry.name)
+        for entry in entries:
+            dest = f"/{anc_rel}/{entry.name}"
+            if entry.is_symlink():
+                arguments.extend(["--symlink", os.readlink(entry.path), dest])
+            else:
+                arguments.extend(["--ro-bind", entry.path, dest])
+        created_intermediaries: set[str] = set()
+        for missing_segments, perms in children:
+            cur = anc_rel
+            for seg in missing_segments[:-1]:
+                cur = f"{cur}/{seg}"
+                if cur not in created_intermediaries:
+                    arguments.extend(["--dir", f"/{cur}"])
+                    created_intermediaries.add(cur)
+            leaf = f"{cur}/{missing_segments[-1]}"
+            arguments.extend(["--dir", f"/{leaf}", "--perms", perms, "--tmpfs", f"/{leaf}"])
+        arguments.extend(["--remount-ro", f"/{anc_rel}"])
+
+    emitted_direct: list[str] = []
+    for rel_path, perms in sorted(direct, key=lambda item: (item[0].count("/"), item[0])):
+        if any(rel_path.startswith(f"{parent}/") for parent in emitted_direct):
+            parent = max(
+                (p for p in emitted_direct if rel_path.startswith(f"{p}/")),
+                key=len,
+            )
+            cur = parent
+            for seg in rel_path[len(parent) + 1 :].split("/"):
+                cur = f"{cur}/{seg}"
+                arguments.extend(["--dir", f"/{cur}"])
+        arguments.extend(["--perms", perms, "--tmpfs", f"/{rel_path}"])
+        emitted_direct.append(rel_path)
+
+    return arguments
+
+
 def agcoord_image_command(
     rootfs: Path,
     record: Mapping[str, object],
@@ -384,6 +506,7 @@ def agcoord_image_command(
     batch_attribution_file: Path | None = None,
     image_bin: str | None = None,
     use_bwrap: bool = False,
+    read_only_rootfs: bool = False,
     json_status_fd: int | None = None,
 ) -> list[str]:
     """Build the strict ``agcoord-image`` command line that runs ``command`` inside overlayfs."""
@@ -412,6 +535,8 @@ def agcoord_image_command(
         arguments.extend(["--json-status-fd", str(json_status_fd)])
     if use_bwrap:
         arguments.append("--bwrap")
+    if read_only_rootfs:
+        arguments.append("--read-only-rootfs")
     if state_dir is not None:
         state_resolved = state_dir.resolve()
         if state_resolved == workspace_resolved:
@@ -441,6 +566,7 @@ def sandbox_command(
     cache_mounts: Mapping[str, Path] | None = None,
     batch_attribution_file: Path | None = None,
     bwrap: str = BWRAP,
+    read_only_rootfs: bool = False,
     json_status_fd: int | None = None,
 ) -> list[str]:
     """Build the Bubblewrap command line that runs ``command`` inside ``rootfs``."""
@@ -475,6 +601,9 @@ def sandbox_command(
             "/sys",
         ]
     )
+    if read_only_rootfs:
+        home_rel = _writable_home_rel_path(environment.get("HOME"))
+        arguments.extend(_bwrap_read_only_writable_mounts(rootfs, home_rel))
     for host_file in ("/etc/resolv.conf", "/etc/hosts"):
         if Path(host_file).is_file():
             arguments.extend(["--ro-bind-try", host_file, host_file])
@@ -897,6 +1026,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 batch_attribution_file=attribution,
                                 image_bin=runner_bin,
                                 use_bwrap=options.bwrap,
+                                read_only_rootfs=config.read_only_rootfs,
                                 json_status_fd=status_w,
                             )
                         else:
@@ -911,6 +1041,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 cache_mounts=cache_mounts,
                                 batch_attribution_file=attribution,
                                 bwrap=runner_bin,
+                                read_only_rootfs=config.read_only_rootfs,
                                 json_status_fd=status_w,
                             )
                     except BaseException:

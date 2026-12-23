@@ -293,6 +293,7 @@ jobs:
               for b in /bin/sh /usr/bin/true /bin/true /usr/bin/cp /bin/cp /usr/bin/mv /bin/mv /usr/bin/rm /bin/rm /usr/bin/touch /bin/touch /usr/bin/cat /bin/cat /usr/bin/head /bin/head /usr/bin/grep /bin/grep /usr/bin/unshare /usr/bin/bwrap; do
                   [[ -x "$b" ]] && copy_bin "$b" "$b" || true
               done
+              printf 'export CI_ROOT_PROFILE=1\n' >"$root/root/.profile"
               py_bin=$(readlink -f /usr/bin/python3)
               copy_bin "$py_bin" "$py_bin"
               if [[ "$py_bin" != /usr/bin/python3 ]]; then
@@ -455,7 +456,61 @@ jobs:
           fi
           agc log "$(jq -er '.run_id' img-bwrap-on.json)" | grep -qx 'PTY_ENFORCE_OK'
 
-          # Both installed entrypoints let a job write only its batch attribution file in /run/agcoord.
+          # Opt-in read_only_rootfs=true enforces EROFS on /, /opt, /usr/local, /etc while keeping
+          # /workspace, /tmp, /var/tmp, /cache/pip, $HOME (preserving dotfiles via copy-up), and nested bwrap working.
+          cat >"$probe_repo/.agcoord/overflow.json" <<'OVFRO'
+          {"image": "toolchain:probe", "caches": ["pip"], "read_only_rootfs": true}
+          OVFRO
+          git -C "$probe_repo" add .agcoord/overflow.json
+          git -C "$probe_repo" commit -qm "enable read_only_rootfs"
+          agc --json run --checkout "$probe_repo" --local-image --label "plain agcoord-image read-only rootfs" \
+            -- /bin/sh -c '
+              set -eu
+              grep -E "^[^ ]+ / [^ ]+ (ro,|.*,ro,|.*,ro$)" /proc/mounts
+              if touch /ro-root 2>/dev/null; then exit 1; fi
+              if touch /opt/ro-opt 2>/dev/null; then exit 1; fi
+              if touch /usr/local/bin/ro-usrlocal 2>/dev/null; then exit 1; fi
+              if touch /etc/ro-etc 2>/dev/null; then exit 1; fi
+              if touch /cache/ro-cache-root 2>/dev/null; then exit 1; fi
+              grep -qx "export CI_ROOT_PROFILE=1" "$HOME/.profile"
+              printf "export CI_COPIED_UP=1\n" >>"$HOME/.profile"
+              touch "$HOME/ro-home-ok" /var/tmp/ro-vartmp-ok /tmp/ro-tmp-ok /workspace/ro-ws-ok /cache/pip/ro-cache-ok
+              test ! -e /tmp/ro-vartmp-ok
+              /usr/bin/python3 -S -I /usr/local/bin/pty_probe.py "$1"
+            ' _ "$host_devpts_dev" >img-plain-ro.json || true
+          if ! jq -e '.status == "passed" and .local_image == true' img-plain-ro.json >/dev/null; then
+              cat img-plain-ro.json >&2
+              jq -r '.run_id // empty' img-plain-ro.json | xargs -r agc log >&2 || true
+              sudo dmesg | grep -iE 'apparmor|agcoord|bwrap' | tail -n 80 >&2 || true
+              exit 1
+          fi
+          agc log "$(jq -er '.run_id' img-plain-ro.json)" | grep -qx 'PTY_ENFORCE_OK'
+          agc --json run --checkout "$probe_repo" --local-image --require-capability bwrap --label "opted-in read-only rootfs with bwrap" \
+            -- /bin/sh -c '
+              set -eu
+              grep -E "^[^ ]+ / [^ ]+ (ro,|.*,ro,|.*,ro$)" /proc/mounts
+              if touch /ro-root 2>/dev/null; then exit 1; fi
+              if touch /opt/ro-opt 2>/dev/null; then exit 1; fi
+              if touch /usr/local/bin/ro-usrlocal 2>/dev/null; then exit 1; fi
+              if touch /etc/ro-etc 2>/dev/null; then exit 1; fi
+              grep -qx "export CI_ROOT_PROFILE=1" "$HOME/.profile"
+              if grep -qx "export CI_COPIED_UP=1" "$HOME/.profile"; then exit 1; fi
+              test -f /cache/pip/ro-cache-ok
+              touch "$HOME/ro-home-ok" /var/tmp/ro-vartmp-ok /tmp/ro-tmp-ok /workspace/ro-ws-ok /cache/pip/ro-cache-bwrap-ok
+              test ! -e /tmp/ro-vartmp-ok
+              /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true
+              /usr/bin/python3 -S -I /usr/local/bin/pty_probe.py "$1"
+            ' _ "$host_devpts_dev" >img-bwrap-ro.json || true
+          if ! jq -e '.status == "passed" and .local_image == true' img-bwrap-ro.json >/dev/null; then
+              cat img-bwrap-ro.json >&2
+              jq -r '.run_id // empty' img-bwrap-ro.json | xargs -r agc log >&2 || true
+              sudo dmesg | grep -iE 'apparmor|agcoord|bwrap' | tail -n 80 >&2 || true
+              exit 1
+          fi
+          agc log "$(jq -er '.run_id' img-bwrap-ro.json)" | grep -qx 'PTY_ENFORCE_OK'
+
+          # Both installed entrypoints let a job write only its batch attribution file in /run/agcoord,
+          # with a writable and with a read-only root.
           attribution_root=$(mktemp -d "$RUNNER_TEMP/agcoord-attribution.XXXXXX")
           trap 'rm -rf -- "$probe_repo" "$probe_repo_nonroot" "$fake_bin" "$attribution_root"' EXIT
           mkdir -p "$attribution_root/rootfs/run/shipped" "$attribution_root/workspace"
@@ -463,22 +518,25 @@ jobs:
           printf shipped >"$attribution_root/rootfs/run/shipped/file"
           ln -s shipped/file "$attribution_root/rootfs/run/shipped-link"
           cp tests/sandbox_attribution_probe.py "$attribution_root/workspace/probe.py"
-          for entry in agcoord-image agcoord-image-bwrap; do
-              nested=()
-              if [[ "$entry" == agcoord-image-bwrap ]]; then nested=(--bwrap); fi
-              agc --json run --checkout "$probe_repo" --label "attribution file in $entry" \
+          for case in "agcoord-image" "agcoord-image read-only-root" \
+                      "agcoord-image-bwrap" "agcoord-image-bwrap read-only-root"; do
+              read -r entry root_mode <<<"$case"
+              options=()
+              if [[ "$entry" == agcoord-image-bwrap ]]; then options+=(--bwrap); fi
+              if [[ -n "$root_mode" ]]; then options+=(--read-only-rootfs); fi
+              agc --json run --checkout "$probe_repo" --label "attribution file in $case" \
                 -- /bin/sh -c '
                   set -eu
-                  root=$1; entry=$2; shift 2
+                  root=$1; entry=$2; root_mode=$3; shift 3
                   mkdir "$TMPDIR/gate" "$TMPDIR/attribution"
                   : >"$TMPDIR/attribution/receipt.json"
                   "/usr/libexec/agcoord/$entry" --rootfs "$root/rootfs" --workspace "$root/workspace" \
                     --scratch "$TMPDIR/gate" --uid 0 --gid 0 --chdir /workspace "$@" \
                     --batch-attribution-file "$TMPDIR/attribution/receipt.json" \
                     --env AGCOORD_BATCH_ATTRIBUTION_FILE=/run/agcoord/batch-attribution.json \
-                    -- /usr/bin/python3 -S -I /workspace/probe.py
+                    -- /usr/bin/python3 -S -I /workspace/probe.py $root_mode
                   test "$(cat "$TMPDIR/attribution/receipt.json")" = receipt
-                ' _ "$attribution_root" "$entry" "${nested[@]}" >img-attribution.json || true
+                ' _ "$attribution_root" "$entry" "$root_mode" "${options[@]}" >img-attribution.json || true
               if ! jq -e '.status == "passed"' img-attribution.json >/dev/null; then
                   cat img-attribution.json >&2
                   jq -r '.run_id // empty' img-attribution.json | xargs -r agc log >&2 || true

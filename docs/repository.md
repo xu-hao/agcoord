@@ -85,7 +85,9 @@ locally. Inside the image, `PATH` and `HOME` always come from the image (even if
 `project-quota`) is required for `/tmp`. If `.agcoord/overflow.json` also declares
 `"caches": ["pip", ...]`, local-image checks and gates reuse repository-scoped `/cache/NAME`
 directories across worktrees, `full`, and `land` (while distinct repositories remain isolated),
-and overflow pools start with empty writable `/cache/NAME` directories. Two queued local-image
+and overflow pools start with empty writable `/cache/NAME` directories; if it declares
+`"read_only_rootfs": true`, local-image runs mount `/` read-only (`EROFS` on image paths while
+keeping `/workspace`, `/tmp`, `/var/tmp`, `/cache/NAME`, and `$HOME` writable). Two queued local-image
 lands batch whenever their declared `[gate] environment` values match (excluding `PATH` and
 `HOME`), even from different worktrees and shells. Pass `--no-local-image` to run a single
 `agc run`, `agc full`, or `agc land` natively (for example, a check that talks to a host daemon),

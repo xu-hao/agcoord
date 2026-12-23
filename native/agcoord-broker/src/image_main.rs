@@ -33,6 +33,15 @@ const CACHE_MOUNT: &str = "/cache";
 /// Read-only sandbox directory, relative to the root, for files AGCoord provides to a job.
 const RUNTIME_DIR: &str = "run/agcoord";
 const BATCH_ATTRIBUTION_NAME: &str = "batch-attribution.json";
+const EXCLUDED_WRITABLE_HOME_PREFIXES: &[&str] = &[
+    WORKSPACE_MOUNT,
+    "/tmp",
+    "/var/tmp",
+    CACHE_MOUNT,
+    "/dev",
+    "/proc",
+    "/sys",
+];
 
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 const PR_CAPBSET_DROP: libc::c_int = 24;
@@ -90,6 +99,7 @@ struct Config {
     json_status_fd: Option<RawFd>,
     die_with_parent: bool,
     enable_bwrap: bool,
+    read_only_rootfs: bool,
     probe_only: bool,
     nested_bwrap_dir: PathBuf,
     command: Vec<String>,
@@ -376,6 +386,7 @@ fn parse_args_for_exe(args: &[String], exe_path: &Path) -> Result<Option<Config>
     let mut json_status_fd: Option<RawFd> = None;
     let mut die_with_parent = false;
     let mut enable_bwrap = false;
+    let mut read_only_rootfs = false;
     let mut probe_only = false;
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut nested_bwrap_dir: Option<PathBuf> = None;
@@ -501,6 +512,7 @@ fn parse_args_for_exe(args: &[String], exe_path: &Path) -> Result<Option<Config>
             }
             "--die-with-parent" => die_with_parent = true,
             "--bwrap" => enable_bwrap = true,
+            "--read-only-rootfs" => read_only_rootfs = true,
             "--probe" => probe_only = true,
             "--nested-bwrap-dir" => {
                 #[cfg(not(debug_assertions))]
@@ -578,10 +590,96 @@ fn parse_args_for_exe(args: &[String], exe_path: &Path) -> Result<Option<Config>
         json_status_fd,
         die_with_parent,
         enable_bwrap,
+        read_only_rootfs,
         probe_only,
         nested_bwrap_dir: resolved_nested_bwrap_dir,
         command,
     }))
+}
+
+fn classify_writable_home_rel(raw_home: Option<&str>) -> Option<String> {
+    let raw = raw_home?;
+    if !raw.starts_with('/') || raw.contains('\0') {
+        return None;
+    }
+    if raw.split('/').any(|seg| seg == "." || seg == "..") {
+        return None;
+    }
+    let segments: Vec<&str> = raw.split('/').filter(|seg| !seg.is_empty()).collect();
+    if segments.is_empty() {
+        return None;
+    }
+    let rel = segments.join("/");
+    let normalized = format!("/{rel}");
+    if EXCLUDED_WRITABLE_HOME_PREFIXES
+        .iter()
+        .any(|prefix| normalized == *prefix || normalized.starts_with(&format!("{prefix}/")))
+    {
+        return None;
+    }
+    Some(rel)
+}
+
+fn inspect_host_rootfs_dir(rootfs_fd: RawFd, rel: &str) -> Result<Option<(OwnedFd, u32)>, String> {
+    let segments: Vec<&str> = rel
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segments.is_empty() || segments.contains(&"..") {
+        return Err(format!("invalid HOME relative path {rel:?}"));
+    }
+    let mut current: Option<OwnedFd> = None;
+    let mut last_mode: u32 = 0o755;
+    for seg in &segments {
+        let base = current.as_ref().map_or(rootfs_fd, AsRawFd::as_raw_fd);
+        let c_seg = cstr(seg)?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: inspecting direct child entry without following symlinks.
+        if unsafe { libc::fstatat(base, c_seg.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(format!("cannot inspect /{rel} ({seg}) in rootfs: {err}"));
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
+            return Err(format!("symlink along HOME path refused at /{rel} ({seg})"));
+        }
+        if ftype != libc::S_IFDIR {
+            return Err(format!(
+                "non-directory along HOME path refused at /{rel} ({seg})"
+            ));
+        }
+        // SAFETY: `base` is valid and `c_seg` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                base,
+                c_seg.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(errno_err(&format!("openat rootfs /{rel} ({seg})")));
+        }
+        let mut st2: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st2) } != 0 {
+            unsafe { libc::close(fd) };
+            return Err(errno_err(&format!("fstat rootfs /{rel} ({seg})")));
+        }
+        if (st2.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || st2.st_dev != st.st_dev
+            || st2.st_ino != st.st_ino
+        {
+            unsafe { libc::close(fd) };
+            return Err(format!(
+                "rootfs HOME path /{rel} ({seg}) changed or is not a real directory"
+            ));
+        }
+        last_mode = (st2.st_mode & 0o0777) | 0o700;
+        current = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+    Ok(Some((current.expect("non-empty segments"), last_mode)))
 }
 
 fn cstr(value: &str) -> Result<CString, String> {
@@ -1496,6 +1594,90 @@ fn setup_and_exec_child(
         fail(e);
     }
 
+    // When read-only rootfs is enabled and $HOME is a non-excluded absolute normalized path,
+    // mount a single-level copy-up overlayfs backed by the host unpacked rootfs (never stacking
+    // overlayfs on /newroot overlayfs) or a fresh writable directory from the pivot tmpfs.
+    if config.read_only_rootfs
+        && let Some(home_rel) =
+            classify_writable_home_rel(config.env.get("HOME").map(String::as_str))
+    {
+        match inspect_host_rootfs_dir(host_fds.rootfs.as_raw_fd(), &home_rel) {
+            Ok(Some((host_home_fd, home_mode))) => {
+                for d in ["/tmp-home-upper", "/tmp-home-work"] {
+                    if let Err(err) = fs::create_dir(d) {
+                        fail(format!("mkdir {d} failed: {err}"));
+                    }
+                }
+                if let Err(err) =
+                    fs::set_permissions("/tmp-home-upper", fs::Permissions::from_mode(home_mode))
+                {
+                    fail(format!("chmod /tmp-home-upper failed: {err}"));
+                }
+                let dst_home_fd =
+                    match openat_dir_or_create(newroot_fd.as_raw_fd(), &home_rel, false) {
+                        Ok(fd) => fd,
+                        Err(e) => fail(format!("open HOME /{home_rel} failed: {e}")),
+                    };
+                let home_lower = format!("/proc/self/fd/{}", host_home_fd.as_raw_fd());
+                let home_overlay_opts = format!(
+                    "lowerdir={home_lower},upperdir=/tmp-home-upper,workdir=/tmp-home-work,userxattr"
+                );
+                if let Err(err) = mount_raw(
+                    Some(&CStrPath::from_str("overlay").unwrap()),
+                    &CStrPath::from_fd(dst_home_fd.as_raw_fd()),
+                    Some(&CStrPath::from_str("overlay").unwrap()),
+                    libc::MS_NOSUID | libc::MS_NODEV,
+                    Some(&CStrPath::from_str(&home_overlay_opts).unwrap_or_else(|e| fail(e))),
+                ) {
+                    fail(format!(
+                        "mount HOME overlayfs at /{home_rel} failed ({home_overlay_opts}): {err}"
+                    ));
+                }
+            }
+            Ok(None) => {
+                if let Err(err) = fs::create_dir("/tmp-home") {
+                    fail(format!("mkdir /tmp-home failed: {err}"));
+                }
+                if let Err(err) =
+                    fs::set_permissions("/tmp-home", fs::Permissions::from_mode(0o755))
+                {
+                    fail(format!("chmod /tmp-home failed: {err}"));
+                }
+                let tmp_home_fd = match open_path_fd(Path::new("/tmp-home"), false) {
+                    Ok(fd) => fd,
+                    Err(e) => fail(e),
+                };
+                let dst_home_fd =
+                    match openat_dir_or_create(newroot_fd.as_raw_fd(), &home_rel, true) {
+                        Ok(fd) => fd,
+                        Err(e) => fail(format!("prepare HOME /{home_rel} failed: {e}")),
+                    };
+                if let Err(err) = mount_raw(
+                    Some(&CStrPath::from_fd(tmp_home_fd.as_raw_fd())),
+                    &CStrPath::from_fd(dst_home_fd.as_raw_fd()),
+                    None,
+                    libc::MS_SILENT | libc::MS_BIND,
+                    None,
+                ) {
+                    fail(format!("bind HOME /{home_rel} failed: {err}"));
+                }
+                let verify_home_fd =
+                    match openat_dir_or_create(newroot_fd.as_raw_fd(), &home_rel, false) {
+                        Ok(fd) => fd,
+                        Err(e) => fail(e),
+                    };
+                if let Err(e) = verify_same_inode(
+                    tmp_home_fd.as_raw_fd(),
+                    verify_home_fd.as_raw_fd(),
+                    &format!("/{home_rel}"),
+                ) {
+                    fail(e);
+                }
+            }
+            Err(e) => fail(e),
+        }
+    }
+
     // Bind /etc/resolv.conf and /etc/hosts read-only if available on host.
     for (rel, opt_fd) in [
         ("etc/resolv.conf", &host_fds.resolv_conf),
@@ -1549,6 +1731,44 @@ fn setup_and_exec_child(
         "/tmp",
     ) {
         fail(e);
+    }
+
+    if config.read_only_rootfs {
+        if let Err(err) = fs::create_dir("/tmp-vartmp") {
+            fail(format!("mkdir /tmp-vartmp failed: {err}"));
+        }
+        if let Err(err) = fs::set_permissions("/tmp-vartmp", fs::Permissions::from_mode(0o1777)) {
+            fail(format!("chmod /tmp-vartmp failed: {err}"));
+        }
+        let vartmp_src_fd = match open_path_fd(Path::new("/tmp-vartmp"), false) {
+            Ok(fd) => fd,
+            Err(e) => fail(e),
+        };
+        let new_vartmp_fd = match openat_dir_or_create(newroot_fd.as_raw_fd(), "var/tmp", true) {
+            Ok(fd) => fd,
+            Err(e) => fail(format!("prepare /var/tmp failed: {e}")),
+        };
+        if let Err(err) = mount_raw(
+            Some(&CStrPath::from_fd(vartmp_src_fd.as_raw_fd())),
+            &CStrPath::from_fd(new_vartmp_fd.as_raw_fd()),
+            None,
+            libc::MS_SILENT | libc::MS_BIND,
+            None,
+        ) {
+            fail(format!("bind /var/tmp failed: {err}"));
+        }
+        let verify_vartmp_fd = match openat_dir_or_create(newroot_fd.as_raw_fd(), "var/tmp", false)
+        {
+            Ok(fd) => fd,
+            Err(e) => fail(e),
+        };
+        if let Err(e) = verify_same_inode(
+            vartmp_src_fd.as_raw_fd(),
+            verify_vartmp_fd.as_raw_fd(),
+            "/var/tmp",
+        ) {
+            fail(e);
+        }
     }
 
     // Bind workspace to /workspace and mask .git plus any declared internal subtrees (e.g. state dir).
@@ -1808,6 +2028,11 @@ fn setup_and_exec_child(
         if let Err(e) = make_ro(new_usr_bin_fd.as_raw_fd(), "/newroot/usr/bin", false, false) {
             fail(e);
         }
+        if config.read_only_rootfs
+            && let Err(e) = make_ro(new_usr_fd.as_raw_fd(), "/newroot/usr", false, false)
+        {
+            fail(e);
+        }
         let mut bw_st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe {
             libc::fstatat(
@@ -1821,6 +2046,12 @@ fn setup_and_exec_child(
         {
             fail("/usr/bin/bwrap missing from mounted nested-bwrap overlay".to_owned());
         }
+    }
+
+    if config.read_only_rootfs
+        && let Err(e) = make_ro(newroot_fd.as_raw_fd(), "/newroot", false, false)
+    {
+        fail(e);
     }
 
     drop(newroot_fd);
@@ -3526,6 +3757,223 @@ mod tests {
         symlink(&target, dir.join("setgroups")).expect("symlink setgroups");
         assert!(ensure_setgroups_denied_via_proc_fd(mock_fd.as_raw_fd(), true).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_accepts_read_only_rootfs_for_plain_and_bwrap_entrypoints() {
+        let dir = env::temp_dir().join(format!("agcoord-img-ro-parse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (rootfs, workspace, scratch) = mk_fixture(&dir);
+        let nested = dir.join("nested-bwrap");
+        fs::create_dir_all(nested.join("usr/bin")).unwrap();
+        let bwrap_bin = nested.join("usr/bin/bwrap");
+        fs::write(&bwrap_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(nested.join("usr"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(nested.join("usr/bin"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bwrap_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let base = vec![
+            "--rootfs".to_owned(),
+            rootfs.display().to_string(),
+            "--workspace".to_owned(),
+            workspace.display().to_string(),
+            "--scratch".to_owned(),
+            scratch.display().to_string(),
+            "--uid".to_owned(),
+            "1000".to_owned(),
+            "--gid".to_owned(),
+            "1000".to_owned(),
+            "--chdir".to_owned(),
+            "/workspace".to_owned(),
+        ];
+
+        let mut default_args = base.clone();
+        default_args.extend(["--".to_owned(), "/bin/true".to_owned()]);
+        let default_cfg = parse_args_for_exe(
+            &default_args,
+            Path::new("/usr/libexec/agcoord/agcoord-image"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!default_cfg.read_only_rootfs);
+        assert!(!default_cfg.enable_bwrap);
+
+        let mut ro_plain_args = base.clone();
+        ro_plain_args.extend([
+            "--read-only-rootfs".to_owned(),
+            "--".to_owned(),
+            "/bin/true".to_owned(),
+        ]);
+        let ro_plain_cfg = parse_args_for_exe(
+            &ro_plain_args,
+            Path::new("/usr/libexec/agcoord/agcoord-image"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(ro_plain_cfg.read_only_rootfs);
+        assert!(!ro_plain_cfg.enable_bwrap);
+
+        let mut ro_bwrap_args = base;
+        ro_bwrap_args.extend([
+            "--bwrap".to_owned(),
+            "--read-only-rootfs".to_owned(),
+            "--nested-bwrap-dir".to_owned(),
+            nested.display().to_string(),
+            "--".to_owned(),
+            "/bin/true".to_owned(),
+        ]);
+        let ro_bwrap_cfg = parse_args_for_exe(
+            &ro_bwrap_args,
+            Path::new("/usr/libexec/agcoord/agcoord-image-bwrap"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(ro_bwrap_cfg.read_only_rootfs);
+        assert!(ro_bwrap_cfg.enable_bwrap);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_writable_home_rel_handles_exclusions_and_edge_cases() {
+        // Absent, empty, relative, root, dot, and dot-dot paths are excluded.
+        for excluded in [
+            None,
+            Some(""),
+            Some("home/builder"),
+            Some("."),
+            Some(".."),
+            Some("/"),
+            Some("///"),
+            Some("/."),
+            Some("/.."),
+            Some("/home/./builder"),
+            Some("/home/../builder"),
+            Some("/workspace/.."),
+            Some("/home/builder\0bad"),
+            // Explicitly excluded mount trees and subtrees.
+            Some("/workspace"),
+            Some("/workspace/"),
+            Some("/workspace/sub"),
+            Some("/tmp"),
+            Some("/tmp/"),
+            Some("/tmp/home"),
+            Some("/var/tmp"),
+            Some("/var/tmp/"),
+            Some("/var/tmp/sub"),
+            Some("/cache"),
+            Some("/cache/pip"),
+            Some("/dev"),
+            Some("/dev/shm"),
+            Some("/proc"),
+            Some("/proc/self"),
+            Some("/sys"),
+            Some("/sys/fs"),
+        ] {
+            assert_eq!(
+                classify_writable_home_rel(excluded),
+                None,
+                "expected {excluded:?} to be excluded"
+            );
+        }
+
+        // Standard homes and prefix-boundary neighbors remain eligible.
+        for (raw, expected) in [
+            ("/root", "root"),
+            ("/home/builder", "home/builder"),
+            ("/home/builder/", "home/builder"),
+            ("/opt/app/user", "opt/app/user"),
+            ("/nonexistent", "nonexistent"),
+            ("/var", "var"),
+            ("/var/www", "var/www"),
+            ("/var/lib/postgresql", "var/lib/postgresql"),
+            ("/var/tmp2", "var/tmp2"),
+            ("/workspace2", "workspace2"),
+            ("/tmpdir", "tmpdir"),
+            ("/cachedir", "cachedir"),
+            ("/devel", "devel"),
+            ("/process", "process"),
+            ("/system", "system"),
+        ] {
+            assert_eq!(
+                classify_writable_home_rel(Some(raw)).as_deref(),
+                Some(expected),
+                "unexpected classification for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_host_rootfs_dir_distinguishes_existing_missing_and_symlink_or_file() {
+        let dir = env::temp_dir().join(format!("agcoord-img-home-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let rootfs = dir.join("rootfs");
+        let outside = dir.join("outside");
+        fs::create_dir_all(rootfs.join("home/builder")).unwrap();
+        fs::set_permissions(
+            rootfs.join("home/builder"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(rootfs.join("home/notadir"), b"file").unwrap();
+        symlink(&outside, rootfs.join("home/escape")).unwrap();
+        symlink(&outside, rootfs.join("symparent")).unwrap();
+
+        let rootfs_fd = open_path_fd(&rootfs, false).unwrap();
+
+        let existing = inspect_host_rootfs_dir(rootfs_fd.as_raw_fd(), "home/builder")
+            .expect("valid dir")
+            .expect("dir exists");
+        assert_eq!(existing.1, 0o700);
+
+        fs::set_permissions(
+            rootfs.join("home/builder"),
+            fs::Permissions::from_mode(0o4755),
+        )
+        .unwrap();
+        let masked = inspect_host_rootfs_dir(rootfs_fd.as_raw_fd(), "home/builder")
+            .expect("valid dir with special bit")
+            .expect("dir exists");
+        assert_eq!(masked.1, 0o755);
+
+        assert!(
+            inspect_host_rootfs_dir(rootfs_fd.as_raw_fd(), "home/missing")
+                .expect("missing leaf ok")
+                .is_none()
+        );
+        assert!(
+            inspect_host_rootfs_dir(rootfs_fd.as_raw_fd(), "nonexistent/deep/user")
+                .expect("missing ancestor ok")
+                .is_none()
+        );
+
+        let sym_leaf = inspect_host_rootfs_dir(rootfs_fd.as_raw_fd(), "home/escape").unwrap_err();
+        assert!(
+            sym_leaf.contains("symlink along HOME path refused"),
+            "{sym_leaf}"
+        );
+
+        let sym_inter =
+            inspect_host_rootfs_dir(rootfs_fd.as_raw_fd(), "symparent/user").unwrap_err();
+        assert!(
+            sym_inter.contains("symlink along HOME path refused"),
+            "{sym_inter}"
+        );
+
+        let file_leaf = inspect_host_rootfs_dir(rootfs_fd.as_raw_fd(), "home/notadir").unwrap_err();
+        assert!(
+            file_leaf.contains("non-directory along HOME path refused"),
+            "{file_leaf}"
+        );
+        let file_inter =
+            inspect_host_rootfs_dir(rootfs_fd.as_raw_fd(), "home/notadir/sub").unwrap_err();
+        assert!(
+            file_inter.contains("non-directory along HOME path refused"),
+            "{file_inter}"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

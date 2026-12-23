@@ -13,10 +13,12 @@ import pytest
 import agcoord
 from agcoord.overflow_image import (
     ContainerLimits,
+    PlacementRefused,
     container_command,
     container_environment,
     container_limits,
     container_security_options,
+    load_repository_config,
     placement,
 )
 from agcoord.resources import resource_contract
@@ -192,3 +194,51 @@ def test_only_a_stop_ends_an_executor_wait_before_its_time():
         {"other_signals": 1, "waited_out": True},
         {"stopped": True},
     ]
+
+
+def test_load_repository_config_validates_read_only_rootfs_strictly(tmp_path: Path):
+    repo = tmp_path / "repo"
+    (repo / ".agcoord").mkdir(parents=True)
+    dockerfile = repo / ".agcoord" / "Dockerfile"
+    dockerfile.write_text("FROM scratch\n", encoding="utf-8")
+
+    # Default when omitted is False for both image and dockerfile declarations.
+    (repo / ".agcoord" / "overflow.json").write_text(
+        json.dumps({"image": "toolchain:v1"}), encoding="utf-8"
+    )
+    assert load_repository_config(repo).read_only_rootfs is False
+
+    (repo / ".agcoord" / "overflow.json").write_text(
+        json.dumps({"dockerfile": ".agcoord/Dockerfile"}), encoding="utf-8"
+    )
+    assert load_repository_config(repo).read_only_rootfs is False
+
+    # Valid explicit booleans True and False are preserved across image, dockerfile, context, and caches.
+    for payload, expected in (
+        ({"image": "toolchain:v1", "read_only_rootfs": True}, True),
+        ({"image": "toolchain:v1", "read_only_rootfs": False}, False),
+        (
+            {
+                "dockerfile": ".agcoord/Dockerfile",
+                "context": ".",
+                "caches": ["pip"],
+                "read_only_rootfs": True,
+            },
+            True,
+        ),
+        ({"dockerfile": ".agcoord/Dockerfile", "read_only_rootfs": False}, False),
+    ):
+        (repo / ".agcoord" / "overflow.json").write_text(json.dumps(payload), encoding="utf-8")
+        loaded = load_repository_config(repo)
+        assert loaded.read_only_rootfs is expected
+        assert isinstance(loaded.read_only_rootfs, bool)
+
+    # Non-boolean JSON values (ints 0/1, floats, strings, null, arrays, objects) are rejected strictly.
+    for invalid in (1, 0, -1, 1.0, 0.0, "true", "false", "1", "", None, [True], [], {"v": True}):
+        (repo / ".agcoord" / "overflow.json").write_text(
+            json.dumps({"image": "toolchain:v1", "read_only_rootfs": invalid}),
+            encoding="utf-8",
+        )
+        with pytest.raises(PlacementRefused, match="read_only_rootfs must be a JSON boolean"):
+            load_repository_config(repo)
+

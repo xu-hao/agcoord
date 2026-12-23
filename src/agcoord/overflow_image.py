@@ -213,6 +213,7 @@ class RepositoryOverflow:
     image: str | None
     context: Path | None = None
     caches: tuple[str, ...] = ()
+    read_only_rootfs: bool = False
 
 
 def validate_cache_names(
@@ -394,11 +395,27 @@ def load_repository_config(root: Path) -> RepositoryOverflow:
         ) from exc
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise PlacementRefused(f"cannot read {REPOSITORY_CONFIG}: {exc}") from exc
-    if not isinstance(document, dict) or set(document) - {"dockerfile", "context", "image", "caches"}:
+    if not isinstance(document, dict) or set(document) - {
+        "dockerfile",
+        "context",
+        "image",
+        "caches",
+        "read_only_rootfs",
+    }:
         raise PlacementRefused(
-            f"{REPOSITORY_CONFIG} must be an object with only dockerfile, context, image, or caches"
+            f"{REPOSITORY_CONFIG} must be an object with only dockerfile, context, image, "
+            "caches, or read_only_rootfs"
         )
     caches = validate_cache_names(document["caches"]) if "caches" in document else ()
+    if "read_only_rootfs" in document:
+        raw_read_only = document["read_only_rootfs"]
+        if not isinstance(raw_read_only, bool):
+            raise PlacementRefused(
+                f"{REPOSITORY_CONFIG} read_only_rootfs must be a JSON boolean"
+            )
+        read_only_rootfs = raw_read_only
+    else:
+        read_only_rootfs = False
     dockerfile = document.get("dockerfile")
     image = document.get("image")
     if (dockerfile is None) == (image is None):
@@ -442,13 +459,23 @@ def load_repository_config(root: Path) -> RepositoryOverflow:
         else:
             selected_context = selected.parent
         return RepositoryOverflow(
-            dockerfile=selected, image=None, context=selected_context, caches=caches
+            dockerfile=selected,
+            image=None,
+            context=selected_context,
+            caches=caches,
+            read_only_rootfs=read_only_rootfs,
         )
     if "context" in document:
         raise PlacementRefused(f"{REPOSITORY_CONFIG} context is allowed only with dockerfile")
     if not isinstance(image, str) or not image.strip() or any(c.isspace() for c in image):
         raise PlacementRefused(f"{REPOSITORY_CONFIG} image must be one image reference")
-    return RepositoryOverflow(dockerfile=None, image=image, context=None, caches=caches)
+    return RepositoryOverflow(
+        dockerfile=None,
+        image=image,
+        context=None,
+        caches=caches,
+        read_only_rootfs=read_only_rootfs,
+    )
 
 
 def source_files(root: Path) -> list[str]:

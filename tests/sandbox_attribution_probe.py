@@ -1,4 +1,7 @@
-"""Check, from inside a local-image sandbox, all a job can do with its attribution file (#648)."""
+"""Check, from inside a local-image sandbox, all a job can do with its attribution file (#648).
+
+The argument ``read-only-root`` also requires a read-only ``/``.
+"""
 
 import errno
 import os
@@ -21,6 +24,9 @@ def refused(operation, *arguments):
         sys.exit(f"allowed: {operation.__name__}{arguments}")
 
 
+if sys.argv[1:] == ["read-only-root"]:
+    refused(os.mkdir, "/root-sibling")
+    refused(os.mkdir, "/run/sibling")
 with open("/tmp/replacement", "w") as handle:
     handle.write("replaced")
 refused(os.unlink, path)
