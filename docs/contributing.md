@@ -271,6 +271,10 @@ which a sandboxed test skipped, because a sandbox can hide the program or servic
 for, and one in which any collected test has no result. It also refuses a module that leaves a
 process running more than 30 seconds after its last test.
 
+A host that can sandbox tests therefore needs `jq` and `apparmor_parser` (Debian and Ubuntu package
+`apparmor`): sandboxed tests skip without them, which fails the suite. The one test that uses
+`systemd-analyze` runs on the host and only skips where it is missing.
+
 Results are kept in `$XDG_CACHE_HOME/agcoord/python-suite`, by default
 `~/.cache/agcoord/python-suite`. Every checkout and gate tree of the user shares them, so a
 branch's first gate reuses what an earlier branch proved. The modules that select the `repository`
@@ -290,8 +294,8 @@ adopted:
 | A comment added to a Rust source file | 340 s | 1,085 | 488 |
 
 On a host where Bubblewrap is missing or cannot create namespaces, the runner says so and runs
-every test as one plain serial pytest session, as `--plain` does anywhere. The same tests run;
-only parallelism and reuse are lost. CI runs the suite without a saved cache: its `test` job on
+every test as one plain serial pytest session, as `--plain` does anywhere. That session uses the
+same environment and staged broker. The same tests run; only parallelism and reuse are lost. CI runs the suite without a saved cache: its `test` job on
 each supported Python version runs it sandboxed, and its conformance step, whose Ubuntu 24.04 image
 has no Bubblewrap, runs the plain session.
 

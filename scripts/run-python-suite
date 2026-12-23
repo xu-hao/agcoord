@@ -219,9 +219,9 @@ def cpu_share(requested: int) -> ContextManager[Any]:
         raise SuiteError(f"cannot lease CPU workers from the admitted run: {exc}") from exc
 
 
-def run_plain(python: str) -> int:
+def run_plain(python: Path, environment: dict[str, str]) -> int:
     """Run the whole suite as one serial pytest session on the host."""
-    return _run([python, "-m", "pytest", "-q", "-n", "0"])
+    return _run([str(python), "-m", "pytest", "-q", "-n", "0"], environment)
 
 
 def run_telescope(
@@ -359,8 +359,6 @@ def explain_failures(python: Path, environment: dict[str, str], result: dict[str
 
 def run_suite(arguments: argparse.Namespace) -> int:
     build_broker(arguments.build_jobs)
-    if arguments.plain:
-        return run_plain(sys.executable)
     python = build_environment()
     environment = {
         name: value
@@ -370,6 +368,8 @@ def run_suite(arguments: argparse.Namespace) -> int:
     }
     environment[NATIVE_BROKER_ENV] = STAGED_BROKER
     environment[HOST_IDENTITY_ENV] = host_identity()
+    if arguments.plain:
+        return run_plain(python, environment)
     with cpu_share(arguments.workers) as lease:
         workers = arguments.workers if lease is None else lease.granted
         result = run_telescope(python, environment, arguments, workers)
@@ -379,7 +379,7 @@ def run_suite(arguments: argparse.Namespace) -> int:
                 f"this host cannot sandbox tests ({result['capability']}: {result.get('error')}); "
                 "running every test as one plain pytest session"
             )
-            return run_plain(sys.executable)
+            return run_plain(python, environment)
         raise SuiteError(
             f"pytest-telescope refused the suite: {result.get('capability') or result['status']}: "
             f"{result.get('error')}"

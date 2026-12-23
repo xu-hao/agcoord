@@ -127,7 +127,7 @@ class SmallCheckout:
         path.write_text(text, encoding="utf-8")
         path.chmod(0o755)
 
-    def run(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+    def run(self, *arguments: str, **overrides: str) -> subprocess.CompletedProcess[str]:
         self.report.unlink(missing_ok=True)
         environment = {
             name: value
@@ -135,6 +135,7 @@ class SmallCheckout:
             if not name.startswith("PYTEST_") and name not in (NATIVE_BROKER_ENV, "PYTHONPATH")
         }
         environment["PATH"] = f"{self.programs}{os.pathsep}{environment['PATH']}"
+        environment.update(overrides)
         return subprocess.run(
             [
                 sys.executable,
@@ -288,6 +289,31 @@ def test_a_host_that_cannot_sandbox_runs_every_test_as_plain_pytest(
     assert completed.returncode == int(failing), completed.stdout
     assert "this host cannot sandbox tests" in completed.stdout
     assert ("1 failed, 2 passed" if failing else "3 passed") in completed.stdout
+
+
+def test_a_plain_session_tests_this_checkout_whatever_the_caller_exports(
+    checkout: SmallCheckout, tmp_path: Path
+) -> None:
+    other = tmp_path / "other"
+    (other / "agcoord").mkdir(parents=True)
+    (other / "agcoord" / "__init__.py").touch()
+    checkout.write(
+        "tests/test_pure.py",
+        "from pathlib import Path\nimport subprocess\nimport sys\n\n\ndef test_pure():\n"
+        "    command = [sys.executable, '-c', 'import agcoord; print(agcoord.__file__)']\n"
+        "    child = subprocess.run(command, check=True, capture_output=True, text=True)\n"
+        "    assert Path(child.stdout).is_relative_to(Path(__file__).parents[1])\n",
+    )
+
+    completed = checkout.run(
+        "--plain",
+        PYTHONPATH=str(other),
+        PYTEST_ADDOPTS="--collect-only",
+        AGCOORD_TEST_NATIVE_BROKER=str(tmp_path / "stale-broker"),
+    )
+
+    assert completed.returncode == 0, completed.stdout
+    assert "3 passed" in completed.stdout
 
 
 def test_a_broker_that_does_not_build_refuses_the_suite(checkout: SmallCheckout) -> None:
