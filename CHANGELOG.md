@@ -5,6 +5,15 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.19.0 — 2026-12-23
+
+- **Upgrade:** crossing from 0.18.x to 0.19.0 crosses a release line, so upgrade the Python
+  client and the host's broker together: a 0.18 client refuses a 0.19.0 broker, and a 0.19.0
+  client refuses a 0.18 broker. Drain the running 0.18 broker with the installed 0.18 client
+  (`agc drain`) until `drained`, upgrade the Python client to `agcoord==0.19.0`, then run
+  `agc host upgrade --download`, which keeps the host's nested Bubblewrap setting. See
+  [upgrading across release lines](docs/native_host.md#upgrading-across-release-lines).
+
 - New: a `--local-image` `run`, `full`, or `land` job now reaches the Google Cloud result cache
   with the workstation's result-cache client key, as a native job already does. Whenever a
   native job on the machine would receive `GOOGLE_APPLICATION_CREDENTIALS`, the one key file is
