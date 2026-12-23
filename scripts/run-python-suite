@@ -178,7 +178,14 @@ def host_identity() -> str:
     which changes their modification times, so it reruns every scoped test.
     """
     observed: list[object] = [platform.release(), platform.machine()]
-    for directory in ("/usr/bin", "/usr/sbin", "/usr/lib", "/usr/local/bin", "/usr/local/lib"):
+    for directory in (
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/lib",
+        f"/usr/lib/{platform.machine()}-linux-gnu",
+        "/usr/local/bin",
+        "/usr/local/lib",
+    ):
         try:
             observed.append([directory, os.stat(directory).st_mtime_ns])
         except OSError:

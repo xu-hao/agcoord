@@ -144,6 +144,10 @@ inputs = ["src/agcoord"]
 [tool.pytest_telescope.bundles.broker]
 inputs = ["target/python-suite/agcoord-broker", "target/python-suite/agcoord-image"]
 
+# Put on PYTHONPATH by the overflow tests, so no import statement leads to it.
+[tool.pytest_telescope.bundles.overflow-stand-in]
+inputs = ["tests/stage_stand_in"]
+
 [tool.pytest_telescope.bundles.repository]
 inputs = [
   ".agents",
@@ -172,14 +176,16 @@ inputs = [
 [tool.pytest_telescope.dependency_graph.overrides]
 "tests/test_agents_snippet.py" = { bundles = ["repository"] }
 "tests/test_avoid.py" = { bundles = ["broker"] }
-"tests/test_batch_screening.py" = { bundles = ["broker"] }
+"tests/test_batch_screening.py" = { bundles = ["broker", "overflow-stand-in"] }
 "tests/test_broker_stop_cleanup.py" = { bundles = ["broker"] }
 "tests/test_check_docs.py" = { bundles = ["repository"] }
 "tests/test_cli.py" = { bundles = ["broker"] }
 "tests/test_conformance_gate.py" = { bundles = ["repository"] }
 "tests/test_distribution.py" = { bundles = ["repository"] }
+"tests/test_executor_key.py" = { bundles = ["overflow-stand-in"] }
 "tests/test_gate_environment.py" = { bundles = ["broker"] }
 "tests/test_gate_tree.py" = { bundles = ["repository"] }
+"tests/test_gcp_fakes.py" = { bundles = ["overflow-stand-in"] }
 "tests/test_github_publish_retry.py" = { bundles = ["broker"] }
 "tests/test_install_rust_toolchain.py" = { bundles = ["repository"] }
 "tests/test_land.py" = { bundles = ["broker"] }
@@ -194,19 +200,25 @@ inputs = [
 "tests/test_native_toolchain.py" = { bundles = ["repository"] }
 "tests/test_overflow_budget.py" = { bundles = ["broker"] }
 "tests/test_overflow_circuit_breaker.py" = { bundles = ["broker"] }
-"tests/test_overflow_ssh.py" = { bundles = ["broker"] }
+"tests/test_overflow_gcp_account.py" = { bundles = ["overflow-stand-in"] }
+"tests/test_overflow_gcp_batch.py" = { bundles = ["overflow-stand-in"] }
+"tests/test_overflow_gcp_run.py" = { bundles = ["overflow-stand-in"] }
+"tests/test_overflow_local_images.py" = { bundles = ["overflow-stand-in"] }
+"tests/test_overflow_ssh.py" = { bundles = ["broker", "overflow-stand-in"] }
 "tests/test_overflow_stages.py" = { bundles = ["broker"] }
 "tests/test_pytest_xdist.py" = { bundles = ["broker"] }
 "tests/test_queue.py" = { bundles = ["broker"] }
 "tests/test_repo_config.py" = { bundles = ["broker", "repository"] }
 "tests/test_result_cache_credentials.py" = { bundles = ["broker"] }
+"tests/test_result_cache_key.py" = { bundles = ["overflow-stand-in"] }
 "tests/test_spool_privacy.py" = { bundles = ["broker"] }
-"tests/test_startup_ownership.py" = { bundles = ["broker"] }
+"tests/test_startup_ownership.py" = { bundles = ["broker"], inputs = ["tests/owner_publication_pause.c"] }
 "tests/test_suite_isolation.py" = { bundles = ["broker"] }
 "tests/test_terraform_gcp_overflow.py" = { bundles = ["repository"] }
 "tests/test_terraform_gcp_overflow_executor.py" = { bundles = ["repository"] }
 "tests/test_terraform_gcp_result_cache.py" = { bundles = ["repository"] }
 "tests/test_tui.py" = { bundles = ["broker"] }
+"tests/test_tui_screenshots.py" = { bundles = ["repository"] }
 "tests/test_waiting.py" = { bundles = ["broker"] }
 # Needs nested Bubblewrap and Docker.
 "tests/test_local_image.py" = { telescoped = false }
@@ -223,6 +235,11 @@ inputs = [
 "tests/test_batch_screening.py::test_released_0171_client_with_host_gate_path" = { telescoped = false }
 "tests/test_batch_screening.py::test_offline_status_of_queued_land_before_upgrade" = { telescoped = false }
 "tests/test_broker_stop_cleanup.py::test_stopping_a_kill_mode_mixed_service_keeps_the_handed_off_cleanup" = { telescoped = false }
+# Needs systemd's credential socket.
+"tests/test_native_host_assets.py::test_native_user_service_passes_systemd_verification" = { telescoped = false }
+# Edit copies of checkout files, which the sandbox makes read-only.
+"tests/test_native_host_package.py::test_ci_recovery_pin_uses_separate_artifact_and_preserves_release_pin" = { telescoped = false }
+"tests/test_native_toolchain.py::test_the_toolchain_declaration_is_part_of_the_native_source_identity" = { telescoped = false }
 "tests/test_overflow_ssh.py::test_released_client_executor_runs_submitted_claim" = { telescoped = false }
 "tests/test_startup_ownership.py::test_released_0171_client_refuses_starting_owner_before_spool_exists" = { telescoped = false }
 "tests/test_startup_ownership.py::test_new_client_limits_legacy_inspection_to_host_maintenance" = { telescoped = false }
