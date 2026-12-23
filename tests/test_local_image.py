@@ -4395,6 +4395,8 @@ def test_sandbox_mounts_only_the_result_cache_key_read_only_at_its_fixed_path(
     # Whatever the image keeps at the credential path is shadowed, never merged or followed.
     (rootfs / "run" / "agcoord").mkdir()
     (rootfs / "run" / "agcoord" / "from-image").write_text("image\n", encoding="utf-8")
+    # A read-only root needs the home directory of the image's user to mount over.
+    (rootfs / "root").mkdir(exist_ok=True)
     workspace = tmp_path / "ws"
     workspace.mkdir()
     scratch = tmp_path / "scratch"
