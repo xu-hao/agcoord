@@ -70,7 +70,7 @@ _INCOMING = ".incoming-"
 _IMAGE_ID = re.compile(r"[0-9a-f]{64}")
 _COPY_NAME = re.compile(r"(?:\.removed-)?([0-9a-f]{64})(?:-[0-9a-f]+)?")
 #: Directories the local-image sandbox mounts over, which the read-only rootfs must contain.
-MOUNT_POINTS = ("workspace", "tmp", "proc", "dev", "sys", "etc", "cache")
+MOUNT_POINTS = ("workspace", "tmp", "proc", "dev", "sys", "etc", "cache", "run")
 #: Files the local-image sandbox mounts over, so host name resolution works in the image.
 MOUNT_FILES = ("etc/resolv.conf", "etc/hosts")
 _RECORD_KEYS = {

@@ -5,6 +5,16 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: the gate of a multi-PR `agc land --local-image` batch now receives
+  `AGCOORD_BATCH_ATTRIBUTION_FILE`, always as `/run/agcoord/batch-attribution.json`, so a test
+  runner inside the image can name the failure's causes and AGCoord evicts the blamed pull request
+  instead of bisecting the batch. The gate can write this one file in place but cannot remove or
+  replace it or add others beside it, and no other `AGCOORD_*` variable or host path enters the
+  image. A missing, invalid, or oversized receipt falls back to bisection as for native gates.
+  Upgrade the native host together with the client: an older installed `agcoord-image` runs the
+  gate without the file. See
+  [batching and bisecting queued lands](docs/coordinator.md#batching-and-bisecting-queued-lands).
+  #648 — Expose the batch attribution file inside `--local-image` land gates.
 - New: `.agcoord/overflow.json` now accepts an optional strict boolean `"read_only_rootfs"` key
   (`false` by default) for `--local-image` containers, propagated as `--read-only-rootfs` to
   `agcoord-image` and `agcoord-image-bwrap` (and supported in the unmanaged Bubblewrap fallback).
