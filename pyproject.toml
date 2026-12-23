@@ -137,4 +137,103 @@ test_roots = ["tests"]
 plugins = ["pytest_asyncio.plugin"]
 
 [tool.pytest_telescope.defaults]
-inputs = ["src/agcoord", "tests", "docs", "skills", "scripts", "packaging", "conformance", "native", "agcoord.toml", "pyproject.toml", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "README.md", "CHANGELOG.md", "AGENTS.md", "AGENTS.snippet.md", "LICENSE", "plugin.json", ".agents", ".claude-plugin", ".antigravity-plugin", ".github/workflows", "target/python-suite/agcoord-broker", "target/python-suite/agcoord-image"]
+inputs = ["src/agcoord"]
+
+[tool.pytest_telescope.bundles.broker]
+inputs = ["target/python-suite/agcoord-broker", "target/python-suite/agcoord-image"]
+
+[tool.pytest_telescope.bundles.repository]
+inputs = [
+  ".agents",
+  ".antigravity-plugin",
+  ".claude-plugin",
+  ".github",
+  "AGENTS.md",
+  "AGENTS.snippet.md",
+  "CHANGELOG.md",
+  "Cargo.lock",
+  "Cargo.toml",
+  "LICENSE",
+  "README.md",
+  "agcoord.toml",
+  "conformance",
+  "docs",
+  "native",
+  "packaging",
+  "plugin.json",
+  "pyproject.toml",
+  "rust-toolchain.toml",
+  "scripts",
+  "skills",
+]
+
+[tool.pytest_telescope.dependency_graph.overrides]
+"tests/test_agents_snippet.py" = { bundles = ["repository"] }
+"tests/test_avoid.py" = { bundles = ["broker"] }
+"tests/test_batch_screening.py" = { bundles = ["broker"] }
+"tests/test_broker_stop_cleanup.py" = { bundles = ["broker"] }
+"tests/test_check_docs.py" = { bundles = ["repository"] }
+"tests/test_cli.py" = { bundles = ["broker"] }
+"tests/test_conformance_gate.py" = { bundles = ["repository"] }
+"tests/test_distribution.py" = { bundles = ["repository"] }
+"tests/test_gate_environment.py" = { bundles = ["broker"] }
+"tests/test_gate_tree.py" = { bundles = ["repository"] }
+"tests/test_github_publish_retry.py" = { bundles = ["broker"] }
+"tests/test_install_rust_toolchain.py" = { bundles = ["repository"] }
+"tests/test_land.py" = { bundles = ["broker"] }
+"tests/test_land_batch.py" = { bundles = ["broker"] }
+"tests/test_leases.py" = { bundles = ["broker"] }
+"tests/test_log_text.py" = { bundles = ["broker"] }
+"tests/test_merge.py" = { bundles = ["broker"] }
+"tests/test_native_client.py" = { bundles = ["broker"] }
+"tests/test_native_host_assets.py" = { bundles = ["repository"] }
+"tests/test_native_host_package.py" = { bundles = ["repository"] }
+"tests/test_native_host_upgrade.py" = { bundles = ["broker"] }
+"tests/test_native_toolchain.py" = { bundles = ["repository"] }
+"tests/test_overflow_budget.py" = { bundles = ["broker"] }
+"tests/test_overflow_circuit_breaker.py" = { bundles = ["broker"] }
+"tests/test_overflow_ssh.py" = { bundles = ["broker"] }
+"tests/test_overflow_stages.py" = { bundles = ["broker"] }
+"tests/test_pytest_xdist.py" = { bundles = ["broker"] }
+"tests/test_queue.py" = { bundles = ["broker"] }
+"tests/test_repo_config.py" = { bundles = ["broker", "repository"] }
+"tests/test_result_cache_credentials.py" = { bundles = ["broker"] }
+"tests/test_spool_privacy.py" = { bundles = ["broker"] }
+"tests/test_startup_ownership.py" = { bundles = ["broker"] }
+"tests/test_suite_isolation.py" = { bundles = ["broker"] }
+"tests/test_terraform_gcp_overflow.py" = { bundles = ["repository"] }
+"tests/test_terraform_gcp_overflow_executor.py" = { bundles = ["repository"] }
+"tests/test_terraform_gcp_result_cache.py" = { bundles = ["repository"] }
+"tests/test_tui.py" = { bundles = ["broker"] }
+"tests/test_waiting.py" = { bundles = ["broker"] }
+# Needs nested Bubblewrap and Docker.
+"tests/test_local_image.py" = { telescoped = false }
+# Needs nested Bubblewrap and Docker.
+"tests/test_named_caches.py" = { telescoped = false }
+# Needs Docker daemons.
+"tests/test_overflow_ssh_docker_daemon.py" = { telescoped = false }
+# Needs nested Bubblewrap.
+"tests/test_python_suite.py" = { telescoped = false }
+# Needs the checkout's Git history.
+"tests/test_release_candidate.py" = { telescoped = false }
+# Needs the checkout's Git index.
+"tests/test_release_upgrade_gate.py" = { telescoped = false }
+"tests/test_batch_screening.py::test_released_0171_client_with_host_gate_path" = { telescoped = false }
+"tests/test_batch_screening.py::test_offline_status_of_queued_land_before_upgrade" = { telescoped = false }
+"tests/test_broker_stop_cleanup.py::test_stopping_a_kill_mode_mixed_service_keeps_the_handed_off_cleanup" = { telescoped = false }
+"tests/test_overflow_ssh.py::test_released_client_executor_runs_submitted_claim" = { telescoped = false }
+"tests/test_startup_ownership.py::test_released_0171_client_refuses_starting_owner_before_spool_exists" = { telescoped = false }
+"tests/test_startup_ownership.py::test_new_client_limits_legacy_inspection_to_host_maintenance" = { telescoped = false }
+"tests/test_terraform_gcp_overflow.py::test_the_module_is_canonically_formatted" = { telescoped = false }
+"tests/test_terraform_gcp_overflow.py::test_the_module_is_valid_against_the_provider_schema" = { telescoped = false }
+"tests/test_terraform_gcp_overflow.py::test_an_overflow_project_holds_no_result_cache" = { telescoped = false }
+"tests/test_terraform_gcp_overflow.py::test_cpu_quota_requests_both_cpu_quotas_and_reports_the_lower_grant" = { telescoped = false }
+"tests/test_terraform_gcp_overflow.py::test_an_executor_account_gets_exactly_what_an_executor_needs" = { telescoped = false }
+"tests/test_terraform_gcp_overflow_executor.py::test_the_module_is_canonically_formatted" = { telescoped = false }
+"tests/test_terraform_gcp_overflow_executor.py::test_the_module_is_valid_against_the_provider_schema" = { telescoped = false }
+"tests/test_terraform_gcp_overflow_executor.py::test_the_account_holds_no_role_and_its_project_is_exempted_only_on_request" = { telescoped = false }
+"tests/test_terraform_gcp_overflow_executor.py::test_one_new_executor_account_can_run_jobs_in_two_new_projects_in_a_single_plan" = { telescoped = false }
+"tests/test_terraform_gcp_result_cache.py::test_the_module_is_canonically_formatted" = { telescoped = false }
+"tests/test_terraform_gcp_result_cache.py::test_the_module_is_valid_against_the_provider_schema" = { telescoped = false }
+"tests/test_terraform_gcp_result_cache.py::test_the_result_cache_is_private_and_only_readable_and_appendable" = { telescoped = false }
+"tests/test_terraform_gcp_result_cache.py::test_new_overflow_projects_can_share_one_cache_in_a_single_plan" = { telescoped = false }
