@@ -1162,10 +1162,15 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                             action = "downgraded"
                     except ValueError:
                         pass
-                summary = (
-                    f"{action} native host to {result['version']}; "
-                    f"resumed {result['drain_id']}"
-                )
+                if result.get("finished_interrupted_activation"):
+                    summary = (
+                        "finished the interrupted activation of native host "
+                        f"{result['version']}"
+                    )
+                else:
+                    summary = f"{action} native host to {result['version']}"
+                if "drain_id" in result:
+                    summary += f"; resumed {result['drain_id']}"
             else:
                 summary = f"installed native host {result['version']}"
             print(
