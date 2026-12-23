@@ -72,6 +72,72 @@ def _shared_libraries(binary: Path) -> list[Path]:
     return libs
 
 
+_PTY_PROBE_SCRIPT = (
+    "import os, pty, select, stat, sys, termios, tty\n"
+    "host_dev = int(sys.argv[1])\n"
+    "assert os.readlink('/dev/ptmx') == 'pts/ptmx', os.readlink('/dev/ptmx')\n"
+    "assert os.path.realpath('/dev/ptmx') == '/dev/pts/ptmx', os.path.realpath('/dev/ptmx')\n"
+    "pts_st = os.stat('/dev/pts')\n"
+    "assert pts_st.st_dev != host_dev, f'container /dev/pts matches host st_dev {host_dev}'\n"
+    "assert sorted(os.listdir('/dev/pts')) == ['ptmx'], os.listdir('/dev/pts')\n"
+    "master, slave = pty.openpty()\n"
+    "try:\n"
+    "    slave_path = os.ttyname(slave)\n"
+    "    assert slave_path.startswith('/dev/pts/'), slave_path\n"
+    "    slave_st = os.stat(slave_path)\n"
+    "    assert slave_st.st_dev == pts_st.st_dev, (slave_st.st_dev, pts_st.st_dev)\n"
+    "    assert slave_st.st_dev != host_dev\n"
+    "    tty.setraw(slave)\n"
+    "    os.write(master, b'pty-master-to-slave')\n"
+    "    assert select.select([slave], [], [], 5.0)[0] == [slave]\n"
+    "    assert os.read(slave, 64) == b'pty-master-to-slave'\n"
+    "    os.write(slave, b'pty-slave-to-master')\n"
+    "    assert select.select([master], [], [], 5.0)[0] == [master]\n"
+    "    assert os.read(master, 64) == b'pty-slave-to-master'\n"
+    "finally:\n"
+    "    os.close(master)\n"
+    "    os.close(slave)\n"
+    "assert sorted(os.listdir('/dev/pts')) == ['ptmx'], os.listdir('/dev/pts')\n"
+    "print('PTY_OK')\n"
+)
+
+
+def _minimal_python_files() -> tuple[Path, list[Path]]:
+    """Return ``(python_binary, files_to_stage)`` for running ``python -S -I`` PTY probes."""
+    base_exe = Path(getattr(sys, "_base_executable", sys.executable) or sys.executable).resolve()
+    probe = subprocess.run(
+        [
+            str(base_exe),
+            "-S",
+            "-I",
+            "-c",
+            (
+                "import os, pty, select, stat, sys, termios, tty; "
+                "print('\\n'.join(sorted({"
+                "getattr(m, '__file__', '') for m in sys.modules.values() "
+                "if getattr(m, '__file__', None)"
+                "})))"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    files: set[Path] = {base_exe}
+    for lib in _shared_libraries(base_exe):
+        files.add(lib)
+    for line in probe.stdout.splitlines():
+        if not line:
+            continue
+        mod_path = Path(line)
+        if mod_path.is_file():
+            files.add(mod_path)
+            if mod_path.suffix == ".so":
+                for lib in _shared_libraries(mod_path):
+                    files.add(lib)
+    return base_exe, sorted(files)
+
+
 def _build_minimal_rootfs_tar(
     dest: Path,
     *,
@@ -79,6 +145,7 @@ def _build_minimal_rootfs_tar(
     gid: int = 1000,
     user_name: str = "builder",
     home: str = "/home/builder",
+    include_python: bool = False,
 ) -> None:
     """Create a real runnable rootfs tar using busybox (or /bin/sh) and its shared libs."""
     busybox = shutil.which("busybox")
@@ -181,6 +248,10 @@ def _build_minimal_rootfs_tar(
         )
         add_bytes(archive, "etc/resolv.conf", b"", mode=0o644)
         add_bytes(archive, "etc/hosts", b"", mode=0o644)
+        if include_python:
+            _py_bin, py_files = _minimal_python_files()
+            for host_file in py_files:
+                add_host_file(archive, host_file, str(host_file).lstrip("/"))
 
 
 FAKE_DOCKER = """#!/bin/sh
@@ -222,13 +293,14 @@ def _make_fake_docker(
     user: str = "builder",
     working_dir: str = "/",
     fail_export: bool = False,
+    include_python: bool = False,
 ) -> Path:
     tool_dir = root / "fake-docker"
     tool_dir.mkdir(parents=True, exist_ok=True)
     docker = tool_dir / "docker"
     docker.write_text(FAKE_DOCKER, encoding="utf-8")
     docker.chmod(0o755)
-    _build_minimal_rootfs_tar(tool_dir / "rootfs.tar")
+    _build_minimal_rootfs_tar(tool_dir / "rootfs.tar", include_python=include_python)
     image_doc = [
         {
             "Id": f"sha256:{image_id}",
@@ -3462,4 +3534,85 @@ def test_agcoord_image_overlay_and_vfs_immutability_direct(tmp_path: Path):
     assert probe.returncode == 0, probe.stdout + probe.stderr
 
 
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_pty_allocation_and_isolation(tmp_path: Path):
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        py_bin, _ = _minimal_python_files()
+        host_devpts_dev = os.stat("/dev/pts").st_dev
+        tool_dir = _make_fake_docker(tmp_path, include_python=True)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:pty"})
+        run_id = client.submit(
+            [str(py_bin), "-S", "-I", "-c", _PTY_PROBE_SCRIPT, str(host_devpts_dev)],
+            checkout=str(repo),
+            label="local image pty isolation",
+            resources={"cpu": 1, "disk": 16 * 1024 * 1024, "disk_inodes": 512},
+            environment=_submit_env(tool_dir),
+            local_image=True,
+        )
+        final = wait(client, run_id)
+        log = _log_text(client, run_id)
+        assert final["status"] == "passed", log
+        assert final["exit_status"] == 0, log
+        assert "PTY_OK\n" in log
+    finally:
+        running.stop()
+
+
+def test_agcoord_image_devpts_and_ptmx_direct(tmp_path: Path):
+    image_bin = native_broker_executable().with_name("agcoord-image")
+    if not image_bin.is_file() or not local_image._agcoord_image_can_enter(str(image_bin)):
+        pytest.skip("uninstalled agcoord-image userns/overlayfs is restricted on this kernel")
+
+    py_bin, py_files = _minimal_python_files()
+    host_devpts_dev = os.stat("/dev/pts").st_dev
+
+    rootfs = tmp_path / "rootfs"
+    for d in ("bin", "dev", "etc", "proc", "sys", "tmp", "usr/bin", "workspace"):
+        (rootfs / d).mkdir(parents=True, exist_ok=True)
+    for host_file in py_files:
+        dest = rootfs / str(host_file).lstrip("/")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(host_file, dest)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    bwrap_entry = tmp_path / "agcoord-image-bwrap"
+    shutil.copyfile(image_bin, bwrap_entry)
+    bwrap_entry.chmod(0o755)
+    nested_dir = tmp_path / "nested-bwrap"
+    (nested_dir / "usr/bin").mkdir(parents=True)
+    dummy_bwrap = nested_dir / "usr/bin/bwrap"
+    dummy_bwrap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    dummy_bwrap.chmod(0o755)
+
+    cases = [
+        (image_bin, "1000", "1000", []),
+        (image_bin, "0", "0", []),
+        (bwrap_entry, "0", "0", ["--bwrap", "--nested-bwrap-dir", str(nested_dir)]),
+    ]
+    for entry, uid, gid, extra in cases:
+        probe = subprocess.run(
+            [
+                str(entry),
+                "--rootfs", str(rootfs),
+                "--workspace", str(ws),
+                "--scratch", str(scratch),
+                "--uid", uid,
+                "--gid", gid,
+                "--chdir", "/workspace",
+                "--env", "PATH=/usr/bin:/bin",
+                *extra,
+                "--",
+                str(py_bin), "-S", "-I", "-c", _PTY_PROBE_SCRIPT, str(host_devpts_dev),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert probe.returncode == 0, f"{entry.name} ({uid}:{gid}): {probe.stdout}{probe.stderr}"
+        assert "PTY_OK\n" in probe.stdout, probe.stdout
 
