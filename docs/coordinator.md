@@ -1793,7 +1793,9 @@ leave no process, mount, or scratch behind.
     mount of the image, in the `land` worker's scratch, so what a gate writes still counts against
     the `land` request's scratch claim. A symlink or anything else that is not a regular file is
     refused as an `enter` failure. No other local-image job (`agc run`, `agc full`, or a one-PR
-    `land` gate) has the variable or the directory. An installed `agcoord-image` older than this
+    `land` gate) has the variable or the file; such a job has `/run/agcoord` only when it
+    receives [the result-cache key](#the-result-cache-key-inside-a-local-image), and then the
+    directory holds the key alone. An installed `agcoord-image` older than this
     contract still runs the batch gate, but without the file: the job log says so, and a failure is
     bisected until the host is upgraded.
 - **Differences from overflow pools that remain:** host kernel and processor, the host's network,
@@ -3004,7 +3006,13 @@ candidate and the leader:
   `VIRTUAL_ENV`, and other undeclared variables are ignored, and no host gate `PATH` is added.
   A native land and a local-image land never share a gate (the waiting land records
   `execution mode differs (local image vs native)`). The image itself is resolved from the
-  merged tree being gated for each batch or bisection slice;
+  merged tree being gated for each batch or bisection slice. The
+  [result-cache key AGCoord mounts](#the-result-cache-key-inside-a-local-image) is an exception
+  to "exactly the submitter variables": its `GOOGLE_APPLICATION_CREDENTIALS` is the same fixed
+  path in every image, so it is never compared, whichever key each submitter holds, whether
+  one holds a key at all, and whether or not the name is declared. A batch's gate mounts the
+  leader's key. Only a value a submitter sets itself for a declared
+  `GOOGLE_APPLICATION_CREDENTIALS` is compared, like any other declared name;
 - when the request runs natively or in an overflow pool and carries a
   [declared gate environment](#declared-gate-environment): the sorted list of declared names,
   and the value of each declared name, where an unset name differs from an empty one. Two
@@ -3020,7 +3028,9 @@ comparison, because the submitter's value never reaches a gate: the admission co
 `AGCOORD_BATCH_ATTRIBUTION_FILE` is compared: AGCoord replaces it only in a slice of two or
 more requests, so an undeclared `full` gate, an unbatched land, and a single-request slice
 receive the submitter's value. For a gate on this machine, a variable AGCoord supplies to
-local jobs is compared with the value it would have in that request's gate. Submitters of an
+local jobs is compared with the value it would have in that request's gate; that covers a
+native gate only, since a local-image gate receives the mounted key at one fixed path
+instead. Submitters of an
 undeclared repository therefore batch only from identical shells, which different worktrees
 or virtual environments rarely are; declare the gate environment to batch across them.
 

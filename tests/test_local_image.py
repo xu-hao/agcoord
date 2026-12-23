@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -4326,8 +4327,11 @@ def _attribution_arguments(command: list[str]) -> list[str]:
 
 @pytest.mark.parametrize("read_only_rootfs", [False, True], ids=["writable-root", "read-only-root"])
 @pytest.mark.parametrize("runner", ["bwrap", "agcoord-image", "agcoord-image-bwrap"])
+@pytest.mark.parametrize(
+    "result_cache_key", [False, True], ids=["attribution-only", "with-result-cache-key"]
+)
 def test_sandbox_can_only_write_the_attribution_file_in_place(
-    tmp_path: Path, runner: str, read_only_rootfs: bool
+    tmp_path: Path, runner: str, read_only_rootfs: bool, result_cache_key: bool
 ):
     rootfs, record = _attribution_rootfs(tmp_path)
     # Bubblewrap mounts the writable /var/tmp and $HOME of a read-only root on directories in it.
@@ -4339,6 +4343,14 @@ def test_sandbox_can_only_write_the_attribution_file_in_place(
     receipt = attributions / "receipt.json"
     receipt.touch(mode=0o600)
     inode = receipt.stat().st_ino
+    # With the workstation's result-cache key (#647), both files share /run/agcoord: the job
+    # still writes only its receipt, and the key beside it stays read-only in every way.
+    keys = tmp_path / "keys"
+    keys.mkdir(mode=0o700)
+    key = keys / "result-cache-client.json"
+    key.write_text("probe-key\n", encoding="utf-8")
+    key.chmod(0o600)
+    key_inode = key.stat().st_ino
     py_bin, _ = _minimal_python_files()
     options = {
         "workspace": workspace,
@@ -4347,8 +4359,10 @@ def test_sandbox_can_only_write_the_attribution_file_in_place(
         "command": [
             *(str(py_bin), "-S", "-I", "-c", _ATTRIBUTION_PROBE.read_text(encoding="utf-8")),
             *(["read-only-root"] if read_only_rootfs else []),
+            *(["result-cache-key"] if result_cache_key else []),
         ],
         "batch_attribution_file": receipt,
+        "result_cache_credentials": key if result_cache_key else None,
         "read_only_rootfs": read_only_rootfs,
     }
     if runner == "bwrap":
@@ -4380,6 +4394,9 @@ def test_sandbox_can_only_write_the_attribution_file_in_place(
     assert receipt.read_text(encoding="utf-8") == "receipt"
     assert receipt.stat().st_ino == inode
     assert [path.name for path in attributions.iterdir()] == ["receipt.json"]
+    assert key.read_text(encoding="utf-8") == "probe-key\n"
+    assert (key.stat().st_ino, stat.S_IMODE(key.stat().st_mode)) == (key_inode, 0o600)
+    assert [path.name for path in keys.iterdir()] == ["result-cache-client.json"]
 
 
 def test_attribution_file_is_refused_unless_it_is_a_file_the_job_cannot_reach(tmp_path: Path):
@@ -5095,5 +5112,156 @@ def test_local_image_lands_batch_whatever_key_each_submitter_holds(
             text=True,
         ).stdout.split()
         assert {"one.txt", "two.txt"} <= set(main_files)
+    finally:
+        running.stop()
+
+
+def test_executor_leaves_the_key_out_for_an_entrypoint_too_old_to_mount_it(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """An installed entrypoint that predates the option still runs the job, without the key."""
+    rootfs, record = _attribution_rootfs(tmp_path)
+    calls = tmp_path / "calls"
+
+    def entrypoint(name: str, refusal: str) -> str:
+        path = Path(_executable(tmp_path / name))
+        path.write_text(
+            f"#!/bin/sh\ncase \"$*\" in\n{refusal}*--probe*) exit 0 ;;\nesac\n"
+            f"printf '%s\\n' \"$@\" >'{calls}'\nexit 125\n",
+            encoding="utf-8",
+        )
+        return str(path)
+
+    class PreparedImageStore:
+        def __init__(self, *_arguments, **_options):
+            pass
+
+        def prepare_once(self, *_arguments):
+            return {"image": IMAGE_ID, "path": str(rootfs)}, record
+
+    monkeypatch.setattr(local_image, "ImageStore", PreparedImageStore)
+    monkeypatch.setattr(local_image, "_report_stage", lambda *_arguments, **_fields: True)
+    monkeypatch.setattr(local_image, "ATTEMPTS", 1)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    key = _workstation_key(tmp_path / "home")
+    # The broker gives this process the host path, as it does a native job.
+    monkeypatch.setenv(CREDENTIALS, str(key))
+    repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    arguments = [
+        "--run-id", "check-1", "--state-dir", str(state), "--checkout", str(repo),
+        "--env", CREDENTIALS, "--result-cache-credentials", str(key),
+    ]
+
+    def started() -> list[str]:
+        calls.unlink(missing_ok=True)
+        local_image.main([*arguments, "--", "/bin/true"])
+        return calls.read_text(encoding="utf-8").splitlines()
+
+    monkeypatch.setattr(local_image, "IMAGE_ENTRY", entrypoint("current", ""))
+    current = started()
+    assert current[current.index("--result-cache-credentials") + 1] == str(key)
+    assert f"{CREDENTIALS}={SANDBOX_KEY}" in current
+    assert "cannot mount the result-cache client key" not in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        local_image,
+        "IMAGE_ENTRY",
+        entrypoint("older", "*--result-cache-credentials*) exit 125 ;;\n"),
+    )
+    older = started()
+    # Neither the option, the mount, nor the host path this process holds reaches the job.
+    assert not any(
+        CREDENTIALS in part or str(key) in part or "/run/agcoord" in part for part in older
+    )
+    assert "cannot mount the result-cache client key" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_batched_local_image_land_gets_the_key_beside_its_attribution_file(tmp_path: Path):
+    from test_land_batch import _submit_hold
+
+    running, client, _state, _fixture = _start_scratch_broker(
+        tmp_path, overflow_pools=[_google_cloud_pool(tmp_path)]
+    )
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        remote, _state_file, checkouts, gh_bin = _setup_local_image_prs(
+            tmp_path / "repo",
+            [
+                {"pr": 1, "branch": "feat/p1", "files": {"good.txt": "1\n"}},
+                {"pr": 2, "branch": "feat/p2", "files": {"src/bad.txt": "2\n"}},
+            ],
+            base_files={".agcoord/overflow.json": json.dumps({"image": "toolchain:test"})},
+        )
+        document = json.dumps(
+            {
+                "format": "agcoord-failure-attribution-v1",
+                "failures": [{"unit": "tests/test_bad.py", "causal_paths": ["src/bad.txt"]}],
+            }
+        )
+        key_text = '{"private_key_id": "batch-key"}\n'
+        gate_script = (
+            "echo \"GATE run=[$(ls -A /run/agcoord | tr '\\n' ' ')] "
+            f"credentials=[${{{CREDENTIALS}-unset}}] key=[$(cat {SANDBOX_KEY})] "
+            "attribution=[${AGCOORD_BATCH_ATTRIBUTION_FILE-unset}] "
+            f"forged=[$(sh -c 'echo forged >{SANDBOX_KEY}' 2>&1 && echo CHANGED)] "
+            f"removed=[$(rm -f {SANDBOX_KEY} 2>&1 && echo CHANGED)]\"; "
+            "if test -f src/bad.txt; then "
+            f"if test -n \"$AGCOORD_BATCH_ATTRIBUTION_FILE\"; then printf %s '{document}' "
+            '>"$AGCOORD_BATCH_ATTRIBUTION_FILE"; fi; exit 7; fi'
+        )
+        hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "key-attribution")
+        run_ids = {}
+        for pr in (1, 2):
+            environment = _land_env(gh_bin, tool_dir, tmp_path, tag=f"key-attribution-{pr}")
+            environment.pop(CREDENTIALS, None)
+            key = _workstation_key(Path(environment["HOME"]), key_text)
+            run_ids[pr] = client.submit_land(
+                "github",
+                pr,
+                ["/bin/sh", "-c", gate_script],
+                checkout=str(checkouts[pr]),
+                label=f"attributed land #{pr} with key",
+                resources={"cpu": 1, "disk": 16 * 1024 * 1024, "disk_inodes": 256},
+                environment=environment,
+                overflow=False,
+                local_image=True,
+            )
+        hold_release.touch()
+        assert wait(client, hold_id)["status"] == "passed"
+        rows = {pr: wait(client, run_id) for pr, run_id in run_ids.items()}
+        log = _log_text(client, run_ids[1])
+
+        assert rows[1]["status"] == "passed", log
+        assert (rows[2]["status"], rows[2]["failure_reason"]) == ("failed", "gate-failed"), log
+        gates = [line for line in log.splitlines() if line.startswith("GATE ")]
+        assert len(gates) == 2, log
+
+        def seen(line: str, name: str) -> str:
+            return line.split(f"{name}=[", 1)[1].split("]", 1)[0]
+
+        # The batch gate reads the key and writes its receipt, both in one /run/agcoord.
+        assert seen(gates[0], "run") == "batch-attribution.json result-cache-client.json "
+        assert seen(gates[0], "attribution") == "/run/agcoord/batch-attribution.json"
+        # The one-PR gate that follows keeps the key and has no attribution file or variable.
+        assert seen(gates[1], "run") == "result-cache-client.json "
+        assert seen(gates[1], "attribution") == "unset"
+        for gate in gates:
+            assert seen(gate, "credentials") == SANDBOX_KEY
+            assert seen(gate, "key") == key_text.strip()
+            for attempt in ("forged", "removed"):
+                assert "CHANGED" not in seen(gate, attempt), gate
+                assert any(reason in seen(gate, attempt) for reason in READ_ONLY), gate
+        steps = rows[1]["batch"]["steps"]
+        assert [step["outcome"] for step in steps] == ["attributed-gate-failed", "published"]
+        assert steps[0]["attributed"] == [{"run_id": run_ids[2], "units": ["tests/test_bad.py"]}]
+        assert key.read_text(encoding="utf-8") == key_text
+        landed = _git(remote, "ls-tree", "-r", "--name-only", "refs/heads/main").splitlines()
+        assert "good.txt" in landed
+        assert "src/bad.txt" not in landed
     finally:
         running.stop()

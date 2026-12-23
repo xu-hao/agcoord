@@ -566,8 +566,9 @@ jobs:
           fi
           agc log "$(jq -er '.run_id' img-bwrap-ro.json)" | grep -qx 'PTY_ENFORCE_OK'
 
-          # Both installed entrypoints let a job write only its batch attribution file in /run/agcoord,
-          # with a writable and with a read-only root.
+          # Both installed entrypoints let a job write only its batch attribution file in /run/agcoord
+          # and only read the result-cache key mounted beside it, with a writable and with a
+          # read-only root; each refuses a symlinked key without starting the job.
           attribution_root=$(mktemp -d "$RUNNER_TEMP/agcoord-attribution.XXXXXX")
           trap 'rm -rf -- "$probe_repo" "$probe_repo_nonroot" "$fake_bin" "$attribution_root"' EXIT
           mkdir -p "$attribution_root/rootfs/run/shipped" "$attribution_root/workspace"
@@ -581,18 +582,35 @@ jobs:
               options=()
               if [[ "$entry" == agcoord-image-bwrap ]]; then options+=(--bwrap); fi
               if [[ -n "$root_mode" ]]; then options+=(--read-only-rootfs); fi
-              agc --json run --checkout "$probe_repo" --label "attribution file in $case" \
+              agc --json run --checkout "$probe_repo" --label "attribution file and result-cache key in $case" \
                 -- /bin/sh -c '
                   set -eu
                   root=$1; entry=$2; root_mode=$3; shift 3
-                  mkdir "$TMPDIR/gate" "$TMPDIR/attribution"
+                  mkdir "$TMPDIR/gate" "$TMPDIR/attribution" "$TMPDIR/keys"
                   : >"$TMPDIR/attribution/receipt.json"
-                  "/usr/libexec/agcoord/$entry" --rootfs "$root/rootfs" --workspace "$root/workspace" \
-                    --scratch "$TMPDIR/gate" --uid 0 --gid 0 --chdir /workspace "$@" \
-                    --batch-attribution-file "$TMPDIR/attribution/receipt.json" \
-                    --env AGCOORD_BATCH_ATTRIBUTION_FILE=/run/agcoord/batch-attribution.json \
-                    -- /usr/bin/python3 -S -I /workspace/probe.py $root_mode
+                  printf "probe-key\n" >"$TMPDIR/keys/key.json"
+                  chmod 0600 "$TMPDIR/keys/key.json"
+                  ln -s key.json "$TMPDIR/keys/link.json"
+                  image() {
+                    credentials=$1; shift
+                    "/usr/libexec/agcoord/$entry" --rootfs "$root/rootfs" --workspace "$root/workspace" \
+                      --scratch "$TMPDIR/gate" --uid 0 --gid 0 --chdir /workspace "$@" \
+                      --batch-attribution-file "$TMPDIR/attribution/receipt.json" \
+                      --env AGCOORD_BATCH_ATTRIBUTION_FILE=/run/agcoord/batch-attribution.json \
+                      --result-cache-credentials "$credentials" \
+                      -- /usr/bin/python3 -S -I /workspace/probe.py $root_mode result-cache-key
+                  }
+                  if image "$TMPDIR/keys/link.json" "$@" 2>"$TMPDIR/refused"; then
+                    echo "$entry mounted a symlinked credentials path" >&2
+                    exit 1
+                  fi
+                  grep -Fq "must be a regular file" "$TMPDIR/refused" || { cat "$TMPDIR/refused" >&2; exit 1; }
+                  test ! -s "$TMPDIR/attribution/receipt.json"
+                  image "$TMPDIR/keys/key.json" "$@"
                   test "$(cat "$TMPDIR/attribution/receipt.json")" = receipt
+                  test "$(cat "$TMPDIR/keys/key.json")" = probe-key
+                  test "$(stat -c %a "$TMPDIR/keys/key.json")" = 600
+                  test "$(ls "$TMPDIR/keys" | tr "\n" " ")" = "key.json link.json "
                 ' _ "$attribution_root" "$entry" "$root_mode" "${options[@]}" >img-attribution.json || true
               if ! jq -e '.status == "passed"' img-attribution.json >/dev/null; then
                   cat img-attribution.json >&2

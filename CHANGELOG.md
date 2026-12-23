@@ -10,11 +10,13 @@ versioning; dates use ISO 8601.
   native job on the machine would receive `GOOGLE_APPLICATION_CREDENTIALS`, the one key file is
   bound read-only at the fixed path `/run/agcoord/result-cache-client.json` inside the image and
   the variable names that path; the key's host path, `~/.config`, and the home directory stay
-  out of the sandbox. `/run/agcoord` is a read-only `tmpfs` holding only the key, so a job can
-  neither change, replace, nor remove it. A key path that is a symbolic link or not a regular
+  out of the sandbox. `/run/agcoord` is a read-only `tmpfs` holding only what AGCoord provides:
+  the key and, in the gate of a multi-PR `land` batch, the writable failure-attribution file
+  beside it. A job can neither change, replace, nor remove the key, nor add a file. A key path that is a symbolic link or not a regular
   file is refused (`local-image-unavailable`, step `enter`), a workstation without the key gets
   neither the mount nor the variable, a value the submitter sets is kept and never mounted, and
-  land batching is unaffected because the path is the same for every submitter. `agcoord-image`
+  land batching is unaffected because the path is the same for every submitter, so the mounted
+  key is not part of the gate environment comparison. `agcoord-image`
   takes the file through its new `--result-cache-credentials` option. See
   [the key inside a local image](docs/coordinator.md#the-result-cache-key-inside-a-local-image).
   #647 — Mount read-only workstation `result-cache-client.json` inside `--local-image` jobs.
