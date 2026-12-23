@@ -134,7 +134,9 @@ mode = "batch"
 root = "."
 config = "pyproject.toml"
 test_roots = ["tests"]
-plugins = ["pytest_asyncio.plugin"]
+# pytest-asyncio's entry-point name. Host sessions load the plugin by themselves too, and naming
+# its module instead would register it twice there, which ends the session.
+plugins = ["asyncio"]
 
 [tool.pytest_telescope.defaults]
 inputs = ["src/agcoord"]
