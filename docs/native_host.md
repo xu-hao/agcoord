@@ -644,10 +644,12 @@ client running it (`AGCoord: using agc <version> (<path>)`). Before staging or i
 guard, it queries the active installed broker's identity and compares its version with the
 running client's release:
 
-- **Same release**: prints that the active broker is already at that release, installs no drain
-  guard, does not drain, and exits `0` — unless `--enable-local-image-bwrap` or
-  `--disable-local-image-bwrap` explicitly changes the host's current nested-`bwrap` opt-in state,
-  in which case the managed upgrade runs to apply that toggle.
+- **Same release**: when the coordinator is open and the active service serves it, prints that the
+  active broker is already at that release, installs no drain guard, does not drain, and exits
+  `0`. When an earlier upgrade stopped before that point, it
+  [finishes that upgrade](#finishing-an-interrupted-upgrade) instead. The exception is
+  when `--enable-local-image-bwrap` or `--disable-local-image-bwrap` explicitly changes the host's
+  current nested-`bwrap` opt-in state: the managed upgrade then runs to apply that toggle.
 - **Older release**: refuses before draining (`native-host-upgrade-downgrade-refused`), naming
   both the active broker and client versions and pointing to
   [Normal restart and rollback](#normal-restart-and-rollback), unless `--allow-downgrade` is
@@ -673,7 +675,8 @@ a nondefault, unsafe, fresh, or pre-protocol-5 spool, and it validates and prese
 [updating configuration and overflow pools on a live host](#updating-configuration-and-overflow-pools-on-a-live-host)
 for day-2 configuration edits. A failure before activation leaves the live
 host unchanged; a failure after stop reports the exact drain ID and leaves the service stopped
-and coordinator drained unless the resume step had already succeeded.
+and coordinator drained unless the resume step had already succeeded. After either, fix the
+reported cause and rerun the same command.
 
 Within a release line, `agc host upgrade --cancel-queued` asks the outgoing broker to cancel
 queued rows atomically with closing submissions. Running rows, including authoritative
@@ -681,6 +684,40 @@ publication, finish normally. The cancellation reason records the active and tar
 and the JSON result's `drain` receipt reports the cancelled IDs and count. If the outgoing broker
 predates this option, the upgrade refuses before service stop or activation. Rerun without
 `--cancel-queued` to let accepted work finish under the normal drain.
+
+### Finishing an interrupted upgrade
+
+An upgrade can fail after it installed the new broker and before the host was running and proved,
+which leaves the service stopped and the coordinator drained or open. Rerun the same
+`agc host upgrade` command. When the installed broker's identity and the nested-`bwrap` opt-in
+state already match, it reads the coordinator's maintenance state and the service before deciding
+what is left:
+
+| Coordinator | Service | Result |
+| --- | --- | --- |
+| Open | Active and serving | `unchanged`; nothing is done. |
+| Open | Stopped, or active without serving | Starts the service and proves the host. |
+| `drained`, nothing queued or running, no live owner | Any | Resumes that exact drain ID, starts the service, and proves the host. |
+| `draining`, or `drained` while its broker is still exiting | Any | Refuses (`native-host-upgrade-drain-incomplete`); nothing is changed. |
+| `recovering` | Any | Refuses (`host-recovery-required`); only `agc host recover` finishes a guarded recovery. |
+
+Finishing uses no `sudo`: it reloads the user manager, resumes the drain if there is one, starts
+the service, and runs the same identity check, ownership wait, and enforcement proof as a full
+upgrade. The JSON result is `complete` with `finished_interrupted_activation: true`, and carries
+`drain_id`, `drain`, and `resume` only when a drain was resumed. A repeated failure reports the
+same `native-host-upgrade-incomplete` state, and the command can be rerun again.
+
+It takes this path only when every installed file has the digest the package manifest records.
+If the activation itself stopped partway through, or the installed broker is another build of the
+same version, the command stages and activates the package again as a full upgrade, which uses
+`sudo` and keeps a drain that is already held.
+
+A completed drain is resumed whoever started it, as in any upgrade. If you drained the
+coordinator for other maintenance, do not run `agc host upgrade` until that maintenance is done.
+`--cancel-queued` has no effect when nothing is drained: work queued on an open coordinator runs
+once the service starts. `unchanged` does not repeat the enforcement proof, so after an upgrade
+that failed in the proof itself, check the host with the
+[enforced-host proof](#enforced-host-proof) before relying on it.
 
 ### Startup ownership wait
 
