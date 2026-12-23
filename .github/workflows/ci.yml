@@ -238,6 +238,34 @@ jobs:
           git -C "$probe_repo" add .agcoord/overflow.json agcoord.toml
           git -C "$probe_repo" commit -qm "probe repo"
 
+          cat >"$fake_bin/pty_probe.py" <<'PTY_PY'
+          import os, pty, select, stat, sys, termios, tty
+
+          host_dev = int(sys.argv[1])
+          assert os.readlink("/dev/ptmx") == "pts/ptmx", os.readlink("/dev/ptmx")
+          assert os.path.realpath("/dev/ptmx") == "/dev/pts/ptmx", os.path.realpath("/dev/ptmx")
+          pts_st = os.stat("/dev/pts")
+          assert pts_st.st_dev != host_dev, (pts_st.st_dev, host_dev)
+          assert sorted(os.listdir("/dev/pts")) == ["ptmx"], os.listdir("/dev/pts")
+          m, s = pty.openpty()
+          try:
+              name = os.ttyname(s)
+              assert name.startswith("/dev/pts/"), name
+              assert os.stat(name).st_dev == pts_st.st_dev
+              tty.setraw(s)
+              os.write(m, b"m2s-ok")
+              assert select.select([s], [], [], 5.0)[0] == [s]
+              assert os.read(s, 32) == b"m2s-ok"
+              os.write(s, b"s2m-ok")
+              assert select.select([m], [], [], 5.0)[0] == [m]
+              assert os.read(m, 32) == b"s2m-ok"
+          finally:
+              os.close(m)
+              os.close(s)
+          assert sorted(os.listdir("/dev/pts")) == ["ptmx"], os.listdir("/dev/pts")
+          print("PTY_ENFORCE_OK")
+          PTY_PY
+
           cat >"$fake_bin/docker" <<'DOCKER'
           #!/usr/bin/env bash
           set -euo pipefail
@@ -245,9 +273,9 @@ jobs:
           if [[ ! -f "$here/rootfs.tar" ]]; then
               root=$(mktemp -d)
               trap 'rm -rf -- "$root"' EXIT
-              mkdir -p "$root"/{bin,dev,etc,home/root,opt,proc,root,sys,tmp,usr/bin,usr/local/bin,var/tmp,workspace,cache}
-              printf 'root:x:0:0:root:/root:/bin/sh\n' >"$root/etc/passwd"
-              printf 'root:x:0:\n' >"$root/etc/group"
+              mkdir -p "$root"/{bin,dev,etc,home/root,home/builder,opt,proc,root,sys,tmp,usr/bin,usr/local/bin,var/tmp,workspace,cache}
+              printf 'root:x:0:0:root:/root:/bin/sh\nbuilder:x:1000:1000:builder:/home/builder:/bin/sh\n' >"$root/etc/passwd"
+              printf 'root:x:0:\nbuilder:x:1000:\n' >"$root/etc/group"
               printf '\n' >"$root/etc/resolv.conf"
               printf '127.0.0.1 localhost\n' >"$root/etc/hosts"
               copy_bin() {
@@ -266,16 +294,38 @@ jobs:
                   [[ -x "$b" ]] && copy_bin "$b" "$b" || true
               done
               printf 'export CI_ROOT_PROFILE=1\n' >"$root/root/.profile"
+              py_bin=$(readlink -f /usr/bin/python3)
+              copy_bin "$py_bin" "$py_bin"
+              if [[ "$py_bin" != /usr/bin/python3 ]]; then
+                  ln -sf "$py_bin" "$root/usr/bin/python3"
+              fi
+              while IFS= read -r mod; do
+                  [[ -f "$mod" ]] || continue
+                  if [[ "$mod" == *.so ]]; then
+                      copy_bin "$mod" "$mod"
+                  else
+                      mkdir -p "$root$(dirname -- "$mod")"
+                      cp -L "$mod" "$root$mod"
+                  fi
+              done < <("$py_bin" -S -I -c 'import os, pty, select, stat, sys, termios, tty; print("\n".join(sorted({getattr(m, "__file__", "") for m in sys.modules.values() if getattr(m, "__file__", None)})))')
+              cp "$here/pty_probe.py" "$root/usr/local/bin/pty_probe.py"
               tar -C "$root" -cf "$here/rootfs.tar" .
           fi
           case "$1" in
               image)
                   size=$(stat -c '%s' "$here/rootfs.tar")
-                  jq -n --argjson size "$size" '[{
-                      Id: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                  image_ref="${3:-toolchain:probe}"
+                  image_user="0:0"
+                  image_id="sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                  if [[ "$image_ref" == *"nonroot"* ]]; then
+                      image_user="1000:1000"
+                      image_id="sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                  fi
+                  jq -n --argjson size "$size" --arg user "$image_user" --arg id "$image_id" '[{
+                      Id: $id,
                       Size: $size,
                       Config: {
-                          User: "0:0",
+                          User: $user,
                           Env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
                           WorkingDir: "/workspace"
                       }
@@ -290,20 +340,44 @@ jobs:
           DOCKER
           chmod 0755 "$fake_bin/docker"
           export PATH="$fake_bin:$PATH"
+          host_devpts_dev=$(stat -c '%d' /dev/pts)
 
           # 1. Host opt-in OFF (default): overlayfs writes succeed, memory OOM enforced,
+          #    isolated devpts + /dev/ptmx work for both root and non-root container users,
           #    unshare -U and /usr/bin/bwrap both fail inside agcoord-image-job, and
           #    --local-image --require-capability bwrap is refused cleanly.
           test ! -e /usr/libexec/agcoord/agcoord-image-bwrap
           test ! -e /usr/libexec/agcoord/nested-bwrap
           agc --json list --state-dir "$state" | jq -e '.local_image_capabilities == []' >/dev/null
-          agc --json run --checkout "$probe_repo" --local-image --label "overlay writable and unshare/bwrap denied" \
-            -- /bin/sh -c 'set -eu; touch "$HOME/ok" /var/tmp/ok; ! unshare -U true 2>/dev/null; ! /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>/dev/null' >img-off.json || true
+          agc --json run --checkout "$probe_repo" --local-image --label "overlay writable, isolated pty, and unshare/bwrap denied" \
+            -- /bin/sh -c 'set -eu; touch "$HOME/ok" /var/tmp/ok; ! unshare -U true 2>/dev/null; ! /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true 2>/dev/null; /usr/bin/python3 -S -I /usr/local/bin/pty_probe.py "$1"' _ "$host_devpts_dev" >img-off.json || true
           if ! jq -e '.status == "passed" and .local_image == true' img-off.json >/dev/null; then
               cat img-off.json >&2
               jq -r '.run_id // empty' img-off.json | xargs -r agc log >&2 || true
               exit 1
           fi
+          agc log "$(jq -er '.run_id' img-off.json)" | grep -qx 'PTY_ENFORCE_OK'
+
+          probe_repo_nonroot=$(mktemp -d "$RUNNER_TEMP/agcoord-local-img-nonroot.XXXXXX")
+          trap 'rm -rf -- "$probe_repo" "$probe_repo_nonroot" "$fake_bin"' EXIT
+          git init -q -b main "$probe_repo_nonroot"
+          git -C "$probe_repo_nonroot" config user.email "ci@example.com"
+          git -C "$probe_repo_nonroot" config user.name "CI"
+          mkdir -p "$probe_repo_nonroot/.agcoord"
+          cat >"$probe_repo_nonroot/.agcoord/overflow.json" <<'OVF'
+          {"image": "toolchain:probe-nonroot"}
+          OVF
+          cp "$probe_repo/agcoord.toml" "$probe_repo_nonroot/agcoord.toml"
+          git -C "$probe_repo_nonroot" add .agcoord/overflow.json agcoord.toml
+          git -C "$probe_repo_nonroot" commit -qm "nonroot probe repo"
+          agc --json run --checkout "$probe_repo_nonroot" --local-image --label "non-root single-uid isolated pty" \
+            -- /usr/bin/python3 -S -I /usr/local/bin/pty_probe.py "$host_devpts_dev" >img-nonroot-pty.json || true
+          if ! jq -e '.status == "passed" and .local_image == true' img-nonroot-pty.json >/dev/null; then
+              cat img-nonroot-pty.json >&2
+              jq -r '.run_id // empty' img-nonroot-pty.json | xargs -r agc log >&2 || true
+              exit 1
+          fi
+          agc log "$(jq -er '.run_id' img-nonroot-pty.json)" | grep -qx 'PTY_ENFORCE_OK'
 
           agc --json run --checkout "$probe_repo" --local-image --label "overlay memory cgroup oom" \
             --resource memory=33554432 -- /bin/sh -c 'head -c 67108864 /dev/zero > "$HOME/oom-file"' >img-oom.json || true
@@ -372,13 +446,15 @@ jobs:
               if mv /usr/bin /usr/bin.old 2>/dev/null; then exit 1; fi
               if mv /usr /usr.old 2>/dev/null; then exit 1; fi
               touch /usr/local/bin/writable "$HOME/writable" /var/tmp/writable /etc/writable /opt/writable /tmp/writable /workspace/writable
-            ' >img-bwrap-on.json || true
+              /usr/bin/python3 -S -I /usr/local/bin/pty_probe.py "$1"
+            ' _ "$host_devpts_dev" >img-bwrap-on.json || true
           if ! jq -e '.status == "passed" and .local_image == true' img-bwrap-on.json >/dev/null; then
               cat img-bwrap-on.json >&2
               jq -r '.run_id // empty' img-bwrap-on.json | xargs -r agc log >&2 || true
               sudo dmesg | grep -iE 'apparmor|agcoord|bwrap' | tail -n 80 >&2 || true
               exit 1
           fi
+          agc log "$(jq -er '.run_id' img-bwrap-on.json)" | grep -qx 'PTY_ENFORCE_OK'
 
           # Opt-in read_only_rootfs=true enforces EROFS on /, /opt, /usr/local, /etc while keeping
           # /workspace, /tmp, /var/tmp, /cache/pip, $HOME (preserving dotfiles via copy-up), and nested bwrap working.
@@ -400,13 +476,15 @@ jobs:
               printf "export CI_COPIED_UP=1\n" >>"$HOME/.profile"
               touch "$HOME/ro-home-ok" /var/tmp/ro-vartmp-ok /tmp/ro-tmp-ok /workspace/ro-ws-ok /cache/pip/ro-cache-ok
               test ! -e /tmp/ro-vartmp-ok
-            ' >img-plain-ro.json || true
+              /usr/bin/python3 -S -I /usr/local/bin/pty_probe.py "$1"
+            ' _ "$host_devpts_dev" >img-plain-ro.json || true
           if ! jq -e '.status == "passed" and .local_image == true' img-plain-ro.json >/dev/null; then
               cat img-plain-ro.json >&2
               jq -r '.run_id // empty' img-plain-ro.json | xargs -r agc log >&2 || true
               sudo dmesg | grep -iE 'apparmor|agcoord|bwrap' | tail -n 80 >&2 || true
               exit 1
           fi
+          agc log "$(jq -er '.run_id' img-plain-ro.json)" | grep -qx 'PTY_ENFORCE_OK'
           agc --json run --checkout "$probe_repo" --local-image --require-capability bwrap --label "opted-in read-only rootfs with bwrap" \
             -- /bin/sh -c '
               set -eu
@@ -421,13 +499,15 @@ jobs:
               touch "$HOME/ro-home-ok" /var/tmp/ro-vartmp-ok /tmp/ro-tmp-ok /workspace/ro-ws-ok /cache/pip/ro-cache-bwrap-ok
               test ! -e /tmp/ro-vartmp-ok
               /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true
-            ' >img-bwrap-ro.json || true
+              /usr/bin/python3 -S -I /usr/local/bin/pty_probe.py "$1"
+            ' _ "$host_devpts_dev" >img-bwrap-ro.json || true
           if ! jq -e '.status == "passed" and .local_image == true' img-bwrap-ro.json >/dev/null; then
               cat img-bwrap-ro.json >&2
               jq -r '.run_id // empty' img-bwrap-ro.json | xargs -r agc log >&2 || true
               sudo dmesg | grep -iE 'apparmor|agcoord|bwrap' | tail -n 80 >&2 || true
               exit 1
           fi
+          agc log "$(jq -er '.run_id' img-bwrap-ro.json)" | grep -qx 'PTY_ENFORCE_OK'
 
           # 3. Host opt-in OFF again: disable and confirm removal.
           drain2_json=$(agc --json drain --state-dir "$state" --reason "disable local-image bwrap")

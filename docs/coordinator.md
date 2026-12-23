@@ -1734,8 +1734,10 @@ leave no process, mount, or scratch behind.
     `/cache/NAME` from `<state-dir>/caches/<repo_key>/<name>/data/`, inside a read-only `/cache`
     `tmpfs` that shadows any image `/cache` entries or symlinks.
   - Image `Env`, `User` (mapped to the broker's user), `WorkingDir` (default `/workspace`),
-    umask inherited from the broker worker, `no_new_privs` (`CapBnd=0`, `CapEff=0`), minimal `/dev`,
-    host `/proc`, read-only `/sys`, `/etc/resolv.conf`, and `/etc/hosts` are applied.
+    umask inherited from the broker worker, `no_new_privs` (`CapBnd=0`, `CapEff=0`), minimal `/dev`
+    (including an isolated `devpts` mount at `/dev/pts` and `/dev/ptmx -> pts/ptmx` for
+    container-scoped pseudoterminals), host `/proc`, read-only `/sys`, `/etc/resolv.conf`, and
+    `/etc/hosts` are applied.
   - Only declared variables enter the image from the submitter (`[run] environment` for checks,
     `[gate] environment` for `full` and `land` gates); when undeclared, no submitter variables
     enter. `PATH` and `HOME` always come from the image even if listed. No `AGCOORD_*`

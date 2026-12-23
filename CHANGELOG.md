@@ -17,6 +17,13 @@ versioning; dates use ISO 8601.
   image store) or a fresh `0755` directory when absent. See
   [running local jobs in an unpacked image](docs/coordinator.md#running-local-jobs-in-an-unpacked-image-agc-run---local-image).
   #653 — Add opt-in `read_only_rootfs` support for `--local-image` containers.
+- Fixed: `agcoord-image` (and `agcoord-image-bwrap`) now mount a fresh isolated `devpts`
+  filesystem at `/dev/pts` (`newinstance,ptmxmode=0666,mode=0620`, `MS_NOSUID | MS_NOEXEC`) and
+  create the `/dev/ptmx -> pts/ptmx` symlink, matching standard Linux container runtimes and
+  `bwrap --dev /dev` so PTY workloads (`pty.openpty()`, `tmux`, interactive TUI tests) work inside
+  `--local-image` jobs without exposing host PTYs. See
+  [running local jobs in an unpacked image](docs/coordinator.md#running-local-jobs-in-an-unpacked-image-agc-run---local-image).
+  #651 — Mount isolated `devpts` and create `/dev/ptmx` symlink in `agcoord-image`.
 - New: the `Release` workflow (`.github/workflows/release.yml`) now supports pre-tag
   `workflow_dispatch` runs (with optional `previous_version` and `require_pin` inputs) alongside
   `v*` tags and gates `release-candidate` assembly on a release-only
