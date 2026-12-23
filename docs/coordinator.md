@@ -1379,9 +1379,9 @@ it. Whenever a native job on this machine would receive the variable, by
   whether or not the repository declares that name in `[run] environment` or
   `[gate] environment`. The key's host path never enters the job's environment or command line.
 - Nothing else from the key's directory, `~/.config`, or the home directory is mounted.
-  `/run/agcoord` is a `tmpfs` that holds only the key and shadows whatever the image keeps at that
-  path; an image in which `/run` or `/run/agcoord` is a symbolic link is refused at step `enter`
-  rather than followed. Both it and the key are mounted read-only without execute permission, so writing,
+  `/run/agcoord` is a `tmpfs` that holds only the files AGCoord provides, this key and a land
+  gate's attribution file, and shadows whatever the image keeps at that path; an image in which
+  `/run` or `/run/agcoord` is a symbolic link is refused at step `enter` rather than followed. Both it and the key are mounted read-only without execute permission, so writing,
   truncating, unlinking, renaming, or replacing the key, and creating anything beside it, fail
   with `EROFS` or `EBUSY` for every user in the image.
 - Only a regular file is mounted. If the key path is a symbolic link, a directory, or any other
@@ -1397,8 +1397,9 @@ it. Whenever a native job on this machine would receive the variable, by
   a batch's gate uses the key of the request that leads it.
 
 The fallback an unmanaged broker uses when it has no `agcoord-image`, plain `bwrap`, has a
-read-only root, so there the whole of `/run` is a read-only `tmpfs` that holds only `agcoord`,
-and an image without a `/run` directory is refused at step `enter`.
+read-only root, so there `/run` is a read-only `tmpfs` that shows the image's own entries beside
+`agcoord`, and an image without a `/run` directory is refused at step `enter`. An installed
+`agcoord-image` too old to take the key runs the job without it and says so in the job's log.
 
 #### GCP executor service account
 
@@ -1769,7 +1770,7 @@ leave no process, mount, or scratch behind.
     `tmpfs` that shadows any image `/cache` entries or symlinks.
   - The workstation's [result-cache client key](#gcp-result-cache), when a native job
     on this machine would receive it, is bound read-only at
-    `/run/agcoord/result-cache-client.json`, the only host file mounted there, and the job gets
+    `/run/agcoord/result-cache-client.json`, in the same read-only `/run/agcoord`, and the job gets
     `GOOGLE_APPLICATION_CREDENTIALS` naming that path. See
     [the key inside a local image](#the-result-cache-key-inside-a-local-image).
   - Image `Env`, `User` (mapped to the broker's user), `WorkingDir` (default `/workspace`),
@@ -1779,8 +1780,22 @@ leave no process, mount, or scratch behind.
     `/etc/hosts` are applied.
   - Only declared variables enter the image from the submitter (`[run] environment` for checks,
     `[gate] environment` for `full` and `land` gates); when undeclared, no submitter variables
-    enter. `PATH` and `HOME` always come from the image even if listed. No `AGCOORD_*`
-    environment variables and no broker control socket are exposed inside the image.
+    enter. `PATH` and `HOME` always come from the image even if listed. No broker control socket
+    and no `AGCOORD_*` or `_AGCOORD_*` environment variables are exposed inside the image, whether
+    they come from AGCoord, the image, or the submitter, with one exception: the variable of the
+    next item.
+  - The gate of a [multi-PR batch slice](#batching-and-bisecting-queued-lands) gets its
+    empty failure-attribution file at `AGCOORD_BATCH_ATTRIBUTION_FILE=/run/agcoord/batch-attribution.json`,
+    the same path on every host. `/run/agcoord` is a private read-only `tmpfs` that holds only this
+    file and, when the job receives one, the read-only result-cache key. The gate can write and truncate the file in place, but removing, renaming, or replacing it,
+    or adding another file, fails with `EROFS` or `EBUSY`. It stays writable when
+    `"read_only_rootfs": true` makes `/` read-only. The host file lies outside every other
+    mount of the image, in the `land` worker's scratch, so what a gate writes still counts against
+    the `land` request's scratch claim. A symlink or anything else that is not a regular file is
+    refused as an `enter` failure. No other local-image job (`agc run`, `agc full`, or a one-PR
+    `land` gate) has the variable or the directory. An installed `agcoord-image` older than this
+    contract still runs the batch gate, but without the file: the job log says so, and a failure is
+    bisected until the host is upgraded.
 - **Differences from overflow pools that remain:** host kernel and processor, the host's network,
   host processes visible in `/proc`, no container `HOSTNAME`, ignored files present in the local
   checkout, no raw `userns` (`unshare -U` denied inside every local-image domain), nested `/usr/bin/bwrap`
@@ -2388,7 +2403,7 @@ The only top-level tables are `gate` and `run`, and every key is optional.
 | `[gate] command` | The gate for `agc full` and `agc land` when the command line gives none. A list is used as written. A string is split with Python's `shlex.split`; no shell interprets it, so pipes, `&&`, variables, and globs need an explicit `["bash", "-ec", "..."]`. It must name an executable. |
 | `[gate] docs_command` | The repository's documentation-only gate, in the same two forms. `agc` validates it and prints it from `agc repo-config` for people and tools that choose it; no `agc` submission selects it. |
 | `[gate] environment` | The [declared gate environment](#declared-gate-environment): a list of variable names, the only ones a `full` or `land` gate on this machine receives from the submitter. Absent, a native gate receives the submitter's whole environment, whereas a local-image gate receives no submitter variables (`PATH`, `HOME`, and `AGCOORD_*` never enter a local image even when listed). |
-| `[run] environment` | Variable names a local-image check (`agc run` with `local_image = true` or `--local-image`) receives from the submitter. `PATH` and `HOME` always come from the image even if listed, and `AGCOORD_*` is never exposed inside the image. Ignored for native `agc run`. |
+| `[run] environment` | Variable names a local-image check (`agc run` with `local_image = true` or `--local-image`) receives from the submitter. `PATH` and `HOME` always come from the image even if listed, and a submitter's `AGCOORD_*` never enters the image. Ignored for native `agc run`. |
 | `local_image` (`[gate]`, `[run]`) | `true` runs local jobs in the repository's unpacked `.agcoord/overflow.json` image unless `--no-local-image` is passed on the command line. `false` or absent keeps local runs native unless `--local-image` is passed. Independent of `no_overflow`. |
 | `no_overflow` (`[gate]`, `[run]`) | `true` submits as if `--no-overflow` were passed whenever neither `--overflow` nor `--no-overflow` is on the command line. `false` or absent keeps the ordinary [overflow default](#repository-opt-in-and-the-job-image). |
 | `require_capabilities` (`[gate]`, `[run]`) | Capabilities added to those from `--require-capability`. The command line cannot remove one. |
@@ -2949,7 +2964,9 @@ $\le \min(Q, B)$ (leaving trailing requests queued for the next batch):
 4. **Causal failure-attribution eviction (`AGCOORD_BATCH_ATTRIBUTION_FILE`):** Before invoking the
    gate for any multi-PR batch slice (`k >= 2`), the leader creates an owned empty temporary file
    outside the checkout and sets `AGCOORD_BATCH_ATTRIBUTION_FILE=<path>` in the gate environment
-   (cleaned up after each gate). Dependency-aware test runners may write an optional JSON receipt
+   (cleaned up after each gate). A `--local-image` gate sees the same file at the fixed path
+   [`/run/agcoord/batch-attribution.json`](#running-local-jobs-in-an-unpacked-image-agc-run---local-image).
+   Dependency-aware test runners may write an optional JSON receipt
    (`<= 4 MiB`, regular non-symlink file):
 
    ```json
