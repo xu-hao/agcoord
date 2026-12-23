@@ -5,6 +5,18 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: `.agcoord/overflow.json` now accepts an optional strict boolean `"read_only_rootfs"` key
+  (`false` by default) for `--local-image` containers, propagated as `--read-only-rootfs` to
+  `agcoord-image` and `agcoord-image-bwrap` (and supported in the unmanaged Bubblewrap fallback).
+  When `"read_only_rootfs": true` is configured, `--local-image` remounts `/` (and `/usr` under
+  `--bwrap`) read-only (`ro` in `/proc/mounts`, `EROFS` on writes, unlinks, and renames under `/`,
+  `/opt`, `/usr`, `/usr/local`, and `/etc` while keeping image binaries executable), mounts a
+  separate per-run writable `/var/tmp` directory (`01777`) from the job's memory-cgroup-accounted
+  pivot `tmpfs`, and mounts non-excluded `$HOME` writable as a single-level copy-up `overlayfs`
+  over the unpacked rootfs `$HOME` (preserving Dockerfile-shipped dotfiles without mutating the
+  image store) or a fresh `0755` directory when absent. See
+  [running local jobs in an unpacked image](docs/coordinator.md#running-local-jobs-in-an-unpacked-image-agc-run---local-image).
+  #653 — Add opt-in `read_only_rootfs` support for `--local-image` containers.
 - Fixed: `agcoord-image` (and `agcoord-image-bwrap`) now mount a fresh isolated `devpts`
   filesystem at `/dev/pts` (`newinstance,ptmxmode=0666,mode=0620`, `MS_NOSUID | MS_NOEXEC`) and
   create the `/dev/ptmx -> pts/ptmx` symlink, matching standard Linux container runtimes and
@@ -12,7 +24,6 @@ versioning; dates use ISO 8601.
   `--local-image` jobs without exposing host PTYs. See
   [running local jobs in an unpacked image](docs/coordinator.md#running-local-jobs-in-an-unpacked-image-agc-run---local-image).
   #651 — Mount isolated `devpts` and create `/dev/ptmx` symlink in `agcoord-image`.
-
 - New: the `Release` workflow (`.github/workflows/release.yml`) now supports pre-tag
   `workflow_dispatch` runs (with optional `previous_version` and `require_pin` inputs) alongside
   `v*` tags and gates `release-candidate` assembly on a release-only
