@@ -557,8 +557,9 @@ implements `default_allow` as an unconfined profile, which cannot enforce these 
 
 Ordinary `--local-image` jobs enter via `/usr/libexec/agcoord/agcoord-image` into
 `agcoord-admitted//&agcoord-job//&agcoord-image-job`, which allows writable memory-accounted
-`overlayfs` (`$HOME`, `/var`, `/etc`, etc. charged against `memory.max`) while withholding both
-`userns` and any `/usr/bin/bwrap` transition. Only when the operator explicitly passes
+`overlayfs` (`$HOME`, `/var`, `/etc`, etc. charged against `memory.max`, or opt-in read-only `/`
+with writable `/var/tmp` and `$HOME` when `.agcoord/overflow.json` sets `"read_only_rootfs": true`)
+while withholding both `userns` and any `/usr/bin/bwrap` transition. Only when the operator explicitly passes
 `--enable-local-image-bwrap` on `agc host install` or `agc host upgrade` does the host install
 root-owned `/usr/libexec/agcoord/agcoord-image-bwrap` and
 `/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap` alongside the two opt-in profiles so jobs

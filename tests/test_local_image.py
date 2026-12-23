@@ -72,6 +72,72 @@ def _shared_libraries(binary: Path) -> list[Path]:
     return libs
 
 
+_PTY_PROBE_SCRIPT = (
+    "import os, pty, select, stat, sys, termios, tty\n"
+    "host_dev = int(sys.argv[1])\n"
+    "assert os.readlink('/dev/ptmx') == 'pts/ptmx', os.readlink('/dev/ptmx')\n"
+    "assert os.path.realpath('/dev/ptmx') == '/dev/pts/ptmx', os.path.realpath('/dev/ptmx')\n"
+    "pts_st = os.stat('/dev/pts')\n"
+    "assert pts_st.st_dev != host_dev, f'container /dev/pts matches host st_dev {host_dev}'\n"
+    "assert sorted(os.listdir('/dev/pts')) == ['ptmx'], os.listdir('/dev/pts')\n"
+    "master, slave = pty.openpty()\n"
+    "try:\n"
+    "    slave_path = os.ttyname(slave)\n"
+    "    assert slave_path.startswith('/dev/pts/'), slave_path\n"
+    "    slave_st = os.stat(slave_path)\n"
+    "    assert slave_st.st_dev == pts_st.st_dev, (slave_st.st_dev, pts_st.st_dev)\n"
+    "    assert slave_st.st_dev != host_dev\n"
+    "    tty.setraw(slave)\n"
+    "    os.write(master, b'pty-master-to-slave')\n"
+    "    assert select.select([slave], [], [], 5.0)[0] == [slave]\n"
+    "    assert os.read(slave, 64) == b'pty-master-to-slave'\n"
+    "    os.write(slave, b'pty-slave-to-master')\n"
+    "    assert select.select([master], [], [], 5.0)[0] == [master]\n"
+    "    assert os.read(master, 64) == b'pty-slave-to-master'\n"
+    "finally:\n"
+    "    os.close(master)\n"
+    "    os.close(slave)\n"
+    "assert sorted(os.listdir('/dev/pts')) == ['ptmx'], os.listdir('/dev/pts')\n"
+    "print('PTY_OK')\n"
+)
+
+
+def _minimal_python_files() -> tuple[Path, list[Path]]:
+    """Return ``(python_binary, files_to_stage)`` for running ``python -S -I`` PTY probes."""
+    base_exe = Path(getattr(sys, "_base_executable", sys.executable) or sys.executable).resolve()
+    probe = subprocess.run(
+        [
+            str(base_exe),
+            "-S",
+            "-I",
+            "-c",
+            (
+                "import os, pty, select, stat, sys, termios, tty; "
+                "print('\\n'.join(sorted({"
+                "getattr(m, '__file__', '') for m in sys.modules.values() "
+                "if getattr(m, '__file__', None)"
+                "})))"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    files: set[Path] = {base_exe}
+    for lib in _shared_libraries(base_exe):
+        files.add(lib)
+    for line in probe.stdout.splitlines():
+        if not line:
+            continue
+        mod_path = Path(line)
+        if mod_path.is_file():
+            files.add(mod_path)
+            if mod_path.suffix == ".so":
+                for lib in _shared_libraries(mod_path):
+                    files.add(lib)
+    return base_exe, sorted(files)
+
+
 def _build_minimal_rootfs_tar(
     dest: Path,
     *,
@@ -79,6 +145,7 @@ def _build_minimal_rootfs_tar(
     gid: int = 1000,
     user_name: str = "builder",
     home: str = "/home/builder",
+    include_python: bool = False,
 ) -> None:
     """Create a real runnable rootfs tar using busybox (or /bin/sh) and its shared libs."""
     busybox = shutil.which("busybox")
@@ -135,7 +202,19 @@ def _build_minimal_rootfs_tar(
         add_bytes(archive, rel, data, mode=mode)
 
     with tarfile.open(dest, "w") as archive:
-        for d in ("bin", "usr/bin", "etc", "tmp", "workspace", "proc", "dev", "sys", "run", home.lstrip("/")):
+        for d in (
+            "bin",
+            "usr/bin",
+            "etc",
+            "tmp",
+            "var/tmp",
+            "workspace",
+            "proc",
+            "dev",
+            "sys",
+            "run",
+            home.lstrip("/"),
+        ):
             add_dir(archive, d)
 
         if busybox:
@@ -181,6 +260,10 @@ def _build_minimal_rootfs_tar(
         )
         add_bytes(archive, "etc/resolv.conf", b"", mode=0o644)
         add_bytes(archive, "etc/hosts", b"", mode=0o644)
+        if include_python:
+            _py_bin, py_files = _minimal_python_files()
+            for host_file in py_files:
+                add_host_file(archive, host_file, str(host_file).lstrip("/"))
 
 
 FAKE_DOCKER = """#!/bin/sh
@@ -222,13 +305,14 @@ def _make_fake_docker(
     user: str = "builder",
     working_dir: str = "/",
     fail_export: bool = False,
+    include_python: bool = False,
 ) -> Path:
     tool_dir = root / "fake-docker"
     tool_dir.mkdir(parents=True, exist_ok=True)
     docker = tool_dir / "docker"
     docker.write_text(FAKE_DOCKER, encoding="utf-8")
     docker.chmod(0o755)
-    _build_minimal_rootfs_tar(tool_dir / "rootfs.tar")
+    _build_minimal_rootfs_tar(tool_dir / "rootfs.tar", include_python=include_python)
     image_doc = [
         {
             "Id": f"sha256:{image_id}",
@@ -3464,6 +3548,742 @@ def test_agcoord_image_overlay_and_vfs_immutability_direct(tmp_path: Path):
     assert probe.returncode == 0, probe.stdout + probe.stderr
 
 
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_pty_allocation_and_isolation(tmp_path: Path):
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        py_bin, _ = _minimal_python_files()
+        host_devpts_dev = os.stat("/dev/pts").st_dev
+        tool_dir = _make_fake_docker(tmp_path, include_python=True)
+        for name, cfg in (
+            ("repo-rw", {"image": "toolchain:pty"}),
+            ("repo-ro", {"image": "toolchain:pty", "read_only_rootfs": True}),
+        ):
+            repo = _init_repo(tmp_path / name, overflow_config=cfg)
+            run_id = client.submit(
+                [str(py_bin), "-S", "-I", "-c", _PTY_PROBE_SCRIPT, str(host_devpts_dev)],
+                checkout=str(repo),
+                label=f"local image pty isolation {name}",
+                resources={"cpu": 1, "disk": 16 * 1024 * 1024, "disk_inodes": 512},
+                environment=_submit_env(tool_dir),
+                local_image=True,
+            )
+            final = wait(client, run_id)
+            log = _log_text(client, run_id)
+            assert final["status"] == "passed", log
+            assert final["exit_status"] == 0, log
+            assert "PTY_OK\n" in log
+    finally:
+        running.stop()
+
+
+def test_agcoord_image_devpts_and_ptmx_direct(tmp_path: Path):
+    image_bin = native_broker_executable().with_name("agcoord-image")
+    if not image_bin.is_file() or not local_image._agcoord_image_can_enter(str(image_bin)):
+        pytest.skip("uninstalled agcoord-image userns/overlayfs is restricted on this kernel")
+
+    py_bin, py_files = _minimal_python_files()
+    host_devpts_dev = os.stat("/dev/pts").st_dev
+
+    rootfs = tmp_path / "rootfs"
+    for d in ("bin", "dev", "etc", "proc", "sys", "tmp", "usr/bin", "workspace"):
+        (rootfs / d).mkdir(parents=True, exist_ok=True)
+    for host_file in py_files:
+        dest = rootfs / str(host_file).lstrip("/")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(host_file, dest)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    bwrap_entry = tmp_path / "agcoord-image-bwrap"
+    shutil.copyfile(image_bin, bwrap_entry)
+    bwrap_entry.chmod(0o755)
+    nested_dir = tmp_path / "nested-bwrap"
+    (nested_dir / "usr/bin").mkdir(parents=True)
+    dummy_bwrap = nested_dir / "usr/bin/bwrap"
+    dummy_bwrap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    dummy_bwrap.chmod(0o755)
+
+    cases = [
+        (image_bin, "1000", "1000", []),
+        (image_bin, "0", "0", []),
+        (bwrap_entry, "0", "0", ["--bwrap", "--nested-bwrap-dir", str(nested_dir)]),
+        (image_bin, "1000", "1000", ["--read-only-rootfs"]),
+        (bwrap_entry, "0", "0", ["--bwrap", "--read-only-rootfs", "--nested-bwrap-dir", str(nested_dir)]),
+    ]
+    for entry, uid, gid, extra in cases:
+        probe = subprocess.run(
+            [
+                str(entry),
+                "--rootfs", str(rootfs),
+                "--workspace", str(ws),
+                "--scratch", str(scratch),
+                "--uid", uid,
+                "--gid", gid,
+                "--chdir", "/workspace",
+                "--env", "PATH=/usr/bin:/bin",
+                *extra,
+                "--",
+                str(py_bin), "-S", "-I", "-c", _PTY_PROBE_SCRIPT, str(host_devpts_dev),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert probe.returncode == 0, f"{entry.name} ({uid}:{gid}, {extra}): {probe.stdout}{probe.stderr}"
+        assert "PTY_OK\n" in probe.stdout, probe.stdout
+
+
+def test_read_only_rootfs_command_builders_and_broker_integration(tmp_path: Path):
+    rootfs = tmp_path / "rootfs"
+    for sub in ("bin", "dev", "etc", "home/existing", "proc", "sys", "tmp", "var/lib", "workspace"):
+        (rootfs / sub).mkdir(parents=True, exist_ok=True)
+    (rootfs / "var/run").symlink_to("/run")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    # agcoord_image_command omits --read-only-rootfs by default and emits it when enabled.
+    cmd_default = local_image.agcoord_image_command(
+        rootfs,
+        {"user": "0", "environment": ["HOME=/home/existing"], "working_directory": "/workspace"},
+        workspace=ws,
+        scratch=scratch,
+        declared={},
+        command=["/bin/true"],
+    )
+    assert "--read-only-rootfs" not in cmd_default
+
+    cmd_ro = local_image.agcoord_image_command(
+        rootfs,
+        {"user": "0", "environment": ["HOME=/home/existing"], "working_directory": "/workspace"},
+        workspace=ws,
+        scratch=scratch,
+        declared={},
+        command=["/bin/true"],
+        use_bwrap=True,
+        read_only_rootfs=True,
+    )
+    assert "--bwrap" in cmd_ro
+    assert "--read-only-rootfs" in cmd_ro
+
+    # Fallback sandbox_command preserves --ro-bind <rootfs> / and mounts writable /var/tmp and $HOME.
+    bwrap_ro = local_image.sandbox_command(
+        rootfs,
+        {"user": "0", "environment": ["HOME=/home/existing"], "working_directory": "/workspace"},
+        workspace=ws,
+        scratch=scratch,
+        declared={},
+        command=["/bin/true"],
+        read_only_rootfs=True,
+    )
+    ro_idx = bwrap_ro.index("--ro-bind")
+    assert bwrap_ro[ro_idx : ro_idx + 3] == ["--ro-bind", str(rootfs), "/"]
+    assert ["--perms", "0755", "--tmpfs", "/home/existing"] == [
+        bwrap_ro[i + j]
+        for i in range(len(bwrap_ro) - 3)
+        if bwrap_ro[i : i + 4] == ["--perms", "0755", "--tmpfs", "/home/existing"]
+        for j in range(4)
+    ]
+    # Reconstructs /var when var/tmp was absent from rootfs while keeping existing /var entries ro.
+    assert "--tmpfs" in bwrap_ro and "/var" in bwrap_ro
+    assert "/var/tmp" in bwrap_ro
+    assert ["--remount-ro", "/var"] == [
+        bwrap_ro[i + j]
+        for i in range(len(bwrap_ro) - 1)
+        if bwrap_ro[i : i + 2] == ["--remount-ro", "/var"]
+        for j in range(2)
+    ]
+
+    # Excluded $HOME values (/, /tmp, /workspace, /var/tmp, /cache/x, /dev, /proc, /sys) do not add a HOME tmpfs.
+    (rootfs / "var/tmp").mkdir(parents=True, exist_ok=True)
+    for excluded_home in ("/", "/tmp", "/workspace", "/workspace/sub", "/var/tmp", "/cache/pip", "/dev", "/proc", "/sys"):
+        bwrap_excl = local_image.sandbox_command(
+            rootfs,
+            {"user": "0", "environment": [f"HOME={excluded_home}"], "working_directory": "/workspace"},
+            workspace=ws,
+            scratch=scratch,
+            declared={},
+            command=["/bin/true"],
+            read_only_rootfs=True,
+        )
+        tmpfs_targets = [
+            bwrap_excl[i + 1] for i, tok in enumerate(bwrap_excl[:-1]) if tok == "--tmpfs"
+        ]
+        assert tmpfs_targets == ["/var/tmp"], (excluded_home, tmpfs_targets)
+
+    # Symlink along $HOME in rootfs fails closed in sandbox_command too.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (rootfs / "home/escape").symlink_to(outside)
+    with pytest.raises(image_store.StepFailed, match="symlink"):
+        local_image.sandbox_command(
+            rootfs,
+            {"user": "0", "environment": ["HOME=/home/escape"], "working_directory": "/workspace"},
+            workspace=ws,
+            scratch=scratch,
+            declared={},
+            command=["/bin/true"],
+            read_only_rootfs=True,
+        )
+
+    # Invalid non-boolean read_only_rootfs is refused at broker submission time.
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        bad_repo = _init_repo(
+            tmp_path / "bad-ro-repo",
+            overflow_config={"image": "toolchain:test", "read_only_rootfs": "yes"},
+        )
+        with pytest.raises(CoordinatorError) as exc_info:
+            client.submit(
+                ["/bin/true"],
+                checkout=str(bad_repo),
+                label="invalid read_only_rootfs string",
+                resources={"cpu": 1, "disk": 4 * 1024 * 1024, "disk_inodes": 128},
+                local_image=True,
+            )
+        assert exc_info.value.code == "image-declaration-invalid"
+
+        if _bwrap_available():
+            tool_dir = _make_fake_docker(tmp_path)
+            ro_repo = _init_repo(
+                tmp_path / "ro-repo",
+                overflow_config={"image": "toolchain:test", "read_only_rootfs": True},
+            )
+            run_id = client.submit(
+                [
+                    "/bin/sh",
+                    "-c",
+                    (
+                        "set -eu; "
+                        "! touch /ro-denied 2>/dev/null; "
+                        "! touch /etc/ro-denied 2>/dev/null; "
+                        "touch /workspace/ws-ok /tmp/tmp-ok /var/tmp/vartmp-ok \"$HOME/home-ok\"; "
+                        "test ! -e /tmp/vartmp-ok; "
+                        "imgtool | grep -qx imgtool-1.2.3; "
+                        "echo BROKER_RO_ROOTFS_OK"
+                    ),
+                ],
+                checkout=str(ro_repo),
+                label="broker read_only_rootfs e2e",
+                resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+                environment=_submit_env(tool_dir),
+                local_image=True,
+            )
+            final = wait(client, run_id)
+            log = _log_text(client, run_id)
+            assert final["status"] == "passed", log
+            assert "BROKER_RO_ROOTFS_OK\n" in log
+            assert (ro_repo / "ws-ok").is_file()
+
+            # Behavioral regression matrix for unmanaged bwrap fallback (sandbox_command):
+            # multi-level missing $HOME and /var/* overlap combinations executed against real /usr/bin/bwrap.
+            bwrap_rootfs_base = tmp_path / "bwrap-matrix-base"
+            bwrap_rootfs_base.mkdir()
+            with tarfile.open(tool_dir / "rootfs.tar", "r") as archive:
+                archive.extractall(
+                    bwrap_rootfs_base,
+                    **({"filter": "fully_trusted"} if hasattr(tarfile, "data_filter") else {}),
+                )
+
+            matrix = [
+                # (case_name, has_var_tmp, extra_dirs, home_env, ro_check_path)
+                ("multi-level-missing-home", True, (), "/home/org/team/builder", "/home/org"),
+                ("home-var-lib-exists-vartmp-missing", False, ("var/lib",), "/var/lib", "/var"),
+                ("home-var-lib-app-missing-vartmp-missing", False, ("var/lib",), "/var/lib/app", "/var/lib"),
+                ("home-var-new-missing-vartmp-exists", True, (), "/var/new", "/var"),
+                ("home-var-root-vartmp-missing", False, ("var",), "/var", None),
+                ("home-var-root-vartmp-exists", True, (), "/var", None),
+            ]
+            for case_name, has_var_tmp, extra_dirs, home_env, ro_parent in matrix:
+                case_root = tmp_path / f"bwrap-case-{case_name}"
+                shutil.copytree(bwrap_rootfs_base, case_root, symlinks=True)
+                if not has_var_tmp and (case_root / "var/tmp").exists():
+                    shutil.rmtree(case_root / "var/tmp")
+                for d in extra_dirs:
+                    (case_root / d).mkdir(parents=True, exist_ok=True)
+                    if d == "var/lib":
+                        (case_root / "var/lib/kept.txt").write_text("kept\n", encoding="utf-8")
+                case_ws = tmp_path / f"ws-{case_name}"
+                case_ws.mkdir()
+                case_scratch = tmp_path / f"scratch-{case_name}"
+                case_scratch.mkdir()
+
+                ro_parent_check = (
+                    f"! touch '{ro_parent}/ro-denied' 2>/dev/null; "
+                    if ro_parent is not None
+                    else ""
+                )
+                kept_check = (
+                    "test -f /var/lib/kept.txt; "
+                    if case_name == "home-var-lib-app-missing-vartmp-missing"
+                    else ""
+                )
+                argv = local_image.sandbox_command(
+                    case_root,
+                    {
+                        "user": "0",
+                        "environment": ["PATH=/image/bin:/bin", f"HOME={home_env}"],
+                        "working_directory": "/workspace",
+                    },
+                    workspace=case_ws,
+                    scratch=case_scratch,
+                    declared={},
+                    command=[
+                        "/bin/sh",
+                        "-c",
+                        (
+                            "set -eu; "
+                            "! touch /ro-root-denied 2>/dev/null; "
+                            f"{ro_parent_check}"
+                            f"{kept_check}"
+                            "echo home-ok > \"$HOME/home-writable\"; "
+                            "echo vartmp-ok > /var/tmp/vartmp-writable; "
+                            "test ! -e \"$HOME/vartmp-writable\"; "
+                            "test ! -e /tmp/vartmp-writable"
+                        ),
+                    ],
+                    read_only_rootfs=True,
+                )
+                completed = subprocess.run(argv, capture_output=True, text=True, check=False)
+                assert completed.returncode == 0, f"{case_name}: {completed.stdout}{completed.stderr}"
+    finally:
+        running.stop()
+
+
+_EROFS_PROBE_C = r"""
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void expect_erofs(int rc, const char *op) {
+    if (rc == 0) {
+        fprintf(stderr, "expected EROFS for %s, but it succeeded\n", op);
+        exit(1);
+    }
+    if (errno != EROFS) {
+        fprintf(stderr, "expected EROFS (%d) for %s, got errno=%d (%s)\n",
+                EROFS, op, errno, strerror(errno));
+        exit(1);
+    }
+}
+
+static void check_dir_erofs(const char *create_path, const char *existing_path, const char *rename_path) {
+    errno = 0;
+    expect_erofs(open(create_path, O_CREAT | O_WRONLY, 0644), create_path);
+    errno = 0;
+    expect_erofs(open(existing_path, O_WRONLY | O_TRUNC), existing_path);
+    errno = 0;
+    expect_erofs(unlink(existing_path), existing_path);
+    errno = 0;
+    expect_erofs(rename(existing_path, rename_path), rename_path);
+}
+
+int main(void) {
+    check_dir_erofs("/root-new", "/root-sealed", "/root-renamed");
+    check_dir_erofs("/opt/new", "/opt/sealed", "/opt/renamed");
+    check_dir_erofs("/usr/local/new", "/usr/local/sealed", "/usr/local/renamed");
+    check_dir_erofs("/etc/new", "/etc/sealed", "/etc/renamed");
+
+    struct stat st;
+    if (stat("/var/tmp", &st) != 0) {
+        perror("stat /var/tmp");
+        return 1;
+    }
+    if ((st.st_mode & 01777) != 01777) {
+        fprintf(stderr, "expected /var/tmp mode 01777, got %04o\n", st.st_mode & 07777);
+        return 1;
+    }
+    puts("EROFS_PROBE_OK");
+    return 0;
+}
+"""
+
+
+def test_agcoord_image_read_only_rootfs_direct(tmp_path: Path):
+    image_bin = native_broker_executable().with_name("agcoord-image")
+    if not image_bin.is_file() or not local_image._agcoord_image_can_enter(str(image_bin)):
+        pytest.skip("uninstalled agcoord-image userns/overlayfs is restricted on this kernel")
+
+    rootfs = tmp_path / "rootfs"
+    # Intentionally omit var/tmp from rootfs initially so agcoord-image also proves creating /var/tmp
+    # inside the overlay before locking /newroot read-only.
+    for d in ("bin", "dev", "etc", "home/user/.config", "opt", "proc", "sys", "tmp", "usr/bin", "usr/local/bin", "workspace", "cache"):
+        (rootfs / d).mkdir(parents=True, exist_ok=True)
+    (rootfs / "home/user").chmod(0o750)
+
+    def copy_with_libs(src: Path, dst: Path) -> None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        ldd = subprocess.run(["ldd", str(src)], capture_output=True, text=True, check=False)
+        for line in ldd.stdout.splitlines():
+            for token in line.split():
+                if token.startswith("/") and os.path.isfile(token):
+                    lib_dest = rootfs / token.lstrip("/")
+                    lib_dest.parent.mkdir(parents=True, exist_ok=True)
+                    if not lib_dest.exists():
+                        shutil.copy2(token, lib_dest)
+
+    for host_bin in (
+        "/bin/sh",
+        "/usr/bin/true",
+        "/bin/true",
+        "/usr/bin/rm",
+        "/bin/rm",
+        "/usr/bin/cp",
+        "/bin/cp",
+        "/usr/bin/mv",
+        "/bin/mv",
+        "/usr/bin/touch",
+        "/bin/touch",
+        "/usr/bin/cat",
+        "/bin/cat",
+        "/usr/bin/grep",
+        "/bin/grep",
+        "/usr/bin/awk",
+        "/usr/bin/stat",
+        local_image.BWRAP,
+    ):
+        if os.path.exists(host_bin):
+            if host_bin == local_image.BWRAP:
+                for lib in _shared_libraries(Path(host_bin)):
+                    lib_dest = rootfs / str(lib).lstrip("/")
+                    lib_dest.parent.mkdir(parents=True, exist_ok=True)
+                    if not lib_dest.exists():
+                        shutil.copy2(lib, lib_dest)
+            else:
+                copy_with_libs(Path(host_bin), rootfs / host_bin.lstrip("/"))
+
+    # Seed sealed files across /, /opt, /usr/local, and /etc plus image dotfiles in $HOME.
+    for sealed in ("root-sealed", "opt/sealed", "usr/local/sealed", "etc/sealed"):
+        (rootfs / sealed).write_text("immutable\n", encoding="utf-8")
+    (rootfs / "usr/local/bin/local-tool").write_text(
+        "#!/bin/sh\necho LOCAL_TOOL_EXEC_OK\n", encoding="utf-8"
+    )
+    (rootfs / "usr/local/bin/local-tool").chmod(0o755)
+    original_profile = "export IMAGE_DOTFILE=from-dockerfile\n"
+    (rootfs / "home/user/.profile").write_text(original_profile, encoding="utf-8")
+    (rootfs / "home/user/.config/settings.ini").write_text("theme=dark\n", encoding="utf-8")
+
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    has_c_probe = False
+    if compiler is not None:
+        c_src = tmp_path / "erofs_probe.c"
+        c_bin = tmp_path / "erofs-probe"
+        c_src.write_text(_EROFS_PROBE_C, encoding="utf-8")
+        built = subprocess.run(
+            [compiler, "-O2", "-Wall", "-Werror", str(c_src), "-o", str(c_bin)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert built.returncode == 0, built.stderr
+        copy_with_libs(c_bin, rootfs / "usr/local/bin/erofs-probe")
+        (rootfs / "usr/local/bin/erofs-probe").chmod(0o755)
+        has_c_probe = True
+
+    ws = tmp_path / "ws"
+    (ws / ".git").mkdir(parents=True)
+    (ws / ".git/HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    cache_dir = tmp_path / "cache-pip"
+    cache_dir.mkdir()
+
+    bwrap_entry = tmp_path / "agcoord-image-bwrap"
+    shutil.copyfile(image_bin, bwrap_entry)
+    bwrap_entry.chmod(0o755)
+    nested_dir = tmp_path / "nested-bwrap"
+    (nested_dir / "usr/bin").mkdir(parents=True)
+    dummy_bwrap = nested_dir / "usr/bin/bwrap"
+    dummy_bwrap.write_text("#!/bin/sh\necho NESTED_BWRAP_RO_OK\n", encoding="utf-8")
+    dummy_bwrap.chmod(0o755)
+
+    erofs_check = (
+        "/usr/local/bin/erofs-probe; "
+        if has_c_probe
+        else (
+            "for p in /root-new /opt/new /usr/local/new /etc/new; do "
+            "  err=$(touch \"$p\" 2>&1 || true); "
+            "  printf '%s' \"$err\" | grep -Fq 'Read-only file system'; "
+            "done; "
+            "for p in /root-sealed /opt/sealed /usr/local/sealed /etc/sealed; do "
+            "  err=$(rm \"$p\" 2>&1 || true); "
+            "  printf '%s' \"$err\" | grep -Fq 'Read-only file system'; "
+            "  err=$(mv \"$p\" \"$p.ren\" 2>&1 || true); "
+            "  printf '%s' \"$err\" | grep -Fq 'Read-only file system'; "
+            "done; "
+        )
+    )
+
+    ro_script = (
+        "set -eu; "
+        # 1. /proc/mounts reports / mounted ro, while writable mounts remain rw.
+        "grep -E '^[^ ]+ / [^ ]+ (ro,|.*,ro,|.*,ro$)' /proc/mounts; "
+        "for mp in /workspace /tmp /var/tmp /cache/pip /home/user; do "
+        "  grep -E \"^[^ ]+ ${mp} [^ ]+ (rw,|.*,rw,|.*,rw$)\" /proc/mounts; "
+        "done; "
+        # 2. Executing binaries under /usr/local/bin and /bin succeeds (noexec=false) and EROFS holds.
+        "/usr/local/bin/local-tool | grep -qx LOCAL_TOOL_EXEC_OK; "
+        f"{erofs_check}"
+        # 3. Writing to /workspace, /tmp, /var/tmp (distinct from /tmp), /cache/pip, /dev/shm, and $HOME succeeds.
+        "echo ws > /workspace/ro-ws-ok; "
+        "echo tmp > /tmp/ro-tmp-ok; "
+        "echo vartmp > /var/tmp/ro-vartmp-only; "
+        "test ! -e /tmp/ro-vartmp-only; "
+        "echo cache > /cache/pip/ro-cache-ok; "
+        "echo shm > /dev/shm/ro-shm-ok; "
+        # 4. Pre-existing dotfiles in $HOME remain readable and modifiable via copy-up.
+        "grep -qx 'export IMAGE_DOTFILE=from-dockerfile' \"$HOME/.profile\"; "
+        "grep -qx 'theme=dark' \"$HOME/.config/settings.ini\"; "
+        "printf 'export COPIED_UP=1\\n' >> \"$HOME/.profile\"; "
+        "grep -qx 'export COPIED_UP=1' \"$HOME/.profile\"; "
+        "echo created > \"$HOME/.new-file\"; "
+    )
+
+    # Exercise 1: plain agcoord-image --read-only-rootfs.
+    plain_ro = subprocess.run(
+        [
+            str(image_bin),
+            "--rootfs", str(rootfs),
+            "--workspace", str(ws),
+            "--scratch", str(scratch),
+            "--uid", "1000",
+            "--gid", "1000",
+            "--chdir", "/workspace",
+            "--env", "PATH=/usr/local/bin:/usr/bin:/bin",
+            "--env", "HOME=/home/user",
+            "--cache", f"pip={cache_dir}",
+            "--read-only-rootfs",
+            "--",
+            "/bin/sh", "-c", ro_script,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert plain_ro.returncode == 0, plain_ro.stdout + plain_ro.stderr
+    assert (ws / "ro-ws-ok").read_text(encoding="utf-8") == "ws\n"
+    assert (scratch / "ro-tmp-ok").read_text(encoding="utf-8") == "tmp\n"
+    assert not (scratch / "ro-vartmp-only").exists()
+    assert (cache_dir / "ro-cache-ok").read_text(encoding="utf-8") == "cache\n"
+    # Unpacked lowerdir rootfs MUST NOT be mutated by copy-up writes in $HOME or mount setup!
+    assert (rootfs / "home/user/.profile").read_text(encoding="utf-8") == original_profile
+    assert not (rootfs / "home/user/.new-file").exists()
+    assert not (rootfs / "var").exists()
+
+    # Exercise 2: agcoord-image-bwrap --bwrap --read-only-rootfs keeps /usr, /usr/bin, /usr/bin/bwrap,
+    # and /usr/local locked read-only while /usr/bin/bwrap executes cleanly.
+    bwrap_ro = subprocess.run(
+        [
+            str(bwrap_entry),
+            "--rootfs", str(rootfs),
+            "--workspace", str(ws),
+            "--scratch", str(scratch),
+            "--uid", "1000",
+            "--gid", "1000",
+            "--chdir", "/workspace",
+            "--env", "PATH=/usr/local/bin:/usr/bin:/bin",
+            "--env", "HOME=/home/user",
+            "--cache", f"pip={cache_dir}",
+            "--bwrap",
+            "--read-only-rootfs",
+            "--nested-bwrap-dir", str(nested_dir),
+            "--",
+            "/bin/sh", "-c",
+            (
+                f"{ro_script}"
+                "/usr/bin/bwrap | grep -qx NESTED_BWRAP_RO_OK; "
+                "! rm /usr/bin/bwrap 2>/dev/null; "
+                "! cp /bin/true /usr/bin/bwrap 2>/dev/null; "
+                "! mv /usr/bin /usr/bin.old 2>/dev/null; "
+                "! mv /usr /usr.old 2>/dev/null"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bwrap_ro.returncode == 0, bwrap_ro.stdout + bwrap_ro.stderr
+    assert (rootfs / "home/user/.profile").read_text(encoding="utf-8") == original_profile
+
+    # Exercise 2b: when real host /usr/bin/bwrap is present, verify nested bwrap inside --read-only-rootfs.
+    if _bwrap_available():
+        real_nested = tmp_path / "real-nested-bwrap"
+        (real_nested / "usr/bin").mkdir(parents=True)
+        shutil.copy2(local_image.BWRAP, real_nested / "usr/bin/bwrap")
+        (real_nested / "usr/bin/bwrap").chmod(0o755)
+        nested_real_probe = subprocess.run(
+            [
+                str(bwrap_entry),
+                "--rootfs", str(rootfs),
+                "--workspace", str(ws),
+                "--scratch", str(scratch),
+                "--uid", "1000",
+                "--gid", "1000",
+                "--chdir", "/workspace",
+                "--env", "PATH=/usr/local/bin:/usr/bin:/bin",
+                "--env", "HOME=/home/user",
+                "--bwrap",
+                "--read-only-rootfs",
+                "--nested-bwrap-dir", str(real_nested),
+                "--",
+                "/usr/bin/bwrap",
+                "--unshare-user",
+                "--ro-bind", "/", "/",
+                "--dev", "/dev",
+                "--proc", "/proc",
+                "--",
+                "/usr/local/bin/local-tool",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if nested_real_probe.returncode == 0:
+            assert nested_real_probe.stdout.strip() == "LOCAL_TOOL_EXEC_OK"
+        else:
+            # Only a kernel/LSM nested-userns denial is acceptable here; any mount/exec failure fails the test.
+            assert any(
+                msg in nested_real_probe.stderr
+                for msg in ("Operation not permitted", "Permission denied", "No space left on device", "uid_map")
+            ), nested_real_probe.stdout + nested_real_probe.stderr
+
+    # Exercise 3: $HOME absent from rootfs is created confined inside /newroot and mounted writable;
+    # excluded $HOME=/ keeps / mounted ro.
+    missing_home = subprocess.run(
+        [
+            str(image_bin),
+            "--rootfs", str(rootfs),
+            "--workspace", str(ws),
+            "--scratch", str(scratch),
+            "--uid", "1000",
+            "--gid", "1000",
+            "--chdir", "/workspace",
+            "--env", "PATH=/usr/local/bin:/usr/bin:/bin",
+            "--env", "HOME=/nonexistent/freshuser",
+            "--read-only-rootfs",
+            "--",
+            "/bin/sh", "-c",
+            "set -eu; echo ok > \"$HOME/created\"; grep -E '^[^ ]+ / [^ ]+ (ro,|.*,ro,|.*,ro$)' /proc/mounts",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_home.returncode == 0, missing_home.stdout + missing_home.stderr
+    assert not (rootfs / "nonexistent").exists()
+
+    root_home = subprocess.run(
+        [
+            str(image_bin),
+            "--rootfs", str(rootfs),
+            "--workspace", str(ws),
+            "--scratch", str(scratch),
+            "--uid", "1000",
+            "--gid", "1000",
+            "--chdir", "/workspace",
+            "--env", "PATH=/usr/local/bin:/usr/bin:/bin",
+            "--env", "HOME=/",
+            "--read-only-rootfs",
+            "--",
+            "/bin/sh", "-c",
+            "set -eu; ! touch /still-ro 2>/dev/null; grep -E '^[^ ]+ / [^ ]+ (ro,|.*,ro,|.*,ro$)' /proc/mounts",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert root_home.returncode == 0, root_home.stdout + root_home.stderr
+
+    # Exercise 4: symlink along $HOME in rootfs fails closed (exit 125) without following out of /newroot.
+    outside_home = tmp_path / "outside-home"
+    outside_home.mkdir()
+    (rootfs / "home/symlinked").symlink_to(outside_home)
+    sym_home = subprocess.run(
+        [
+            str(image_bin),
+            "--rootfs", str(rootfs),
+            "--workspace", str(ws),
+            "--scratch", str(scratch),
+            "--uid", "1000",
+            "--gid", "1000",
+            "--chdir", "/workspace",
+            "--env", "PATH=/usr/local/bin:/usr/bin:/bin",
+            "--env", "HOME=/home/symlinked",
+            "--read-only-rootfs",
+            "--",
+            "/bin/sh", "-c", "touch \"$HOME/escaped\"",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert sym_home.returncode == 125
+    assert "symlink along HOME path refused" in sym_home.stderr
+    assert list(outside_home.iterdir()) == []
+    (rootfs / "home/symlinked").unlink()
+
+    # Exercise 4b: regular file at $HOME in rootfs also fails closed (exit 125).
+    (rootfs / "home/regular-file").write_text("not a dir\n", encoding="utf-8")
+    file_home = subprocess.run(
+        [
+            str(image_bin),
+            "--rootfs", str(rootfs),
+            "--workspace", str(ws),
+            "--scratch", str(scratch),
+            "--uid", "1000",
+            "--gid", "1000",
+            "--chdir", "/workspace",
+            "--env", "PATH=/usr/local/bin:/usr/bin:/bin",
+            "--env", "HOME=/home/regular-file",
+            "--read-only-rootfs",
+            "--",
+            "/bin/sh", "-c", "touch \"$HOME/bad\"",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert file_home.returncode == 125
+    assert "non-directory along HOME path refused" in file_home.stderr
+    (rootfs / "home/regular-file").unlink()
+
+    # Exercise 5: default (without --read-only-rootfs) preserves writable / overlayfs behavior.
+    default_rw = subprocess.run(
+        [
+            str(image_bin),
+            "--rootfs", str(rootfs),
+            "--workspace", str(ws),
+            "--scratch", str(scratch),
+            "--uid", "1000",
+            "--gid", "1000",
+            "--chdir", "/workspace",
+            "--env", "PATH=/usr/local/bin:/usr/bin:/bin",
+            "--env", "HOME=/home/user",
+            "--",
+            "/bin/sh", "-c",
+            (
+                "set -eu; "
+                "grep -E '^[^ ]+ / [^ ]+ (rw,|.*,rw,|.*,rw$)' /proc/mounts; "
+                "touch /root-rw /opt/rw /usr/local/rw /etc/rw \"$HOME/rw\""
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert default_rw.returncode == 0, default_rw.stdout + default_rw.stderr
+    assert not (rootfs / "root-rw").exists()
+
 
 
 
@@ -3560,8 +4380,9 @@ def _unpacked_test_rootfs(tmp_path: Path) -> Path:
 
 @pytest.mark.parametrize("runner", ["agcoord-image", "agcoord-image-bwrap", "bwrap"])
 @pytest.mark.parametrize("user", ["0", "builder"])
+@pytest.mark.parametrize("read_only_rootfs", [False, True], ids=["writable-root", "read-only-root"])
 def test_sandbox_mounts_only_the_result_cache_key_read_only_at_its_fixed_path(
-    tmp_path: Path, runner: str, user: str
+    tmp_path: Path, runner: str, user: str, read_only_rootfs: bool
 ):
     image_bin = native_broker_executable().with_name("agcoord-image")
     if runner == "bwrap":
@@ -3588,6 +4409,8 @@ def test_sandbox_mounts_only_the_result_cache_key_read_only_at_its_fixed_path(
         declared={},
         command=["/bin/sh", "-c", _credentials_probe(home)],
         result_cache_credentials=key,
+        # The key is mounted before the root is locked, so a read-only root changes nothing.
+        read_only_rootfs=read_only_rootfs,
     )
     if runner == "bwrap":
         arguments = local_image.sandbox_command(rootfs, record, **common)

@@ -91,8 +91,22 @@ overflow pool container `/cache/NAME` starts as an empty writable directory (inc
 non-root `USER`). Write commands so they succeed when `/cache/NAME` starts empty and only run
 faster when warm.
 
+To enforce kernel read-only immutability on the unpacked image root filesystem during
+`--local-image` runs (matching `docker run --read-only` or sealed root-owned image paths in
+multi-UID containers), add `"read_only_rootfs": true`:
+
+```json
+{"dockerfile": ".agcoord/Dockerfile", "read_only_rootfs": true}
+```
+
+When `"read_only_rootfs": true` is set (`false` by default), `--local-image` remounts `/`
+read-only (`EROFS` on writes, unlinks, and renames under `/`, `/opt`, `/usr`, `/usr/local`, and
+`/etc` while keeping binaries executable) and keeps `/workspace`, `/tmp`, `/var/tmp` (a separate
+per-run cgroup-accounted directory), `/cache/NAME`, `/dev/shm`, `/dev/pts`, and a non-excluded
+`$HOME` (preserving image-built dotfiles via copy-up) writable.
+
 The [repository opt-in and image contract](coordinator.md#repository-opt-in-and-the-job-image)
-defines valid paths, context, source selection, cache names, and image behavior.
+defines valid paths, context, source selection, cache names, `read_only_rootfs`, and image behavior.
 
 To build the declared image and look at its files before you register a pool, unpack it on this
 machine, or run checks and gates directly inside the unpacked image with `--local-image` (or
