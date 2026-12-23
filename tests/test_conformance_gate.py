@@ -10,7 +10,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parent.parent
-MANIFEST = ROOT / "conformance" / "manifest-v3.json"
+MANIFEST = ROOT / "conformance" / "manifest-v4.json"
 CHECKER = ROOT / "scripts" / "check-conformance"
 
 
@@ -35,7 +35,7 @@ def test_versioned_conformance_manifest_passes_its_public_validator():
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == (
-        "conformance manifest v3 passed: 46 behaviors, 1 intentional difference"
+        "conformance manifest v4 passed: 46 behaviors, 1 intentional difference"
     )
     assert completed.stderr == ""
 
@@ -67,7 +67,7 @@ def test_public_checker_lists_both_implementation_selector_sets():
     [
         (
             lambda document: document.update(manifest_version=1),
-            "manifest_version must be exactly 3",
+            "manifest_version must be exactly 4",
         ),
         (
             lambda document: document["required_domains"].pop(),

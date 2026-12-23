@@ -1,5 +1,5 @@
 {
-  "manifest_version": 3,
+  "manifest_version": 4,
   "protocols": {
     "rust_native": 5
   },
@@ -30,7 +30,7 @@
   ],
   "execution": {
     "rust_build_jobs": 4,
-    "python_test_workers": 1,
+    "python_test_workers": 4,
     "rust_test_threads": 1
   },
   "behaviors": [

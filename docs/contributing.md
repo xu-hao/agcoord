@@ -208,7 +208,8 @@ runs them cheapest first and stops at the first failure:
 4. `scripts/check-conformance --coverage-only`, which validates the
    [conformance manifest](conformance.md) and confirms that every native selector it names is
    collected.
-5. The Python suite, `python -m pytest -q`.
+5. The Python suite, `scripts/run-python-suite`, as
+   [described below](#the-python-suite-in-the-gate).
 6. The native suites, `cargo test --frozen --workspace -- --test-threads=1`, with the single
    test thread the conformance contract requires.
 
@@ -232,6 +233,72 @@ These CI checks stay CI-only, because they need something an ordinary host does 
 | The `test` job's Python 3.11 and 3.13 runs | The gate runs the suite on the submitter's one interpreter. |
 | The `artifacts` job (`python -m build`, `twine check`) and the `release-candidate` job | The build downloads its build backend into an isolated environment, and the release candidate needs every artifact above. |
 
+### The Python suite in the gate
+
+`scripts/run-python-suite` runs every Python test under
+[pytest-telescope](https://pytest-telescope.readthedocs.io), which runs up to four test modules at
+once and reuses a module's passed result while nothing the module can read has changed. The gate
+and `scripts/check-conformance` both use it. Run it yourself the same way:
+
+```bash
+agc run --label "Python suite" -- python scripts/run-python-suite
+```
+
+It builds the development broker once, before any test, and stages `agcoord-broker` and
+`agcoord-image` without debug information or a build ID under `target/python-suite`, so checkouts
+with the same Rust source hold the same bytes. It also makes the suite an environment of its own there: a copy
+of the installed `test` requirements and an editable install of this checkout. Whatever AGCoord
+the caller's environment has installed therefore never reaches a test.
+
+`pyproject.toml` puts each test in one of three groups, under `[tool.pytest_telescope]`:
+
+| Group | How it runs | What reruns it |
+| --- | --- | --- |
+| Pure Python modules | In a Bubblewrap sandbox that shows the module, what it imports, `src/agcoord`, and the bundles its override names. | A change to any of those files, the module's pytest settings, the interpreter, an installed package version, or the host's system programs. |
+| Native-broker modules, which select the `broker` bundle | The same sandbox, with the staged broker binaries, the Rust sources and `packaging` in it. | The same, or any change to the binaries, `native`, `packaging`, `Cargo.toml`, `Cargo.lock`, or `rust-toolchain.toml`. |
+| Host modules and single tests, declared `telescoped = false` | Ordinary pytest on the host, one after another, with its Docker socket, nested namespaces, `.git`, and toolchain. | They run every time. |
+
+A new test module is sandboxed until an override says otherwise. In the sandbox an undeclared
+file does not exist, so a test that needs one fails instead of passing on a stale result. Add the
+`repository` bundle for tracked files outside `src` and `tests`, `broker` if the module starts a
+broker, `overflow-stand-in` if it runs an executor against the fake clouds, or an `inputs` entry
+for any other file that no import statement names. Declare a module, or a single test as
+`path.py::name`, `telescoped = false` when it needs the host itself, when an environment variable
+enables it, when it races a real deadline of a second or two, or when it edits a copied checkout
+file. The host tests run alone, before any sandboxed module, so nothing slows a deadline down. The
+sandbox makes checkout files read-only, and a copy keeps the mode. The runner refuses a suite in
+which a sandboxed test skipped, because a sandbox can hide the program or service the test looked
+for, and one in which any collected test has no result. It also refuses a module that leaves a
+process running more than 30 seconds after its last test.
+
+A host that can sandbox tests therefore needs `jq` and `apparmor_parser` (Debian and Ubuntu package
+`apparmor`): sandboxed tests skip without them, which fails the suite. The one test that uses
+`systemd-analyze` runs on the host and only skips where it is missing.
+
+Results are kept in `$XDG_CACHE_HOME/agcoord/python-suite`, by default
+`~/.cache/agcoord/python-suite`. Every checkout and gate tree of the user shares them, so a
+branch's first gate reuses what an earlier branch proved. The modules that select the `repository`
+bundle do not carry over between an ordinary checkout and a gate tree, because a file's execute
+permissions are part of the key and a gate tree grants them to its owner alone. Deleting the
+directory only costs the next run its reuse; `--cache-dir` names another one, and `--force` reruns
+every test. The report names the modules it executed and the ones it reused, and prints the counts.
+
+Measured on one shared host with a claim of four CPUs, broker build included, when the suite was
+adopted:
+
+| Run | Time | Tests executed | Results reused |
+| --- | --- | --- | --- |
+| One plain serial pytest session, before | 1,013 s | 1,565 | 0 |
+| No cached result | 520 s | 1,573 | 0 |
+| Nothing changed | 192 s | 155, all on the host | 1,418 |
+| A comment added to a Rust source file | 340 s | 1,085 | 488 |
+
+On a host where Bubblewrap is missing or cannot create namespaces, the runner says so and runs
+every test as one plain serial pytest session, as `--plain` does anywhere. That session uses the
+same environment and staged broker. The same tests run; only parallelism and reuse are lost. CI runs the suite without a saved cache: its `test` job on
+each supported Python version runs it sandboxed, and its conformance step, whose Ubuntu 24.04 image
+has no Bubblewrap, runs the plain session.
+
 The opt-in native tests (`real_cgroup_*`, block I/O, and the real ext4 project quota) return
 without exercising anything unless their variables are set, in the gate and in CI alike;
 run them as described below.
@@ -240,9 +307,9 @@ The Python suite drives a test-owned native broker rather than an in-process ref
 `tests/conftest.py` builds it on first use with `cargo build --locked -p agcoord-broker` and
 stages one private mode-0755 copy for the session, so a fresh checkout needs the pinned Rust
 toolchain; set `AGCOORD_TEST_NATIVE_BROKER` to an absolute prebuilt executable to skip the
-build. The override is for local runs only: a prebuilt broker goes stale as soon as the
-tree it was built from changes, and the repository's gate ignores it. Every test starts and
-stops the brokers it creates.
+build (a relative path is read from the checkout). The override is for local runs only: a prebuilt
+broker goes stale as soon as the tree it was built from changes, and the repository's gate ignores
+it. Every test starts and stops the brokers it creates.
 
 When one admitted gate starts multiple worker-owning tools concurrently, each controller
 must acquire a [child CPU lease](coordinator.md#child-cpu-leases-for-parallel-tools) and use
@@ -362,8 +429,9 @@ agc land <request> \
 ```
 
 The checker validates collected native selectors, builds the development broker with four
-Rust build jobs, then runs both complete suites with one pytest worker and one Rust test thread
-so process-lifecycle tests retain exclusive ownership of every broker and child they create. Do
+Rust build jobs, then runs both complete suites. Python test modules run up to four at once, each
+in its own process namespace, and the Rust tests run in one thread, so process-lifecycle tests
+retain exclusive ownership of every broker and child they create. Do
 not replace it in a native release path with an unversioned `cargo test` invocation.
 
 The final release-artifact boundary is `scripts/verify-release-candidate`. It accepts only the

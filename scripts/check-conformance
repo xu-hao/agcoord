@@ -15,7 +15,7 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_MANIFEST = ROOT / "conformance" / "manifest-v3.json"
+DEFAULT_MANIFEST = ROOT / "conformance" / "manifest-v4.json"
 IMPLEMENTATIONS = ("rust_native",)
 REQUIRED_DOMAINS = (
     "commands",
@@ -122,23 +122,24 @@ def load_manifest(path: Path) -> dict[str, Any]:
     except json.JSONDecodeError as exc:
         raise ConformanceError(f"conformance manifest {path} is invalid JSON: {exc}") from exc
     manifest = _object(document, "conformance manifest", MANIFEST_KEYS)
-    if manifest["manifest_version"] != 3:
-        raise ConformanceError("conformance manifest_version must be exactly 3")
+    if manifest["manifest_version"] != 4:
+        raise ConformanceError("conformance manifest_version must be exactly 4")
     if manifest["protocols"] != {"rust_native": 5}:
         raise ConformanceError(
             "conformance protocols must identify the single native owner as protocol 5"
         )
     if manifest["required_domains"] != list(REQUIRED_DOMAINS):
         raise ConformanceError(
-            "conformance required_domains must exactly match the version-3 contract"
+            "conformance required_domains must exactly match the version-4 contract"
         )
     if manifest["execution"] != {
         "rust_build_jobs": 4,
-        "python_test_workers": 1,
+        "python_test_workers": 4,
         "rust_test_threads": 1,
     }:
         raise ConformanceError(
-            "conformance execution must use four Rust build jobs and serial process tests"
+            "conformance execution must use four Rust build jobs, four Python test workers "
+            "and serial native process tests"
         )
 
     behaviors = manifest["behaviors"]
@@ -155,7 +156,7 @@ def load_manifest(path: Path) -> dict[str, Any]:
         behavior_ids.add(behavior_id)
         domain = _text(behavior["domain"], f"{subject}.domain")
         if domain not in REQUIRED_DOMAINS:
-            raise ConformanceError(f"{subject}.domain is not required by version 3")
+            raise ConformanceError(f"{subject}.domain is not required by version 4")
         covered_domains[domain] += 1
         _text(behavior["description"], f"{subject}.description")
         behavior["tests"] = _selectors(behavior["tests"], f"{subject}.tests")
@@ -257,16 +258,14 @@ def execute_gate(manifest: dict[str, Any]) -> None:
     execution = manifest["execution"]
     _run(
         [
-            "cargo",
-            "build",
-            "--frozen",
-            "-j",
+            sys.executable,
+            str(ROOT / "scripts" / "run-python-suite"),
+            "--build-jobs",
             str(execution["rust_build_jobs"]),
-            "-p",
-            "agcoord-broker",
+            "--workers",
+            str(execution["python_test_workers"]),
         ]
     )
-    _run([sys.executable, "-m", "pytest", "-q", "-n", "0"])
     _run(
         [
             "cargo",
@@ -315,7 +314,7 @@ def main() -> int:
         return 1
     differences = len(manifest["intentional_differences"])
     print(
-        "conformance manifest v3 passed: "
+        "conformance manifest v4 passed: "
         f"{len(manifest['behaviors'])} behaviors, "
         f"{differences} intentional difference{'' if differences == 1 else 's'}"
     )
