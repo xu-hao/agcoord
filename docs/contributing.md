@@ -271,10 +271,12 @@ has no result. It also refuses a module that leaves a process running more than 
 its last test.
 
 Results are kept in `$XDG_CACHE_HOME/agcoord/python-suite`, by default
-`~/.cache/agcoord/python-suite`. Every checkout and gate tree of the user shares them, so a branch's
-first gate reuses what an earlier branch proved. Deleting the directory only costs the next run its
-reuse; `--cache-dir` names another one, and `--force` reruns every test. The report names the
-modules it executed and the ones it reused, and prints the counts.
+`~/.cache/agcoord/python-suite`. Every checkout and gate tree of the user shares them, so a
+branch's first gate reuses what an earlier branch proved. The modules that select the `repository`
+bundle do not carry over between an ordinary checkout and a gate tree, because a file's execute
+permissions are part of the key and a gate tree grants them to its owner alone. Deleting the
+directory only costs the next run its reuse; `--cache-dir` names another one, and `--force` reruns
+every test. The report names the modules it executed and the ones it reused, and prints the counts.
 
 Measured on one shared host with a claim of four CPUs, broker build included, when the suite was
 adopted:
