@@ -1343,6 +1343,39 @@ and the executor itself ignores the option. Without a Google Cloud pool, or with
 jobs run with their environment unchanged and nothing warns about a missing key, so a machine that
 does not use Google Cloud overflow never needs one.
 
+##### The result-cache key inside a local image
+
+A [local-image job](#running-local-jobs-in-an-unpacked-image-agc-run---local-image) sees neither
+the home directory nor any other host path, so it cannot open the key where the workstation keeps
+it. Whenever a native job on this machine would receive the variable, by the rule above, a
+`run`, `full`, or `land` job in a local image gets the key file itself instead:
+
+- The one key file is bound read-only at the fixed path `/run/agcoord/result-cache-client.json`,
+  and the job receives `GOOGLE_APPLICATION_CREDENTIALS=/run/agcoord/result-cache-client.json`
+  whether or not the repository declares that name in `[run] environment` or
+  `[gate] environment`. The key's host path never enters the job's environment or command line.
+- Nothing else from the key's directory, `~/.config`, or the home directory is mounted.
+  `/run/agcoord` is a `tmpfs` that holds only the key and shadows whatever the image keeps at that
+  path; an image in which `/run` or `/run/agcoord` is a symbolic link is refused at step `enter`
+  rather than followed. Both it and the key are mounted read-only without execute permission, so writing,
+  truncating, unlinking, renaming, or replacing the key, and creating anything beside it, fail
+  with `EROFS` or `EBUSY` for every user in the image.
+- Only a regular file is mounted. If the key path is a symbolic link, a directory, or any other
+  kind of file, the job does not start: it ends `failed` with
+  `failure_reason=local-image-unavailable` at step `enter`, like any other sandbox that cannot be
+  set up. A key that has been removed since the job was submitted is left out, as on a workstation
+  that has none: no `/run/agcoord`, and no variable.
+- A value the submitter's environment sets, even an empty one, is kept as for a native job and is
+  never mounted. It enters the image only when the repository declares the name, and it names
+  a path inside the image.
+- The mount is not part of the [gate environment comparison](#declared-gate-environment). Its
+  path is the same for every submitter and worktree, so lands in local images keep batching, and
+  a batch's gate uses the key of the request that leads it.
+
+The fallback an unmanaged broker uses when it has no `agcoord-image`, plain `bwrap`, has a
+read-only root, so there the whole of `/run` is a read-only `tmpfs` that holds only `agcoord`,
+and an image without a `/run` directory is refused at step `enter`.
+
 The key never leaves the workstation. A job placed in a pool does not receive the variable, and
 the Google Cloud executors never pass `GOOGLE_APPLICATION_CREDENTIALS` into a job's container,
 even when an `executor` lists `--env GOOGLE_APPLICATION_CREDENTIALS`; they leave it out and say so
@@ -1707,6 +1740,11 @@ leave no process, mount, or scratch behind.
   - Any caches declared in `.agcoord/overflow.json` (`"caches"`) are bound writable at
     `/cache/NAME` from `<state-dir>/caches/<repo_key>/<name>/data/`, inside a read-only `/cache`
     `tmpfs` that shadows any image `/cache` entries or symlinks.
+  - The workstation's [result-cache client key](#gcp-result-cache), when a native job
+    on this machine would receive it, is bound read-only at
+    `/run/agcoord/result-cache-client.json`, the only host file mounted there, and the job gets
+    `GOOGLE_APPLICATION_CREDENTIALS` naming that path. See
+    [the key inside a local image](#the-result-cache-key-inside-a-local-image).
   - Image `Env`, `User` (mapped to the broker's user), `WorkingDir` (default `/workspace`),
     umask inherited from the broker worker, `no_new_privs` (`CapBnd=0`, `CapEff=0`), minimal `/dev`,
     host `/proc`, read-only `/sys`, `/etc/resolv.conf`, and `/etc/hosts` are applied.

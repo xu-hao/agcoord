@@ -9075,6 +9075,50 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_image_gate_digest_ignores_the_workstation_key_a_native_gate_compares() {
+        let submitted = |local: Option<&str>| {
+            let mut environment = BTreeMap::from([
+                ("GATE_MODE".to_owned(), "shared".to_owned()),
+                (
+                    GATE_ENVIRONMENT_ENV.to_owned(),
+                    r#"["GATE_MODE","GOOGLE_APPLICATION_CREDENTIALS"]"#.to_owned(),
+                ),
+            ]);
+            if let Some(key) = local {
+                environment.insert(
+                    crate::overflow::LOCAL_ENVIRONMENT_ENV.to_owned(),
+                    format!(r#"{{"GOOGLE_APPLICATION_CREDENTIALS":"{key}"}}"#),
+                );
+            }
+            environment
+        };
+        let digest = |environment: &BTreeMap<String, String>, mode| {
+            gate_environment_digest(&gate_environment_key(environment, mode).unwrap())
+        };
+        let first = submitted(Some("/home/first/.config/agcoord/result-cache-client.json"));
+        let second = submitted(Some(
+            "/home/second/.config/agcoord/result-cache-client.json",
+        ));
+        let without = submitted(None);
+        // In an image the key is always at one sandbox path, so where a submitter keeps it,
+        // or whether it has one, never splits a batch.
+        let image = digest(&first, GateEnvironmentMode::LocalImage);
+        assert_eq!(image, digest(&second, GateEnvironmentMode::LocalImage));
+        assert_eq!(image, digest(&without, GateEnvironmentMode::LocalImage));
+        // A native gate receives the host path itself, which is compared.
+        let native = GateEnvironmentMode::NativeLocal("/usr/bin:/bin");
+        assert_ne!(digest(&first, native), digest(&second, native));
+        assert_ne!(digest(&first, native), digest(&without, native));
+        // A value the submitter sets and declares enters the image, so it is compared there.
+        let mut own = without.clone();
+        own.insert(
+            "GOOGLE_APPLICATION_CREDENTIALS".to_owned(),
+            "/srv/own-key.json".to_owned(),
+        );
+        assert_ne!(image, digest(&own, GateEnvironmentMode::LocalImage));
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]

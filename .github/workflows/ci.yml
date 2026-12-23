@@ -304,6 +304,63 @@ jobs:
               exit 1
           fi
 
+          # The installed agcoord-image binds one validated host file read-only at the fixed
+          # result-cache credentials path, alone in a read-only tmpfs, and refuses a symlink.
+          cat >"$fake_bin/credentials-probe" <<'PROBE'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/rootfs" "$work/workspace" "$work/scratch" "$work/keys"
+          tar -C "$work/rootfs" -xf "$here/rootfs.tar"
+          printf 'probe-key\n' >"$work/keys/key.json"
+          chmod 0600 "$work/keys/key.json"
+          printf 'neighbor\n' >"$work/keys/neighbor.json"
+          ln -s key.json "$work/keys/link.json"
+          image() {
+              local credentials=$1
+              shift
+              /usr/libexec/agcoord/agcoord-image \
+                  --rootfs "$work/rootfs" --workspace "$work/workspace" --scratch "$work/scratch" \
+                  --uid 0 --gid 0 --chdir /workspace \
+                  --env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+                  --result-cache-credentials "$credentials" -- "$@"
+          }
+          image "$work/keys/key.json" /bin/sh -c '
+              set -eu
+              key=/run/agcoord/result-cache-client.json
+              test "$GOOGLE_APPLICATION_CREDENTIALS" = "$key"
+              test "$(cat "$key")" = probe-key
+              set -- /run/agcoord/*
+              test "$#" = 1 && test "$1" = "$key"
+              if rm -f "$key" 2>/dev/null; then exit 1; fi
+              if cp /etc/hosts "$key" 2>/dev/null; then exit 1; fi
+              if mv "$key" /run/agcoord/moved.json 2>/dev/null; then exit 1; fi
+              if touch /run/agcoord/created 2>/dev/null; then exit 1; fi
+              if /bin/sh -c ": >$key" 2>/dev/null; then exit 1; fi
+              test "$(cat "$key")" = probe-key
+              touch /run/still-writable
+          '
+          test "$(cat "$work/keys/key.json")" = probe-key
+          if image "$work/keys/link.json" /bin/true 2>"$work/refused"; then
+              printf 'agcoord-image mounted a symlinked credentials path\n' >&2
+              exit 1
+          fi
+          grep -Fq 'must be a regular file' "$work/refused"
+          printf 'result-cache credentials mount verified\n'
+          PROBE
+          chmod 0755 "$fake_bin/credentials-probe"
+          agc --json run --checkout "$probe_repo" --label "result-cache credentials mount in agcoord-image" \
+            --resource memory=268435456 --resource tmpfs=134217728 --resource tmpfs_inodes=16384 \
+            -- "$fake_bin/credentials-probe" >img-credentials.json || true
+          if ! jq -e '.status == "passed"' img-credentials.json >/dev/null; then
+              cat img-credentials.json >&2
+              jq -r '.run_id // empty' img-credentials.json | xargs -r agc log >&2 || true
+              sudo dmesg | grep -iE 'apparmor|agcoord' | tail -n 80 >&2 || true
+              exit 1
+          fi
+
           agc --json run --checkout "$probe_repo" --local-image --label "overlay memory cgroup oom" \
             --resource memory=33554432 -- /bin/sh -c 'head -c 67108864 /dev/zero > "$HOME/oom-file"' >img-oom.json || true
           if ! jq -e '.status == "failed" and .failure_reason == "memory-oom"' img-oom.json >/dev/null; then

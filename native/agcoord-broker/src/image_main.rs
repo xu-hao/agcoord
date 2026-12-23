@@ -30,6 +30,12 @@ const RELEASE_IMAGE_BWRAP_EXE: &str = "/usr/libexec/agcoord/agcoord-image-bwrap"
 const DEFAULT_NESTED_BWRAP_DIR: &str = "/usr/libexec/agcoord/nested-bwrap";
 const WORKSPACE_MOUNT: &str = "/workspace";
 const CACHE_MOUNT: &str = "/cache";
+/// The read-only tmpfs, relative to the sandbox root, that holds only the credential file.
+const RESULT_CACHE_CREDENTIALS_DIR: &str = "run/agcoord";
+const RESULT_CACHE_CREDENTIALS_FILE: &str = "result-cache-client.json";
+/// The fixed sandbox path of the workstation's result-cache client key, whatever its host path.
+const RESULT_CACHE_CREDENTIALS_MOUNT: &str = "/run/agcoord/result-cache-client.json";
+const RESULT_CACHE_CREDENTIALS_ENV: &str = "GOOGLE_APPLICATION_CREDENTIALS";
 
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 const PR_CAPBSET_DROP: libc::c_int = 24;
@@ -83,6 +89,7 @@ struct Config {
     env: BTreeMap<String, String>,
     caches: BTreeMap<String, PathBuf>,
     masks: Vec<String>,
+    result_cache_credentials: Option<PathBuf>,
     json_status_fd: Option<RawFd>,
     die_with_parent: bool,
     enable_bwrap: bool,
@@ -141,6 +148,41 @@ fn validate_real_dir(path: &Path, label: &str) -> Result<PathBuf, String> {
         ));
     }
     Ok(path.to_path_buf())
+}
+
+/// Accept the one host file the sandbox may receive: an absolute, regular, non-symlink file.
+fn validate_result_cache_credentials(raw: &str) -> Result<PathBuf, String> {
+    let path = Path::new(raw);
+    if raw.contains('\0') || !path.is_absolute() {
+        return Err(format!(
+            "--result-cache-credentials must be an absolute host path: {raw:?}"
+        ));
+    }
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("cannot inspect result-cache credentials {raw}: {err}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "result-cache credentials {raw} must be a regular file (not a symlink)"
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Pin a path without following a final symlink and insist that it is a regular file.
+fn open_regular_file_fd(path: &Path, label: &str) -> Result<OwnedFd, String> {
+    let fd = open_path_fd(path, false)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid descriptor and `st` is a writable stat buffer.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(errno_err(&format!("fstat {label}")));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!(
+            "{label} {} must be a regular file (not a symlink)",
+            path.display()
+        ));
+    }
+    Ok(fd)
 }
 
 fn parse_env_pair(raw: &str) -> Result<(String, String), String> {
@@ -368,6 +410,7 @@ fn parse_args_for_exe(args: &[String], exe_path: &Path) -> Result<Option<Config>
     let mut caches = BTreeMap::new();
     let mut masks = Vec::new();
     let mut mask_seen = BTreeSet::new();
+    let mut result_cache_credentials: Option<PathBuf> = None;
     let mut json_status_fd: Option<RawFd> = None;
     let mut die_with_parent = false;
     let mut enable_bwrap = false;
@@ -465,6 +508,15 @@ fn parse_args_for_exe(args: &[String], exe_path: &Path) -> Result<Option<Config>
                     masks.push(clean);
                 }
             }
+            "--result-cache-credentials" => {
+                if result_cache_credentials.is_some() {
+                    return Err(
+                        "--result-cache-credentials must be specified at most once".to_owned()
+                    );
+                }
+                let raw = need_val("--result-cache-credentials")?;
+                result_cache_credentials = Some(validate_result_cache_credentials(raw)?);
+            }
             "--json-status-fd" => {
                 if json_status_fd.is_some() {
                     return Err("--json-status-fd must be specified at most once".to_owned());
@@ -535,6 +587,28 @@ fn parse_args_for_exe(args: &[String], exe_path: &Path) -> Result<Option<Config>
         return Err("--probe cannot be combined with --bwrap".to_owned());
     }
 
+    if result_cache_credentials.is_some() {
+        if probe_only {
+            return Err("--probe cannot be combined with --result-cache-credentials".to_owned());
+        }
+        // The job finds the key only at its fixed sandbox path, never at a host path.
+        match env.get(RESULT_CACHE_CREDENTIALS_ENV) {
+            Some(value) if value != RESULT_CACHE_CREDENTIALS_MOUNT => {
+                return Err(format!(
+                    "--env {RESULT_CACHE_CREDENTIALS_ENV} must be \
+                     {RESULT_CACHE_CREDENTIALS_MOUNT} with --result-cache-credentials"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                env.insert(
+                    RESULT_CACHE_CREDENTIALS_ENV.to_owned(),
+                    RESULT_CACHE_CREDENTIALS_MOUNT.to_owned(),
+                );
+            }
+        }
+    }
+
     let command = args[index..].to_vec();
     if probe_only {
         if !command.is_empty() {
@@ -559,6 +633,7 @@ fn parse_args_for_exe(args: &[String], exe_path: &Path) -> Result<Option<Config>
         env,
         caches,
         masks,
+        result_cache_credentials,
         json_status_fd,
         die_with_parent,
         enable_bwrap,
@@ -997,6 +1072,7 @@ struct OpenedHostFds {
     workspace: OwnedFd,
     scratch: OwnedFd,
     caches: Vec<(String, OwnedFd)>,
+    result_cache_credentials: Option<OwnedFd>,
     resolv_conf: Option<OwnedFd>,
     hosts: Option<OwnedFd>,
 }
@@ -1017,6 +1093,11 @@ fn open_host_fds(config: &Config) -> Result<OpenedHostFds, String> {
     for (name, path) in &config.caches {
         caches.push((name.clone(), open_path_fd(path, false)?));
     }
+    let result_cache_credentials = config
+        .result_cache_credentials
+        .as_deref()
+        .map(|path| open_regular_file_fd(path, "result-cache credentials"))
+        .transpose()?;
     let open_opt_host_file = |p: &str| -> Option<OwnedFd> {
         let path = Path::new(p);
         if !path.is_file() {
@@ -1036,6 +1117,7 @@ fn open_host_fds(config: &Config) -> Result<OpenedHostFds, String> {
         workspace,
         scratch,
         caches,
+        result_cache_credentials,
         resolv_conf: open_opt_host_file("/etc/resolv.conf"),
         hosts: open_opt_host_file("/etc/hosts"),
     })
@@ -1076,6 +1158,11 @@ fn verify_host_fds_same(parent: &OpenedHostFds, child: &OpenedHostFds) -> Result
         )?;
     }
     for (label, p_opt, c_opt) in [
+        (
+            "result-cache credentials",
+            &parent.result_cache_credentials,
+            &child.result_cache_credentials,
+        ),
         ("resolv.conf", &parent.resolv_conf, &child.resolv_conf),
         ("hosts", &parent.hosts, &child.hosts),
     ] {
@@ -1086,6 +1173,48 @@ fn verify_host_fds_same(parent: &OpenedHostFds, child: &OpenedHostFds) -> Result
         }
     }
     Ok(())
+}
+
+fn mount_result_cache_credentials(
+    newroot_fd: RawFd,
+    credentials_fd: &OwnedFd,
+) -> Result<(), String> {
+    let dir = RESULT_CACHE_CREDENTIALS_DIR;
+    let file = RESULT_CACHE_CREDENTIALS_FILE;
+    // Symlinks the image keeps at /run or /run/agcoord are refused rather than followed.
+    let slot_fd = openat_dir_or_create(newroot_fd, dir, true)
+        .map_err(|err| format!("prepare /{dir} failed: {err}"))?;
+    mount_raw(
+        Some(&CStrPath::from_str("tmpfs")?),
+        &CStrPath::from_fd(slot_fd.as_raw_fd()),
+        Some(&CStrPath::from_str("tmpfs")?),
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        Some(&CStrPath::from_str("mode=0755")?),
+    )
+    .map_err(|err| format!("mount /{dir} tmpfs failed: {err}"))?;
+    let dir_fd = openat_dir_or_create(newroot_fd, dir, false)?;
+    let target_fd = ensure_file_node_confined(dir_fd.as_raw_fd(), file)?;
+    mount_raw(
+        Some(&CStrPath::from_fd(credentials_fd.as_raw_fd())),
+        &CStrPath::from_fd(target_fd.as_raw_fd()),
+        None,
+        libc::MS_SILENT | libc::MS_BIND,
+        None,
+    )
+    .map_err(|err| format!("bind {RESULT_CACHE_CREDENTIALS_MOUNT} failed: {err}"))?;
+    let mounted_fd = openat_dir_or_create(dir_fd.as_raw_fd(), file, false)?;
+    verify_same_inode(
+        credentials_fd.as_raw_fd(),
+        mounted_fd.as_raw_fd(),
+        RESULT_CACHE_CREDENTIALS_MOUNT,
+    )?;
+    make_ro(
+        mounted_fd.as_raw_fd(),
+        &format!("/newroot{RESULT_CACHE_CREDENTIALS_MOUNT}"),
+        true,
+        false,
+    )?;
+    make_ro(dir_fd.as_raw_fd(), &format!("/newroot/{dir}"), true, false)
 }
 
 fn setup_and_exec_child(
@@ -1613,6 +1742,16 @@ fn setup_and_exec_child(
         if let Err(e) = make_ro(new_cache_fd.as_raw_fd(), "/newroot/cache", true, false) {
             fail(e);
         }
+    }
+
+    // Bind the one validated host credential file read-only at its fixed sandbox path. It sits
+    // alone in a tmpfs that shadows whatever the image keeps there, and that tmpfs is remounted
+    // read-only as well, so the job can neither unlink, replace, nor add to what it holds. All of
+    // this happens before the final pivot_root, so it does not depend on a writable root.
+    if let Some(credentials_fd) = &host_fds.result_cache_credentials
+        && let Err(e) = mount_result_cache_credentials(newroot_fd.as_raw_fd(), credentials_fd)
+    {
+        fail(e);
     }
 
     // Opt-in nested bwrap VFS immutability: bind-mount host static bwrap over /usr/bin/bwrap
@@ -2983,6 +3122,139 @@ mod tests {
         assert!(
             parse_args_for_exe(&unknown, Path::new("/usr/libexec/agcoord/agcoord-image")).is_err()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn base_args(rootfs: &Path, workspace: &Path, scratch: &Path) -> Vec<String> {
+        vec![
+            "--rootfs".to_owned(),
+            rootfs.display().to_string(),
+            "--workspace".to_owned(),
+            workspace.display().to_string(),
+            "--scratch".to_owned(),
+            scratch.display().to_string(),
+            "--uid".to_owned(),
+            "1000".to_owned(),
+            "--gid".to_owned(),
+            "1000".to_owned(),
+            "--chdir".to_owned(),
+            "/workspace".to_owned(),
+        ]
+    }
+
+    #[test]
+    fn parse_result_cache_credentials_fixes_the_sandbox_path_and_variable() {
+        let dir = env::temp_dir().join(format!("agcoord-img-credentials-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (rootfs, workspace, scratch) = mk_fixture(&dir);
+        let key = dir.join("key.json");
+        fs::write(&key, b"{}").unwrap();
+        let exe = Path::new("/usr/libexec/agcoord/agcoord-image");
+        let with = |extra: &[&str]| {
+            let mut args = base_args(&rootfs, &workspace, &scratch);
+            args.extend(extra.iter().map(|word| (*word).to_owned()));
+            args.extend(["--".to_owned(), "/bin/true".to_owned()]);
+            parse_args_for_exe(&args, exe)
+        };
+        let key_text = key.display().to_string();
+
+        // Without the flag nothing is mounted and the variable is whatever --env says.
+        let plain = with(&[]).unwrap().unwrap();
+        assert_eq!(plain.result_cache_credentials, None);
+        assert!(!plain.env.contains_key(RESULT_CACHE_CREDENTIALS_ENV));
+
+        let mounted = with(&["--result-cache-credentials", &key_text])
+            .unwrap()
+            .unwrap();
+        assert_eq!(mounted.result_cache_credentials.as_deref(), Some(&*key));
+        assert_eq!(
+            mounted
+                .env
+                .get(RESULT_CACHE_CREDENTIALS_ENV)
+                .map(String::as_str),
+            Some("/run/agcoord/result-cache-client.json")
+        );
+        let explicit = with(&[
+            "--result-cache-credentials",
+            &key_text,
+            "--env",
+            "GOOGLE_APPLICATION_CREDENTIALS=/run/agcoord/result-cache-client.json",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(explicit.env, mounted.env);
+
+        // The variable can never name the host path, or any other path, beside the mount.
+        let host_env = format!("GOOGLE_APPLICATION_CREDENTIALS={key_text}");
+        let err = with(&["--env", &host_env, "--result-cache-credentials", &key_text]).unwrap_err();
+        assert!(
+            err.contains("/run/agcoord/result-cache-client.json"),
+            "{err}"
+        );
+        let err = with(&[
+            "--result-cache-credentials",
+            &key_text,
+            "--result-cache-credentials",
+            &key_text,
+        ])
+        .unwrap_err();
+        assert!(err.contains("at most once"), "{err}");
+        let err = with(&["--result-cache-credentials"]).unwrap_err();
+        assert!(err.contains("absolute host path"), "{err}");
+
+        let mut probe = base_args(&rootfs, &workspace, &scratch);
+        probe.extend([
+            "--result-cache-credentials".to_owned(),
+            key_text.clone(),
+            "--probe".to_owned(),
+        ]);
+        assert!(
+            parse_args_for_exe(&probe, exe)
+                .unwrap_err()
+                .contains("--probe")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_result_cache_credentials_refuses_anything_but_a_regular_host_file() {
+        let dir = env::temp_dir().join(format!("agcoord-img-credfile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (rootfs, workspace, scratch) = mk_fixture(&dir);
+        let key = dir.join("key.json");
+        fs::write(&key, b"{}").unwrap();
+        let link = dir.join("link.json");
+        symlink(&key, &link).unwrap();
+        let dangling = dir.join("dangling.json");
+        symlink(dir.join("absent"), &dangling).unwrap();
+        let exe = Path::new("/usr/libexec/agcoord/agcoord-image");
+        let refused = |raw: &str| {
+            let mut args = base_args(&rootfs, &workspace, &scratch);
+            args.extend([
+                "--result-cache-credentials".to_owned(),
+                raw.to_owned(),
+                "--".to_owned(),
+                "/bin/true".to_owned(),
+            ]);
+            parse_args_for_exe(&args, exe).unwrap_err()
+        };
+        for path in [&link, &dangling, &dir] {
+            let err = refused(&path.display().to_string());
+            assert!(err.contains("must be a regular file"), "{err}");
+        }
+        assert!(refused("/dev/null").contains("must be a regular file"));
+        let err = refused(&dir.join("absent.json").display().to_string());
+        assert!(err.contains("cannot inspect"), "{err}");
+        for raw in ["key.json", "./key.json", ""] {
+            assert!(refused(raw).contains("absolute host path"), "{raw:?}");
+        }
+
+        // The descriptor that is mounted is pinned without following a symlink swapped in later.
+        assert!(open_regular_file_fd(&key, "result-cache credentials").is_ok());
+        for path in [&link, &dir] {
+            let err = open_regular_file_fd(path, "result-cache credentials").unwrap_err();
+            assert!(err.contains("must be a regular file"), "{err}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

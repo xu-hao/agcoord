@@ -135,7 +135,7 @@ def _build_minimal_rootfs_tar(
         add_bytes(archive, rel, data, mode=mode)
 
     with tarfile.open(dest, "w") as archive:
-        for d in ("bin", "usr/bin", "etc", "tmp", "workspace", "proc", "dev", "sys", home.lstrip("/")):
+        for d in ("bin", "usr/bin", "etc", "tmp", "workspace", "proc", "dev", "sys", "run", home.lstrip("/")):
             add_dir(archive, d)
 
         if busybox:
@@ -144,12 +144,12 @@ def _build_minimal_rootfs_tar(
                 add_host_file(archive, lib, str(lib).lstrip("/"))
             for applet in (
                 "sh", "env", "id", "pwd", "ls", "cat", "touch", "sleep", "mkdir",
-                "rm", "cp", "dd", "head", "tr", "true", "false", "echo", "printf",
+                "rm", "cp", "mv", "dd", "head", "tr", "true", "false", "echo", "printf",
                 "grep", "sort", "wc", "test", "[",
             ):
                 add_symlink(archive, f"bin/{applet}", "busybox")
         else:
-            for tool_name in ("sh", "env", "id", "pwd", "ls", "cat", "touch", "sleep", "mkdir", "rm", "dd", "true", "false"):
+            for tool_name in ("sh", "env", "id", "pwd", "ls", "cat", "touch", "sleep", "mkdir", "rm", "mv", "dd", "true", "false"):
                 found = shutil.which(tool_name)
                 if found:
                     p = Path(found)
@@ -262,12 +262,14 @@ def _start_scratch_broker(
     tmp_path: Path,
     *,
     capacities: dict[str, int] | None = None,
+    overflow_pools: list[dict] | None = None,
 ) -> tuple[RunningCoordinator, CoordinatorClient, Path, Path]:
     fixture = tmp_path / "quota-fs"
     state = fixture / "state"
     state.mkdir(parents=True)
     write_broker_config(
         state,
+        **({} if overflow_pools is None else {"overflow_pools": overflow_pools}),
         bindings={
             "disk": {
                 "backend": "project-quota",
@@ -3463,3 +3465,472 @@ def test_agcoord_image_overlay_and_vfs_immutability_direct(tmp_path: Path):
 
 
 
+
+
+# --- The workstation's result-cache client key inside a local image (#647) ---
+
+CREDENTIALS = "GOOGLE_APPLICATION_CREDENTIALS"
+SANDBOX_KEY = "/run/agcoord/result-cache-client.json"
+KEY_TEXT = '{"type": "service_account", "private_key_id": "test-owned-key"}\n'
+#: What the kernel answers when a job tries to change a read-only mount or a mount point.
+READ_ONLY = ("Read-only file system", "Resource busy", "Device or resource busy")
+
+
+def _workstation_key(home: Path, text: str = KEY_TEXT) -> Path:
+    """Write a test-owned result-cache key at its default place under a test-owned home."""
+    key = home / ".config" / "agcoord" / "result-cache-client.json"
+    key.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    key.write_text(text, encoding="utf-8")
+    key.chmod(0o600)
+    # A neighbor that must never become visible beside the one mounted file.
+    (key.parent / "other-secret.json").write_text("neighbor-secret\n", encoding="utf-8")
+    return key
+
+
+def _google_cloud_pool(tmp_path: Path) -> dict:
+    """A Google Cloud pool, which is what makes the client look for the workstation key."""
+    executor = tmp_path / "pool-executor"
+    executor.write_text(
+        '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n', encoding="utf-8"
+    )
+    executor.chmod(0o755)
+    return {
+        "name": "cloud",
+        "capacities": {"jobs": 1, "cpu": 8},
+        "executor": [str(executor), "overflow-gcp-batch", "--project", "example-project"],
+        "max_runtime": 60,
+    }
+
+
+def _credentials_probe(host_home: Path) -> str:
+    """A job that reports what it can see and do around the mounted key."""
+    attempts = "; ".join(
+        f"echo \"TRY {name}: $({command} 2>&1 && echo CHANGED)\""
+        for name, command in (
+            ("write", f"sh -c 'echo forged >{SANDBOX_KEY}'"),
+            ("append", f"sh -c 'echo forged >>{SANDBOX_KEY}'"),
+            ("truncate", f"sh -c ': >{SANDBOX_KEY}'"),
+            ("unlink", f"rm -f {SANDBOX_KEY}"),
+            ("rename", f"mv {SANDBOX_KEY} /run/agcoord/renamed.json"),
+            ("replace", f"cp /etc/passwd {SANDBOX_KEY}"),
+            ("create", "touch /run/agcoord/new-file"),
+            ("mkdir", "mkdir /run/agcoord/new-directory"),
+        )
+    )
+    return (
+        f'echo "ENV=${{{CREDENTIALS}-unset}}"; '
+        f'if [ -e /run/agcoord ]; then echo "LISTING=$(ls -A /run/agcoord | tr \'\\n\' \',\')"; '
+        f'echo "KEY=$(cat {SANDBOX_KEY})"; {attempts}; echo "AFTER=$(cat {SANDBOX_KEY})"; '
+        "else echo NO_MOUNT; fi; "
+        f"test ! -e {host_home} && echo HOST_HOME_ABSENT; "
+        f"env | grep -F {host_home} || echo NO_HOST_HOME_IN_ENV"
+    )
+
+
+def _assert_key_mounted_read_only(log: str, text: str = KEY_TEXT) -> None:
+    assert f"ENV={SANDBOX_KEY}\n" in log, log
+    assert "LISTING=result-cache-client.json,\n" in log, log
+    assert f"KEY={text.strip()}\n" in log, log
+    assert f"AFTER={text.strip()}\n" in log, log
+    attempts = [line for line in log.splitlines() if line.startswith("TRY ")]
+    assert len(attempts) == 8, log
+    for line in attempts:
+        assert "CHANGED" not in line, log
+        assert any(reason in line for reason in READ_ONLY), log
+    assert "HOST_HOME_ABSENT\n" in log, log
+    assert "NO_HOST_HOME_IN_ENV\n" in log, log
+
+
+def _assert_no_key_mounted(log: str, variable: str = "unset") -> None:
+    assert f"ENV={variable}\n" in log, log
+    assert "NO_MOUNT\n" in log, log
+    assert "HOST_HOME_ABSENT\n" in log, log
+    assert "NO_HOST_HOME_IN_ENV\n" in log, log
+
+
+def _unpacked_test_rootfs(tmp_path: Path) -> Path:
+    rootfs = tmp_path / "rootfs"
+    rootfs.mkdir()
+    tar_path = tmp_path / "rootfs.tar"
+    _build_minimal_rootfs_tar(tar_path)
+    subprocess.run(["tar", "-xf", str(tar_path), "-C", str(rootfs)], check=True)
+    image_store._ensure_mount_points(rootfs)
+    return rootfs
+
+
+@pytest.mark.parametrize("runner", ["agcoord-image", "agcoord-image-bwrap", "bwrap"])
+@pytest.mark.parametrize("user", ["0", "builder"])
+def test_sandbox_mounts_only_the_result_cache_key_read_only_at_its_fixed_path(
+    tmp_path: Path, runner: str, user: str
+):
+    image_bin = native_broker_executable().with_name("agcoord-image")
+    if runner == "bwrap":
+        if not _bwrap_available():
+            pytest.skip("bubblewrap user namespaces unavailable")
+    elif not image_bin.is_file() or not local_image._agcoord_image_can_enter(str(image_bin)):
+        pytest.skip("uninstalled agcoord-image userns/overlayfs is restricted on this kernel")
+
+    rootfs = _unpacked_test_rootfs(tmp_path)
+    # Whatever the image keeps at the credential path is shadowed, never merged or followed.
+    (rootfs / "run" / "agcoord").mkdir()
+    (rootfs / "run" / "agcoord" / "from-image").write_text("image\n", encoding="utf-8")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    home = tmp_path / "host-home"
+    key = _workstation_key(home)
+    record = {"user": user, "environment": ["PATH=/image/bin:/bin"], "working_directory": "/"}
+    common = dict(
+        workspace=workspace,
+        scratch=scratch,
+        # The host path this process holds never reaches the job, even when declared.
+        declared={},
+        command=["/bin/sh", "-c", _credentials_probe(home)],
+        result_cache_credentials=key,
+    )
+    if runner == "bwrap":
+        arguments = local_image.sandbox_command(rootfs, record, **common)
+    elif runner == "agcoord-image":
+        arguments = local_image.agcoord_image_command(
+            rootfs, record, image_bin=str(image_bin), **common
+        )
+    else:
+        entry = tmp_path / "agcoord-image-bwrap"
+        shutil.copyfile(image_bin, entry)
+        entry.chmod(0o755)
+        nested = tmp_path / "nested-bwrap" / "usr" / "bin" / "bwrap"
+        nested.parent.mkdir(parents=True)
+        nested.write_text("#!/bin/sh\necho nested\n", encoding="utf-8")
+        nested.chmod(0o755)
+        arguments = local_image.agcoord_image_command(
+            rootfs, record, image_bin=str(entry), use_bwrap=True, **common
+        )
+        arguments[1:1] = ["--nested-bwrap-dir", str(tmp_path / "nested-bwrap")]
+
+    completed = subprocess.run(arguments, capture_output=True, text=True, check=False)
+    log = completed.stdout + completed.stderr
+    assert completed.returncode == 0, log
+    _assert_key_mounted_read_only(log)
+    # The host file is untouched, and nothing was created beside it or in the stored image.
+    assert key.read_text(encoding="utf-8") == KEY_TEXT
+    assert sorted(entry.name for entry in key.parent.iterdir()) == [
+        "other-secret.json",
+        "result-cache-client.json",
+    ]
+    assert sorted(entry.name for entry in (rootfs / "run" / "agcoord").iterdir()) == ["from-image"]
+
+
+def test_sandbox_commands_omit_a_missing_key_and_refuse_anything_but_a_regular_file(
+    tmp_path: Path,
+):
+    rootfs = tmp_path / "rootfs"
+    for directory in ("run", "workspace", "etc"):
+        (rootfs / directory).mkdir(parents=True)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    home = tmp_path / "host-home"
+    key = _workstation_key(home)
+    record = {"user": "0", "environment": [], "working_directory": "/workspace"}
+
+    def commands(credentials: Path | None, declared: dict[str, str] | None = None):
+        common = dict(
+            workspace=workspace,
+            scratch=scratch,
+            declared=declared or {},
+            command=["/bin/true"],
+            result_cache_credentials=credentials,
+        )
+        return (
+            local_image.agcoord_image_command(rootfs, record, **common),
+            local_image.sandbox_command(rootfs, record, **common),
+        )
+
+    image, bwrap = commands(key)
+    assert image[image.index("--result-cache-credentials") + 1] == str(key)
+    assert f"{CREDENTIALS}={SANDBOX_KEY}" in image
+    assert not any(part.startswith(f"{CREDENTIALS}=") and str(home) in part for part in image)
+    start = bwrap.index("/run") - 1
+    assert bwrap[start : start + 11] == [
+        "--tmpfs", "/run",
+        "--tmpfs", "/run/agcoord",
+        "--ro-bind", str(key), SANDBOX_KEY,
+        "--remount-ro", "/run/agcoord",
+        "--remount-ro", "/run",
+    ]
+    assert bwrap[bwrap.index(CREDENTIALS) - 1 :][:3] == ["--setenv", CREDENTIALS, SANDBOX_KEY]
+    # The host path appears once, as the mount source, and never as the variable's value,
+    # even when this process declares the host path it holds.
+    for command in commands(key, {CREDENTIALS: str(key)}):
+        assert command.count(str(key)) == 1
+        assert f"{CREDENTIALS}={key}" not in command
+
+    # No key on this workstation, or one removed since submission: nothing is mounted and
+    # the variable is not set.
+    for absent in (None, home / "absent.json", key / "below-a-file.json"):
+        for command in commands(absent):
+            assert "--result-cache-credentials" not in command
+            assert "/run/agcoord" not in command and SANDBOX_KEY not in command
+            assert not any(CREDENTIALS in part for part in command)
+    # Without a mount, a value the submitter itself declared passes through unchanged.
+    for command in commands(None, {CREDENTIALS: "/srv/own-key.json"}):
+        assert "/srv/own-key.json" in " ".join(command)
+        assert SANDBOX_KEY not in command
+
+    link = home / "link.json"
+    link.symlink_to(key)
+    dangling = home / "dangling.json"
+    dangling.symlink_to(home / "absent.json")
+    fifo = home / "fifo.json"
+    os.mkfifo(fifo)
+    for refused in (link, dangling, fifo, key.parent):
+        for build in (local_image.agcoord_image_command, local_image.sandbox_command):
+            with pytest.raises(image_store.StepFailed, match="not a regular file") as failure:
+                build(
+                    rootfs,
+                    record,
+                    workspace=workspace,
+                    scratch=scratch,
+                    declared={},
+                    command=["/bin/true"],
+                    result_cache_credentials=refused,
+                )
+            assert failure.value.step == "enter"
+    with pytest.raises(image_store.StepFailed, match="not an absolute path"):
+        commands(Path("relative/key.json"))
+
+    # Bubblewrap's root is read-only, so it needs the image's own /run to mount over.
+    (rootfs / "run").rmdir()
+    with pytest.raises(image_store.StepFailed, match="/run is missing"):
+        local_image.sandbox_command(
+            rootfs, record, workspace=workspace, scratch=scratch, declared={},
+            command=["/bin/true"], result_cache_credentials=key,
+        )
+    (rootfs / "run").symlink_to("/tmp")
+    with pytest.raises(image_store.StepFailed, match="/run is not a real directory"):
+        local_image.sandbox_command(
+            rootfs, record, workspace=workspace, scratch=scratch, declared={},
+            command=["/bin/true"], result_cache_credentials=key,
+        )
+
+
+def test_agcoord_image_refuses_a_credentials_path_that_is_not_a_regular_file(tmp_path: Path):
+    image_bin = native_broker_executable().with_name("agcoord-image")
+    if not image_bin.is_file():
+        pytest.skip("this broker build has no agcoord-image beside it")
+    rootfs = _unpacked_test_rootfs(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    home = tmp_path / "host-home"
+    key = _workstation_key(home)
+    link = home / "link.json"
+    link.symlink_to(key)
+    marker = scratch / "ran"
+
+    def run(*options: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                str(image_bin),
+                "--rootfs", str(rootfs),
+                "--workspace", str(workspace),
+                "--scratch", str(scratch),
+                "--uid", "0",
+                "--gid", "0",
+                "--chdir", "/workspace",
+                *options,
+                "--", "/bin/touch", "/tmp/ran",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    for refused, reason in (
+        (str(link), "must be a regular file"),
+        (str(key.parent), "must be a regular file"),
+        (str(home / "absent.json"), "cannot inspect"),
+        ("relative.json", "absolute host path"),
+    ):
+        completed = run("--result-cache-credentials", refused)
+        assert completed.returncode != 0
+        assert reason in completed.stderr, completed.stderr
+    # Neither a generic bind option nor a variable naming the host path gets a file in.
+    assert run("--ro-file", f"{SANDBOX_KEY}={key}").returncode != 0
+    completed = run("--result-cache-credentials", str(key), "--env", f"{CREDENTIALS}={key}")
+    assert completed.returncode != 0
+    assert SANDBOX_KEY in completed.stderr, completed.stderr
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_job_receives_the_workstation_key_as_a_fixed_read_only_mount(tmp_path: Path):
+    running, client, _state, _fixture = _start_scratch_broker(
+        tmp_path, overflow_pools=[_google_cloud_pool(tmp_path)]
+    )
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        home = tmp_path / "home-with-key"
+        key = _workstation_key(home)
+        empty_home = tmp_path / "home-without-key"
+        empty_home.mkdir()
+
+        def submit(kind: str, submitter_home: Path, declared, **variables: str) -> str:
+            environment = {
+                "PATH": f"{tool_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "HOME": str(submitter_home),
+                **variables,
+            }
+            run_id = client.submit(
+                ["/bin/sh", "-c", _credentials_probe(submitter_home)],
+                kind=kind,
+                checkout=str(repo),
+                label=f"result cache key in image {kind}",
+                resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+                environment=environment,
+                overflow=False,
+                local_image=True,
+                **(
+                    {"gate_environment": declared}
+                    if kind == "full"
+                    else {"local_image_environment": declared}
+                ),
+            )
+            final = wait(client, run_id)
+            log = _log_text(client, run_id)
+            assert final["status"] == "passed", log
+            assert final["pool"] is None and final["local_image"] is True
+            return log
+
+        for kind in ("check", "full"):
+            # The key is mounted whether or not the repository declares the variable, and a
+            # declared name never brings the host path in with it.
+            _assert_key_mounted_read_only(submit(kind, home, None))
+            _assert_key_mounted_read_only(submit(kind, home, [CREDENTIALS]))
+            # A workstation without the key gets neither the mount nor the variable.
+            _assert_no_key_mounted(submit(kind, empty_home, [CREDENTIALS]))
+            # A value the submitter sets is kept, as for a native job, and is never mounted:
+            # it enters the image only when the repository declares it.
+            _assert_no_key_mounted(submit(kind, home, None, **{CREDENTIALS: "/srv/own.json"}))
+            _assert_no_key_mounted(
+                submit(kind, home, [CREDENTIALS], **{CREDENTIALS: "/srv/own.json"}),
+                variable="/srv/own.json",
+            )
+            _assert_no_key_mounted(
+                submit(kind, home, [CREDENTIALS], **{CREDENTIALS: ""}), variable=""
+            )
+        assert key.read_text(encoding="utf-8") == KEY_TEXT
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_local_image_job_is_refused_when_the_workstation_key_is_a_symlink(tmp_path: Path):
+    running, client, _state, _fixture = _start_scratch_broker(
+        tmp_path, overflow_pools=[_google_cloud_pool(tmp_path)]
+    )
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        home = tmp_path / "home"
+        key = _workstation_key(home)
+        real = home / "elsewhere.json"
+        key.rename(real)
+        key.symlink_to(real)
+        marker = tmp_path / "repo" / "ran"
+        run_id = client.submit(
+            ["/bin/sh", "-c", f"touch /workspace/ran; cat {SANDBOX_KEY}"],
+            checkout=str(repo),
+            label="result cache key symlink refused",
+            resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256},
+            environment={
+                "PATH": f"{tool_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "HOME": str(home),
+            },
+            overflow=False,
+            local_image=True,
+        )
+        final = wait(client, run_id)
+        log = _log_text(client, run_id)
+        assert final["status"] == "failed", log
+        assert final["failure_reason"] == "local-image-unavailable", log
+        assert final["exit_status"] == 125
+        assert "step enter failed on attempt 3 of 3" in log
+        assert "is not a regular file (symlinks are refused)" in log
+        assert KEY_TEXT.strip() not in log
+        assert not marker.exists()
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+@pytest.mark.parametrize("follower", ["another-key", "no-key"])
+def test_local_image_lands_batch_whatever_key_each_submitter_holds(
+    tmp_path: Path, follower: str
+):
+    from test_land_batch import _submit_hold
+
+    running, client, _state, _fixture = _start_scratch_broker(
+        tmp_path, overflow_pools=[_google_cloud_pool(tmp_path)]
+    )
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        remote, _state_file, checkouts, gh_bin = _setup_local_image_prs(
+            tmp_path / "repo",
+            [
+                {"pr": 1, "branch": "feat/p1", "files": {"one.txt": "1\n"}},
+                {"pr": 2, "branch": "feat/p2", "files": {"two.txt": "2\n"}},
+            ],
+            base_files={".agcoord/overflow.json": json.dumps({"image": "toolchain:test"})},
+        )
+        hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "batch-key")
+        claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
+        leader_text = '{"private_key_id": "leader-key"}\n'
+        run_ids = {}
+        homes = {}
+        for pr in (1, 2):
+            env = _land_env(gh_bin, tool_dir, tmp_path, tag=f"pr{pr}")
+            env.pop(CREDENTIALS, None)
+            homes[pr] = Path(env["HOME"])
+            if pr == 1:
+                _workstation_key(homes[pr], leader_text)
+            elif follower == "another-key":
+                _workstation_key(homes[pr], '{"private_key_id": "follower-key"}\n')
+            run_ids[pr] = client.submit_land(
+                "github",
+                pr,
+                ["/bin/sh", "-c", "echo GATE_RUN; " + _credentials_probe(homes[1])],
+                checkout=str(checkouts[pr]),
+                label=f"local-image land #{pr} with key",
+                resources=claims,
+                environment=env,
+                overflow=False,
+                gate_environment=["HOME", "PATH"],
+                local_image=True,
+            )
+
+        hold_release.touch()
+        assert wait(client, hold_id)["status"] == "passed"
+        rows = {pr: wait(client, rid) for pr, rid in run_ids.items()}
+        leader_log = _log_text(client, run_ids[1])
+        for pr, row in rows.items():
+            assert row["status"] == "passed", f"PR #{pr}: {row}\n{_log_text(client, run_ids[pr])}"
+            assert row["local_image"] is True
+            # Where each submitter keeps its key, or whether it has one, never splits a batch.
+            assert row["batch"] is not None, f"PR #{pr} did not batch"
+            assert [m["run_id"] for m in row["batch"]["members"]] == [run_ids[1], run_ids[2]]
+        assert leader_log.count("GATE_RUN\n") == 1, leader_log
+        _assert_key_mounted_read_only(leader_log, leader_text)
+        main_files = subprocess.run(
+            [GIT, "-C", str(remote), "ls-tree", "--name-only", "refs/heads/main"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        assert {"one.txt", "two.txt"} <= set(main_files)
+    finally:
+        running.stop()

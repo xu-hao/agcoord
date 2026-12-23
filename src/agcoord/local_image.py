@@ -42,6 +42,7 @@ from .image_store import (
     _step,
     load_image_store_limit,
 )
+from .overflow_gcp_key import CREDENTIALS_ENV
 from .overflow_image import (
     CACHE_DIR,
     WORKSPACE,
@@ -57,6 +58,10 @@ BWRAP = "/usr/bin/bwrap"
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 #: Variables decided by the image or the sandbox, never overridden by the submitter.
 IMAGE_OWNED = frozenset({"PATH", "HOME", "TMPDIR", "TMP", "TEMP"})
+#: The read-only tmpfs that holds nothing but the workstation's result-cache client key.
+RESULT_CACHE_CREDENTIALS_DIR = "/run/agcoord"
+#: Where a job finds that key, whatever its path on the host.
+RESULT_CACHE_CREDENTIALS = f"{RESULT_CACHE_CREDENTIALS_DIR}/result-cache-client.json"
 EXIT_UNAVAILABLE = 125
 _MAX_SYMLINK_HOPS = 40
 
@@ -294,10 +299,37 @@ def _validate_cache_dir_mounts(
     return validated
 
 
+def _validate_result_cache_credentials(key: Path | None) -> Path | None:
+    """Return the host key file to mount, or None when there is none to mount.
+
+    The broker names the key the client resolved for jobs on this machine.  A key removed
+    since then is left out, as on a workstation that never had one.  Anything other than a
+    regular file, a symlink included, is refused: the sandbox receives one file, never a
+    path that leads elsewhere.
+    """
+    if key is None:
+        return None
+    if not key.is_absolute():
+        raise StepFailed("enter", f"result-cache credentials {key} is not an absolute path")
+    try:
+        details = os.lstat(key)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise StepFailed("enter", f"cannot inspect result-cache credentials {key}: {exc}") from exc
+    if not stat.S_ISREG(details.st_mode):
+        raise StepFailed(
+            "enter", f"result-cache credentials {key} is not a regular file (symlinks are refused)"
+        )
+    return key
+
+
 def _sandbox_environment_and_chdir(
     rootfs: Path,
     record: Mapping[str, object],
     declared: Mapping[str, str],
+    *,
+    result_cache_credentials: Path | None = None,
 ) -> tuple[int, int, dict[str, str], str]:
     uid, gid, home = image_user(rootfs, str(record.get("user") or ""))
     environment: dict[str, str] = {"PATH": DEFAULT_PATH, "HOME": home}
@@ -316,6 +348,9 @@ def _sandbox_environment_and_chdir(
     environment["TMPDIR"] = "/tmp"
     environment["TMP"] = "/tmp"
     environment["TEMP"] = "/tmp"
+    if result_cache_credentials is not None:
+        # The key is mounted at one fixed path, so the job never learns its host path.
+        environment[CREDENTIALS_ENV] = RESULT_CACHE_CREDENTIALS
     raw_workdir = str(record.get("working_directory") or "").strip()
     chdir = WORKSPACE if raw_workdir in ("", "/") else raw_workdir
     return uid, gid, environment, chdir
@@ -334,9 +369,17 @@ def agcoord_image_command(
     image_bin: str | None = None,
     use_bwrap: bool = False,
     json_status_fd: int | None = None,
+    result_cache_credentials: Path | None = None,
 ) -> list[str]:
-    """Build the strict ``agcoord-image`` command line that runs ``command`` inside overlayfs."""
-    uid, gid, environment, chdir = _sandbox_environment_and_chdir(rootfs, record, declared)
+    """Build the strict ``agcoord-image`` command line that runs ``command`` inside overlayfs.
+
+    ``result_cache_credentials`` names the one host file the job receives read-only at
+    :data:`RESULT_CACHE_CREDENTIALS`.
+    """
+    credentials = _validate_result_cache_credentials(result_cache_credentials)
+    uid, gid, environment, chdir = _sandbox_environment_and_chdir(
+        rootfs, record, declared, result_cache_credentials=credentials
+    )
     workspace_resolved = workspace.resolve()
     entry = IMAGE_ENTRY if image_bin is None else image_bin
     arguments = [
@@ -368,6 +411,8 @@ def agcoord_image_command(
             arguments.extend(["--mask-workspace", rel])
     for cache_name, host_cache in _validate_cache_dir_mounts(rootfs, cache_mounts).items():
         arguments.extend(["--cache", f"{cache_name}={host_cache}"])
+    if credentials is not None:
+        arguments.extend(["--result-cache-credentials", str(credentials)])
     for name, value in sorted(environment.items()):
         arguments.extend(["--env", f"{name}={value}"])
     return [*arguments, "--", *command]
@@ -385,9 +430,17 @@ def sandbox_command(
     cache_mounts: Mapping[str, Path] | None = None,
     bwrap: str = BWRAP,
     json_status_fd: int | None = None,
+    result_cache_credentials: Path | None = None,
 ) -> list[str]:
-    """Build the Bubblewrap command line that runs ``command`` inside ``rootfs``."""
-    uid, gid, environment, chdir = _sandbox_environment_and_chdir(rootfs, record, declared)
+    """Build the Bubblewrap command line that runs ``command`` inside ``rootfs``.
+
+    ``result_cache_credentials`` names the one host file the job receives read-only at
+    :data:`RESULT_CACHE_CREDENTIALS`.
+    """
+    credentials = _validate_result_cache_credentials(result_cache_credentials)
+    uid, gid, environment, chdir = _sandbox_environment_and_chdir(
+        rootfs, record, declared, result_cache_credentials=credentials
+    )
 
     workspace_resolved = workspace.resolve()
     arguments = [bwrap]
@@ -476,6 +529,33 @@ def sandbox_command(
                 ]
             )
         arguments.extend(["--remount-ro", CACHE_DIR])
+
+    if credentials is not None:
+        # Bubblewrap cannot create a mount point under its read-only root, so a tmpfs
+        # shadows the image's /run. It and the tmpfs inside it that holds the key are
+        # remounted read-only, so the job can neither unlink, replace, nor add to the key.
+        run_dir = str(PurePosixPath(RESULT_CACHE_CREDENTIALS_DIR).parent)
+        try:
+            run_stat = os.lstat(rootfs / run_dir.lstrip("/"))
+        except OSError as exc:
+            raise StepFailed("enter", f"image rootfs {run_dir} is missing: {exc}") from exc
+        if not stat.S_ISDIR(run_stat.st_mode):
+            raise StepFailed("enter", f"image rootfs {run_dir} is not a real directory")
+        arguments.extend(
+            [
+                "--tmpfs",
+                run_dir,
+                "--tmpfs",
+                RESULT_CACHE_CREDENTIALS_DIR,
+                "--ro-bind",
+                str(credentials),
+                RESULT_CACHE_CREDENTIALS,
+                "--remount-ro",
+                RESULT_CACHE_CREDENTIALS_DIR,
+                "--remount-ro",
+                run_dir,
+            ]
+        )
 
     arguments.extend(["--chdir", chdir, "--clearenv"])
     for name, value in sorted(environment.items()):
@@ -735,6 +815,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--bwrap", action="store_true")
     parser.add_argument("--image-bin", default=None)
     parser.add_argument("--unmanaged", action="store_true")
+    parser.add_argument("--result-cache-credentials", default=None, type=Path)
     words = list(sys.argv[1:] if argv is None else argv)
     split = words.index("--") if "--" in words else len(words)
     options = parser.parse_args(words[:split])
@@ -799,6 +880,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     declared = {
                         name: os.environ[name] for name in options.env if name in os.environ
                     }
+                    if options.result_cache_credentials is not None:
+                        # This process holds the key's host path, which the broker gave
+                        # it because the submitter set none. The job gets the mount only.
+                        declared.pop(CREDENTIALS_ENV, None)
                     status_r, status_w = os.pipe()
                     try:
                         if runner_kind == "agcoord-image":
@@ -814,6 +899,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 image_bin=runner_bin,
                                 use_bwrap=options.bwrap,
                                 json_status_fd=status_w,
+                                result_cache_credentials=options.result_cache_credentials,
                             )
                         else:
                             arguments = sandbox_command(
@@ -827,6 +913,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 cache_mounts=cache_mounts,
                                 bwrap=runner_bin,
                                 json_status_fd=status_w,
+                                result_cache_credentials=options.result_cache_credentials,
                             )
                     except BaseException:
                         os.close(status_r)

@@ -5,6 +5,19 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: a `--local-image` `run`, `full`, or `land` job now reaches the Google Cloud result cache
+  with the workstation's result-cache client key, as a native job already does. Whenever a
+  native job on the machine would receive `GOOGLE_APPLICATION_CREDENTIALS`, the one key file is
+  bound read-only at the fixed path `/run/agcoord/result-cache-client.json` inside the image and
+  the variable names that path; the key's host path, `~/.config`, and the home directory stay
+  out of the sandbox. `/run/agcoord` is a read-only `tmpfs` holding only the key, so a job can
+  neither change, replace, nor remove it. A key path that is a symbolic link or not a regular
+  file is refused (`local-image-unavailable`, step `enter`), a workstation without the key gets
+  neither the mount nor the variable, a value the submitter sets is kept and never mounted, and
+  land batching is unaffected because the path is the same for every submitter. `agcoord-image`
+  takes the file through its new `--result-cache-credentials` option. See
+  [the key inside a local image](docs/coordinator.md#the-result-cache-key-inside-a-local-image).
+  #647 — Mount read-only workstation `result-cache-client.json` inside `--local-image` jobs.
 - New: the `Release` workflow (`.github/workflows/release.yml`) now supports pre-tag
   `workflow_dispatch` runs (with optional `previous_version` and `require_pin` inputs) alongside
   `v*` tags and gates `release-candidate` assembly on a release-only
