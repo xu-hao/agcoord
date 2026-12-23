@@ -293,6 +293,14 @@ adopted:
 | Nothing changed | 192 s | 155, all on the host | 1,418 |
 | A comment added to a Rust source file | 340 s | 1,085 | 488 |
 
+Inside an admitted run the suite takes its workers as a
+[child CPU lease](coordinator.md#child-cpu-leases-for-parallel-tools), so it never uses more than
+the run claimed. It leases with this checkout's client, which commands only a broker of its own
+release line. A release commit that starts a new line therefore cannot lease from a host still
+running the previous one. The runner then says so and runs one module at a time, which needs no
+lease and stays within any claim, so expect that gate to take longer. Any other failure to
+lease, such as a broker that is not running, refuses the suite.
+
 On a host where Bubblewrap is missing or cannot create namespaces, the runner says so and runs
 every test as one plain serial pytest session, as `--plain` does anywhere. That session uses the
 same environment and staged broker. The same tests run; only parallelism and reuse are lost. CI runs the suite without a saved cache: its `test` job on
