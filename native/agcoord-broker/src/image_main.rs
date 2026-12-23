@@ -1295,17 +1295,33 @@ fn setup_and_exec_child(
         ("stderr", "/proc/self/fd/2"),
         ("fd", "/proc/self/fd"),
         ("core", "/proc/kcore"),
+        ("ptmx", "pts/ptmx"),
     ] {
         let link_path = Path::new("/newroot/dev").join(link_name);
         if let Err(err) = symlink(target, &link_path) {
             fail(format!("symlink /dev/{link_name} failed: {err}"));
         }
     }
-    for sub in ["shm", "pts"] {
-        if let Err(err) = fs::create_dir(Path::new("/newroot/dev").join(sub)) {
-            fail(format!("mkdir /dev/{sub} failed: {err}"));
-        }
+    if let Err(err) = fs::create_dir(Path::new("/newroot/dev/shm")) {
+        fail(format!("mkdir /dev/shm failed: {err}"));
     }
+    // Mount an isolated devpts instance for container-scoped PTYs. Omit `gid=` because the
+    // single-GID user namespace maps only `config.gid` (an unmapped `tty` gid would fail with
+    // EINVAL), and omit `MS_NODEV` so `/dev/pts/ptmx` and allocated slave PTYs can be opened.
+    let pts_fd = match openat_dir_or_create(dev_fd.as_raw_fd(), "pts", true) {
+        Ok(fd) => fd,
+        Err(e) => fail(e),
+    };
+    if let Err(err) = mount_raw(
+        Some(&CStrPath::from_str("devpts").unwrap()),
+        &CStrPath::from_fd(pts_fd.as_raw_fd()),
+        Some(&CStrPath::from_str("devpts").unwrap()),
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        Some(&CStrPath::from_str("newinstance,ptmxmode=0666,mode=0620").unwrap()),
+    ) {
+        fail(format!("mount /dev/pts devpts failed: {err}"));
+    }
+    drop(pts_fd);
     if let Some((ref sock_name, _, _, _)) = idmap_supervisor {
         let fd = unsafe {
             libc::openat(
