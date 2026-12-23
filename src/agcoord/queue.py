@@ -1518,7 +1518,7 @@ class CoordinatorClient:
                     config.native_broker, **({"timeout": timeout} if timeout is not None else {}),
                 )
             except NativeClientError as exc:
-                raise CoordinatorError(str(exc)) from exc
+                raise CoordinatorError(str(exc), code=exc.code) from exc
         return self._native_command_instance
 
     def _native_callback_command(self) -> NativeBrokerCommand:
@@ -1533,7 +1533,7 @@ class CoordinatorClient:
                     )
                 )
             except NativeClientError as exc:
-                raise CoordinatorError(str(exc)) from exc
+                raise CoordinatorError(str(exc), code=exc.code) from exc
         return self._native_callback_command_instance
 
     def _validate_native_owner(
