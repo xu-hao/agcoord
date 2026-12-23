@@ -265,6 +265,7 @@ jobs:
               for b in /bin/sh /usr/bin/true /bin/true /usr/bin/cp /bin/cp /usr/bin/mv /bin/mv /usr/bin/rm /bin/rm /usr/bin/touch /bin/touch /usr/bin/cat /bin/cat /usr/bin/head /bin/head /usr/bin/grep /bin/grep /usr/bin/unshare /usr/bin/bwrap; do
                   [[ -x "$b" ]] && copy_bin "$b" "$b" || true
               done
+              printf 'export CI_ROOT_PROFILE=1\n' >"$root/root/.profile"
               tar -C "$root" -cf "$here/rootfs.tar" .
           fi
           case "$1" in
@@ -375,6 +376,55 @@ jobs:
           if ! jq -e '.status == "passed" and .local_image == true' img-bwrap-on.json >/dev/null; then
               cat img-bwrap-on.json >&2
               jq -r '.run_id // empty' img-bwrap-on.json | xargs -r agc log >&2 || true
+              sudo dmesg | grep -iE 'apparmor|agcoord|bwrap' | tail -n 80 >&2 || true
+              exit 1
+          fi
+
+          # Opt-in read_only_rootfs=true enforces EROFS on /, /opt, /usr/local, /etc while keeping
+          # /workspace, /tmp, /var/tmp, /cache/pip, $HOME (preserving dotfiles via copy-up), and nested bwrap working.
+          cat >"$probe_repo/.agcoord/overflow.json" <<'OVFRO'
+          {"image": "toolchain:probe", "caches": ["pip"], "read_only_rootfs": true}
+          OVFRO
+          git -C "$probe_repo" add .agcoord/overflow.json
+          git -C "$probe_repo" commit -qm "enable read_only_rootfs"
+          agc --json run --checkout "$probe_repo" --local-image --label "plain agcoord-image read-only rootfs" \
+            -- /bin/sh -c '
+              set -eu
+              grep -E "^[^ ]+ / [^ ]+ (ro,|.*,ro,|.*,ro$)" /proc/mounts
+              if touch /ro-root 2>/dev/null; then exit 1; fi
+              if touch /opt/ro-opt 2>/dev/null; then exit 1; fi
+              if touch /usr/local/bin/ro-usrlocal 2>/dev/null; then exit 1; fi
+              if touch /etc/ro-etc 2>/dev/null; then exit 1; fi
+              if touch /cache/ro-cache-root 2>/dev/null; then exit 1; fi
+              grep -qx "export CI_ROOT_PROFILE=1" "$HOME/.profile"
+              printf "export CI_COPIED_UP=1\n" >>"$HOME/.profile"
+              touch "$HOME/ro-home-ok" /var/tmp/ro-vartmp-ok /tmp/ro-tmp-ok /workspace/ro-ws-ok /cache/pip/ro-cache-ok
+              test ! -e /tmp/ro-vartmp-ok
+            ' >img-plain-ro.json || true
+          if ! jq -e '.status == "passed" and .local_image == true' img-plain-ro.json >/dev/null; then
+              cat img-plain-ro.json >&2
+              jq -r '.run_id // empty' img-plain-ro.json | xargs -r agc log >&2 || true
+              sudo dmesg | grep -iE 'apparmor|agcoord|bwrap' | tail -n 80 >&2 || true
+              exit 1
+          fi
+          agc --json run --checkout "$probe_repo" --local-image --require-capability bwrap --label "opted-in read-only rootfs with bwrap" \
+            -- /bin/sh -c '
+              set -eu
+              grep -E "^[^ ]+ / [^ ]+ (ro,|.*,ro,|.*,ro$)" /proc/mounts
+              if touch /ro-root 2>/dev/null; then exit 1; fi
+              if touch /opt/ro-opt 2>/dev/null; then exit 1; fi
+              if touch /usr/local/bin/ro-usrlocal 2>/dev/null; then exit 1; fi
+              if touch /etc/ro-etc 2>/dev/null; then exit 1; fi
+              grep -qx "export CI_ROOT_PROFILE=1" "$HOME/.profile"
+              if grep -qx "export CI_COPIED_UP=1" "$HOME/.profile"; then exit 1; fi
+              test -f /cache/pip/ro-cache-ok
+              touch "$HOME/ro-home-ok" /var/tmp/ro-vartmp-ok /tmp/ro-tmp-ok /workspace/ro-ws-ok /cache/pip/ro-cache-bwrap-ok
+              test ! -e /tmp/ro-vartmp-ok
+              /usr/bin/bwrap --unshare-user --ro-bind / / /bin/true
+            ' >img-bwrap-ro.json || true
+          if ! jq -e '.status == "passed" and .local_image == true' img-bwrap-ro.json >/dev/null; then
+              cat img-bwrap-ro.json >&2
+              jq -r '.run_id // empty' img-bwrap-ro.json | xargs -r agc log >&2 || true
               sudo dmesg | grep -iE 'apparmor|agcoord|bwrap' | tail -n 80 >&2 || true
               exit 1
           fi

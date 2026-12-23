@@ -1117,6 +1117,10 @@ A repository declares that its jobs can run away from this machine with one file
 ```
 
 ```json
+{"dockerfile": ".agcoord/Dockerfile", "read_only_rootfs": true}
+```
+
+```json
 {"image": "registry.example/team/toolchain:2026-11"}
 ```
 
@@ -1134,8 +1138,14 @@ letter or digit (`.`, `..`, `/`, `\`, whitespace, NUL, non-ASCII characters, dup
 strings are refused before anything starts). In an overflow pool, the job's build context creates
 empty writable `/cache/NAME` directories inside `/cache` (working even when the toolchain image
 uses a non-root `USER`), so commands succeed with an empty cache and only run faster when a
-local-image run has warmed them. Because the file is part of the checkout, a branch that changes
-its toolchain or cache list changes it in the same commit. An absent file keeps default
+local-image run has warmed them. The optional `read_only_rootfs` field is a strict JSON boolean
+(`false` when omitted; non-booleans such as integers, strings, or `null` are refused) that opts
+`--local-image` runs into mounting `/` read-only (`--read-only-rootfs` on `agcoord-image` /
+`agcoord-image-bwrap`) while keeping `/workspace`, `/tmp`, `/var/tmp`, declared `/cache/NAME`
+mounts, `/dev/shm`, `/dev/pts`, and a non-excluded `$HOME` writable (see
+[Running local jobs in an unpacked image](#running-local-jobs-in-an-unpacked-image-agc-run---local-image)).
+Because the file is part of the checkout, a branch that changes
+its toolchain, cache list, or `read_only_rootfs` policy changes it in the same commit. An absent file keeps default
 submissions local. A present but invalid file, including a broken symlink or missing Dockerfile,
 refuses default submissions before anything is queued. `--overflow` also refuses an absent file;
 `--no-overflow` skips the file entirely. The Python client exposes the same choices as
@@ -1685,11 +1695,27 @@ leave no process, mount, or scratch behind.
   `userns` never execute inside `--local-image` because raw `unshare -U` is intentionally withheld
   at every level inside local-image sandboxes.
 - **Process and mount contract:**
-  - The unpacked root filesystem is backed by a **writable `overlayfs` (`userxattr`)** whose
-    `upperdir` and `workdir` reside on a private `tmpfs` inside the job's existing memory cgroup v2.
-    Writes to `$HOME`, `/var`, `/etc`, `/opt`, and system paths succeed for the lifetime of the run
-    (without mutating the unpacked image store) and are strictly bounded by the job's `memory`
-    claim, triggering kernel `memory-oom` if exceeded.
+  - By default (`"read_only_rootfs": false` or omitted in `.agcoord/overflow.json`), the unpacked
+    root filesystem is backed by a **writable `overlayfs` (`userxattr`)** whose `upperdir` and
+    `workdir` reside on a private `tmpfs` inside the job's existing memory cgroup v2. Writes to
+    `$HOME`, `/var`, `/etc`, `/opt`, and system paths succeed for the lifetime of the run (without
+    mutating the unpacked image store) and are strictly bounded by the job's `memory` claim,
+    triggering kernel `memory-oom` if exceeded.
+  - When `.agcoord/overflow.json` declares **`"read_only_rootfs": true`**, `agcoord-image` (and
+    `agcoord-image-bwrap`, when nested `bwrap` is enabled) passes `--read-only-rootfs`: `/` (and
+    `/usr` under `--bwrap`) is remounted read-only (`ro` in `/proc/mounts`, `noexec=false` so image
+    binaries under `/bin`, `/usr/bin`, `/usr/local/bin`, and `/opt` remain executable, while writes,
+    unlinks, and renames under `/`, `/opt`, `/usr`, `/usr/local`, and `/etc` fail with `EROFS`). A
+    separate per-run writable directory (`01777`, backed by the job's cgroup-accounted pivot
+    `tmpfs`, distinct from `/tmp`) is mounted at `/var/tmp`, and whenever the image user's `$HOME`
+    is an absolute normalized path other than `/` and outside `/workspace`, `/tmp`, `/var/tmp`,
+    `/cache`, `/dev`, `/proc`, and `/sys`, `$HOME` is mounted writable from the cgroup-accounted
+    pivot `tmpfs` — as a single-level copy-up `overlayfs` directly over the unpacked host rootfs
+    `$HOME` directory when present (preserving Dockerfile-shipped dotfiles without mutating the
+    image store or stacking `overlayfs` on `overlayfs`), or as a fresh writable directory (`0755`)
+    when absent in the rootfs (failing closed if a symlink or non-directory sits along `$HOME`).
+    The unmanaged Bubblewrap fallback (`--ro-bind <rootfs> /`) likewise provides writable `tmpfs`
+    mounts at `/var/tmp` and non-excluded `$HOME` when `"read_only_rootfs": true` is set.
   - When the host opted in (`--enable-local-image-bwrap`) **and** the job requires capability `bwrap`,
     `agcoord-image-bwrap` bind-mounts AGCoord's root-owned static, permissively/LGPL-packaged
     `/usr/libexec/agcoord/nested-bwrap/usr/bin/bwrap` read-only onto `/usr/bin/bwrap` and enforces
