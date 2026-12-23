@@ -1343,11 +1343,25 @@ and the executor itself ignores the option. Without a Google Cloud pool, or with
 jobs run with their environment unchanged and nothing warns about a missing key, so a machine that
 does not use Google Cloud overflow never needs one.
 
-##### The result-cache key inside a local image
+The key never leaves the workstation. A job placed in a pool does not receive the variable, and
+the Google Cloud executors never pass `GOOGLE_APPLICATION_CREDENTIALS` into a job's container,
+even when an `executor` lists `--env GOOGLE_APPLICATION_CREDENTIALS`; they leave it out and say so
+in the job's log, so the job reaches Google Cloud as the job service account.
+
+A user's application default credentials do not confine a workstation the same way, even with
+service account impersonation. `gcloud auth application-default login
+--impersonate-service-account=EMAIL` writes a credential file whose source credential is the
+user's own refresh token; impersonation is only the first exchange the client library makes.
+Code that can read that file can use the refresh token directly and act as the user, with every
+role the user holds, which for a project owner is the whole project. A client service account
+key carries only the client account's two bucket roles.
+
+#### The result-cache key inside a local image
 
 A [local-image job](#running-local-jobs-in-an-unpacked-image-agc-run---local-image) sees neither
 the home directory nor any other host path, so it cannot open the key where the workstation keeps
-it. Whenever a native job on this machine would receive the variable, by the rule above, a
+it. Whenever a native job on this machine would receive the variable, by
+[the rule for local jobs](#gcp-result-cache), a
 `run`, `full`, or `land` job in a local image gets the key file itself instead:
 
 - The one key file is bound read-only at the fixed path `/run/agcoord/result-cache-client.json`,
@@ -1375,19 +1389,6 @@ it. Whenever a native job on this machine would receive the variable, by the rul
 The fallback an unmanaged broker uses when it has no `agcoord-image`, plain `bwrap`, has a
 read-only root, so there the whole of `/run` is a read-only `tmpfs` that holds only `agcoord`,
 and an image without a `/run` directory is refused at step `enter`.
-
-The key never leaves the workstation. A job placed in a pool does not receive the variable, and
-the Google Cloud executors never pass `GOOGLE_APPLICATION_CREDENTIALS` into a job's container,
-even when an `executor` lists `--env GOOGLE_APPLICATION_CREDENTIALS`; they leave it out and say so
-in the job's log, so the job reaches Google Cloud as the job service account.
-
-A user's application default credentials do not confine a workstation the same way, even with
-service account impersonation. `gcloud auth application-default login
---impersonate-service-account=EMAIL` writes a credential file whose source credential is the
-user's own refresh token; impersonation is only the first exchange the client library makes.
-Code that can read that file can use the refresh token directly and act as the user, with every
-role the user holds, which for a project owner is the whole project. A client service account
-key carries only the client account's two bucket roles.
 
 #### GCP executor service account
 
