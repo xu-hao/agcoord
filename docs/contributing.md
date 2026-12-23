@@ -255,7 +255,7 @@ the caller's environment has installed therefore never reaches a test.
 | Group | How it runs | What reruns it |
 | --- | --- | --- |
 | Pure Python modules | In a Bubblewrap sandbox that shows the module, what it imports, `src/agcoord`, and the bundles its override names. | A change to any of those files, the module's pytest settings, the interpreter, an installed package version, or the host's system programs. |
-| Native-broker modules, which select the `broker` bundle | The same sandbox, with the staged broker binaries in it. | The same, or a Rust change that alters a staged binary. |
+| Native-broker modules, which select the `broker` bundle | The same sandbox, with the staged broker binaries, the Rust sources and `packaging` in it. | The same, or any change to the binaries, `native`, `packaging`, `Cargo.toml`, `Cargo.lock`, or `rust-toolchain.toml`. |
 | Host modules and single tests, declared `telescoped = false` | Ordinary pytest on the host, one after another, with its Docker socket, nested namespaces, `.git`, and toolchain. | They run every time. |
 
 A new test module is sandboxed until an override says otherwise. In the sandbox an undeclared
@@ -265,10 +265,10 @@ broker, `overflow-stand-in` if it runs an executor against the fake clouds, or a
 for any other file that no import statement names. Declare a module, or a single test as
 `path.py::name`, `telescoped = false` when it needs the host itself, when an environment variable
 enables it, or when it edits a copied checkout file: the sandbox makes those read-only, and a
-copy keeps the mode. The runner refuses a suite in which a sandboxed
-test skipped, because a sandbox can hide the program or service the test looked for, and one in
-which any collected test has no result. It also refuses a module that leaves a process running more
-than 30 seconds after its last test.
+copy keeps the mode. The runner refuses a suite in which a sandboxed test skipped, because a
+sandbox can hide the program or service the test looked for, and one in which any collected test
+has no result. It also refuses a module that leaves a process running more than 30 seconds after
+its last test.
 
 Results are kept in `$XDG_CACHE_HOME/agcoord/python-suite`, by default
 `~/.cache/agcoord/python-suite`. Every checkout and gate tree of the user shares them, so a branch's
@@ -279,8 +279,8 @@ modules it executed and the ones it reused, and prints the counts.
 On a host where Bubblewrap is missing or cannot create namespaces, the runner says so and runs
 every test as one plain serial pytest session, as `--plain` does anywhere. The same tests run;
 only parallelism and reuse are lost. CI runs the suite without a saved cache: its `test` job on
-each supported Python version, and its conformance step on Ubuntu 24.04, whose policy for
-unprivileged user namespaces can call for the plain session.
+each supported Python version runs it sandboxed, and its conformance step, whose Ubuntu 24.04 image
+has no Bubblewrap, runs the plain session.
 
 The opt-in native tests (`real_cgroup_*`, block I/O, and the real ext4 project quota) return
 without exercising anything unless their variables are set, in the gate and in CI alike;

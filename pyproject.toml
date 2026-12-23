@@ -141,8 +141,18 @@ plugins = ["asyncio"]
 [tool.pytest_telescope.defaults]
 inputs = ["src/agcoord"]
 
+# The built binaries and everything they are built and packaged from, so that any Rust or packaging
+# change reruns these modules, even one that leaves the binaries' bytes as they were.
 [tool.pytest_telescope.bundles.broker]
-inputs = ["target/python-suite/agcoord-broker", "target/python-suite/agcoord-image"]
+inputs = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "native",
+  "packaging",
+  "rust-toolchain.toml",
+  "target/python-suite/agcoord-broker",
+  "target/python-suite/agcoord-image",
+]
 
 # Put on PYTHONPATH by the overflow tests, so no import statement leads to it.
 [tool.pytest_telescope.bundles.overflow-stand-in]
