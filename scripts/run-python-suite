@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Run every Python test, reusing passed results whose inputs have not changed.
+
+The suite runs under pytest-telescope: a module that `pyproject.toml` leaves scoped runs in a
+Bubblewrap sandbox that shows only its declared inputs, several modules at once, and its passed
+result is reused until one of those inputs changes. A module declared `telescoped = false` needs
+the host itself and runs as ordinary pytest every time. On a host where Bubblewrap cannot create
+namespaces the same tests run as one plain serial pytest session instead.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from contextlib import nullcontext
+import fcntl
+import hashlib
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, ContextManager
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parent.parent
+#: Ignored build state of this checkout: the staged broker, the suite's environment, the lock.
+STATE = ROOT / "target" / "python-suite"
+NATIVE_BINARIES = ("agcoord-broker", "agcoord-image")
+#: The staged broker as `tests/conftest.py` reads it: relative to the checkout, because a
+#: sandboxed test sees the checkout at another path and its results are shared across checkouts.
+STAGED_BROKER = (STATE / NATIVE_BINARIES[0]).relative_to(ROOT).as_posix()
+NATIVE_BROKER_ENV = "AGCOORD_TEST_NATIVE_BROKER"
+#: Part of every cached result's key, because pytest-telescope does not key host programs.
+HOST_IDENTITY_ENV = "AGCOORD_TEST_HOST_IDENTITY"
+SUITE = "python"
+DEFAULT_WORKERS = 4
+#: pytest-telescope's longest bound for one sandboxed module; the job that runs the suite
+#: bounds the whole of it.
+MODULE_TIMEOUT = 3600
+#: Refusals that say the host cannot sandbox at all. They come before any test runs.
+UNSANDBOXED_HOST = ("sandbox:bubblewrap", "sandbox:namespaces")
+
+
+class SuiteError(RuntimeError):
+    """A stable refusal of the Python suite."""
+
+
+def _say(message: str) -> None:
+    print(message, flush=True)
+
+
+def _run(command: list[str], environment: dict[str, str] | None = None) -> int:
+    _say(f"+ {shlex.join(command)}")
+    return subprocess.run(command, cwd=ROOT, env=environment, check=False).returncode
+
+
+def build_broker(jobs: int) -> None:
+    """Build the development binaries once and stage them without debug information.
+
+    Debug information names the checkout's path. Without it, checkouts that hold the same Rust
+    source build the same bytes, so they share cached results.
+    """
+    command = ["cargo", "build", "--locked", "-j", str(jobs), "-p", "agcoord-broker"]
+    if _run(command) != 0:
+        raise SuiteError("cargo could not build the development broker")
+    STATE.mkdir(parents=True, exist_ok=True)
+    for name in NATIVE_BINARIES:
+        staged = STATE / f"{name}.new"
+        command = ["strip", "-o", str(staged), str(ROOT / "target" / "debug" / name)]
+        if _run(command) != 0:
+            raise SuiteError(f"strip could not stage {name}")
+        staged.chmod(0o755)
+        staged.replace(STATE / name)
+
+
+def _suite_distributions() -> list[importlib.metadata.Distribution]:
+    """Return the installed closure of the `test` extra, without AGCoord itself."""
+    import tomllib
+
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    own = canonicalize_name(project["name"])
+    pending = [(own, "test")]
+    seen: set[tuple[str, str]] = set()
+    found: dict[str, importlib.metadata.Distribution] = {}
+    while pending:
+        name, extra = pending.pop()
+        if (name, extra) in seen:
+            continue
+        seen.add((name, extra))
+        if name == own:
+            requires = [
+                *project["dependencies"],
+                *project["optional-dependencies"].get(extra, []),
+            ]
+        else:
+            try:
+                found[name] = importlib.metadata.distribution(name)
+            except importlib.metadata.PackageNotFoundError as exc:
+                raise SuiteError(
+                    f"{name} is not installed; run python -m pip install -e '.[test]'"
+                ) from exc
+            requires = found[name].requires or []
+        for text in requires:
+            requirement = Requirement(text)
+            if requirement.marker is None or requirement.marker.evaluate({"extra": extra}):
+                required = canonicalize_name(requirement.name)
+                pending += [(required, wanted) for wanted in ("", *sorted(requirement.extras))]
+    return [found[name] for name in sorted(found)]
+
+
+def build_environment() -> Path:
+    """Make the suite its own environment in this checkout, and return its interpreter.
+
+    It holds a copy of the installed test requirements and an editable install of this checkout.
+    The caller's environment may hold an AGCoord installed from another checkout, as a gate's
+    does; a sandboxed test must not see that one, and pytest-telescope refuses to start with it.
+    """
+    from flit_core import buildapi
+
+    environment = STATE / "env"
+    shutil.rmtree(environment, ignore_errors=True)
+    base = getattr(sys, "_base_executable", None) or sys.executable
+    subprocess.run([base, "-m", "venv", "--without-pip", str(environment)], check=True)
+    python = environment / "bin" / "python"
+    site = Path(
+        subprocess.run(
+            [str(python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    )
+    for distribution in _suite_distributions():
+        if distribution.files is None:
+            raise SuiteError(f"{distribution.name} does not record its installed files")
+        for entry in distribution.files:
+            # Console scripts name the caller's interpreter; the suite runs modules instead.
+            if entry.is_absolute() or ".." in entry.parts:
+                continue
+            source = Path(str(distribution.locate_file(entry)))
+            if source.is_file():
+                target = site / entry
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+    with tempfile.TemporaryDirectory(prefix="agcoord-suite-") as wheels:
+        here = Path.cwd()
+        os.chdir(ROOT)
+        try:
+            wheel = buildapi.build_editable(wheels)
+        finally:
+            os.chdir(here)
+        with zipfile.ZipFile(Path(wheels) / wheel) as archive:
+            archive.extractall(site)
+    script = environment / "bin" / "agc"
+    script.write_text(
+        f"#!{python}\nimport sys\nfrom agcoord.cli import main\nsys.exit(main())\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return python
+
+
+def host_identity() -> str:
+    """Digest what a sandboxed test sees of the host but pytest-telescope does not key.
+
+    Installing, upgrading or removing a system program renames files into these directories,
+    which changes their modification times, so it reruns every scoped test.
+    """
+    observed: list[object] = [platform.release(), platform.machine()]
+    for directory in ("/usr/bin", "/usr/sbin", "/usr/lib", "/usr/local/bin", "/usr/local/lib"):
+        try:
+            observed.append([directory, os.stat(directory).st_mtime_ns])
+        except OSError:
+            observed.append([directory, None])
+    return hashlib.sha256(json.dumps(observed).encode()).hexdigest()
+
+
+def default_cache_directory() -> Path:
+    """Return the user cache that every checkout, and so every gate tree, shares."""
+    configured = os.environ.get("XDG_CACHE_HOME", "")
+    base = Path(configured) if os.path.isabs(configured) else Path.home() / ".cache"
+    return base / "agcoord" / "python-suite"
+
+
+def cpu_share(requested: int) -> ContextManager[Any]:
+    """Lease the workers from the admitted run's CPU budget, when this runs inside one."""
+    sys.path.insert(0, str(ROOT / "src"))
+    from agcoord.queue import RUN_ID_ENV, STATE_DIR_ENV, CoordinatorClient, CoordinatorError
+
+    run_id, state_dir = os.environ.get(RUN_ID_ENV), os.environ.get(STATE_DIR_ENV)
+    if not run_id or not state_dir:
+        return nullcontext()
+    client = CoordinatorClient(state_dir=state_dir, autostart=False)
+    try:
+        if "cpu" not in client.admitted_run_status(run_id)["resources"]:
+            return nullcontext()
+        return client.acquire_child_cpu_lease(requested, minimum=1)
+    except CoordinatorError as exc:
+        raise SuiteError(f"cannot lease CPU workers from the admitted run: {exc}") from exc
+
+
+def run_plain(python: str) -> int:
+    """Run the whole suite as one serial pytest session on the host."""
+    return _run([python, "-m", "pytest", "-q", "-n", "0"])
+
+
+def run_telescope(
+    python: Path, environment: dict[str, str], arguments: argparse.Namespace, workers: int
+) -> dict[str, Any]:
+    command = [
+        str(python), "-m", "pytest_telescope", "run",
+        "--workers", str(workers),
+        "--timeout", str(MODULE_TIMEOUT),
+        "--cache-dir", str(arguments.cache_dir),
+        *(["--force"] if arguments.force else []),
+    ]  # fmt: skip
+    _say(f"+ {shlex.join(command)}")
+    completed = subprocess.run(
+        command, cwd=ROOT, env=environment, check=False, stdout=subprocess.PIPE, text=True
+    )
+    try:
+        result = json.loads(completed.stdout)
+    except ValueError as exc:
+        raise SuiteError(
+            f"pytest-telescope exited {completed.returncode} without a report"
+        ) from exc
+    if arguments.report is not None:
+        arguments.report.write_text(completed.stdout, encoding="utf-8")
+    if (completed.returncode == 0) != (result.get("status") == "passed"):
+        raise SuiteError(
+            f"pytest-telescope exited {completed.returncode} but reported {result.get('status')}"
+        )
+    return result
+
+
+def audit(result: dict[str, Any]) -> list[str]:
+    """Return every way a run that reported success still left a collected test unproved."""
+    problems = []
+    if not result["inventory_complete"] or not result["grouping_complete"]:
+        problems.append("the test inventory is incomplete")
+    unproved = Counter(
+        unit["file"]
+        for unit in result["units"]
+        if unit["outcome"] not in ("executed", "reused")
+        or unit["result_status"] not in ("passed", "skipped")
+    )
+    problems += [
+        f"{file}: {count} collected tests have no result" for file, count in sorted(unproved.items())
+    ]
+    # A sandbox hides host programs and services, so a test that skips inside one may well run
+    # outside it. Such a test is declared `telescoped = false` rather than skipped unnoticed.
+    skipped = Counter(
+        unit["file"]
+        for unit in result["units"]
+        if unit["route"] == "scoped" and unit["result_status"] == "skipped"
+    )
+    problems += [
+        f"{file}: {count} tests skipped inside the sandbox; declare them telescoped = false in "
+        "pyproject.toml so that they run on the host"
+        for file, count in sorted(skipped.items())
+    ]
+    collection_skips = {skip["file"] for skip in result["collection"]["skips"]}
+    problems += [f"{file}: skipped during collection" for file in sorted(collection_skips)]
+    return problems
+
+
+def report(result: dict[str, Any]) -> None:
+    """Print which modules ran, which reused a result, and what the slowest took."""
+    outcomes = {
+        (group["route"], group["outcome"], file)
+        for group in result["groups"]
+        if group["route"] == "scoped"
+        for file in group["files"]
+    }
+    for outcome in sorted({outcome for _, outcome, _ in outcomes}):
+        files = sorted(file for _, observed, file in outcomes if observed == outcome)
+        _say(f"{outcome} modules ({len(files)}): {' '.join(files)}")
+    for group in sorted(result["groups"], key=lambda group: -group["attempt_seconds"])[:10]:
+        if group["attempts"]:
+            name = group["files"][0] if group["route"] == "scoped" else "ordinary host session"
+            _say(f"{group['attempt_seconds']:8.1f}s {name} ({len(group['case_ids'])} tests)")
+    counts, routes, cases = result["counts"], result["route_counts"], result["cases"]
+    _say(
+        f"python suite {result['status']}: {counts['selected']} tests: "
+        f"{counts['executed']} executed, {counts['reused']} reused, {counts['failed']} failed; "
+        f"{routes['scoped']['selected']} scoped, {routes['ordinary']['selected']} on the host; "
+        f"{cases['passed']} passed, {cases['skipped']} skipped"
+    )
+
+
+def explain_failures(python: Path, environment: dict[str, str], result: dict[str, Any]) -> None:
+    """Rerun the failed tests as plain pytest, because the report carries no output of theirs."""
+    failures = [
+        failure
+        for entry in (result["collection"], *result["groups"])
+        for failure in entry["failures"]
+    ]
+    for failure in failures:
+        _say(
+            f"{failure['phase']} failed at {failure['file']}:{failure['line']}: "
+            f"{failure['exception_type']}"
+        )
+    failed = {unit["case_id"] for unit in result["units"] if unit["outcome"] == "failed"}
+    files = sorted({unit["file"] for unit in result["units"] if unit["case_id"] in failed})
+    if not files:
+        return
+    collected = subprocess.run(
+        [str(python), "-m", "pytest", "--collect-only", "-q", "-n", "0", *files],
+        cwd=ROOT, env=environment, check=False, stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    selectors = [
+        line
+        for line in collected.stdout.splitlines()
+        if hashlib.sha256(json.dumps([SUITE, line], separators=(",", ":")).encode()).hexdigest()
+        in failed
+    ]
+    _say("the failed tests again on the host, for their output; this does not change the verdict:")
+    _run([str(python), "-m", "pytest", "-q", "-n", "0", *(selectors or files)], environment)
+
+
+def run_suite(arguments: argparse.Namespace) -> int:
+    build_broker(arguments.build_jobs)
+    if arguments.plain:
+        return run_plain(sys.executable)
+    python = build_environment()
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        # The suite's environment installs this checkout, so nothing else names a source tree.
+        if name not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "PYTEST_ADDOPTS")
+    }
+    environment[NATIVE_BROKER_ENV] = STAGED_BROKER
+    environment[HOST_IDENTITY_ENV] = host_identity()
+    with cpu_share(arguments.workers) as lease:
+        workers = arguments.workers if lease is None else lease.granted
+        result = run_telescope(python, environment, arguments, workers)
+    if result.get("kind") != "run":
+        if result.get("capability") in UNSANDBOXED_HOST:
+            _say(
+                f"this host cannot sandbox tests ({result['capability']}: {result.get('error')}); "
+                "running every test as one plain pytest session"
+            )
+            return run_plain(sys.executable)
+        raise SuiteError(
+            f"pytest-telescope refused the suite: {result.get('capability') or result['status']}: "
+            f"{result.get('error')}"
+        )
+    report(result)
+    if result["status"] != "passed":
+        explain_failures(python, environment, result)
+        return 1
+    problems = audit(result)
+    if problems:
+        raise SuiteError("; ".join(problems))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--workers", type=int, default=DEFAULT_WORKERS, help="scoped modules to run at once"
+    )
+    parser.add_argument(
+        "--build-jobs", type=int, default=4, help="Rust build jobs for the development broker"
+    )
+    parser.add_argument(
+        "--cache-dir", type=Path, default=default_cache_directory(), help="where results are kept"
+    )
+    parser.add_argument("--force", action="store_true", help="run every test, reusing no result")
+    parser.add_argument(
+        "--plain", action="store_true", help="run every test in one ordinary pytest session"
+    )
+    parser.add_argument("--report", type=Path, help="also write pytest-telescope's JSON report")
+    arguments = parser.parse_args()
+    arguments.cache_dir = arguments.cache_dir.absolute()
+    if not 1 <= arguments.workers <= 32:
+        parser.error("--workers must be from 1 to 32")
+    started = time.monotonic()
+    STATE.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(STATE / "lock", "w", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            status = run_suite(arguments)
+    except SuiteError as exc:
+        print(f"python suite refused: {exc}", file=sys.stderr)
+        return 1
+    _say(f"python suite finished in {time.monotonic() - started:.0f}s with status {status}")
+    return status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

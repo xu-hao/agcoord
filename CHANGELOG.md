@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Contributors: the repository's own gate and `scripts/check-conformance` now run the Python suite
+  with `scripts/run-python-suite`, under `pytest-telescope`. It runs up to four test modules at
+  once in Bubblewrap sandboxes and reuses a module's passed result while its declared inputs,
+  including the built broker, are unchanged. Modules that need the host itself still run there
+  every time, and a host without working Bubblewrap runs the whole suite as plain pytest. The
+  conformance manifest is now version 4, because its execution contract allows four Python test
+  workers. See [the Python suite in the gate](docs/contributing.md#the-python-suite-in-the-gate).
+  #635 — Adopt pytest-telescope in AGCoord's gate to speed up the Python test suite.
 - New: the `Release` workflow (`.github/workflows/release.yml`) now supports pre-tag
   `workflow_dispatch` runs (with optional `previous_version` and `require_pin` inputs) alongside
   `v*` tags and gates `release-candidate` assembly on a release-only

@@ -1,5 +1,6 @@
 /.coverage
 /.pytest_cache/
+/.pytest-telescope/
 /.ruff_cache/
 /build/
 /dist/

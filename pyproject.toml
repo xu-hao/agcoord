@@ -49,6 +49,7 @@ test = [
   "build>=1.2",
   "pytest>=8",
   "pytest-asyncio>=0.24",
+  "pytest-telescope>=0.5,<0.6",
   "pytest-xdist>=3.8",
   # The packaging tests build the source distribution without network build isolation.
   "flit_core>=3.12,<4",
@@ -101,6 +102,7 @@ include = [
   "scripts/*native*",
   "scripts/check-conformance",
   "scripts/check-plugins.py",
+  "scripts/run-python-suite",
   "scripts/verify-release-candidate",
   "scripts/verify-release-upgrade",
   "tests/**/*.py",
@@ -121,3 +123,18 @@ exclude = [
 testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_mode = "strict"
+
+[tool.pytest_telescope]
+env = ["AGCOORD_TEST_HOST_IDENTITY", "AGCOORD_TEST_NATIVE_BROKER"]
+
+[tool.pytest_telescope.execution]
+mode = "batch"
+
+[tool.pytest_telescope.suites.python]
+root = "."
+config = "pyproject.toml"
+test_roots = ["tests"]
+plugins = ["pytest_asyncio.plugin"]
+
+[tool.pytest_telescope.defaults]
+inputs = ["src/agcoord", "tests", "docs", "skills", "scripts", "packaging", "conformance", "native", "agcoord.toml", "pyproject.toml", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "README.md", "CHANGELOG.md", "AGENTS.md", "AGENTS.snippet.md", "LICENSE", "plugin.json", ".agents", ".claude-plugin", ".antigravity-plugin", ".github/workflows", "target/python-suite/agcoord-broker", "target/python-suite/agcoord-image"]
