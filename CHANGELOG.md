@@ -103,6 +103,15 @@ versioning; dates use ISO 8601.
   the host's own `bwrap` provides `userns`, and it no longer advertises nested `bwrap` it cannot
   enter. An unmanaged broker's `--local-image` jobs never use nested `bwrap`. See
   [the local-image entrypoints](docs/native_host.md).
+- New: with `--json`, a client's refusal of a broker on another release line now carries the stable
+  code `broker-release-line-unsupported`. Which brokers a client accepts is unchanged.
+  #662 — Let the Python suite gate a new release line on a host still running the previous one.
+- Contributors: `scripts/run-python-suite`, and so the default gate and
+  `scripts/check-conformance`, now passes on a release commit that starts a new release line while
+  the host's broker is still on the previous one. The runner cannot lease workers from that broker,
+  so it runs one test module at a time, within any CPU claim. Any other lease failure still refuses
+  the suite. See [the Python suite in the gate](docs/contributing.md#the-python-suite-in-the-gate).
+  #662 — Let the Python suite gate a new release line on a host still running the previous one.
 
 ## 0.18.0 — 2026-12-22
 

@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import importlib.metadata
@@ -26,7 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, ContextManager
+from typing import Any
 import zipfile
 
 
@@ -202,21 +203,37 @@ def default_cache_directory() -> Path:
     return base / "agcoord" / "python-suite"
 
 
-def cpu_share(requested: int) -> ContextManager[Any]:
-    """Lease the workers from the admitted run's CPU budget, when this runs inside one."""
+@contextmanager
+def cpu_share(requested: int) -> Iterator[int]:
+    """Yield how many workers may run, leased from the admitted run's CPU budget inside one.
+
+    The client is this checkout's, so on a commit that starts a new release line it refuses the
+    host's broker, which is still on the previous one, and no lease is possible. One worker is
+    then a serial tool, which needs no lease and fits any CPU claim. Every other failure refuses
+    the suite.
+    """
     sys.path.insert(0, str(ROOT / "src"))
+    from agcoord.native_client import RELEASE_LINE_UNSUPPORTED_CODE
     from agcoord.queue import RUN_ID_ENV, STATE_DIR_ENV, CoordinatorClient, CoordinatorError
 
     run_id, state_dir = os.environ.get(RUN_ID_ENV), os.environ.get(STATE_DIR_ENV)
     if not run_id or not state_dir:
-        return nullcontext()
+        yield requested
+        return
     client = CoordinatorClient(state_dir=state_dir, autostart=False)
+    lease = None
+    workers = requested
     try:
-        if "cpu" not in client.admitted_run_status(run_id)["resources"]:
-            return nullcontext()
-        return client.acquire_child_cpu_lease(requested, minimum=1)
+        if "cpu" in client.admitted_run_status(run_id)["resources"]:
+            lease = client.acquire_child_cpu_lease(requested, minimum=1)
+            workers = lease.granted
     except CoordinatorError as exc:
-        raise SuiteError(f"cannot lease CPU workers from the admitted run: {exc}") from exc
+        if exc.code != RELEASE_LINE_UNSUPPORTED_CODE:
+            raise SuiteError(f"cannot lease CPU workers from the admitted run: {exc}") from exc
+        workers = 1
+        _say(f"the host's broker is on another release line, so one worker runs unleased: {exc}")
+    with lease or nullcontext():
+        yield workers
 
 
 def run_plain(python: Path, environment: dict[str, str]) -> int:
@@ -370,8 +387,7 @@ def run_suite(arguments: argparse.Namespace) -> int:
     environment[HOST_IDENTITY_ENV] = host_identity()
     if arguments.plain:
         return run_plain(python, environment)
-    with cpu_share(arguments.workers) as lease:
-        workers = arguments.workers if lease is None else lease.granted
+    with cpu_share(arguments.workers) as workers:
         result = run_telescope(python, environment, arguments, workers)
     if result.get("kind") != "run":
         if result.get("capability") in UNSANDBOXED_HOST:

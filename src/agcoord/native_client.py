@@ -28,6 +28,8 @@ NATIVE_PROTOCOL = 5
 NATIVE_WIRE_VERSION = 1
 NATIVE_IMPLEMENTATION = "rust-native"
 BROKER_SOCKET_NAME = "broker.sock"
+#: The selected broker identified itself, and it is on another release line than this client.
+RELEASE_LINE_UNSUPPORTED_CODE = "broker-release-line-unsupported"
 MAX_NATIVE_JSON_BYTES = 1024 * 1024
 MAX_SOCKET_FRAME_BYTES = MAX_NATIVE_JSON_BYTES + 4096
 _SOCKET_CHUNK_BYTES = 32 * 1024
@@ -657,7 +659,8 @@ def _read_identity(path: Path, *, host_maintenance: bool = False, timeout: float
     admitted = _MAINTENANCE_NATIVE_VERSION if host_maintenance else _release_line()
     if not admitted.fullmatch(value["version"]):
         raise NativeClientError(
-            f"native broker version is unsupported by this client: {value['version']}"
+            f"native broker version is unsupported by this client: {value['version']}",
+            code=RELEASE_LINE_UNSUPPORTED_CODE,
         )
     return NativeBrokerIdentity(**value)
 
