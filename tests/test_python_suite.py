@@ -12,7 +12,8 @@ import sys
 
 import pytest
 
-from conftest import NATIVE_BROKER_ENV, ROOT
+from agcoord import CoordinatorClient, __version__
+from conftest import NATIVE_BROKER_ENV, ROOT, RunningCoordinator, wait_for
 
 
 PYPROJECT = """\
@@ -127,25 +128,34 @@ class SmallCheckout:
         path.write_text(text, encoding="utf-8")
         path.chmod(0o755)
 
-    def run(self, *arguments: str, **overrides: str) -> subprocess.CompletedProcess[str]:
-        self.report.unlink(missing_ok=True)
+    def environment(self) -> dict[str, str]:
         environment = {
             name: value
             for name, value in os.environ.items()
             if not name.startswith("PYTEST_") and name not in (NATIVE_BROKER_ENV, "PYTHONPATH")
         }
         environment["PATH"] = f"{self.programs}{os.pathsep}{environment['PATH']}"
-        environment.update(overrides)
+        return environment
+
+    def command(self, *arguments: str) -> list[str]:
+        runner = str(self.root / "scripts" / "run-python-suite")
+        return [sys.executable, runner, "--report", str(self.report), *arguments]
+
+    def move_to_next_release_line(self) -> None:
+        """Set this checkout's client version as the first release of a new line does."""
+        package = self.root / "src" / "agcoord" / "__init__.py"
+        major, minor = __version__.split(".")[:2]
+        text = package.read_text(encoding="utf-8")
+        moved = text.replace(f'"{__version__}"', f'"{major}.{int(minor) + 1}.0"')
+        assert moved != text
+        package.write_text(moved, encoding="utf-8")
+
+    def run(self, *arguments: str, **overrides: str) -> subprocess.CompletedProcess[str]:
+        self.report.unlink(missing_ok=True)
         return subprocess.run(
-            [
-                sys.executable,
-                str(self.root / "scripts" / "run-python-suite"),
-                "--report",
-                str(self.report),
-                *arguments,
-            ],
+            self.command(*arguments),
             cwd=self.root,
-            env=environment,
+            env=self.environment() | overrides,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -323,4 +333,82 @@ def test_a_broker_that_does_not_build_refuses_the_suite(checkout: SmallCheckout)
 
     assert completed.returncode == 1
     assert "python suite refused: cargo could not build" in completed.stdout
+    assert not checkout.report.exists()
+
+
+def _run_admitted(
+    client: CoordinatorClient, checkout: SmallCheckout, *arguments: str, cpu: int
+) -> tuple[int, str]:
+    """Run the suite as an admitted job that claims ``cpu``; return its exit status and log."""
+    for command in (
+        ["init", "-q", "-b", "main"],
+        ["add", "."],
+        ["-c", "user.name=Suite", "-c", "user.email=suite@example.invalid", "commit", "-qm", "one"],
+    ):
+        subprocess.run(["git", "-C", str(checkout.root), *command], check=True)
+    run_id = client.submit(
+        checkout.command(*arguments),
+        checkout=str(checkout.root),
+        label="small Python suite",
+        resources={"cpu": cpu},
+        environment=checkout.environment(),
+    )
+
+    def finished() -> dict[str, object] | None:
+        row = client.status(run_id)
+        return row if row["status"] not in ("queued", "running") else None
+
+    row = wait_for(finished, "the admitted suite did not finish", timeout=300)
+    return row["exit_code"], Path(row["log_path"]).read_text(encoding="utf-8")
+
+
+@needs_bubblewrap
+@pytest.mark.parametrize(
+    ("next_line", "workers"),
+    [pytest.param(False, 2, id="same-line"), pytest.param(True, 1, id="next-line")],
+)
+def test_an_admitted_suite_keeps_to_its_cpu_claim_on_either_release_line(
+    checkout: SmallCheckout, tmp_path: Path, next_line: bool, workers: int
+) -> None:
+    if next_line:
+        checkout.move_to_next_release_line()
+    running = RunningCoordinator(tmp_path / "state", capacities={"jobs": 1, "cpu": 2})
+    client = running.start()
+    try:
+        status, log = _run_admitted(client, checkout, "--workers", "4", cpu=2)
+    finally:
+        running.stop()
+
+    assert status == 0, log
+    assert f"--workers {workers} " in log
+    assert ("another release line" in log) == next_line
+    assert checkout.outcomes() == {"pure": "executed", "broker": "executed", "host": "executed"}
+
+
+@pytest.mark.parametrize("failure", ["unknown-run", "stopped-broker", "missing-broker"])
+def test_a_lease_that_fails_for_any_other_reason_refuses_the_suite(
+    checkout: SmallCheckout, tmp_path: Path, failure: str
+) -> None:
+    running = RunningCoordinator(tmp_path / "state", capacities={"jobs": 1, "cpu": 2})
+    running.start()
+    try:
+        if failure != "unknown-run":
+            running.stop()
+        if failure == "missing-broker":
+            # A broker nobody can identify is not known to be on another release line.
+            checkout.move_to_next_release_line()
+            config = running.paths.state_dir / "config.json"
+            document = json.loads(config.read_text(encoding="utf-8"))
+            document["native_broker"]["path"] = str(tmp_path / "absent-broker")
+            config.write_text(json.dumps(document), encoding="utf-8")
+        completed = checkout.run(
+            AGCOORD_RUN_ID="check-0123456789ab",
+            AGCOORD_RUN_KIND="check",
+            AGCOORD_STATE_DIR=str(running.paths.state_dir),
+        )
+    finally:
+        running.stop()
+
+    assert completed.returncode == 1, completed.stdout
+    assert "python suite refused: cannot lease CPU workers" in completed.stdout
     assert not checkout.report.exists()
