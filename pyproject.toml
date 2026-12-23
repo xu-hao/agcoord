@@ -242,6 +242,7 @@ inputs = [
 "tests/test_release_candidate.py" = { telescoped = false }
 # Needs the checkout's Git index.
 "tests/test_release_upgrade_gate.py" = { telescoped = false }
+# Need an opt-in environment variable.
 "tests/test_batch_screening.py::test_released_0171_client_with_host_gate_path" = { telescoped = false }
 "tests/test_batch_screening.py::test_offline_status_of_queued_land_before_upgrade" = { telescoped = false }
 "tests/test_broker_stop_cleanup.py::test_stopping_a_kill_mode_mixed_service_keeps_the_handed_off_cleanup" = { telescoped = false }
@@ -250,6 +251,13 @@ inputs = [
 # Edit copies of checkout files, which the sandbox makes read-only.
 "tests/test_native_host_package.py::test_ci_recovery_pin_uses_separate_artifact_and_preserves_release_pin" = { telescoped = false }
 "tests/test_native_toolchain.py::test_the_toolchain_declaration_is_part_of_the_native_source_identity" = { telescoped = false }
+# Race the real two-second grace of a stopping broker, so nothing else may run beside them.
+"tests/test_overflow_gcp_batch.py::test_a_state_check_answered_within_the_stop_budget_keeps_the_not_started_verdict" = { telescoped = false }
+"tests/test_overflow_gcp_batch.py::test_a_stop_whose_state_check_never_answers_hands_off_the_cleanup_within_the_grace" = { telescoped = false }
+"tests/test_overflow_gcp_run.py::test_a_state_check_answered_within_the_stop_budget_keeps_the_not_started_verdict" = { telescoped = false }
+"tests/test_overflow_gcp_run.py::test_a_stop_whose_state_check_never_answers_hands_off_the_cleanup_within_the_grace" = { telescoped = false }
+"tests/test_overflow_local_images.py::test_a_job_stopped_before_the_pool_accepted_it_leaves_no_job_image_behind" = { telescoped = false }
+# Need an opt-in environment variable.
 "tests/test_overflow_ssh.py::test_released_client_executor_runs_submitted_claim" = { telescoped = false }
 "tests/test_startup_ownership.py::test_released_0171_client_refuses_starting_owner_before_spool_exists" = { telescoped = false }
 "tests/test_startup_ownership.py::test_new_client_limits_legacy_inspection_to_host_maintenance" = { telescoped = false }

@@ -264,11 +264,12 @@ file does not exist, so a test that needs one fails instead of passing on a stal
 broker, `overflow-stand-in` if it runs an executor against the fake clouds, or an `inputs` entry
 for any other file that no import statement names. Declare a module, or a single test as
 `path.py::name`, `telescoped = false` when it needs the host itself, when an environment variable
-enables it, or when it edits a copied checkout file: the sandbox makes those read-only, and a
-copy keeps the mode. The runner refuses a suite in which a sandboxed test skipped, because a
-sandbox can hide the program or service the test looked for, and one in which any collected test
-has no result. It also refuses a module that leaves a process running more than 30 seconds after
-its last test.
+enables it, when it races a real deadline of a second or two, or when it edits a copied checkout
+file. The host tests run alone, before any sandboxed module, so nothing slows a deadline down. The
+sandbox makes checkout files read-only, and a copy keeps the mode. The runner refuses a suite in
+which a sandboxed test skipped, because a sandbox can hide the program or service the test looked
+for, and one in which any collected test has no result. It also refuses a module that leaves a
+process running more than 30 seconds after its last test.
 
 Results are kept in `$XDG_CACHE_HOME/agcoord/python-suite`, by default
 `~/.cache/agcoord/python-suite`. Every checkout and gate tree of the user shares them, so a
