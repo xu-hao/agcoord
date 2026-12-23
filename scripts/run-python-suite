@@ -65,8 +65,9 @@ def _run(command: list[str], environment: dict[str, str] | None = None) -> int:
 def build_broker(jobs: int) -> None:
     """Build the development binaries once and stage them without debug information.
 
-    Debug information names the checkout's path. Without it, checkouts that hold the same Rust
-    source build the same bytes, so they share cached results.
+    Debug information names the checkout's path, and the linker's build ID is a digest that covers
+    it. Without either, checkouts that hold the same Rust source stage the same bytes, so they
+    share cached results.
     """
     command = ["cargo", "build", "--locked", "-j", str(jobs), "-p", "agcoord-broker"]
     if _run(command) != 0:
@@ -74,7 +75,8 @@ def build_broker(jobs: int) -> None:
     STATE.mkdir(parents=True, exist_ok=True)
     for name in NATIVE_BINARIES:
         staged = STATE / f"{name}.new"
-        command = ["strip", "-o", str(staged), str(ROOT / "target" / "debug" / name)]
+        built = str(ROOT / "target" / "debug" / name)
+        command = ["strip", "--remove-section=.note.gnu.build-id", "-o", str(staged), built]
         if _run(command) != 0:
             raise SuiteError(f"strip could not stage {name}")
         staged.chmod(0o755)

@@ -245,8 +245,8 @@ agc run --label "Python suite" -- python scripts/run-python-suite
 ```
 
 It builds the development broker once, before any test, and stages `agcoord-broker` and
-`agcoord-image` without debug information under `target/python-suite`, so checkouts with the same
-Rust source hold the same bytes. It also makes the suite an environment of its own there: a copy
+`agcoord-image` without debug information or a build ID under `target/python-suite`, so checkouts
+with the same Rust source hold the same bytes. It also makes the suite an environment of its own there: a copy
 of the installed `test` requirements and an editable install of this checkout. Whatever AGCoord
 the caller's environment has installed therefore never reaches a test.
 

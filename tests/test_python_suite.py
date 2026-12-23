@@ -81,9 +81,16 @@ for name in agcoord-broker agcoord-image; do
     { printf 'built from '; cat native/main.rs; } >"target/debug/$name"
 done
 """
+COMPILING_CARGO = """\
+#!/bin/sh
+mkdir -p target/debug
+for name in agcoord-broker agcoord-image; do
+    cc -g -Wl,--build-id=sha1 -o "target/debug/$name" "$PWD/native/main.c" || exit
+done
+"""
 STRIP = """\
 #!/bin/sh
-exec cp "$3" "$2"
+exec cp "$4" "$3"
 """
 
 
@@ -226,6 +233,16 @@ def test_checkouts_at_different_paths_share_results(tmp_path: Path) -> None:
     for name, expected in (("first", "executed"), ("second", "reused")):
         (tmp_path / name).mkdir()
         checkout = SmallCheckout(tmp_path / name)
+        # A real program and the real strip: debug information names the checkout's path.
+        checkout.program("cargo", COMPILING_CARGO)
+        (checkout.programs / "strip").unlink()
+        checkout.write("native/main.c", "int main(void) { return 0; }\n")
+        checkout.write(
+            "tests/test_broker.py",
+            "import os\nfrom pathlib import Path\nimport subprocess\n\n\ndef test_broker():\n"
+            "    root = Path(__file__).parents[1]\n"
+            "    subprocess.run([root / os.environ['AGCOORD_TEST_NATIVE_BROKER']], check=True)\n",
+        )
         completed = checkout.run()
         assert completed.returncode == 0, completed.stdout
         assert checkout.outcomes()["pure"] == expected
