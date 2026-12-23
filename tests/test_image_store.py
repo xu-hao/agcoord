@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -77,6 +78,15 @@ FILES = {
 }
 
 
+def process_group_exists(group: int) -> bool:
+    """Tell whether any process, even one that has died and is not yet reaped, is in the group."""
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 class Host:
     """One repository, the stand-in container tool, and the state directory of the store."""
 
@@ -101,11 +111,17 @@ class Host:
         path.write_text(json.dumps({"image_store_limit": limit}), encoding="utf-8")
         return path
 
-    def close(self) -> None:
-        """Kill and reap every process group started by this fixture."""
-        for process in self._started:
+    def close(self, *, timeout: float = HANG_GUARD) -> None:
+        """Kill every process group started by this fixture and return once each is gone.
+
+        Reaping a group's leader says nothing about the rest of it: a member the kill ended
+        stays in the group, as a zombie, until whoever adopted it reaps it. So wait, for at most
+        ``timeout`` seconds, until no member is left, and raise ``AssertionError`` if one is.
+        """
+        groups = [process.pid for process in self._started]
+        for group in groups:
             with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(process.pid, signal.SIGKILL)
+                os.killpg(group, signal.SIGKILL)
         for process in self._started:
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 process.wait(timeout=HANG_GUARD)
@@ -114,6 +130,14 @@ class Host:
                     with contextlib.suppress(OSError):
                         stream.close()
         self._started.clear()
+        deadline = time.monotonic() + timeout
+        while survivors := [group for group in groups if process_group_exists(group)]:
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"process group {survivors[0]} outlived SIGKILL by {timeout:g} seconds"
+                    + (f" (groups still present: {survivors})" if len(survivors) > 1 else "")
+                )
+            time.sleep(0.01)
 
     def image(self, digit: str, *, size: int = 10000, where: str = "images") -> str:
         """Add an image to the container tool, have the repository build it, return its ID."""
@@ -167,14 +191,18 @@ class Host:
     def prepare_arguments(self) -> list[str]:
         return self.arguments("prepare", "--checkout", str(self.checkout))
 
-    def start(self, program: list[str], arguments: list[str]) -> subprocess.Popen[str]:
+    def start(
+        self, program: list[str], arguments: list[str], *, own_session: bool = True
+    ) -> subprocess.Popen[str]:
+        """Start a process that leads a process group of its own, in a new session by default."""
         process = subprocess.Popen(
             [sys.executable, *program, *arguments],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            start_new_session=True,
+            start_new_session=own_session,
+            process_group=None if own_session else 0,
             env=caller_environment(),
         )
         self._started.append(process)
@@ -1404,6 +1432,7 @@ def test_host_fixture_close_kills_and_reaps_gated_process_groups(
         assert hasattr(isolated, "close"), "Host must provide close() teardown"
         isolated.close()
         assert process.poll() is not None
+        # close() returns only once the whole group, reparented grandchildren included, is gone.
         with pytest.raises(ProcessLookupError):
             os.killpg(process.pid, 0)
     finally:
@@ -1413,6 +1442,68 @@ def test_host_fixture_close_kills_and_reaps_gated_process_groups(
             process.wait(timeout=HANG_GUARD)
         for directory, _names, _files in os.walk(tmp_path / "isolated"):
             os.chmod(directory, 0o700)
+
+
+#: A process that outlives every test that starts it unless its group is killed.
+LINGER = "import time; time.sleep(600)"
+
+
+def start_group_with_straggler(
+    host: Host,
+) -> tuple[subprocess.Popen[str], subprocess.Popen[bytes]]:
+    """Start a process group of two that a kill ends at once but that is gone only later.
+
+    The host tracks the leader. The test process, not the host, is the parent of the second
+    member, so the kill leaves it a zombie in the group until the test reaps it, as it would
+    stay in the group, once reparented, until its new parent got round to reaping it. Both
+    share this session, because a group cannot be joined from outside its session.
+    """
+    leader = host.start(["-c", LINGER], [], own_session=False)
+    straggler = subprocess.Popen(
+        [sys.executable, "-c", LINGER],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        process_group=leader.pid,
+        env=caller_environment(),
+    )
+    return leader, straggler
+
+
+def test_host_close_waits_until_a_killed_group_member_is_reaped(tmp_path: Path):
+    isolated = Host(tmp_path / "isolated")
+    leader, straggler = start_group_with_straggler(isolated)
+    # The straggler is reaped well after the kill, and the leader's reaping tells nothing about it.
+    reaper = threading.Timer(0.3, straggler.wait)
+    reaper.start()
+    try:
+        isolated.close()
+        assert leader.poll() is not None
+        with pytest.raises(ProcessLookupError):
+            os.killpg(leader.pid, 0)
+    finally:
+        reaper.cancel()
+        reaper.join(timeout=HANG_GUARD)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(leader.pid, signal.SIGKILL)
+        straggler.wait(timeout=HANG_GUARD)
+
+
+def test_host_close_fails_when_a_process_group_outlasts_the_wait(tmp_path: Path):
+    isolated = Host(tmp_path / "isolated")
+    leader, straggler = start_group_with_straggler(isolated)
+    try:
+        with pytest.raises(AssertionError, match=rf"process group {leader.pid} outlived SIGKILL"):
+            isolated.close(timeout=0.2)
+        # The failure comes after the leader is reaped.
+        assert leader.poll() is not None
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(leader.pid, signal.SIGKILL)
+        straggler.wait(timeout=HANG_GUARD)
+    with pytest.raises(ProcessLookupError):
+        os.killpg(leader.pid, 0)
+    isolated.close()
 
 
 def test_list_surfaces_in_use_set_aside_copies_and_pids(host: Host):
