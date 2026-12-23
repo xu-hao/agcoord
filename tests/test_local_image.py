@@ -3615,6 +3615,78 @@ def test_read_only_rootfs_command_builders_and_broker_integration(tmp_path: Path
             assert final["status"] == "passed", log
             assert "BROKER_RO_ROOTFS_OK\n" in log
             assert (ro_repo / "ws-ok").is_file()
+
+            # Behavioral regression matrix for unmanaged bwrap fallback (sandbox_command):
+            # multi-level missing $HOME and /var/* overlap combinations executed against real /usr/bin/bwrap.
+            bwrap_rootfs_base = tmp_path / "bwrap-matrix-base"
+            bwrap_rootfs_base.mkdir()
+            with tarfile.open(tool_dir / "rootfs.tar", "r") as archive:
+                archive.extractall(
+                    bwrap_rootfs_base,
+                    **({"filter": "fully_trusted"} if hasattr(tarfile, "data_filter") else {}),
+                )
+
+            matrix = [
+                # (case_name, has_var_tmp, extra_dirs, home_env, ro_check_path)
+                ("multi-level-missing-home", True, (), "/home/org/team/builder", "/home/org"),
+                ("home-var-lib-exists-vartmp-missing", False, ("var/lib",), "/var/lib", "/var"),
+                ("home-var-lib-app-missing-vartmp-missing", False, ("var/lib",), "/var/lib/app", "/var/lib"),
+                ("home-var-new-missing-vartmp-exists", True, (), "/var/new", "/var"),
+                ("home-var-root-vartmp-missing", False, ("var",), "/var", None),
+                ("home-var-root-vartmp-exists", True, (), "/var", None),
+            ]
+            for case_name, has_var_tmp, extra_dirs, home_env, ro_parent in matrix:
+                case_root = tmp_path / f"bwrap-case-{case_name}"
+                shutil.copytree(bwrap_rootfs_base, case_root, symlinks=True)
+                if not has_var_tmp and (case_root / "var/tmp").exists():
+                    shutil.rmtree(case_root / "var/tmp")
+                for d in extra_dirs:
+                    (case_root / d).mkdir(parents=True, exist_ok=True)
+                    if d == "var/lib":
+                        (case_root / "var/lib/kept.txt").write_text("kept\n", encoding="utf-8")
+                case_ws = tmp_path / f"ws-{case_name}"
+                case_ws.mkdir()
+                case_scratch = tmp_path / f"scratch-{case_name}"
+                case_scratch.mkdir()
+
+                ro_parent_check = (
+                    f"! touch '{ro_parent}/ro-denied' 2>/dev/null; "
+                    if ro_parent is not None
+                    else ""
+                )
+                kept_check = (
+                    "test -f /var/lib/kept.txt; "
+                    if case_name == "home-var-lib-app-missing-vartmp-missing"
+                    else ""
+                )
+                argv = local_image.sandbox_command(
+                    case_root,
+                    {
+                        "user": "0",
+                        "environment": ["PATH=/image/bin:/bin", f"HOME={home_env}"],
+                        "working_directory": "/workspace",
+                    },
+                    workspace=case_ws,
+                    scratch=case_scratch,
+                    declared={},
+                    command=[
+                        "/bin/sh",
+                        "-c",
+                        (
+                            "set -eu; "
+                            "! touch /ro-root-denied 2>/dev/null; "
+                            f"{ro_parent_check}"
+                            f"{kept_check}"
+                            "echo home-ok > \"$HOME/home-writable\"; "
+                            "echo vartmp-ok > /var/tmp/vartmp-writable; "
+                            "test ! -e \"$HOME/vartmp-writable\"; "
+                            "test ! -e /tmp/vartmp-writable"
+                        ),
+                    ],
+                    read_only_rootfs=True,
+                )
+                completed = subprocess.run(argv, capture_output=True, text=True, check=False)
+                assert completed.returncode == 0, f"{case_name}: {completed.stdout}{completed.stderr}"
     finally:
         running.stop()
 
@@ -3714,9 +3786,17 @@ def test_agcoord_image_read_only_rootfs_direct(tmp_path: Path):
         "/bin/grep",
         "/usr/bin/awk",
         "/usr/bin/stat",
+        local_image.BWRAP,
     ):
         if os.path.exists(host_bin):
-            copy_with_libs(Path(host_bin), rootfs / host_bin.lstrip("/"))
+            if host_bin == local_image.BWRAP:
+                for lib in _shared_libraries(Path(host_bin)):
+                    lib_dest = rootfs / str(lib).lstrip("/")
+                    lib_dest.parent.mkdir(parents=True, exist_ok=True)
+                    if not lib_dest.exists():
+                        shutil.copy2(lib, lib_dest)
+            else:
+                copy_with_libs(Path(host_bin), rootfs / host_bin.lstrip("/"))
 
     # Seed sealed files across /, /opt, /usr/local, and /etc plus image dotfiles in $HOME.
     for sealed in ("root-sealed", "opt/sealed", "usr/local/sealed", "etc/sealed"):
@@ -3871,19 +3951,12 @@ def test_agcoord_image_read_only_rootfs_direct(tmp_path: Path):
     assert bwrap_ro.returncode == 0, bwrap_ro.stdout + bwrap_ro.stderr
     assert (rootfs / "home/user/.profile").read_text(encoding="utf-8") == original_profile
 
-    # Exercise 2b: when real host /usr/bin/bwrap can run nested userns, verify nested bwrap inside --read-only-rootfs.
+    # Exercise 2b: when real host /usr/bin/bwrap is present, verify nested bwrap inside --read-only-rootfs.
     if _bwrap_available():
         real_nested = tmp_path / "real-nested-bwrap"
         (real_nested / "usr/bin").mkdir(parents=True)
         shutil.copy2(local_image.BWRAP, real_nested / "usr/bin/bwrap")
         (real_nested / "usr/bin/bwrap").chmod(0o755)
-        for lib in _shared_libraries(Path(local_image.BWRAP)):
-            lib_dst = real_nested / "noop"  # libs belong in rootfs
-            _ = lib_dst
-            rlib = rootfs / str(lib).lstrip("/")
-            rlib.parent.mkdir(parents=True, exist_ok=True)
-            if not rlib.exists():
-                shutil.copy2(lib, rlib)
         nested_real_probe = subprocess.run(
             [
                 str(bwrap_entry),
@@ -3911,10 +3984,14 @@ def test_agcoord_image_read_only_rootfs_direct(tmp_path: Path):
             text=True,
             check=False,
         )
-        # On hosts where two-level unprivileged userns is permitted without AppArmor agcoord-bwrap transition,
-        # nested bwrap executes local-tool cleanly.
         if nested_real_probe.returncode == 0:
             assert nested_real_probe.stdout.strip() == "LOCAL_TOOL_EXEC_OK"
+        else:
+            # Only a kernel/LSM nested-userns denial is acceptable here; any mount/exec failure fails the test.
+            assert any(
+                msg in nested_real_probe.stderr
+                for msg in ("Operation not permitted", "Permission denied", "No space left on device", "uid_map")
+            ), nested_real_probe.stdout + nested_real_probe.stderr
 
     # Exercise 3: $HOME absent from rootfs is created confined inside /newroot and mounted writable;
     # excluded $HOME=/ keeps / mounted ro.
@@ -3990,6 +4067,31 @@ def test_agcoord_image_read_only_rootfs_direct(tmp_path: Path):
     assert "symlink along HOME path refused" in sym_home.stderr
     assert list(outside_home.iterdir()) == []
     (rootfs / "home/symlinked").unlink()
+
+    # Exercise 4b: regular file at $HOME in rootfs also fails closed (exit 125).
+    (rootfs / "home/regular-file").write_text("not a dir\n", encoding="utf-8")
+    file_home = subprocess.run(
+        [
+            str(image_bin),
+            "--rootfs", str(rootfs),
+            "--workspace", str(ws),
+            "--scratch", str(scratch),
+            "--uid", "1000",
+            "--gid", "1000",
+            "--chdir", "/workspace",
+            "--env", "PATH=/usr/local/bin:/usr/bin:/bin",
+            "--env", "HOME=/home/regular-file",
+            "--read-only-rootfs",
+            "--",
+            "/bin/sh", "-c", "touch \"$HOME/bad\"",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert file_home.returncode == 125
+    assert "non-directory along HOME path refused" in file_home.stderr
+    (rootfs / "home/regular-file").unlink()
 
     # Exercise 5: default (without --read-only-rootfs) preserves writable / overlayfs behavior.
     default_rw = subprocess.run(

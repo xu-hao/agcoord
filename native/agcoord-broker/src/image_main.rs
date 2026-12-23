@@ -660,7 +660,7 @@ fn inspect_host_rootfs_dir(rootfs_fd: RawFd, rel: &str) -> Result<Option<(OwnedF
                 "rootfs HOME path /{rel} ({seg}) changed or is not a real directory"
             ));
         }
-        last_mode = (st2.st_mode & 0o7777) | 0o700;
+        last_mode = (st2.st_mode & 0o0777) | 0o700;
         current = Some(unsafe { OwnedFd::from_raw_fd(fd) });
     }
     Ok(Some((current.expect("non-empty segments"), last_mode)))
@@ -3734,6 +3734,16 @@ mod tests {
             .expect("valid dir")
             .expect("dir exists");
         assert_eq!(existing.1, 0o700);
+
+        fs::set_permissions(
+            rootfs.join("home/builder"),
+            fs::Permissions::from_mode(0o4755),
+        )
+        .unwrap();
+        let masked = inspect_host_rootfs_dir(rootfs_fd.as_raw_fd(), "home/builder")
+            .expect("valid dir with special bit")
+            .expect("dir exists");
+        assert_eq!(masked.1, 0o755);
 
         assert!(
             inspect_host_rootfs_dir(rootfs_fd.as_raw_fd(), "home/missing")

@@ -400,10 +400,10 @@ def _bwrap_read_only_writable_mounts(rootfs: Path, home_rel: str | None) -> list
         by_ancestor.setdefault(anc_rel, []).append((segments[depth:], perms))
 
     arguments: list[str] = []
-    for rel_path, perms in direct:
-        arguments.extend(["--perms", perms, "--tmpfs", f"/{rel_path}"])
-
-    for anc_rel, children in by_ancestor.items():
+    # Reconstruct read-only ancestors shallowest-first before direct tmpfs mounts so re-binding
+    # existing sibling entries never shadows a direct writable target or deeper ancestor.
+    for anc_rel in sorted(by_ancestor, key=lambda path: (path.count("/"), path)):
+        children = by_ancestor[anc_rel]
         anc_host = rootfs / anc_rel
         arguments.extend(["--tmpfs", f"/{anc_rel}"])
         with os.scandir(anc_host) as scan:
@@ -414,19 +414,31 @@ def _bwrap_read_only_writable_mounts(rootfs: Path, home_rel: str | None) -> list
                 arguments.extend(["--symlink", os.readlink(entry.path), dest])
             else:
                 arguments.extend(["--ro-bind", entry.path, dest])
-        created_intermediaries: list[str] = []
+        created_intermediaries: set[str] = set()
         for missing_segments, perms in children:
             cur = anc_rel
             for seg in missing_segments[:-1]:
                 cur = f"{cur}/{seg}"
                 if cur not in created_intermediaries:
                     arguments.extend(["--dir", f"/{cur}"])
-                    created_intermediaries.append(cur)
+                    created_intermediaries.add(cur)
             leaf = f"{cur}/{missing_segments[-1]}"
             arguments.extend(["--dir", f"/{leaf}", "--perms", perms, "--tmpfs", f"/{leaf}"])
-        for inter in reversed(created_intermediaries):
-            arguments.extend(["--remount-ro", f"/{inter}"])
         arguments.extend(["--remount-ro", f"/{anc_rel}"])
+
+    emitted_direct: list[str] = []
+    for rel_path, perms in sorted(direct, key=lambda item: (item[0].count("/"), item[0])):
+        if any(rel_path.startswith(f"{parent}/") for parent in emitted_direct):
+            parent = max(
+                (p for p in emitted_direct if rel_path.startswith(f"{p}/")),
+                key=len,
+            )
+            cur = parent
+            for seg in rel_path[len(parent) + 1 :].split("/"):
+                cur = f"{cur}/{seg}"
+                arguments.extend(["--dir", f"/{cur}"])
+        arguments.extend(["--perms", perms, "--tmpfs", f"/{rel_path}"])
+        emitted_direct.append(rel_path)
 
     return arguments
 
