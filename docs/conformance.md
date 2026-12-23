@@ -1,12 +1,17 @@
 # Conformance
 
 The protocol-5 Rust broker is AGCoord's only implementation. The strict versioned contract in
-`conformance/manifest-v3.json` names the public black-box tests that prove its required
+`conformance/manifest-v4.json` names the public black-box tests that prove its required
 behavior. A release is not conformant merely because the test suites happen to pass: every
 required domain must remain named in the manifest and backed by collected tests, and a selector
 that is renamed or no longer collected fails the gate before any suite runs.
 
-## Version 3 contract
+## Version 4 contract
+
+Version 4 changes only the execution contract of version 3: the Python suite runs up to four test
+modules at once and may reuse a module's passed result while every input of that result is
+unchanged. [The Python suite in the gate](contributing.md#the-python-suite-in-the-gate) describes
+which inputs those are.
 
 Version 3 keeps the version-2 domains for a single implementation: public commands, repository
 lanes, atomic publication, the real TUI, protocol handling, typed resources and receipts,
@@ -58,7 +63,7 @@ an explicit dedicated-host proof.
 Version 3 replaced the paired Python-reference selectors of version 2. The protocol-4 Python
 broker is no longer a conformance oracle; the Python package is the client, and its own suite
 still runs in full as part of the gate. Changing a required domain, the implementation identity,
-or the execution contract requires a new manifest version. Adding behavior within version 3
+or the execution contract requires a new manifest version. Adding behavior within version 4
 requires a public native test and a manifest entry in the same change.
 
 ## Executable gate
@@ -73,15 +78,16 @@ Run the canonical checker from a dependency-complete checkout:
 
 Validation is a fast strict JSON/schema check. Coverage mode asks Cargo to list the named native
 tests and refuses any missing selector. The default mode builds the development broker with the
-declared Rust build jobs, then runs the complete Python and Rust workspace suites; CI and the tag
-workflow use this mode, so a native artifact cannot be released after deleting or renaming
-declared coverage.
+declared Rust build jobs, then runs the complete Python suite with `scripts/run-python-suite` and
+the Rust workspace suites; CI and the tag workflow use this mode, so a native artifact cannot be
+released after deleting or renaming declared coverage.
 
-The process-lifecycle suites are deliberately serial: pytest uses one worker and the Rust test
-harness uses one test thread. Their individual scenarios still create real concurrent clients,
-workers, controllers, and crash replacements, but serial outer execution preserves exact process
-and temporary-state ownership. Rust compilation may use four jobs because it completes before
-the serial test harness begins. When the checker is the command of an `agc land` request, declare
+The tests of one process never overlap. The Rust test harness uses one test thread, and each
+Python test module runs serially in a pytest session of its own; the up to four sessions that run
+at once each have their own process namespace and temporary directory. Individual scenarios still
+create real concurrent clients, workers, controllers, and crash replacements, while each session
+keeps exact ownership of its processes and temporary state. Rust compilation may use four jobs
+because it completes before the serial test harness begins. When the checker is the command of an `agc land` request, declare
 `cpu=4`; it runs the Python and Cargo controllers sequentially and never submits nested work.
 
 Real cgroup, I/O, tmpfs, and project-quota opt-ins remain governed by the dedicated-host commands

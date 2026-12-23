@@ -6,10 +6,10 @@
 # The gate runs every CI check that a source change can break and that an ordinary host can
 # run, cheapest first so a format, docs or lint failure refuses the land in seconds: format, the
 # strict documentation build Read the Docs runs, lint, the conformance manifest and its native
-# selectors, the Python suite, then the native suites with one test thread as the conformance
-# contract requires. The contributor guide lists which
-# CI checks stay CI-only and why. Every cargo step shares the gate tree's target directory and
-# runs one Rust build job per claimed CPU.
+# selectors, the Python suite under pytest-telescope, which reuses results whose inputs have not
+# changed, then the native suites with one test thread as the conformance contract requires. The
+# contributor guide lists which CI checks stay CI-only and why. Every cargo step shares the gate
+# tree's target directory and runs one Rust build job per claimed CPU.
 # The gate tests the gate tree only: every step imports Python from this checkout's src, and
 # the suites build their own broker, whatever checkout or prebuilt broker the submitter's
 # environment names.
@@ -21,7 +21,7 @@ command = [
 && python scripts/check-docs \
 && cargo clippy --frozen -j 4 --workspace --all-targets -- -D warnings \
 && python scripts/check-conformance --coverage-only \
-&& python -m pytest -q \
+&& python scripts/run-python-suite \
 && exec cargo test --frozen -j 4 --workspace -- --test-threads=1''',
 ]
 # A change to the documentation alone may land on the documentation build by itself.

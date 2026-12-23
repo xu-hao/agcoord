@@ -24,6 +24,7 @@ from agcoord.queue import (
     queue_paths,
     state_dir_for,
 )
+from session_processes import pytest_sessionfinish  # noqa: F401 - pytest calls this hook
 from state_directory_guard import StateDirectoryGuard
 
 
@@ -201,9 +202,10 @@ def _native_broker_scratch_dir(tmp_path_factory: pytest.TempPathFactory):
 def native_broker_executable() -> Path:
     """Return the session's development broker, building and staging it on first use.
 
-    ``AGCOORD_TEST_NATIVE_BROKER`` names a prebuilt executable; otherwise the workspace
-    binary is built with the locked dependency set.  The staged copy is 0755 because the
-    build output honours the umask and clients refuse a group-writable executable.
+    ``AGCOORD_TEST_NATIVE_BROKER`` names a prebuilt executable, absolute or relative to this
+    checkout; otherwise the workspace binary is built with the locked dependency set.  The
+    staged copy is 0755 because the build output honours the umask and clients refuse a
+    group-writable executable.
     """
     global _native_broker
     if _native_broker is not None:
@@ -212,11 +214,9 @@ def native_broker_executable() -> Path:
         raise RuntimeError("the native broker scratch directory is only available in a session")
     configured = os.environ.get(NATIVE_BROKER_ENV)
     if configured:
-        source = Path(configured)
-        if not source.is_absolute() or not source.is_file():
-            raise RuntimeError(
-                f"{NATIVE_BROKER_ENV} must name an absolute existing executable: {configured}"
-            )
+        source = ROOT / configured
+        if not source.is_file():
+            raise RuntimeError(f"{NATIVE_BROKER_ENV} must name an existing executable: {source}")
     else:
         cargo = shutil.which("cargo")
         if cargo is None:

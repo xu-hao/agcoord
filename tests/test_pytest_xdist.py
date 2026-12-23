@@ -146,6 +146,17 @@ def _outside_pytest(
     )
 
 
+def _pytest_environment() -> dict[str, str]:
+    """Return an environment whose pytest loads installed plugins.
+
+    The suite's own sandbox names the plugins it loads and turns the rest off, which the
+    sessions these tests start must not inherit: pytest-xdist is what they test.
+    """
+    environment = caller_environment()
+    environment.pop("PYTEST_DISABLE_PLUGIN_AUTOLOAD", None)
+    return environment
+
+
 @pytest.mark.parametrize(
     ("automatic_mode", "maximum", "expected_workers"),
     [("auto", None, 2), ("logical", None, 2), ("auto", 1, 1)],
@@ -176,7 +187,7 @@ def test_automatic_mode_uses_one_parent_lease_instead_of_gate_wide_environment(
             resources={"cpu": 2},
             caller_pid=os.getpid(),
             environment={
-                **caller_environment(),
+                **_pytest_environment(),
                 "PYTEST_XDIST_AUTO_NUM_WORKERS": "3",
                 "XDIST_REPORT": str(report),
             },
@@ -221,7 +232,7 @@ def test_explicit_worker_count_is_exact_and_an_impossible_count_fails_clearly(
             resources={"cpu": 2},
             caller_pid=os.getpid(),
             environment={
-                **caller_environment(),
+                **_pytest_environment(),
                 "XDIST_REPORT": str(exact_report),
             },
         )
@@ -244,7 +255,7 @@ def test_explicit_worker_count_is_exact_and_an_impossible_count_fails_clearly(
             resources={"cpu": 2},
             caller_pid=os.getpid(),
             environment={
-                **caller_environment(),
+                **_pytest_environment(),
                 "XDIST_REPORT": str(impossible_report),
             },
         )
@@ -285,7 +296,7 @@ def test_plain_pytest_and_n_zero_stay_serial_without_a_lease(
             resources={"cpu": 2},
             caller_pid=os.getpid(),
             environment={
-                **caller_environment(),
+                **_pytest_environment(),
                 "XDIST_REPORT": str(report),
             },
         )
@@ -308,7 +319,7 @@ def test_outside_an_admitted_run_preserves_upstream_xdist_auto_behavior(
     report = tmp_path / "workers"
     report.mkdir()
     environment = {
-        **caller_environment(),
+        **_pytest_environment(),
         "PYTEST_XDIST_AUTO_NUM_WORKERS": "2",
         "XDIST_REPORT": str(report),
     }
@@ -328,7 +339,7 @@ def test_adapter_entry_point_is_inert_when_xdist_is_not_loaded(tmp_path: Path):
     report = tmp_path / "workers"
     report.mkdir()
     environment = {
-        **caller_environment(),
+        **_pytest_environment(),
         "XDIST_REPORT": str(report),
     }
 
@@ -410,7 +421,7 @@ if statuses != [0, 0]:
             resources={"cpu": 2},
             caller_pid=os.getpid(),
             environment={
-                **caller_environment(),
+                **_pytest_environment(),
                 "XDIST_ROOT": str(root),
             },
         )
@@ -487,7 +498,7 @@ def test_xdist_worker_restart_does_not_acquire_a_second_controller_lease(
             resources={"cpu": 1},
             caller_pid=os.getpid(),
             environment={
-                **caller_environment(),
+                **_pytest_environment(),
                 "XDIST_CRASH_MARKER": str(marker),
                 "XDIST_REPORT": str(report),
             },
@@ -534,7 +545,7 @@ def test_controller_cancellation_or_crash_reclaims_the_complete_lease(
             resources={"cpu": 2},
             caller_pid=os.getpid(),
             environment={
-                **caller_environment(),
+                **_pytest_environment(),
                 "XDIST_HOLD": str(hold),
                 "XDIST_REPORT": str(report),
             },
