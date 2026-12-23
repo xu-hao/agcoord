@@ -81,7 +81,7 @@ tmpfs_inodes = { default = 65536, requires = ["tmpfs"] }
 `local_image = true` is independent of `no_overflow = true`: omit `no_overflow = true` to let
 jobs overflow to configured pools when this machine is busy while still using the unpacked image
 locally. Inside the image, `PATH` and `HOME` always come from the image (even if listed in
-`environment`), `AGCOORD_*` never enters, and a bounded scratch claim (`tmpfs` or
+`environment`), a submitter's `AGCOORD_*` never enters, and a bounded scratch claim (`tmpfs` or
 `project-quota`) is required for `/tmp`. If `.agcoord/overflow.json` also declares
 `"caches": ["pip", ...]`, local-image checks and gates reuse repository-scoped `/cache/NAME`
 directories across worktrees, `full`, and `land` (while distinct repositories remain isolated),

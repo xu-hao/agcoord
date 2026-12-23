@@ -2033,7 +2033,7 @@ def test_local_image_lands_batch_across_different_path_pwd_virtualenv_and_home(
             '"$PATH" "$HOME" "${GATE_MODE:-unset}" "${VIRTUAL_ENV:-unset}" '
             '"${NOISE:-unset}" "$(imgtool)" && '
             "ls -1 /workspace | sort | tr '\\n' ',' && echo '' && "
-            "env | grep '^AGCOORD_' || echo NO_AGCOORD_ENV"
+            "env | grep '^_*AGCOORD_'"
         )
         hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "batch-img")
         claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
@@ -2079,7 +2079,9 @@ def test_local_image_lands_batch_across_different_path_pwd_virtualenv_and_home(
             f"GATE_RUN PATH=/image/bin:/bin HOME=/home/builder MODE={expected_mode} "
             "VENV=unset NOISE=unset TOOL=imgtool-1.2.3\n"
         ) in leader_log
-        assert "NO_AGCOORD_ENV\n" in leader_log
+        assert [line for line in leader_log.splitlines() if "AGCOORD_" in line] == [
+            "AGCOORD_BATCH_ATTRIBUTION_FILE=/run/agcoord/batch-attribution.json"
+        ]
         main_files = set(
             subprocess.run(
                 [GIT, "-C", str(remote), "ls-tree", "--name-only", "refs/heads/main"],
@@ -3616,3 +3618,324 @@ def test_agcoord_image_devpts_and_ptmx_direct(tmp_path: Path):
         assert probe.returncode == 0, f"{entry.name} ({uid}:{gid}): {probe.stdout}{probe.stderr}"
         assert "PTY_OK\n" in probe.stdout, probe.stdout
 
+
+# ---------------------------------------------------------------------------
+# #648: the batch attribution file of a multi-PR `agc land --local-image` gate.
+# ---------------------------------------------------------------------------
+
+#: Runs inside a sandbox: here, and in CI below the installed entrypoints and their AppArmor policy.
+_ATTRIBUTION_PROBE = Path(__file__).with_name("sandbox_attribution_probe.py")
+
+
+def _attribution_rootfs(tmp_path: Path) -> tuple[Path, dict[str, object]]:
+    """Unpack a Python rootfs as the image store does, with entries of its own in ``/run``."""
+    rootfs = tmp_path / "rootfs"
+    rootfs.mkdir()
+    archive_path = tmp_path / "rootfs.tar"
+    _build_minimal_rootfs_tar(archive_path, include_python=True)
+    with tarfile.open(archive_path) as archive:
+        archive.extractall(rootfs, filter="fully_trusted")
+    (rootfs / "run/shipped").mkdir(parents=True)
+    (rootfs / "run/shipped/file").write_text("shipped", encoding="utf-8")
+    (rootfs / "run/shipped-link").symlink_to("shipped/file")
+    image_store._ensure_mount_points(rootfs)
+    record = {
+        "user": "builder",
+        "environment": ["PATH=/bin", "AGCOORD_STATE_DIR=/leak", "_AGCOORD_LEAK=1"],
+        "working_directory": "/",
+    }
+    return rootfs, record
+
+
+def _attribution_arguments(command: list[str]) -> list[str]:
+    """Return the arguments that give a sandbox the attribution variable, option, or mount."""
+    return [
+        part
+        for part in command
+        if part.startswith(("AGCOORD_", "/run")) or part == "--batch-attribution-file"
+    ]
+
+
+@pytest.mark.parametrize("runner", ["bwrap", "agcoord-image", "agcoord-image-bwrap"])
+def test_sandbox_can_only_write_the_attribution_file_in_place(tmp_path: Path, runner: str):
+    rootfs, record = _attribution_rootfs(tmp_path)
+    workspace, scratch, attributions = (tmp_path / name for name in ("ws", "scratch", "attribution"))
+    for directory in (workspace, scratch, attributions):
+        directory.mkdir()
+    receipt = attributions / "receipt.json"
+    receipt.touch(mode=0o600)
+    inode = receipt.stat().st_ino
+    py_bin, _ = _minimal_python_files()
+    options = {
+        "workspace": workspace,
+        "scratch": scratch,
+        "declared": {"AGCOORD_RUN_ID": "leak"},
+        "command": [str(py_bin), "-S", "-I", "-c", _ATTRIBUTION_PROBE.read_text(encoding="utf-8")],
+        "batch_attribution_file": receipt,
+    }
+    if runner == "bwrap":
+        if not _bwrap_available():
+            pytest.skip("bubblewrap user namespaces unavailable")
+        command = local_image.sandbox_command(rootfs, record, **options)
+    else:
+        image_bin = native_broker_executable().with_name("agcoord-image")
+        if not image_bin.is_file() or not local_image._agcoord_image_can_enter(str(image_bin)):
+            pytest.skip("uninstalled agcoord-image userns/overlayfs is restricted on this kernel")
+        entry = tmp_path / runner
+        shutil.copyfile(image_bin, entry)
+        entry.chmod(0o755)
+        command = local_image.agcoord_image_command(
+            rootfs,
+            record,
+            image_bin=str(entry),
+            use_bwrap=runner == "agcoord-image-bwrap",
+            **options,
+        )
+        if runner == "agcoord-image-bwrap":
+            nested = Path(_executable(tmp_path / "nested/usr/bin/bwrap")).parents[2]
+            split = command.index("--")
+            command[split:split] = ["--nested-bwrap-dir", str(nested)]
+
+    done = subprocess.run(command, capture_output=True, text=True, check=False)
+
+    assert (done.returncode, done.stdout) == (0, "ATTRIBUTION_OK\n"), done.stderr
+    assert receipt.read_text(encoding="utf-8") == "receipt"
+    assert receipt.stat().st_ino == inode
+    assert [path.name for path in attributions.iterdir()] == ["receipt.json"]
+
+
+def test_attribution_file_is_refused_unless_it_is_a_file_the_job_cannot_reach(tmp_path: Path):
+    rootfs, record = _attribution_rootfs(tmp_path)
+    workspace, scratch = tmp_path / "ws", tmp_path / "scratch"
+    workspace.mkdir()
+    scratch.mkdir()
+    receipt = tmp_path / "receipt.json"
+    receipt.touch()
+    link = tmp_path / "link.json"
+    link.symlink_to(receipt)
+    fifo = tmp_path / "fifo.json"
+    os.mkfifo(fifo)
+    for inside in (workspace, scratch):
+        (inside / "receipt.json").touch()
+    image_bin = native_broker_executable().with_name("agcoord-image")
+
+    for build in (local_image.agcoord_image_command, local_image.sandbox_command):
+
+        def command(attribution: Path | None, build=build) -> list[str]:
+            return build(
+                rootfs,
+                record,
+                workspace=workspace,
+                scratch=scratch,
+                declared={},
+                command=["/bin/true"],
+                batch_attribution_file=attribution,
+            )
+
+        for refused, reason in (
+            (link, "not a regular file"),
+            (fifo, "not a regular file"),
+            (tmp_path, "not a regular file"),
+            (tmp_path / "missing.json", "is missing"),
+            (workspace / "receipt.json", "is inside writable"),
+            (scratch / "receipt.json", "is inside writable"),
+        ):
+            with pytest.raises(image_store.StepFailed, match=reason):
+                command(refused)
+        assert _attribution_arguments(command(receipt)) != []
+        # Any other job gets neither the variable nor the mount.
+        assert _attribution_arguments(command(None)) == []
+
+    # The entrypoint checks the file itself, before it enters any namespace.
+    if image_bin.is_file():
+        accepted = local_image.agcoord_image_command(
+            rootfs,
+            record,
+            workspace=workspace,
+            scratch=scratch,
+            declared={},
+            command=["/bin/true"],
+            batch_attribution_file=receipt,
+            image_bin=str(image_bin),
+        )
+        for refused in (link, fifo, tmp_path):
+            direct = [str(refused) if part == str(receipt) else part for part in accepted]
+            done = subprocess.run(direct, capture_output=True, text=True, check=False)
+            assert done.returncode == 125
+            assert "must be a regular file (not a symlink)" in done.stderr
+
+
+def test_executor_takes_the_attribution_file_only_from_its_option(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """A submitter's own variable is ignored, and an older entrypoint still runs the gate."""
+    rootfs, record = _attribution_rootfs(tmp_path)
+    calls = tmp_path / "calls"
+
+    def entrypoint(name: str, refusal: str) -> str:
+        path = Path(_executable(tmp_path / name))
+        path.write_text(
+            f"#!/bin/sh\ncase \"$*\" in\n{refusal}*--probe*) exit 0 ;;\nesac\n"
+            f"printf '%s\\n' \"$@\" >'{calls}'\nexit 125\n",
+            encoding="utf-8",
+        )
+        return str(path)
+
+    class PreparedImageStore:
+        def __init__(self, *_arguments, **_options):
+            pass
+
+        def prepare_once(self, *_arguments):
+            return {"image": IMAGE_ID, "path": str(rootfs)}, record
+
+    monkeypatch.setattr(local_image, "ImageStore", PreparedImageStore)
+    monkeypatch.setattr(local_image, "_report_stage", lambda *_arguments, **_fields: True)
+    monkeypatch.setattr(local_image, "ATTEMPTS", 1)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    receipt = tmp_path / "receipt.json"
+    receipt.touch()
+    monkeypatch.setenv("AGCOORD_BATCH_ATTRIBUTION_FILE", str(receipt))
+    repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    arguments = ["--run-id", "land-1", "--state-dir", str(state), "--checkout", str(repo)]
+    option = ["--batch-attribution-file", str(receipt)]
+    variable = "AGCOORD_BATCH_ATTRIBUTION_FILE=/run/agcoord/batch-attribution.json"
+
+    def started_with(*extra: str) -> list[str]:
+        calls.unlink(missing_ok=True)
+        local_image.main([*arguments, *extra, "--", "/bin/true"])
+        return calls.read_text(encoding="utf-8").splitlines()
+
+    monkeypatch.setattr(local_image, "IMAGE_ENTRY", entrypoint("current", ""))
+    assert _attribution_arguments(started_with()) == []
+    started = started_with(*option)
+    assert started[started.index("--batch-attribution-file") + 1] == str(receipt)
+    assert variable in started
+    assert "cannot mount a batch attribution file" not in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        local_image, "IMAGE_ENTRY", entrypoint("older", "*--batch-attribution-file*) exit 125 ;;\n")
+    )
+    assert _attribution_arguments(started_with(*option)) == []
+    assert "cannot mount a batch attribution file" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+@pytest.mark.parametrize("receipt", ["valid", "malformed", "oversized"])
+def test_batched_local_image_land_attributes_its_failure_or_bisects(tmp_path: Path, receipt: str):
+    from test_land_batch import _submit_hold
+
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        tool_dir = _make_fake_docker(tmp_path)
+        remote, _state_file, checkouts, gh_bin = _setup_local_image_prs(
+            tmp_path / "repo",
+            [
+                {"pr": 1, "branch": "feat/p1", "files": {"good.txt": "1\n"}},
+                {"pr": 2, "branch": "feat/p2", "files": {"src/bad.txt": "2\n"}},
+            ],
+            base_files={".agcoord/overflow.json": json.dumps({"image": "toolchain:test"})},
+        )
+        document = json.dumps(
+            {
+                "format": "agcoord-failure-attribution-v1",
+                "failures": [{"unit": "tests/test_bad.py", "causal_paths": ["src/bad.txt"]}],
+            }
+        )
+        write_receipt = {
+            "valid": f"printf %s '{document}'",
+            "malformed": "printf '{not json'",
+            "oversized": f"head -c {4 * 1024 * 1024 + 1} /dev/zero",
+        }[receipt]
+        gate_script = (
+            "echo \"GATE tmp=[$(ls -A /tmp)] run=[$(ls -A /run/agcoord 2>/dev/null)] "
+            "env=[$(env | grep '^_*AGCOORD_')]\"; "
+            "if test -f src/bad.txt; then "
+            f'if test -n "$AGCOORD_BATCH_ATTRIBUTION_FILE"; then {write_receipt} '
+            '>"$AGCOORD_BATCH_ATTRIBUTION_FILE"; fi; exit 7; fi'
+        )
+        hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "attribution")
+        run_ids = {
+            pr: client.submit_land(
+                "github",
+                pr,
+                ["/bin/sh", "-c", gate_script],
+                checkout=str(checkouts[pr]),
+                label=f"attributed land #{pr}",
+                resources={"cpu": 1, "disk": 16 * 1024 * 1024, "disk_inodes": 256},
+                environment=_land_env(
+                    gh_bin,
+                    tool_dir,
+                    tmp_path,
+                    tag=f"attribution-{pr}",
+                    # A submitter's own value never reaches a gate, so it cannot stop a batch.
+                    extra={"AGCOORD_BATCH_ATTRIBUTION_FILE": str(tmp_path / f"submitter-{pr}")},
+                ),
+                overflow=False,
+                local_image=True,
+            )
+            for pr in (1, 2)
+        }
+        hold_release.touch()
+        assert wait(client, hold_id)["status"] == "passed"
+        rows = {pr: wait(client, run_id) for pr, run_id in run_ids.items()}
+        log = _log_text(client, run_ids[1])
+
+        assert rows[1]["status"] == "passed", log
+        assert (rows[2]["status"], rows[2]["failure_reason"]) == ("failed", "gate-failed"), log
+        steps = rows[1]["batch"]["steps"]
+        gates = [line for line in log.splitlines() if line.startswith("GATE ")]
+        assert gates[0] == (
+            "GATE tmp=[] run=[batch-attribution.json] "
+            "env=[AGCOORD_BATCH_ATTRIBUTION_FILE=/run/agcoord/batch-attribution.json]"
+        )
+        # The one-PR gates that follow get neither the file nor a variable, the submitter's included.
+        assert set(gates[1:]) == {"GATE tmp=[] run=[] env=[]"}
+        if receipt == "valid":
+            assert [step["outcome"] for step in steps] == ["attributed-gate-failed", "published"]
+            assert steps[0]["attributed"] == [
+                {"run_id": run_ids[2], "units": ["tests/test_bad.py"]}
+            ]
+            assert len(gates) == 2
+        else:
+            assert steps[0]["outcome"] == "bisected"
+            assert not any(step["attributed"] for step in steps)
+            assert f"ignoring {receipt} failure attribution receipt" in log
+        landed = _git(remote, "ls-tree", "-r", "--name-only", "refs/heads/main").splitlines()
+        assert "good.txt" in landed
+        assert "src/bad.txt" not in landed
+    finally:
+        running.stop()
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
+def test_unbatched_local_image_jobs_get_no_attribution_file(tmp_path: Path):
+    running, client, _state, _fixture = _start_scratch_broker(tmp_path)
+    try:
+        repo = _init_repo(tmp_path / "repo", overflow_config={"image": "toolchain:test"})
+        mine = tmp_path / "submitter.json"
+        mine.touch()
+        environment = _submit_env(
+            _make_fake_docker(tmp_path), {"AGCOORD_BATCH_ATTRIBUTION_FILE": str(mine)}
+        )
+        for kind in ("check", "full"):
+            run_id = client.submit(
+                [
+                    "/bin/sh",
+                    "-c",
+                    "! env | grep '^_*AGCOORD_' && test ! -e /run/agcoord && echo NO_ATTRIBUTION",
+                ],
+                kind=kind,
+                checkout=str(repo),
+                label=f"unbatched {kind}",
+                resources={"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 128},
+                environment=environment,
+                local_image=True,
+            )
+            assert wait(client, run_id)["status"] == "passed", _log_text(client, run_id)
+            assert _log_text(client, run_id).splitlines()[-1] == "NO_ATTRIBUTION"
+    finally:
+        running.stop()

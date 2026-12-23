@@ -30,6 +30,9 @@ const RELEASE_IMAGE_BWRAP_EXE: &str = "/usr/libexec/agcoord/agcoord-image-bwrap"
 const DEFAULT_NESTED_BWRAP_DIR: &str = "/usr/libexec/agcoord/nested-bwrap";
 const WORKSPACE_MOUNT: &str = "/workspace";
 const CACHE_MOUNT: &str = "/cache";
+/// Read-only sandbox directory, relative to the root, for files AGCoord provides to a job.
+const RUNTIME_DIR: &str = "run/agcoord";
+const BATCH_ATTRIBUTION_NAME: &str = "batch-attribution.json";
 
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 const PR_CAPBSET_DROP: libc::c_int = 24;
@@ -83,6 +86,7 @@ struct Config {
     env: BTreeMap<String, String>,
     caches: BTreeMap<String, PathBuf>,
     masks: Vec<String>,
+    batch_attribution_file: Option<PathBuf>,
     json_status_fd: Option<RawFd>,
     die_with_parent: bool,
     enable_bwrap: bool,
@@ -368,6 +372,7 @@ fn parse_args_for_exe(args: &[String], exe_path: &Path) -> Result<Option<Config>
     let mut caches = BTreeMap::new();
     let mut masks = Vec::new();
     let mut mask_seen = BTreeSet::new();
+    let mut batch_attribution_file: Option<PathBuf> = None;
     let mut json_status_fd: Option<RawFd> = None;
     let mut die_with_parent = false;
     let mut enable_bwrap = false;
@@ -465,6 +470,16 @@ fn parse_args_for_exe(args: &[String], exe_path: &Path) -> Result<Option<Config>
                     masks.push(clean);
                 }
             }
+            "--batch-attribution-file" => {
+                if batch_attribution_file.is_some() {
+                    return Err(
+                        "--batch-attribution-file must be specified at most once".to_owned()
+                    );
+                }
+                let path = PathBuf::from(need_val("--batch-attribution-file")?);
+                open_regular_file_fd(&path, "batch attribution file")?;
+                batch_attribution_file = Some(path);
+            }
             "--json-status-fd" => {
                 if json_status_fd.is_some() {
                     return Err("--json-status-fd must be specified at most once".to_owned());
@@ -559,6 +574,7 @@ fn parse_args_for_exe(args: &[String], exe_path: &Path) -> Result<Option<Config>
         env,
         caches,
         masks,
+        batch_attribution_file,
         json_status_fd,
         die_with_parent,
         enable_bwrap,
@@ -617,6 +633,29 @@ fn open_path_fd(path: &Path, follow_symlinks: bool) -> Result<OwnedFd, String> {
             return Err(format!("cannot open {}: {err}", path.display()));
         }
     }
+}
+
+/// Open an absolute path that names a regular file itself, never a symlink to one.
+fn open_regular_file_fd(path: &Path, label: &str) -> Result<OwnedFd, String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "{label} must be an absolute path: {}",
+            path.display()
+        ));
+    }
+    let fd = open_path_fd(path, false)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is valid and `st` is initialized.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(errno_err(&format!("fstat {label} {}", path.display())));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!(
+            "{label} {} must be a regular file (not a symlink)",
+            path.display()
+        ));
+    }
+    Ok(fd)
 }
 
 fn openat_dir_or_create(root: RawFd, rel: &str, create_dir: bool) -> Result<OwnedFd, String> {
@@ -956,6 +995,46 @@ fn make_ro(
     }
 }
 
+/// Bind `files` writable, by name, in a private read-only `RUNTIME_DIR` below `newroot`.
+///
+/// The job can write each file in place. It cannot remove, rename, or replace one, or add
+/// another, because the directory is read-only and each file is a mount point.
+fn mount_runtime_files(newroot: RawFd, files: &[(&str, &OwnedFd)]) -> Result<(), String> {
+    let dir = openat_dir_or_create(newroot, RUNTIME_DIR, true)?;
+    mount_raw(
+        Some(&CStrPath::from_str("tmpfs")?),
+        &CStrPath::from_fd(dir.as_raw_fd()),
+        Some(&CStrPath::from_str("tmpfs")?),
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        Some(&CStrPath::from_str("mode=0755")?),
+    )
+    .map_err(|err| format!("mount /{RUNTIME_DIR} tmpfs failed: {err}"))?;
+    let dir = openat_dir_or_create(newroot, RUNTIME_DIR, false)?;
+    for (name, source) in files {
+        let placeholder = ensure_regular_file_at(dir.as_raw_fd(), name)?;
+        mount_raw(
+            Some(&CStrPath::from_fd(source.as_raw_fd())),
+            &CStrPath::from_fd(placeholder.as_raw_fd()),
+            None,
+            libc::MS_SILENT | libc::MS_BIND,
+            None,
+        )
+        .map_err(|err| format!("bind /{RUNTIME_DIR}/{name} failed: {err}"))?;
+        let mounted = openat_dir_or_create(dir.as_raw_fd(), name, false)?;
+        verify_same_inode(
+            source.as_raw_fd(),
+            mounted.as_raw_fd(),
+            &format!("/{RUNTIME_DIR}/{name}"),
+        )?;
+    }
+    make_ro(
+        dir.as_raw_fd(),
+        &format!("/newroot/{RUNTIME_DIR}"),
+        true,
+        false,
+    )
+}
+
 fn drop_capabilities_and_nnp() -> Result<(), String> {
     // Clear ambient capabilities.
     unsafe { libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
@@ -997,6 +1076,7 @@ struct OpenedHostFds {
     workspace: OwnedFd,
     scratch: OwnedFd,
     caches: Vec<(String, OwnedFd)>,
+    batch_attribution: Option<OwnedFd>,
     resolv_conf: Option<OwnedFd>,
     hosts: Option<OwnedFd>,
 }
@@ -1017,6 +1097,11 @@ fn open_host_fds(config: &Config) -> Result<OpenedHostFds, String> {
     for (name, path) in &config.caches {
         caches.push((name.clone(), open_path_fd(path, false)?));
     }
+    let batch_attribution = config
+        .batch_attribution_file
+        .as_deref()
+        .map(|path| open_regular_file_fd(path, "batch attribution file"))
+        .transpose()?;
     let open_opt_host_file = |p: &str| -> Option<OwnedFd> {
         let path = Path::new(p);
         if !path.is_file() {
@@ -1036,6 +1121,7 @@ fn open_host_fds(config: &Config) -> Result<OpenedHostFds, String> {
         workspace,
         scratch,
         caches,
+        batch_attribution,
         resolv_conf: open_opt_host_file("/etc/resolv.conf"),
         hosts: open_opt_host_file("/etc/hosts"),
     })
@@ -1076,6 +1162,11 @@ fn verify_host_fds_same(parent: &OpenedHostFds, child: &OpenedHostFds) -> Result
         )?;
     }
     for (label, p_opt, c_opt) in [
+        (
+            "batch attribution file",
+            &parent.batch_attribution,
+            &child.batch_attribution,
+        ),
         ("resolv.conf", &parent.resolv_conf, &child.resolv_conf),
         ("hosts", &parent.hosts, &child.hosts),
     ] {
@@ -1629,6 +1720,15 @@ fn setup_and_exec_child(
         if let Err(e) = make_ro(new_cache_fd.as_raw_fd(), "/newroot/cache", true, false) {
             fail(e);
         }
+    }
+
+    if let Some(attribution) = &host_fds.batch_attribution
+        && let Err(e) = mount_runtime_files(
+            newroot_fd.as_raw_fd(),
+            &[(BATCH_ATTRIBUTION_NAME, attribution)],
+        )
+    {
+        fail(e);
     }
 
     // Opt-in nested bwrap VFS immutability: bind-mount host static bwrap over /usr/bin/bwrap
@@ -2999,6 +3099,83 @@ mod tests {
         assert!(
             parse_args_for_exe(&unknown, Path::new("/usr/libexec/agcoord/agcoord-image")).is_err()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_attribution_file_must_be_one_absolute_regular_file() {
+        let dir = env::temp_dir().join(format!("agcoord-img-attribution-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (rootfs, workspace, scratch) = mk_fixture(&dir);
+        let receipt = dir.join("attribution.json");
+        fs::write(&receipt, b"").unwrap();
+        let link = dir.join("link.json");
+        symlink(&receipt, &link).unwrap();
+        let fifo = dir.join("fifo.json");
+        // SAFETY: the path is a NUL-terminated string.
+        assert_eq!(
+            unsafe { libc::mkfifo(path_cstr(&fifo).unwrap().as_ptr(), 0o600) },
+            0
+        );
+        let parse = |files: &[&str]| {
+            let mut args: Vec<String> = [
+                "--rootfs",
+                rootfs.to_str().unwrap(),
+                "--workspace",
+                workspace.to_str().unwrap(),
+                "--scratch",
+                scratch.to_str().unwrap(),
+                "--uid",
+                "1000",
+                "--gid",
+                "1000",
+                "--chdir",
+                "/workspace",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            for file in files {
+                args.extend(["--batch-attribution-file".to_owned(), (*file).to_owned()]);
+            }
+            args.extend(["--".to_owned(), "/bin/true".to_owned()]);
+            parse_args_for_exe(&args, Path::new("/usr/libexec/agcoord/agcoord-image"))
+                .map(|config| config.unwrap())
+        };
+
+        assert_eq!(parse(&[]).unwrap().batch_attribution_file, None);
+        let receipt_text = receipt.to_str().unwrap();
+        let config = parse(&[receipt_text]).unwrap();
+        assert_eq!(
+            config.batch_attribution_file.as_deref(),
+            Some(receipt.as_path())
+        );
+        assert!(
+            parse(&[receipt_text, receipt_text])
+                .unwrap_err()
+                .contains("at most once")
+        );
+        for refused in [&link, &fifo, &scratch] {
+            let err = parse(&[refused.to_str().unwrap()]).unwrap_err();
+            assert!(err.contains("must be a regular file"), "{err}");
+        }
+        assert!(
+            parse(&["attribution.json"])
+                .unwrap_err()
+                .contains("absolute")
+        );
+        assert!(parse(&[dir.join("missing").to_str().unwrap()]).is_err());
+
+        // The file is checked again where it is opened, so a later swap is refused too.
+        let opened = open_host_fds(&config).unwrap();
+        assert!(opened.batch_attribution.is_some());
+        fs::remove_file(&receipt).unwrap();
+        symlink(scratch.join("elsewhere"), &receipt).unwrap();
+        assert!(open_host_fds(&config).is_err());
+        fs::remove_file(&receipt).unwrap();
+        fs::write(&receipt, b"").unwrap();
+        let replaced = open_host_fds(&config).unwrap();
+        let err = verify_host_fds_same(&opened, &replaced).unwrap_err();
+        assert!(err.contains("batch attribution file"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 

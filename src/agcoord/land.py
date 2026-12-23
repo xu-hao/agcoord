@@ -543,6 +543,26 @@ def _load_failure_attribution(
     return parsed
 
 
+def _local_image_gate(
+    command: list[str], environment: dict[str, str], attribution: Path | None
+) -> tuple[list[str], dict[str, str]]:
+    """Give a batch's local-image executor its own scratch, and the attribution file if any.
+
+    The image mounts the gate's whole scratch directory at ``/tmp``.  The attribution file is in
+    this worker's, so the gate gets a directory beside it, through which the file cannot be
+    replaced.
+    """
+    environment = dict(environment)
+    if scratch := environment.get("TMPDIR"):
+        gate_scratch = Path(scratch) / "local-image-gate"
+        gate_scratch.mkdir(mode=0o700, exist_ok=True)
+        environment.update(dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(gate_scratch)))
+    if attribution is not None:
+        # The broker starts the executor as `<python> -m agcoord.local_image OPTIONS -- GATE`.
+        command = [*command[:3], "--batch-attribution-file", str(attribution), *command[3:]]
+    return command, environment
+
+
 def _member_changed_paths(checkout: Path, base_sha: str, head_sha: str) -> tuple[str, ...]:
     res = _git_batch(checkout, "diff", "--name-only", "-z", f"{base_sha}...{head_sha}")
     if res.returncode != 0:
@@ -1379,9 +1399,13 @@ class _BatchRunner:
                         0o600,
                     )
                     os.close(fd)
+                gate_command = self.gate_command
+                if self.local_image:
+                    gate_command, gate_env = _local_image_gate(gate_command, gate_env, attr_path)
+                elif attr_path is not None:
                     gate_env[BATCH_ATTRIBUTION_FILE_ENV] = str(attr_path)
                 gate_status = _run_gate(
-                    self.gate_command,
+                    gate_command,
                     checkout=self.checkout,
                     environment=gate_env,
                     out=self.out,

@@ -49,7 +49,12 @@ from .overflow_image import (
     repository_root,
     validate_cache_names,
 )
-from .queue import CoordinatorClient, CoordinatorError, discover_repository
+from .queue import (
+    BATCH_ATTRIBUTION_FILE_ENV,
+    CoordinatorClient,
+    CoordinatorError,
+    discover_repository,
+)
 
 IMAGE_ENTRY = "/usr/libexec/agcoord/agcoord-image"
 IMAGE_BWRAP_ENTRY = "/usr/libexec/agcoord/agcoord-image-bwrap"
@@ -57,6 +62,10 @@ BWRAP = "/usr/bin/bwrap"
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 #: Variables decided by the image or the sandbox, never overridden by the submitter.
 IMAGE_OWNED = frozenset({"PATH", "HOME", "TMPDIR", "TMP", "TEMP"})
+#: Read-only directory inside the sandbox for the files AGCoord itself provides to a job.
+RUNTIME_DIR = "/run/agcoord"
+#: Where a multi-PR land gate writes its optional failure attribution, on every host.
+BATCH_ATTRIBUTION_MOUNT = f"{RUNTIME_DIR}/batch-attribution.json"
 EXIT_UNAVAILABLE = 125
 _MAX_SYMLINK_HOPS = 40
 
@@ -294,10 +303,49 @@ def _validate_cache_dir_mounts(
     return validated
 
 
+def _validate_batch_attribution_file(path: Path, *writable: Path) -> Path:
+    """Return the land worker's attribution file, which no ``writable`` mount may contain."""
+    try:
+        details = os.lstat(path)
+    except OSError as exc:
+        raise StepFailed("enter", f"batch attribution file {path} is missing: {exc}") from exc
+    if not stat.S_ISREG(details.st_mode):
+        raise StepFailed("enter", f"batch attribution file {path} is not a regular file")
+    # Through such a mount the job could replace the file that the land worker reads.
+    resolved = path.resolve()
+    for mount in writable:
+        if resolved.is_relative_to(mount.resolve()):
+            raise StepFailed("enter", f"batch attribution file {path} is inside writable {mount}")
+    return path
+
+
+def _runtime_dir_arguments(rootfs: Path, files: Mapping[str, Path]) -> list[str]:
+    """Build the Bubblewrap arguments that mount writable ``files`` in a read-only ``RUNTIME_DIR``.
+
+    The image itself is bound read-only and has no such directory, so a private read-only
+    ``/run`` that shows the image's own entries holds it.
+    """
+    arguments = ["--tmpfs", "/run"]
+    for entry in sorted((rootfs / "run").iterdir()):
+        target = f"/run/{entry.name}"
+        if target == RUNTIME_DIR:
+            continue
+        if entry.is_symlink():
+            arguments.extend(["--symlink", os.readlink(entry), target])
+        else:
+            arguments.extend(["--ro-bind", str(entry), target])
+    arguments.extend(["--tmpfs", RUNTIME_DIR])
+    for target, host_file in files.items():
+        arguments.extend(["--bind", str(host_file), target])
+    return [*arguments, "--remount-ro", RUNTIME_DIR, "--remount-ro", "/run"]
+
+
 def _sandbox_environment_and_chdir(
     rootfs: Path,
     record: Mapping[str, object],
     declared: Mapping[str, str],
+    *,
+    batch_attribution: bool = False,
 ) -> tuple[int, int, dict[str, str], str]:
     uid, gid, home = image_user(rootfs, str(record.get("user") or ""))
     environment: dict[str, str] = {"PATH": DEFAULT_PATH, "HOME": home}
@@ -313,6 +361,8 @@ def _sandbox_environment_and_chdir(
     # Never expose broker control variables inside the image.
     for key in [name for name in environment if name.startswith(("AGCOORD_", "_AGCOORD_"))]:
         environment.pop(key, None)
+    if batch_attribution:
+        environment[BATCH_ATTRIBUTION_FILE_ENV] = BATCH_ATTRIBUTION_MOUNT
     environment["TMPDIR"] = "/tmp"
     environment["TMP"] = "/tmp"
     environment["TEMP"] = "/tmp"
@@ -331,12 +381,15 @@ def agcoord_image_command(
     command: Sequence[str],
     state_dir: Path | None = None,
     cache_mounts: Mapping[str, Path] | None = None,
+    batch_attribution_file: Path | None = None,
     image_bin: str | None = None,
     use_bwrap: bool = False,
     json_status_fd: int | None = None,
 ) -> list[str]:
     """Build the strict ``agcoord-image`` command line that runs ``command`` inside overlayfs."""
-    uid, gid, environment, chdir = _sandbox_environment_and_chdir(rootfs, record, declared)
+    uid, gid, environment, chdir = _sandbox_environment_and_chdir(
+        rootfs, record, declared, batch_attribution=batch_attribution_file is not None
+    )
     workspace_resolved = workspace.resolve()
     entry = IMAGE_ENTRY if image_bin is None else image_bin
     arguments = [
@@ -368,6 +421,9 @@ def agcoord_image_command(
             arguments.extend(["--mask-workspace", rel])
     for cache_name, host_cache in _validate_cache_dir_mounts(rootfs, cache_mounts).items():
         arguments.extend(["--cache", f"{cache_name}={host_cache}"])
+    if batch_attribution_file is not None:
+        attribution = _validate_batch_attribution_file(batch_attribution_file, workspace, scratch)
+        arguments.extend(["--batch-attribution-file", str(attribution)])
     for name, value in sorted(environment.items()):
         arguments.extend(["--env", f"{name}={value}"])
     return [*arguments, "--", *command]
@@ -383,11 +439,14 @@ def sandbox_command(
     command: Sequence[str],
     state_dir: Path | None = None,
     cache_mounts: Mapping[str, Path] | None = None,
+    batch_attribution_file: Path | None = None,
     bwrap: str = BWRAP,
     json_status_fd: int | None = None,
 ) -> list[str]:
     """Build the Bubblewrap command line that runs ``command`` inside ``rootfs``."""
-    uid, gid, environment, chdir = _sandbox_environment_and_chdir(rootfs, record, declared)
+    uid, gid, environment, chdir = _sandbox_environment_and_chdir(
+        rootfs, record, declared, batch_attribution=batch_attribution_file is not None
+    )
 
     workspace_resolved = workspace.resolve()
     arguments = [bwrap]
@@ -476,6 +535,10 @@ def sandbox_command(
                 ]
             )
         arguments.extend(["--remount-ro", CACHE_DIR])
+
+    if batch_attribution_file is not None:
+        attribution = _validate_batch_attribution_file(batch_attribution_file, workspace, scratch)
+        arguments.extend(_runtime_dir_arguments(rootfs, {BATCH_ATTRIBUTION_MOUNT: attribution}))
 
     arguments.extend(["--chdir", chdir, "--clearenv"])
     for name, value in sorted(environment.items()):
@@ -642,8 +705,8 @@ def _run_bwrap(
     return entered, normalized
 
 
-def _agcoord_image_can_enter(image_bin: str) -> bool:
-    """Return whether ``image_bin`` can enter user+mount namespaces and mount overlayfs."""
+def _agcoord_image_can_enter(image_bin: str, *options: str) -> bool:
+    """Return whether ``image_bin`` accepts ``options`` and can set up its whole sandbox."""
     import tempfile
 
     with tempfile.TemporaryDirectory(prefix="agcoord-img-probe-") as tmp:
@@ -670,6 +733,7 @@ def _agcoord_image_can_enter(image_bin: str) -> bool:
                 "0",
                 "--chdir",
                 WORKSPACE,
+                *options,
                 "--probe",
             ],
             stdin=subprocess.DEVNULL,
@@ -735,6 +799,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--bwrap", action="store_true")
     parser.add_argument("--image-bin", default=None)
     parser.add_argument("--unmanaged", action="store_true")
+    # An option, since a submitter can set AGCOORD_BATCH_ATTRIBUTION_FILE itself.
+    parser.add_argument("--batch-attribution-file", default=None, type=Path)
     words = list(sys.argv[1:] if argv is None else argv)
     split = words.index("--") if "--" in words else len(words)
     options = parser.parse_args(words[:split])
@@ -799,6 +865,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                     declared = {
                         name: os.environ[name] for name in options.env if name in os.environ
                     }
+                    attribution = options.batch_attribution_file
+                    if (
+                        attribution is not None
+                        and runner_kind == "agcoord-image"
+                        # Both installed entrypoints come from one package, and only the plain
+                        # one can be probed.
+                        and not _agcoord_image_can_enter(
+                            IMAGE_ENTRY if options.bwrap else runner_bin,
+                            "--batch-attribution-file",
+                            str(_validate_batch_attribution_file(attribution)),
+                        )
+                    ):
+                        say(
+                            f"{runner_bin} cannot mount a batch attribution file, so this gate "
+                            "gets none and its failure is bisected; upgrade the native host"
+                        )
+                        attribution = None
                     status_r, status_w = os.pipe()
                     try:
                         if runner_kind == "agcoord-image":
@@ -811,6 +894,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 command=command,
                                 state_dir=state_dir,
                                 cache_mounts=cache_mounts,
+                                batch_attribution_file=attribution,
                                 image_bin=runner_bin,
                                 use_bwrap=options.bwrap,
                                 json_status_fd=status_w,
@@ -825,6 +909,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 command=command,
                                 state_dir=state_dir,
                                 cache_mounts=cache_mounts,
+                                batch_attribution_file=attribution,
                                 bwrap=runner_bin,
                                 json_status_fd=status_w,
                             )
