@@ -589,6 +589,23 @@ pub fn parse_local_environment(
     Ok(selected)
 }
 
+/// The variable through which a job finds the workstation's result-cache client key.
+pub const RESULT_CACHE_CREDENTIALS_ENV: &str = "GOOGLE_APPLICATION_CREDENTIALS";
+
+/// The host key file a local-image job receives as a read-only mount, if any.
+///
+/// It is the path the client resolved for jobs on this machine, and only while the submitter
+/// left the variable unset, as for a native job. A value the submitter set names a path the
+/// client never checked, so it is never mounted.
+pub fn local_image_result_cache_credentials(
+    environment: &BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    if environment.contains_key(RESULT_CACHE_CREDENTIALS_ENV) {
+        return Ok(None);
+    }
+    Ok(parse_local_environment(environment)?.remove(RESULT_CACHE_CREDENTIALS_ENV))
+}
+
 /// Probe whether admitted local jobs on this host can create an unprivileged user namespace
 /// (either via `/usr/bin/bwrap` under the admitted AppArmor stack or direct `CLONE_NEWUSER`).
 pub fn probe_local_userns() -> bool {
@@ -3853,6 +3870,52 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn local_image_mounts_only_the_client_resolved_key_the_submitter_left_unset() {
+        let key = "/home/operator/.config/agcoord/result-cache-client.json";
+        let local = format!(r#"{{"GOOGLE_APPLICATION_CREDENTIALS":"{key}"}}"#);
+        let resolved = BTreeMap::from([(LOCAL_ENVIRONMENT_ENV.to_owned(), local.clone())]);
+        assert_eq!(
+            local_image_result_cache_credentials(&resolved).unwrap(),
+            Some(key.to_owned())
+        );
+        // No Google Cloud pool or no key: the client resolved nothing, so nothing is mounted.
+        assert_eq!(
+            local_image_result_cache_credentials(&BTreeMap::new()).unwrap(),
+            None
+        );
+        assert_eq!(
+            local_image_result_cache_credentials(&BTreeMap::from([(
+                LOCAL_ENVIRONMENT_ENV.to_owned(),
+                r#"{"OTHER":"/srv/other.json"}"#.to_owned()
+            )]))
+            .unwrap(),
+            None
+        );
+        // A path the submitter names itself was never checked, so it is never mounted.
+        for submitted in ["/srv/elsewhere/key.json", ""] {
+            let mut environment = resolved.clone();
+            environment.insert(
+                RESULT_CACHE_CREDENTIALS_ENV.to_owned(),
+                submitted.to_owned(),
+            );
+            assert_eq!(
+                local_image_result_cache_credentials(&environment).unwrap(),
+                None,
+                "{submitted:?}"
+            );
+        }
+        assert_eq!(
+            local_image_result_cache_credentials(&BTreeMap::from([(
+                LOCAL_ENVIRONMENT_ENV.to_owned(),
+                "not json".to_owned()
+            )]))
+            .unwrap_err()
+            .code,
+            "broker-submission-invalid"
+        );
     }
 
     #[test]

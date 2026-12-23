@@ -1366,6 +1366,41 @@ Code that can read that file can use the refresh token directly and act as the u
 role the user holds, which for a project owner is the whole project. A client service account
 key carries only the client account's two bucket roles.
 
+#### The result-cache key inside a local image
+
+A [local-image job](#running-local-jobs-in-an-unpacked-image-agc-run---local-image) sees neither
+the home directory nor any other host path, so it cannot open the key where the workstation keeps
+it. Whenever a native job on this machine would receive the variable, by
+[the rule for local jobs](#gcp-result-cache), a
+`run`, `full`, or `land` job in a local image gets the key file itself instead:
+
+- The one key file is bound read-only at the fixed path `/run/agcoord/result-cache-client.json`,
+  and the job receives `GOOGLE_APPLICATION_CREDENTIALS=/run/agcoord/result-cache-client.json`
+  whether or not the repository declares that name in `[run] environment` or
+  `[gate] environment`. The key's host path never enters the job's environment or command line.
+- Nothing else from the key's directory, `~/.config`, or the home directory is mounted.
+  `/run/agcoord` is a `tmpfs` that holds only the files AGCoord provides, this key and a land
+  gate's attribution file, and shadows whatever the image keeps at that path; an image in which
+  `/run` or `/run/agcoord` is a symbolic link is refused at step `enter` rather than followed. Both it and the key are mounted read-only without execute permission, so writing,
+  truncating, unlinking, renaming, or replacing the key, and creating anything beside it, fail
+  with `EROFS` or `EBUSY` for every user in the image.
+- Only a regular file is mounted. If the key path is a symbolic link, a directory, or any other
+  kind of file, the job does not start: it ends `failed` with
+  `failure_reason=local-image-unavailable` at step `enter`, like any other sandbox that cannot be
+  set up. A key that has been removed since the job was submitted is left out, as on a workstation
+  that has none: no `/run/agcoord`, and no variable.
+- A value the submitter's environment sets, even an empty one, is kept as for a native job and is
+  never mounted. It enters the image only when the repository declares the name, and it names
+  a path inside the image.
+- The mount is not part of the [gate environment comparison](#declared-gate-environment). Its
+  path is the same for every submitter and worktree, so lands in local images keep batching, and
+  a batch's gate uses the key of the request that leads it.
+
+The fallback an unmanaged broker uses when it has no `agcoord-image`, plain `bwrap`, has a
+read-only root, so there `/run` is a read-only `tmpfs` that shows the image's own entries beside
+`agcoord`, and an image without a `/run` directory is refused at step `enter`. An installed
+`agcoord-image` too old to take the key runs the job without it and says so in the job's log.
+
 #### GCP executor service account
 
 The executor identity submits and cleans up cloud jobs; the runner identity executes
@@ -1733,6 +1768,11 @@ leave no process, mount, or scratch behind.
   - Any caches declared in `.agcoord/overflow.json` (`"caches"`) are bound writable at
     `/cache/NAME` from `<state-dir>/caches/<repo_key>/<name>/data/`, inside a read-only `/cache`
     `tmpfs` that shadows any image `/cache` entries or symlinks.
+  - The workstation's [result-cache client key](#gcp-result-cache), when a native job
+    on this machine would receive it, is bound read-only at
+    `/run/agcoord/result-cache-client.json`, in the same read-only `/run/agcoord`, and the job gets
+    `GOOGLE_APPLICATION_CREDENTIALS` naming that path. See
+    [the key inside a local image](#the-result-cache-key-inside-a-local-image).
   - Image `Env`, `User` (mapped to the broker's user), `WorkingDir` (default `/workspace`),
     umask inherited from the broker worker, `no_new_privs` (`CapBnd=0`, `CapEff=0`), minimal `/dev`
     (including an isolated `devpts` mount at `/dev/pts` and `/dev/ptmx -> pts/ptmx` for
@@ -1747,13 +1787,15 @@ leave no process, mount, or scratch behind.
   - The gate of a [multi-PR batch slice](#batching-and-bisecting-queued-lands) gets its
     empty failure-attribution file at `AGCOORD_BATCH_ATTRIBUTION_FILE=/run/agcoord/batch-attribution.json`,
     the same path on every host. `/run/agcoord` is a private read-only `tmpfs` that holds only this
-    file. The gate can write and truncate the file in place, but removing, renaming, or replacing it,
+    file and, when the job receives one, the read-only result-cache key. The gate can write and truncate the file in place, but removing, renaming, or replacing it,
     or adding another file, fails with `EROFS` or `EBUSY`. It stays writable when
     `"read_only_rootfs": true` makes `/` read-only. The host file lies outside every other
     mount of the image, in the `land` worker's scratch, so what a gate writes still counts against
     the `land` request's scratch claim. A symlink or anything else that is not a regular file is
     refused as an `enter` failure. No other local-image job (`agc run`, `agc full`, or a one-PR
-    `land` gate) has the variable or the directory. An installed `agcoord-image` older than this
+    `land` gate) has the variable or the file; such a job has `/run/agcoord` only when it
+    receives [the result-cache key](#the-result-cache-key-inside-a-local-image), and then the
+    directory holds the key alone. An installed `agcoord-image` older than this
     contract still runs the batch gate, but without the file: the job log says so, and a failure is
     bisected until the host is upgraded.
 - **Differences from overflow pools that remain:** host kernel and processor, the host's network,
@@ -2964,7 +3006,13 @@ candidate and the leader:
   `VIRTUAL_ENV`, and other undeclared variables are ignored, and no host gate `PATH` is added.
   A native land and a local-image land never share a gate (the waiting land records
   `execution mode differs (local image vs native)`). The image itself is resolved from the
-  merged tree being gated for each batch or bisection slice;
+  merged tree being gated for each batch or bisection slice. The
+  [result-cache key AGCoord mounts](#the-result-cache-key-inside-a-local-image) is an exception
+  to "exactly the submitter variables": its `GOOGLE_APPLICATION_CREDENTIALS` is the same fixed
+  path in every image, so it is never compared, whichever key each submitter holds, whether
+  one holds a key at all, and whether or not the name is declared. A batch's gate mounts the
+  leader's key. Only a value a submitter sets itself for a declared
+  `GOOGLE_APPLICATION_CREDENTIALS` is compared, like any other declared name;
 - when the request runs natively or in an overflow pool and carries a
   [declared gate environment](#declared-gate-environment): the sorted list of declared names,
   and the value of each declared name, where an unset name differs from an empty one. Two
@@ -2980,7 +3028,9 @@ comparison, because the submitter's value never reaches a gate: the admission co
 `AGCOORD_BATCH_ATTRIBUTION_FILE` is compared: AGCoord replaces it only in a slice of two or
 more requests, so an undeclared `full` gate, an unbatched land, and a single-request slice
 receive the submitter's value. For a gate on this machine, a variable AGCoord supplies to
-local jobs is compared with the value it would have in that request's gate. Submitters of an
+local jobs is compared with the value it would have in that request's gate; that covers a
+native gate only, since a local-image gate receives the mounted key at one fixed path
+instead. Submitters of an
 undeclared repository therefore batch only from identical shells, which different worktrees
 or virtual environments rarely are; declare the gate environment to batch across them.
 

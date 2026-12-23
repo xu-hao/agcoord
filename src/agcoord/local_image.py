@@ -42,6 +42,7 @@ from .image_store import (
     _step,
     load_image_store_limit,
 )
+from .overflow_gcp_key import CREDENTIALS_ENV
 from .overflow_image import (
     CACHE_DIR,
     WORKSPACE,
@@ -66,6 +67,8 @@ IMAGE_OWNED = frozenset({"PATH", "HOME", "TMPDIR", "TMP", "TEMP"})
 RUNTIME_DIR = "/run/agcoord"
 #: Where a multi-PR land gate writes its optional failure attribution, on every host.
 BATCH_ATTRIBUTION_MOUNT = f"{RUNTIME_DIR}/batch-attribution.json"
+#: Where a job finds the workstation's result-cache client key, whatever its path on the host.
+RESULT_CACHE_CREDENTIALS = f"{RUNTIME_DIR}/result-cache-client.json"
 EXIT_UNAVAILABLE = 125
 _MAX_SYMLINK_HOPS = 40
 _EXCLUDED_WRITABLE_HOME_PREFIXES = (
@@ -312,6 +315,31 @@ def _validate_cache_dir_mounts(
     return validated
 
 
+def _validate_result_cache_credentials(key: Path | None) -> Path | None:
+    """Return the host key file to mount, or None when there is none to mount.
+
+    The broker names the key the client resolved for jobs on this machine.  A key removed
+    since then is left out, as on a workstation that never had one.  Anything other than a
+    regular file, a symlink included, is refused: the sandbox receives one file, never a
+    path that leads elsewhere.
+    """
+    if key is None:
+        return None
+    if not key.is_absolute():
+        raise StepFailed("enter", f"result-cache credentials {key} is not an absolute path")
+    try:
+        details = os.lstat(key)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise StepFailed("enter", f"cannot inspect result-cache credentials {key}: {exc}") from exc
+    if not stat.S_ISREG(details.st_mode):
+        raise StepFailed(
+            "enter", f"result-cache credentials {key} is not a regular file (symlinks are refused)"
+        )
+    return key
+
+
 def _validate_batch_attribution_file(path: Path, *writable: Path) -> Path:
     """Return the land worker's attribution file, which no ``writable`` mount may contain."""
     try:
@@ -328,12 +356,24 @@ def _validate_batch_attribution_file(path: Path, *writable: Path) -> Path:
     return path
 
 
-def _runtime_dir_arguments(rootfs: Path, files: Mapping[str, Path]) -> list[str]:
-    """Build the Bubblewrap arguments that mount writable ``files`` in a read-only ``RUNTIME_DIR``.
+def _runtime_dir_arguments(
+    rootfs: Path,
+    files: Mapping[str, Path],
+    read_only_files: Mapping[str, Path] | None = None,
+) -> list[str]:
+    """Build the Bubblewrap arguments that mount host files in a read-only ``RUNTIME_DIR``.
 
-    The image itself is bound read-only and has no such directory, so a private read-only
-    ``/run`` that shows the image's own entries holds it.
+    ``files`` are writable in place and ``read_only_files`` are not; the job can remove,
+    rename, or replace none of them, or add another.  The image itself is bound read-only and
+    has no such directory, so a private read-only ``/run`` that shows the image's own entries
+    holds it.
     """
+    try:
+        run_stat = os.lstat(rootfs / "run")
+    except OSError as exc:
+        raise StepFailed("enter", f"image rootfs /run is missing: {exc}") from exc
+    if not stat.S_ISDIR(run_stat.st_mode):
+        raise StepFailed("enter", "image rootfs /run is not a real directory")
     arguments = ["--tmpfs", "/run"]
     for entry in sorted((rootfs / "run").iterdir()):
         target = f"/run/{entry.name}"
@@ -346,6 +386,8 @@ def _runtime_dir_arguments(rootfs: Path, files: Mapping[str, Path]) -> list[str]
     arguments.extend(["--tmpfs", RUNTIME_DIR])
     for target, host_file in files.items():
         arguments.extend(["--bind", str(host_file), target])
+    for target, host_file in (read_only_files or {}).items():
+        arguments.extend(["--ro-bind", str(host_file), target])
     return [*arguments, "--remount-ro", RUNTIME_DIR, "--remount-ro", "/run"]
 
 
@@ -354,6 +396,7 @@ def _sandbox_environment_and_chdir(
     record: Mapping[str, object],
     declared: Mapping[str, str],
     *,
+    result_cache_credentials: Path | None = None,
     batch_attribution: bool = False,
 ) -> tuple[int, int, dict[str, str], str]:
     uid, gid, home = image_user(rootfs, str(record.get("user") or ""))
@@ -375,6 +418,9 @@ def _sandbox_environment_and_chdir(
     environment["TMPDIR"] = "/tmp"
     environment["TMP"] = "/tmp"
     environment["TEMP"] = "/tmp"
+    if result_cache_credentials is not None:
+        # The key is mounted at one fixed path, so the job never learns its host path.
+        environment[CREDENTIALS_ENV] = RESULT_CACHE_CREDENTIALS
     raw_workdir = str(record.get("working_directory") or "").strip()
     chdir = WORKSPACE if raw_workdir in ("", "/") else raw_workdir
     return uid, gid, environment, chdir
@@ -508,10 +554,20 @@ def agcoord_image_command(
     use_bwrap: bool = False,
     read_only_rootfs: bool = False,
     json_status_fd: int | None = None,
+    result_cache_credentials: Path | None = None,
 ) -> list[str]:
-    """Build the strict ``agcoord-image`` command line that runs ``command`` inside overlayfs."""
+    """Build the strict ``agcoord-image`` command line that runs ``command`` inside overlayfs.
+
+    ``result_cache_credentials`` names the one host file the job receives read-only at
+    :data:`RESULT_CACHE_CREDENTIALS`.
+    """
+    credentials = _validate_result_cache_credentials(result_cache_credentials)
     uid, gid, environment, chdir = _sandbox_environment_and_chdir(
-        rootfs, record, declared, batch_attribution=batch_attribution_file is not None
+        rootfs,
+        record,
+        declared,
+        batch_attribution=batch_attribution_file is not None,
+        result_cache_credentials=credentials,
     )
     workspace_resolved = workspace.resolve()
     entry = IMAGE_ENTRY if image_bin is None else image_bin
@@ -549,6 +605,8 @@ def agcoord_image_command(
     if batch_attribution_file is not None:
         attribution = _validate_batch_attribution_file(batch_attribution_file, workspace, scratch)
         arguments.extend(["--batch-attribution-file", str(attribution)])
+    if credentials is not None:
+        arguments.extend(["--result-cache-credentials", str(credentials)])
     for name, value in sorted(environment.items()):
         arguments.extend(["--env", f"{name}={value}"])
     return [*arguments, "--", *command]
@@ -568,10 +626,20 @@ def sandbox_command(
     bwrap: str = BWRAP,
     read_only_rootfs: bool = False,
     json_status_fd: int | None = None,
+    result_cache_credentials: Path | None = None,
 ) -> list[str]:
-    """Build the Bubblewrap command line that runs ``command`` inside ``rootfs``."""
+    """Build the Bubblewrap command line that runs ``command`` inside ``rootfs``.
+
+    ``result_cache_credentials`` names the one host file the job receives read-only at
+    :data:`RESULT_CACHE_CREDENTIALS`.
+    """
+    credentials = _validate_result_cache_credentials(result_cache_credentials)
     uid, gid, environment, chdir = _sandbox_environment_and_chdir(
-        rootfs, record, declared, batch_attribution=batch_attribution_file is not None
+        rootfs,
+        record,
+        declared,
+        batch_attribution=batch_attribution_file is not None,
+        result_cache_credentials=credentials,
     )
 
     workspace_resolved = workspace.resolve()
@@ -665,9 +733,14 @@ def sandbox_command(
             )
         arguments.extend(["--remount-ro", CACHE_DIR])
 
+    writable_files: dict[str, Path] = {}
     if batch_attribution_file is not None:
-        attribution = _validate_batch_attribution_file(batch_attribution_file, workspace, scratch)
-        arguments.extend(_runtime_dir_arguments(rootfs, {BATCH_ATTRIBUTION_MOUNT: attribution}))
+        writable_files[BATCH_ATTRIBUTION_MOUNT] = _validate_batch_attribution_file(
+            batch_attribution_file, workspace, scratch
+        )
+    read_only_files = {} if credentials is None else {RESULT_CACHE_CREDENTIALS: credentials}
+    if writable_files or read_only_files:
+        arguments.extend(_runtime_dir_arguments(rootfs, writable_files, read_only_files))
 
     arguments.extend(["--chdir", chdir, "--clearenv"])
     for name, value in sorted(environment.items()):
@@ -928,6 +1001,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--bwrap", action="store_true")
     parser.add_argument("--image-bin", default=None)
     parser.add_argument("--unmanaged", action="store_true")
+    parser.add_argument("--result-cache-credentials", default=None, type=Path)
     # An option, since a submitter can set AGCOORD_BATCH_ATTRIBUTION_FILE itself.
     parser.add_argument("--batch-attribution-file", default=None, type=Path)
     words = list(sys.argv[1:] if argv is None else argv)
@@ -1011,6 +1085,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "gets none and its failure is bisected; upgrade the native host"
                         )
                         attribution = None
+                    credentials = options.result_cache_credentials
+                    if credentials is not None:
+                        # This process holds the key's host path, which the broker gave
+                        # it because the submitter set none. The job gets the mount only.
+                        declared.pop(CREDENTIALS_ENV, None)
+                        credentials = _validate_result_cache_credentials(credentials)
+                    if (
+                        credentials is not None
+                        and runner_kind == "agcoord-image"
+                        and not _agcoord_image_can_enter(
+                            IMAGE_ENTRY if options.bwrap else runner_bin,
+                            "--result-cache-credentials",
+                            str(credentials),
+                        )
+                    ):
+                        say(
+                            f"{runner_bin} cannot mount the result-cache client key, so this "
+                            "job runs without it; upgrade the native host"
+                        )
+                        credentials = None
                     status_r, status_w = os.pipe()
                     try:
                         if runner_kind == "agcoord-image":
@@ -1028,6 +1122,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 use_bwrap=options.bwrap,
                                 read_only_rootfs=config.read_only_rootfs,
                                 json_status_fd=status_w,
+                                result_cache_credentials=credentials,
                             )
                         else:
                             arguments = sandbox_command(
@@ -1043,6 +1138,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 bwrap=runner_bin,
                                 read_only_rootfs=config.read_only_rootfs,
                                 json_status_fd=status_w,
+                                result_cache_credentials=credentials,
                             )
                     except BaseException:
                         os.close(status_r)

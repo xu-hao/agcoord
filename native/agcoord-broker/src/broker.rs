@@ -263,6 +263,13 @@ impl Broker {
                     command.push("--env".to_owned());
                     command.push(name);
                 }
+                // The sandbox sees no host home, so the wrapper mounts the workstation's
+                // result-cache key read-only at a fixed path instead of passing its host path.
+                if let Some(key) = overflow::local_image_result_cache_credentials(&run.environment)?
+                {
+                    command.push("--result-cache-credentials".to_owned());
+                    command.push(key);
+                }
                 command.push("--".to_owned());
                 command.extend(run.command.clone());
                 command
