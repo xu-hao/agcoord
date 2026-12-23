@@ -279,8 +279,9 @@ version set in step 1; there is no separate setting to move.
    same release because `pip install agcoord==<version>` and `agc host install --download` or
    `agc host upgrade --download` depend on both channels. Before tagging `v<version>`, dispatch
    the release-only `Release` workflow against the landed release commit (`gh workflow run
-   release.yml --ref main`, adding `-f previous_version=<version>` only when rehearsing an
-   upgrade from a published stable release older than the latest) and require
+   release.yml --ref main -f require_pin=true`, adding `-f previous_version=<version>` only when
+   rehearsing an upgrade from a published stable release older than the latest; omit
+   `-f require_pin=true` only when rehearsing an unpinned pre-release branch) and require
    `native-host-upgrade (ubuntu-24.04)` and `release-candidate` to finish green. Then tag that
    exact landed release commit `v<version>` and push the tag to `origin`. Before uploading to
    production PyPI in step 8, require both the hosted `CI` workflow on `main` and the hosted

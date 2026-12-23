@@ -9,6 +9,11 @@ on:
         description: "Previous published stable release version to upgrade from (defaults to latest stable v* release older than candidate)"
         required: false
         type: string
+      require_pin:
+        description: "Require src/agcoord/native_host_pin.json to match the built candidate broker (set true when rehearsing a pinned release commit before tagging)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -124,11 +129,14 @@ jobs:
           AGCOORD_CI_DISPOSABLE_HOST: "1"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AGCOORD_PREVIOUS_VERSION: ${{ inputs.previous_version }}
+          AGCOORD_REQUIRE_PIN: ${{ inputs.require_pin }}
         run: |
           set -euo pipefail
           extra_args=()
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             extra_args+=(--tag "$GITHUB_REF_NAME")
+          elif [[ "${AGCOORD_REQUIRE_PIN:-false}" == "true" ]]; then
+            extra_args+=(--require-pin)
           fi
           if [[ -n "${AGCOORD_PREVIOUS_VERSION:-}" ]]; then
             extra_args+=(--previous-version "$AGCOORD_PREVIOUS_VERSION")
@@ -222,14 +230,18 @@ jobs:
             dist/input/native-host/host/install-native-host \
             dist/input/native-host/host/test-native-host-enforcement
       - name: Verify clean installs and assemble release bundle
+        env:
+          AGCOORD_REQUIRE_PIN: ${{ inputs.require_pin }}
         run: |
           set -euo pipefail
-          tag_args=()
+          verify_args=()
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
-            tag_args+=(--tag "$GITHUB_REF_NAME")
+            verify_args+=(--tag "$GITHUB_REF_NAME")
+          elif [[ "${AGCOORD_REQUIRE_PIN:-false}" == "true" ]]; then
+            verify_args+=(--require-pin)
           fi
           ./scripts/verify-release-candidate \
-            "${tag_args[@]}" \
+            "${verify_args[@]}" \
             --python-dir dist/input/python \
             --native-dir dist/input/native-host/native \
             --host-dir dist/input/native-host/host \

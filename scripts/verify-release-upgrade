@@ -15,7 +15,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -43,6 +42,14 @@ RUN_ID_ENV = "AGCOORD_RUN_ID"
 STATE_DIR_ENV = "AGCOORD_STATE_DIR"
 DISPOSABLE_HOST_ENV = "AGCOORD_CI_DISPOSABLE_HOST"
 
+# Keep per-poll subprocess timeout strictly above the broker's 10s SQLite busy_timeout
+# and the Python client's 5s connect_timeout so real database lock/schema failures
+# surface with their true refusal instead of being killed early by the harness.
+DEFAULT_POLLER_COMMAND_TIMEOUT = 25.0
+DEFAULT_MAX_OWNER_METADATA_CONSECUTIVE = 20
+DEFAULT_MAX_OWNER_METADATA_SECONDS = 5.0
+POLLER_PHASES = frozenset({"pre-upgrade", "cutover", "post-upgrade"})
+
 STABLE_VERSION_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)$")
 TAG_STABLE_VERSION_RE = re.compile(r"^v([0-9]+\.[0-9]+\.[0-9]+)$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -53,6 +60,8 @@ FATAL_POLLER_CODES = frozenset(
         "broker-schema-invalid",
         "broker-row-invalid",
         "broker-database-failed",
+        "broker-database-busy",
+        "broker-probe-timeout",
     }
 )
 FATAL_POLLER_CODE_RE = re.compile(
@@ -102,6 +111,14 @@ FATAL_POLLER_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("rust-panic", re.compile(r"\bpanicked at\b", re.IGNORECASE)),
 )
 
+# During cutover (drain hold, resume, or new broker startup), flock is acquired slightly
+# before broker.owner is atomically renamed over the previous dead PID's record. Only
+# those explicit retryable handoff messages are transient, and only during cutover.
+RETRYABLE_OWNER_METADATA_RE = re.compile(
+    r"(?:retry ownership inspection|live owner has no readable current-format record)",
+    re.IGNORECASE,
+)
+
 TRANSIENT_POLLER_CODES = frozenset(
     {
         "broker-starting",
@@ -111,7 +128,6 @@ TRANSIENT_POLLER_CODES = frozenset(
         "broker-owner-mismatch",
         "broker-owner-record-unsupported",
         "broker-socket-failed",
-        "broker-probe-timeout",
         "coordinator-unreachable",
     }
 )
@@ -153,8 +169,7 @@ TRANSIENT_POLLER_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "cutover-socket-disconnect",
         re.compile(
             r"(?:unexpected eof reading native broker socket response|"
-            r"cannot (?:read|write) native broker socket|"
-            r"native broker probe deadline expired)",
+            r"cannot (?:read|write) native broker socket)",
             re.IGNORECASE,
         ),
     ),
@@ -506,14 +521,32 @@ def _extract_json_refusal(*streams: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _decode_timeout_stream(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
 def classify_poller_failure(
     *,
     source: str,
     returncode: int,
     stdout: str,
     stderr: str,
+    phase: str = "cutover",
 ) -> tuple[str, str]:
-    """Classify one concurrent poller command outcome as ok, transient, fatal, or unexpected."""
+    """Classify one concurrent poller outcome as ok, transient, fatal, or unexpected.
+
+    Transient cutover states are tolerated only while ``phase == "cutover"``. Once the
+    upgrade finishes (``phase == "post-upgrade"``) or before cutover begins
+    (``phase == "pre-upgrade"``), any non-zero exit is a failure, and
+    ``broker-owner-metadata-invalid`` outside cutover (or with non-retryable corrupt
+    record text) is strictly fatal.
+    """
+    if phase not in POLLER_PHASES:
+        raise UpgradeGateError(f"unknown poller phase {phase!r}")
     if returncode == 0:
         return "ok", "succeeded"
 
@@ -531,15 +564,26 @@ def classify_poller_failure(
         if pattern.search(combined) is not None:
             return "fatal", f"{source}: {label}: {combined}"
 
-    if code is not None and code in TRANSIENT_POLLER_CODES:
-        return "transient", f"{source}: {code}"
+    if code == "broker-owner-metadata-invalid":
+        if phase == "cutover" and RETRYABLE_OWNER_METADATA_RE.search(
+            message or combined
+        ) is not None:
+            return "transient-owner-metadata", f"{source}: broker-owner-metadata-invalid"
+        return (
+            "fatal",
+            f"{source}: broker-owner-metadata-invalid ({phase}): {message or combined}",
+        )
 
-    for label, pattern in TRANSIENT_POLLER_TEXT_PATTERNS:
-        if pattern.search(combined) is not None:
-            return "transient", f"{source}: {label}"
+    if phase == "cutover":
+        if code is not None and code in TRANSIENT_POLLER_CODES:
+            return "transient", f"{source}: {code}"
+
+        for label, pattern in TRANSIENT_POLLER_TEXT_PATTERNS:
+            if pattern.search(combined) is not None:
+                return "transient", f"{source}: {label}"
 
     summary = combined.splitlines()[0] if combined else f"exit status {returncode}"
-    return "unexpected", f"{source} exited {returncode}: {summary}"
+    return "unexpected", f"{source} ({phase}) exited {returncode}: {summary}"
 
 
 class ConcurrentUpgradePoller:
@@ -553,27 +597,55 @@ class ConcurrentUpgradePoller:
         state_dir: Path,
         client_env: Mapping[str, str],
         interval: float = 0.05,
-        command_timeout: float = 5.0,
+        command_timeout: float = DEFAULT_POLLER_COMMAND_TIMEOUT,
+        phase: str = "pre-upgrade",
+        max_owner_metadata_consecutive: int = DEFAULT_MAX_OWNER_METADATA_CONSECUTIVE,
+        max_owner_metadata_seconds: float = DEFAULT_MAX_OWNER_METADATA_SECONDS,
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if phase not in POLLER_PHASES:
+            raise UpgradeGateError(f"invalid initial poller phase {phase!r}")
         self._agc_path = agc_path
         self._broker_path = broker_path
         self._state_dir = state_dir
         self._client_env = dict(client_env)
         self._interval = interval
         self._command_timeout = command_timeout
+        self._phase = phase
+        self._max_owner_metadata_consecutive = max_owner_metadata_consecutive
+        self._max_owner_metadata_seconds = max_owner_metadata_seconds
         self._runner = subprocess.run if runner is None else runner
+        self._clock = clock
         self._stop_event = threading.Event()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
         self._cli_paused = False
+        self._cli_in_flight = False
         self._thread: threading.Thread | None = None
+
+        self._consecutive_owner_metadata_invalid = 0
+        self._owner_metadata_invalid_since: float | None = None
 
         self.total_polls = 0
         self.successful_polls = 0
+        self.pre_upgrade_successes: Counter[str] = Counter()
+        self.post_upgrade_successes: Counter[str] = Counter()
+        self.post_upgrade_failures: list[dict[str, Any]] = []
         self.transient_counts: Counter[str] = Counter()
         self.transient_samples: list[dict[str, Any]] = []
         self.fatal_errors: list[dict[str, Any]] = []
         self.unexpected_errors: list[dict[str, Any]] = []
+
+    def set_phase(self, phase: str) -> None:
+        if phase not in POLLER_PHASES:
+            raise UpgradeGateError(f"unknown poller phase {phase!r}")
+        with self._condition:
+            self._phase = phase
+            if phase != "cutover":
+                self._consecutive_owner_metadata_invalid = 0
+                self._owner_metadata_invalid_since = None
+            self._condition.notify_all()
 
     def start(self) -> None:
         if self._thread is not None:
@@ -587,38 +659,101 @@ class ConcurrentUpgradePoller:
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=max(10.0, self._command_timeout * 3))
+        thread = self._thread
+        if thread is not None:
+            join_timeout = max(15.0, self._command_timeout * 2 + 5.0)
+            thread.join(timeout=join_timeout)
+            if thread.is_alive():
+                raise UpgradeGateError(
+                    f"concurrent upgrade poller thread did not exit within {join_timeout:.1f}s"
+                )
             self._thread = None
 
     @contextmanager
     def pause_cli(self) -> Iterator[None]:
-        """Pause only the Python venv CLI leg while pip mutates that venv.
+        """Pause the Python venv CLI leg and wait for any in-flight CLI call to finish.
 
-        During this brief window the poller substitutes ``agcoord-broker snapshot`` for
-        ``agc --json list`` so SQLite WAL snapshot reads continue uninterrupted without
-        hitting half-replaced Python files in the client virtualenv.
+        Waiting for ``_cli_in_flight`` prevents ``pip install --upgrade`` from replacing
+        package files underneath a running ``agc list`` process. During this brief window
+        the poller substitutes ``agcoord-broker snapshot`` so SQLite WAL snapshot reads
+        continue uninterrupted.
         """
-        with self._lock:
+        wait_bound = max(10.0, self._command_timeout + 5.0)
+        with self._condition:
             self._cli_paused = True
+            deadline = time.monotonic() + wait_bound
+            while self._cli_in_flight:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise UpgradeGateError(
+                        "timed out waiting for in-flight agc list poll to finish "
+                        f"within {wait_bound:.1f}s before upgrading client wheel"
+                    )
+                self._condition.wait(timeout=remaining)
         try:
             yield
         finally:
-            with self._lock:
+            with self._condition:
                 self._cli_paused = False
+                self._condition.notify_all()
 
-    def wait_for_polls(self, minimum_total: int, *, timeout: float = 15.0) -> None:
+    def wait_for_polls(self, minimum_total: int, *, timeout: float = 30.0) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            has_failure = False
             with self._lock:
-                if self.total_polls >= minimum_total:
+                if self.fatal_errors or self.unexpected_errors:
+                    has_failure = True
+                elif self.total_polls >= minimum_total:
                     return
+            if has_failure:
+                self.assert_clean(require_post_upgrade=False)
             time.sleep(0.02)
         raise UpgradeGateError(
             f"concurrent poller did not complete {minimum_total} polls within {timeout:.1f}s"
         )
 
+    def wait_for_post_upgrade_successes(
+        self,
+        minimum_per_source: int = 2,
+        *,
+        timeout: float = 30.0,
+    ) -> None:
+        """Wait for fresh post-upgrade successes on both ``agcoord-broker`` and ``agc``."""
+        required_sources = ("agcoord-broker-inspect", "agc-list")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            has_failure = False
+            with self._lock:
+                if (
+                    self.fatal_errors
+                    or self.unexpected_errors
+                    or self.post_upgrade_failures
+                ):
+                    has_failure = True
+                elif all(
+                    self.post_upgrade_successes[src] >= minimum_per_source
+                    for src in required_sources
+                ):
+                    return
+            if has_failure:
+                self.assert_clean(
+                    require_post_upgrade=True,
+                    minimum_post_upgrade_per_source=minimum_per_source,
+                )
+            time.sleep(0.02)
+        with self._lock:
+            observed = dict(self.post_upgrade_successes)
+        raise UpgradeGateError(
+            f"concurrent poller did not observe {minimum_per_source} post-upgrade "
+            f"successes per source within {timeout:.1f}s (observed={observed!r})"
+        )
+
     def _poll_once(self, source: str, command: Sequence[str], env: Mapping[str, str]) -> None:
+        with self._lock:
+            observed_phase = self._phase
+
+        timed_out = False
         try:
             completed = self._runner(
                 list(command),
@@ -632,40 +767,102 @@ class ConcurrentUpgradePoller:
             returncode = completed.returncode
             stdout = completed.stdout or ""
             stderr = completed.stderr or ""
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
             returncode = 124
-            stdout = ""
-            stderr = '{"code":"broker-probe-timeout","message":"native broker probe deadline expired"}'
+            stdout = _decode_timeout_stream(exc.stdout)
+            stderr = _decode_timeout_stream(exc.stderr)
         except FileNotFoundError as exc:
             returncode = 127
             stdout = ""
             stderr = str(exc)
 
-        kind, detail = classify_poller_failure(
-            source=source,
-            returncode=returncode,
-            stdout=stdout,
-            stderr=stderr,
-        )
+        with self._lock:
+            # If the main thread advanced from pre-upgrade to cutover while a poll was
+            # in flight, allow cutover rules; if the poll started AFTER post-upgrade was
+            # entered, keep strict post-upgrade enforcement.
+            effective_phase = (
+                "cutover"
+                if (observed_phase == "pre-upgrade" and self._phase == "cutover")
+                else observed_phase
+            )
+
+        if timed_out:
+            kind = "fatal"
+            detail = (
+                f"{source}: command-timeout after {self._command_timeout:g}s "
+                f"(phase={effective_phase})"
+            )
+        else:
+            kind, detail = classify_poller_failure(
+                source=source,
+                returncode=returncode,
+                stdout=stdout,
+                stderr=stderr,
+                phase=effective_phase,
+            )
+
         record = {
             "source": source,
+            "phase": effective_phase,
             "returncode": returncode,
             "detail": detail,
             "stdout": stdout[-2048:],
             "stderr": stderr[-2048:],
         }
+
+        now = self._clock()
         with self._lock:
             self.total_polls += 1
+            if kind == "transient-owner-metadata":
+                self._consecutive_owner_metadata_invalid += 1
+                if self._owner_metadata_invalid_since is None:
+                    self._owner_metadata_invalid_since = now
+                elapsed = now - self._owner_metadata_invalid_since
+                if (
+                    self._consecutive_owner_metadata_invalid
+                    > self._max_owner_metadata_consecutive
+                    or elapsed > self._max_owner_metadata_seconds
+                ):
+                    capped_record = {
+                        **record,
+                        "detail": (
+                            f"{detail} exceeded cutover cap "
+                            f"({self._consecutive_owner_metadata_invalid} consecutive "
+                            f"over {elapsed:.2f}s)"
+                        ),
+                    }
+                    self.fatal_errors.append(capped_record)
+                else:
+                    self.transient_counts[detail] += 1
+                    if len(self.transient_samples) < 25:
+                        self.transient_samples.append(record)
+                return
+
+            if source == "agcoord-broker-inspect":
+                self._consecutive_owner_metadata_invalid = 0
+                self._owner_metadata_invalid_since = None
+
             if kind == "ok":
                 self.successful_polls += 1
+                if effective_phase == "pre-upgrade":
+                    self.pre_upgrade_successes[source] += 1
+                elif effective_phase == "post-upgrade":
+                    self.post_upgrade_successes[source] += 1
             elif kind == "transient":
                 self.transient_counts[detail] += 1
                 if len(self.transient_samples) < 25:
                     self.transient_samples.append(record)
+                if effective_phase == "post-upgrade":
+                    self.post_upgrade_failures.append(record)
             elif kind == "fatal":
                 self.fatal_errors.append(record)
+                if effective_phase == "post-upgrade":
+                    self.post_upgrade_failures.append(record)
             else:
                 self.unexpected_errors.append(record)
+                if effective_phase == "post-upgrade":
+                    self.post_upgrade_failures.append(record)
 
     def _loop(self) -> None:
         clean_broker_env = {"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
@@ -680,9 +877,30 @@ class ConcurrentUpgradePoller:
                 ],
                 clean_broker_env,
             )
-            with self._lock:
-                cli_paused = self._cli_paused
-            if cli_paused:
+            if self._stop_event.is_set():
+                break
+            with self._condition:
+                use_cli = not self._cli_paused
+                if use_cli:
+                    self._cli_in_flight = True
+            if use_cli:
+                try:
+                    self._poll_once(
+                        "agc-list",
+                        [
+                            str(self._agc_path),
+                            "--state-dir",
+                            str(self._state_dir),
+                            "--json",
+                            "list",
+                        ],
+                        self._client_env,
+                    )
+                finally:
+                    with self._condition:
+                        self._cli_in_flight = False
+                        self._condition.notify_all()
+            else:
                 self._poll_once(
                     "agcoord-broker-snapshot",
                     [
@@ -693,25 +911,18 @@ class ConcurrentUpgradePoller:
                     ],
                     clean_broker_env,
                 )
-            else:
-                self._poll_once(
-                    "agc-list",
-                    [
-                        str(self._agc_path),
-                        "--state-dir",
-                        str(self._state_dir),
-                        "--json",
-                        "list",
-                    ],
-                    self._client_env,
-                )
             self._stop_event.wait(self._interval)
 
     def summary(self) -> dict[str, Any]:
         with self._lock:
             return {
+                "phase": self._phase,
                 "total_polls": self.total_polls,
                 "successful_polls": self.successful_polls,
+                "pre_upgrade_successes": dict(sorted(self.pre_upgrade_successes.items())),
+                "post_upgrade_successes": dict(sorted(self.post_upgrade_successes.items())),
+                "post_upgrade_failure_count": len(self.post_upgrade_failures),
+                "post_upgrade_failures": list(self.post_upgrade_failures),
                 "transient_counts": dict(sorted(self.transient_counts.items())),
                 "transient_samples": list(self.transient_samples),
                 "fatal_error_count": len(self.fatal_errors),
@@ -720,12 +931,17 @@ class ConcurrentUpgradePoller:
                 "unexpected_errors": list(self.unexpected_errors),
             }
 
-    def assert_clean(self) -> dict[str, Any]:
+    def assert_clean(
+        self,
+        *,
+        require_post_upgrade: bool = True,
+        minimum_post_upgrade_per_source: int = 2,
+    ) -> dict[str, Any]:
         report = self.summary()
         if report["fatal_errors"]:
             first = report["fatal_errors"][0]
             raise UpgradeGateError(
-                "concurrent upgrade poller observed database/schema failure during "
+                "concurrent upgrade poller observed fatal/database failure during "
                 f"upgrade ({report['fatal_error_count']} fatal): {first['detail']}"
             )
         if report["unexpected_errors"]:
@@ -734,10 +950,25 @@ class ConcurrentUpgradePoller:
                 "concurrent upgrade poller observed unexpected error during "
                 f"upgrade ({report['unexpected_error_count']} unexpected): {first['detail']}"
             )
+        if report["post_upgrade_failures"]:
+            first = report["post_upgrade_failures"][0]
+            raise UpgradeGateError(
+                "concurrent upgrade poller observed failure after host upgrade completed "
+                f"({report['post_upgrade_failure_count']} post-upgrade): {first['detail']}"
+            )
         if report["successful_polls"] <= 0:
             raise UpgradeGateError(
                 "concurrent upgrade poller recorded zero successful polls"
             )
+        if require_post_upgrade:
+            for required_source in ("agcoord-broker-inspect", "agc-list"):
+                observed = report["post_upgrade_successes"].get(required_source, 0)
+                if observed < minimum_post_upgrade_per_source:
+                    raise UpgradeGateError(
+                        f"concurrent upgrade poller recorded only {observed} post-upgrade "
+                        f"successes for {required_source} "
+                        f"(expected >= {minimum_post_upgrade_per_source})"
+                    )
         return report
 
 
@@ -793,6 +1024,8 @@ def _sha256(path: Path) -> str:
 
 def _verify_sidecar(path: Path) -> None:
     sidecar = path.with_name(f"{path.name}.sha256")
+    if sidecar.is_symlink() or not sidecar.is_file():
+        raise UpgradeGateError(f"checksum sidecar is missing or a symlink: {sidecar}")
     raw = sidecar.read_text(encoding="ascii")
     matched = SIDECAR_LINE_RE.fullmatch(raw)
     if matched is None or matched.group(2) != path.name:
@@ -864,7 +1097,7 @@ def _run_with_retries(
 
 def inspect_candidate_wheel(wheel_path: Path) -> tuple[str, dict[str, Any]]:
     """Read the candidate wheel's package version and shipped native_host_pin.json."""
-    if not wheel_path.is_file() or wheel_path.is_symlink():
+    if wheel_path.is_symlink() or not wheel_path.is_file():
         raise UpgradeGateError(f"candidate wheel is not a regular file: {wheel_path}")
     with zipfile.ZipFile(wheel_path) as archive:
         names = archive.namelist()
@@ -902,16 +1135,37 @@ def inspect_candidate_wheel(wheel_path: Path) -> tuple[str, dict[str, Any]]:
 
 
 def _select_candidate_wheel(python_dir: Path) -> Path:
+    if python_dir.is_symlink() or not python_dir.is_dir():
+        raise UpgradeGateError(f"Python artifact directory is not real: {python_dir}")
     wheels = sorted(python_dir.glob("agcoord-*.whl"))
     if len(wheels) != 1:
         raise UpgradeGateError(
             f"expected exactly one agcoord wheel in {python_dir}, found {[w.name for w in wheels]}"
         )
-    return wheels[0].resolve()
+    raw_wheel = wheels[0]
+    if raw_wheel.is_symlink() or not raw_wheel.is_file():
+        raise UpgradeGateError(
+            f"candidate wheel must be a regular file, not a symlink: {raw_wheel}"
+        )
+    return raw_wheel.resolve()
+
+
+def _select_candidate_native_broker(native_dir: Path) -> Path:
+    if native_dir.is_symlink() or not native_dir.is_dir():
+        raise UpgradeGateError(f"native artifact directory is not real: {native_dir}")
+    raw_broker = native_dir / NATIVE_BROKER_NAME
+    if raw_broker.is_symlink() or not raw_broker.is_file():
+        raise UpgradeGateError(
+            f"candidate native broker is missing or a symlink: {raw_broker}"
+        )
+    _verify_sidecar(raw_broker)
+    return raw_broker.resolve()
 
 
 def _stage_owner_only_host_bundle(host_dir: Path, destination: Path) -> tuple[Path, Path]:
     """Copy the transported host bundle into an owner-only 0700 directory and verify it."""
+    if host_dir.is_symlink() or not host_dir.is_dir():
+        raise UpgradeGateError(f"host artifact directory is not real: {host_dir}")
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     os.chmod(destination, 0o700)
     required = [
@@ -921,8 +1175,8 @@ def _stage_owner_only_host_bundle(host_dir: Path, destination: Path) -> tuple[Pa
     ]
     for name in required:
         source = host_dir / name
-        if not source.is_file() or source.is_symlink():
-            raise UpgradeGateError(f"missing host bundle file: {source}")
+        if source.is_symlink() or not source.is_file():
+            raise UpgradeGateError(f"missing or symlinked host bundle file: {source}")
         target = destination / name
         shutil.copyfile(source, target)
         os.chmod(target, 0o755 if name in HOST_HELPERS else 0o644)
@@ -950,7 +1204,12 @@ def _base_clean_env(*, runtime_dir: Path) -> dict[str, str]:
     return env
 
 
-def _venv_env(venv_dir: Path, base_env: Mapping[str, str], *, extra_bin: Path | None = None) -> dict[str, str]:
+def _venv_env(
+    venv_dir: Path,
+    base_env: Mapping[str, str],
+    *,
+    extra_bin: Path | None = None,
+) -> dict[str, str]:
     env = dict(base_env)
     bin_entries = [str(venv_dir / "bin")]
     if extra_bin is not None:
@@ -1017,7 +1276,11 @@ def _prepare_ubuntu_host_environment() -> tuple[dict[str, str], Path, str, bool]
         )
     cgroup_root = f"/sys/fs/cgroup{user_cgroup}/app.slice/agcoord-broker.service"
     controllers_file = Path(cgroup_root).parent / "cgroup.controllers"
-    delegated = set(controllers_file.read_text(encoding="utf-8").split()) if controllers_file.is_file() else set()
+    delegated = (
+        set(controllers_file.read_text(encoding="utf-8").split())
+        if controllers_file.is_file()
+        else set()
+    )
     if "memory" not in delegated or "cpu" not in delegated:
         raise UpgradeGateError(
             f"expected cpu and memory cgroup v2 controllers delegated at {controllers_file}, "
@@ -1083,7 +1346,9 @@ def _write_managed_host_config(state_dir: Path, cgroup_root: str) -> dict[str, A
         },
     }
     config_file = state_dir / "config.json"
-    config_file.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    config_file.write_text(
+        json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     os.chmod(config_file, 0o600)
     return document
 
@@ -1128,7 +1393,9 @@ def _clear_installed_pin_in_venv(venv_python: Path, env: Mapping[str, str]) -> N
     pin_file = Path(location)
     document = json.loads(pin_file.read_text(encoding="utf-8"))
     document["broker_sha256"] = None
-    pin_file.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    pin_file.write_text(
+        json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
 def _snapshot_run_ids(snapshot: Mapping[str, Any]) -> set[str]:
@@ -1142,16 +1409,99 @@ def _snapshot_run_ids(snapshot: Mapping[str, Any]) -> set[str]:
     return run_ids
 
 
+def _run_admitted_job(
+    venv_agc: Path,
+    arguments: Sequence[str | os.PathLike[str]],
+    *,
+    env: Mapping[str, str],
+    subject: str,
+    evidence: dict[str, Any],
+    expected_status: str = "passed",
+    expected_exit_status: int | None = None,
+) -> dict[str, Any]:
+    """Run one ``agc --json run`` job and capture ``agc log`` diagnostics if it fails."""
+    completed = _run_command(
+        [venv_agc, "--json", "run", *arguments],
+        env=env,
+        allow_failure=True,
+    )
+    receipt: dict[str, Any] | None = None
+    stdout_stripped = (completed.stdout or "").strip()
+    if stdout_stripped.startswith("{"):
+        try:
+            parsed = json.loads(stdout_stripped)
+            if isinstance(parsed, dict):
+                receipt = parsed
+        except json.JSONDecodeError:
+            receipt = None
+
+    status_ok = (
+        receipt is not None
+        and receipt.get("status") == expected_status
+        and (
+            expected_exit_status is None
+            or receipt.get("exit_status") == expected_exit_status
+        )
+    )
+    exit_ok = (completed.returncode == 0) if expected_status == "passed" else True
+    if status_ok and exit_ok:
+        assert receipt is not None
+        return receipt
+
+    run_id = receipt.get("run_id") if isinstance(receipt, dict) else None
+    job_log = ""
+    if isinstance(run_id, str) and run_id:
+        log_result = _run_command(
+            [venv_agc, "log", run_id],
+            env=env,
+            allow_failure=True,
+        )
+        job_log = (log_result.stdout or "") + (log_result.stderr or "")
+        evidence["failed_job"] = {
+            "subject": subject,
+            "run_id": run_id,
+            "log": job_log[-8192:],
+        }
+        if job_log:
+            print(
+                f"--- admitted job log ({subject}, {run_id}) ---\n{job_log}",
+                file=sys.stderr,
+            )
+    raise UpgradeGateError(
+        f"{subject} failed (cli exit {completed.returncode}, "
+        f"expected status={expected_status!r}):\n"
+        f"stdout={completed.stdout}\nstderr={completed.stderr}\nlog={job_log}"
+    )
+
+
 def _emit_host_diagnostics(env: Mapping[str, str]) -> None:
     for diag_cmd in (
         ["systemctl", "--user", "--no-pager", "status", SERVICE_NAME],
         ["journalctl", "--user", "--unit", SERVICE_NAME, "-n", "200", "--no-pager"],
+        ["sudo", "aa-status"],
     ):
         result = _run_command(diag_cmd, env=env, allow_failure=True)
         if result.stdout or result.stderr:
             print(
                 f"--- diagnostic: {' '.join(diag_cmd)} ---\n"
                 f"{result.stdout}{result.stderr}",
+                file=sys.stderr,
+            )
+    dmesg_result = _run_command(
+        ["sudo", "journalctl", "--dmesg", "-n", "300", "--no-pager"],
+        env=env,
+        allow_failure=True,
+    )
+    if dmesg_result.stdout:
+        denials = [
+            line
+            for line in dmesg_result.stdout.splitlines()
+            if re.search(r"apparmor|agcoord|bwrap", line, re.IGNORECASE)
+        ]
+        if denials:
+            print(
+                "--- diagnostic: kernel dmesg (apparmor/agcoord/bwrap) ---\n"
+                + "\n".join(denials[-100:]),
                 file=sys.stderr,
             )
 
@@ -1189,8 +1539,8 @@ def run_upgrade_gate(
         "stage": "validate-candidate-artifacts",
         "repository": repository,
         "tag": tag,
+        "require_pin": bool(tag is not None or require_pin),
     }
-    poller: ConcurrentUpgradePoller | None = None
     host_env: dict[str, str] | None = None
 
     try:
@@ -1200,10 +1550,7 @@ def run_upgrade_gate(
             raise UpgradeGateError(
                 f"tag {tag!r} does not match candidate wheel version {candidate_version!r}"
             )
-        native_broker = (native_dir / NATIVE_BROKER_NAME).resolve()
-        if not native_broker.is_file() or native_broker.is_symlink():
-            raise UpgradeGateError(f"missing candidate native broker: {native_broker}")
-        _verify_sidecar(native_broker)
+        native_broker = _select_candidate_native_broker(native_dir)
         built_broker_sha256 = _sha256(native_broker)
         candidate_identity = json.loads(
             _run_command(
@@ -1240,103 +1587,105 @@ def run_upgrade_gate(
         with tempfile.TemporaryDirectory(prefix="agcoord-release-upgrade-") as raw_scratch:
             scratch = Path(raw_scratch).resolve()
             os.chmod(scratch, 0o755)
-            staged_package, staged_probe = _stage_owner_only_host_bundle(
-                host_dir, scratch / "candidate-host-bundle"
-            )
-            plan = plan_upgrade_sequence(
-                previous_version=resolved_previous,
-                candidate_version=candidate_version,
-                wheel_path=wheel_path,
-                package_path=staged_package,
-                built_broker_sha256=built_broker_sha256,
-                wheel_pin=wheel_pin,
-                require_pin=(tag is not None or require_pin),
-            )
-            evidence["crosses_release_line"] = plan.crosses_release_line
-            evidence["pre_drain_with_outgoing_client"] = (
-                plan.pre_drain_with_outgoing_client
-            )
-            evidence["install_previous_enable_bwrap"] = (
-                plan.install_previous_enable_bwrap
-            )
-            evidence["pin_mode"] = plan.pin_mode
-            evidence["planned_steps"] = list(plan.steps)
-
-            _write_managed_host_config(state_dir, cgroup_root)
-
-            evidence["stage"] = "install-previous-release"
-            client_venv = scratch / "client-venv"
-            _run_command([python, "-m", "venv", client_venv], env=host_env)
-            venv_python = client_venv / "bin/python"
-            venv_pip = client_venv / "bin/pip"
-            venv_agc = client_venv / "bin/agc"
-
-            fake_docker_bin = scratch / "fake-docker-bin"
-            fake_docker_bin.mkdir(mode=0o755)
-            fake_docker = fake_docker_bin / "docker"
-            fake_docker.write_text(LOCAL_IMAGE_FAKE_DOCKER, encoding="utf-8")
-            os.chmod(fake_docker, 0o755)
-
-            client_env = _venv_env(client_venv, host_env, extra_bin=fake_docker_bin)
-
-            _run_with_retries(
-                [
-                    venv_pip,
-                    "install",
-                    "--disable-pip-version-check",
-                    f"agcoord=={resolved_previous}",
-                ],
-                subject=f"pip install agcoord=={resolved_previous}",
-                env=client_env,
-            )
-            old_version_out = _run_command(
-                [venv_agc, "--version"], env=client_env
-            ).stdout.strip()
-            if old_version_out != f"agc {resolved_previous}":
-                raise UpgradeGateError(
-                    f"installed previous client reported {old_version_out!r}, "
-                    f"expected 'agc {resolved_previous}'"
+            poller: ConcurrentUpgradePoller | None = None
+            try:
+                staged_package, staged_probe = _stage_owner_only_host_bundle(
+                    host_dir, scratch / "candidate-host-bundle"
                 )
-
-            work_repo = _init_probe_git_repo(scratch / "work-repo", local_image=False)
-            local_img_repo = _init_probe_git_repo(
-                scratch / "local-image-repo", local_image=True
-            )
-
-            def retry_download_only(completed: subprocess.CompletedProcess[str]) -> bool:
-                code, _ = _extract_json_refusal(completed.stderr, completed.stdout)
-                return code == "native-host-download-failed"
-
-            install_completed = _run_with_retries(
-                [venv_agc, *plan.host_install_args],
-                subject=f"agc host install --download ({resolved_previous})",
-                env=client_env,
-                cwd=work_repo,
-                retry_predicate=retry_download_only,
-            )
-            install_receipt = json.loads(install_completed.stdout)
-            if (
-                install_receipt.get("state") != "complete"
-                or install_receipt.get("version") != resolved_previous
-            ):
-                raise UpgradeGateError(
-                    f"previous release host install did not complete cleanly: {install_receipt!r}"
+                plan = plan_upgrade_sequence(
+                    previous_version=resolved_previous,
+                    candidate_version=candidate_version,
+                    wheel_path=wheel_path,
+                    package_path=staged_package,
+                    built_broker_sha256=built_broker_sha256,
+                    wheel_pin=wheel_pin,
+                    require_pin=(tag is not None or require_pin),
                 )
-            evidence["previous_install_receipt"] = {
-                "version": install_receipt["version"],
-                "proof_run_id": install_receipt.get("proof_run_id"),
-                "local_image_bwrap": install_receipt.get("local_image_bwrap"),
-            }
+                evidence["crosses_release_line"] = plan.crosses_release_line
+                evidence["pre_drain_with_outgoing_client"] = (
+                    plan.pre_drain_with_outgoing_client
+                )
+                evidence["install_previous_enable_bwrap"] = (
+                    plan.install_previous_enable_bwrap
+                )
+                evidence["pin_mode"] = plan.pin_mode
+                evidence["planned_steps"] = list(plan.steps)
 
-            evidence["stage"] = "populate-pre-upgrade-spool"
-            pre_upgrade_run_ids: list[str] = [install_receipt["proof_run_id"]]
+                _write_managed_host_config(state_dir, cgroup_root)
 
-            pass_one = json.loads(
-                _run_command(
+                evidence["stage"] = "install-previous-release"
+                client_venv = scratch / "client-venv"
+                _run_command([python, "-m", "venv", client_venv], env=host_env)
+                venv_python = client_venv / "bin/python"
+                venv_pip = client_venv / "bin/pip"
+                venv_agc = client_venv / "bin/agc"
+
+                fake_docker_bin = scratch / "fake-docker-bin"
+                fake_docker_bin.mkdir(mode=0o755)
+                fake_docker = fake_docker_bin / "docker"
+                fake_docker.write_text(LOCAL_IMAGE_FAKE_DOCKER, encoding="utf-8")
+                os.chmod(fake_docker, 0o755)
+
+                client_env = _venv_env(client_venv, host_env, extra_bin=fake_docker_bin)
+
+                _run_with_retries(
                     [
-                        venv_agc,
-                        "--json",
-                        "run",
+                        venv_pip,
+                        "install",
+                        "--disable-pip-version-check",
+                        f"agcoord=={resolved_previous}",
+                    ],
+                    subject=f"pip install agcoord=={resolved_previous}",
+                    env=client_env,
+                )
+                old_version_out = _run_command(
+                    [venv_agc, "--version"], env=client_env
+                ).stdout.strip()
+                if old_version_out != f"agc {resolved_previous}":
+                    raise UpgradeGateError(
+                        f"installed previous client reported {old_version_out!r}, "
+                        f"expected 'agc {resolved_previous}'"
+                    )
+
+                work_repo = _init_probe_git_repo(scratch / "work-repo", local_image=False)
+                local_img_repo = _init_probe_git_repo(
+                    scratch / "local-image-repo", local_image=True
+                )
+
+                def retry_download_only(
+                    completed: subprocess.CompletedProcess[str],
+                ) -> bool:
+                    code, _ = _extract_json_refusal(completed.stderr, completed.stdout)
+                    return code == "native-host-download-failed"
+
+                install_completed = _run_with_retries(
+                    [venv_agc, *plan.host_install_args],
+                    subject=f"agc host install --download ({resolved_previous})",
+                    env=client_env,
+                    cwd=work_repo,
+                    retry_predicate=retry_download_only,
+                )
+                install_receipt = json.loads(install_completed.stdout)
+                if (
+                    install_receipt.get("state") != "complete"
+                    or install_receipt.get("version") != resolved_previous
+                ):
+                    raise UpgradeGateError(
+                        "previous release host install did not complete cleanly: "
+                        f"{install_receipt!r}"
+                    )
+                evidence["previous_install_receipt"] = {
+                    "version": install_receipt["version"],
+                    "proof_run_id": install_receipt.get("proof_run_id"),
+                    "local_image_bwrap": install_receipt.get("local_image_bwrap"),
+                }
+
+                evidence["stage"] = "populate-pre-upgrade-spool"
+                pre_upgrade_run_ids: list[str] = [install_receipt["proof_run_id"]]
+
+                pass_one = _run_admitted_job(
+                    venv_agc,
+                    [
                         "--checkout",
                         work_repo,
                         "--label",
@@ -1349,18 +1698,14 @@ def run_upgrade_gate(
                         'printf "pre-upgrade-pass-1\\n"',
                     ],
                     env=client_env,
-                ).stdout
-            )
-            if pass_one.get("status") != "passed":
-                raise UpgradeGateError(f"pre-upgrade job 1 failed: {pass_one!r}")
-            pre_upgrade_run_ids.append(pass_one["run_id"])
+                    subject="pre-upgrade native pass",
+                    evidence=evidence,
+                )
+                pre_upgrade_run_ids.append(pass_one["run_id"])
 
-            scratch_job = json.loads(
-                _run_command(
+                scratch_job = _run_admitted_job(
+                    venv_agc,
                     [
-                        venv_agc,
-                        "--json",
-                        "run",
                         "--checkout",
                         work_repo,
                         "--label",
@@ -1379,18 +1724,14 @@ def run_upgrade_gate(
                         'printf "pre-upgrade-scratch" > "$TMPDIR/item" && test -s "$TMPDIR/item"',
                     ],
                     env=client_env,
-                ).stdout
-            )
-            if scratch_job.get("status") != "passed":
-                raise UpgradeGateError(f"pre-upgrade scratch job failed: {scratch_job!r}")
-            pre_upgrade_run_ids.append(scratch_job["run_id"])
+                    subject="pre-upgrade scratch pass",
+                    evidence=evidence,
+                )
+                pre_upgrade_run_ids.append(scratch_job["run_id"])
 
-            failed_job = json.loads(
-                _run_command(
+                failed_job = _run_admitted_job(
+                    venv_agc,
                     [
-                        venv_agc,
-                        "--json",
-                        "run",
                         "--checkout",
                         work_repo,
                         "--label",
@@ -1403,22 +1744,17 @@ def run_upgrade_gate(
                         'printf "intentional pre-upgrade failure\\n" >&2; exit 7',
                     ],
                     env=client_env,
-                    allow_failure=True,
-                ).stdout
-            )
-            if failed_job.get("status") != "failed" or failed_job.get("exit_status") != 7:
-                raise UpgradeGateError(
-                    f"pre-upgrade intentional failure job returned unexpected receipt: {failed_job!r}"
+                    subject="pre-upgrade intentional failure",
+                    evidence=evidence,
+                    expected_status="failed",
+                    expected_exit_status=7,
                 )
-            pre_upgrade_run_ids.append(failed_job["run_id"])
+                pre_upgrade_run_ids.append(failed_job["run_id"])
 
-            if plan.install_previous_enable_bwrap:
-                pre_img_job = json.loads(
-                    _run_command(
+                if plan.install_previous_enable_bwrap:
+                    pre_img_job = _run_admitted_job(
+                        venv_agc,
                         [
-                            venv_agc,
-                            "--json",
-                            "run",
                             "--checkout",
                             local_img_repo,
                             "--local-image",
@@ -1432,155 +1768,161 @@ def run_upgrade_gate(
                             "/usr/bin/bwrap --unshare-user --ro-bind / / /bin/true",
                         ],
                         env=client_env,
+                        subject="pre-upgrade local-image bwrap",
+                        evidence=evidence,
+                    )
+                    pre_upgrade_run_ids.append(pre_img_job["run_id"])
+
+                pre_snapshot = json.loads(
+                    _run_command([venv_agc, "--json", "list"], env=client_env).stdout
+                )
+                missing_before = sorted(
+                    set(pre_upgrade_run_ids) - _snapshot_run_ids(pre_snapshot)
+                )
+                if missing_before:
+                    raise UpgradeGateError(
+                        f"pre-upgrade run IDs missing from initial snapshot: {missing_before}"
+                    )
+                evidence["pre_upgrade_run_ids"] = pre_upgrade_run_ids
+
+                evidence["stage"] = "upgrade-under-concurrent-polling"
+                poller = ConcurrentUpgradePoller(
+                    agc_path=venv_agc,
+                    broker_path=INSTALLED_BROKER,
+                    state_dir=state_dir,
+                    client_env=client_env,
+                    phase="pre-upgrade",
+                )
+                poller.start()
+                poller.wait_for_polls(4)
+                poller.set_phase("cutover")
+
+                def run_agc_json(arguments: Sequence[str]) -> dict[str, Any]:
+                    completed = _run_command(
+                        [venv_agc, *arguments],
+                        env=client_env,
+                        cwd=work_repo,
+                        timeout=600.0,
+                    )
+                    return json.loads(completed.stdout)
+
+                def install_wheel(selected_wheel: Path, selected_pin_mode: str) -> None:
+                    _run_command(
+                        [
+                            venv_pip,
+                            "install",
+                            "--disable-pip-version-check",
+                            "--upgrade",
+                            "--force-reinstall",
+                            "--no-deps",
+                            selected_wheel,
+                        ],
+                        env=client_env,
+                    )
+                    _run_command(
+                        [
+                            venv_pip,
+                            "install",
+                            "--disable-pip-version-check",
+                            selected_wheel,
+                        ],
+                        env=client_env,
+                    )
+                    if selected_pin_mode == "untagged-unpin-and-supplied-sha256":
+                        _clear_installed_pin_in_venv(venv_python, client_env)
+                    upgraded_ver = _run_command(
+                        [venv_agc, "--version"], env=client_env
+                    ).stdout.strip()
+                    if upgraded_ver != f"agc {candidate_version}":
+                        raise UpgradeGateError(
+                            f"upgraded client reported {upgraded_ver!r}, "
+                            f"expected 'agc {candidate_version}'"
+                        )
+
+                execution = execute_upgrade_plan(
+                    plan,
+                    run_old_agc=run_agc_json,
+                    install_candidate_wheel=install_wheel,
+                    run_new_agc=run_agc_json,
+                    pause_cli_poller=poller.pause_cli,
+                )
+                poller.set_phase("post-upgrade")
+                evidence["executed_steps"] = execution["steps"]
+                evidence["upgrade_drain_id"] = execution["upgrade_receipt"].get(
+                    "drain_id"
+                )
+                evidence["upgrade_proof_run_id"] = execution["upgrade_receipt"].get(
+                    "proof_run_id"
+                )
+
+                evidence["stage"] = "verify-post-upgrade-host"
+                _run_command(
+                    ["systemctl", "--user", "is-active", "--quiet", SERVICE_NAME],
+                    env=host_env,
+                )
+                installed_identity = json.loads(
+                    _run_command(
+                        [INSTALLED_BROKER, "identity", "--json"],
+                        env={"LC_ALL": "C"},
                     ).stdout
                 )
-                if pre_img_job.get("status") != "passed":
+                if installed_identity != candidate_identity:
                     raise UpgradeGateError(
-                        f"pre-upgrade local-image job failed: {pre_img_job!r}"
+                        f"installed broker identity {installed_identity!r} does not match "
+                        f"candidate identity {candidate_identity!r}"
                     )
-                pre_upgrade_run_ids.append(pre_img_job["run_id"])
-
-            pre_snapshot = json.loads(
-                _run_command([venv_agc, "--json", "list"], env=client_env).stdout
-            )
-            missing_before = sorted(
-                set(pre_upgrade_run_ids) - _snapshot_run_ids(pre_snapshot)
-            )
-            if missing_before:
-                raise UpgradeGateError(
-                    f"pre-upgrade run IDs missing from initial snapshot: {missing_before}"
-                )
-            evidence["pre_upgrade_run_ids"] = pre_upgrade_run_ids
-
-            evidence["stage"] = "upgrade-under-concurrent-polling"
-            poller = ConcurrentUpgradePoller(
-                agc_path=venv_agc,
-                broker_path=INSTALLED_BROKER,
-                state_dir=state_dir,
-                client_env=client_env,
-            )
-            poller.start()
-            poller.wait_for_polls(4)
-
-            def run_agc_json(arguments: Sequence[str]) -> dict[str, Any]:
-                completed = _run_command(
-                    [venv_agc, *arguments],
-                    env=client_env,
-                    cwd=work_repo,
-                    timeout=600.0,
-                )
-                return json.loads(completed.stdout)
-
-            def install_wheel(selected_wheel: Path, selected_pin_mode: str) -> None:
-                _run_command(
-                    [
-                        venv_pip,
-                        "install",
-                        "--disable-pip-version-check",
-                        "--upgrade",
-                        "--force-reinstall",
-                        "--no-deps",
-                        selected_wheel,
-                    ],
-                    env=client_env,
-                )
-                _run_command(
-                    [venv_pip, "install", "--disable-pip-version-check", selected_wheel],
-                    env=client_env,
-                )
-                if selected_pin_mode == "untagged-unpin-and-supplied-sha256":
-                    _clear_installed_pin_in_venv(venv_python, client_env)
-                upgraded_ver = _run_command(
-                    [venv_agc, "--version"], env=client_env
-                ).stdout.strip()
-                if upgraded_ver != f"agc {candidate_version}":
+                installed_sha256 = _sha256(INSTALLED_BROKER)
+                if installed_sha256 != built_broker_sha256:
                     raise UpgradeGateError(
-                        f"upgraded client reported {upgraded_ver!r}, "
-                        f"expected 'agc {candidate_version}'"
+                        f"installed broker sha256 {installed_sha256} does not match "
+                        f"candidate sha256 {built_broker_sha256}"
                     )
 
-            execution = execute_upgrade_plan(
-                plan,
-                run_old_agc=run_agc_json,
-                install_candidate_wheel=install_wheel,
-                run_new_agc=run_agc_json,
-                pause_cli_poller=poller.pause_cli,
-            )
-            evidence["executed_steps"] = execution["steps"]
-            evidence["upgrade_drain_id"] = execution["upgrade_receipt"].get("drain_id")
-            evidence["upgrade_proof_run_id"] = execution["upgrade_receipt"].get(
-                "proof_run_id"
-            )
-
-            evidence["stage"] = "verify-post-upgrade-host"
-            _run_command(
-                ["systemctl", "--user", "is-active", "--quiet", SERVICE_NAME],
-                env=host_env,
-            )
-            installed_identity = json.loads(
-                _run_command(
-                    [INSTALLED_BROKER, "identity", "--json"],
-                    env={"LC_ALL": "C"},
-                ).stdout
-            )
-            if installed_identity != candidate_identity:
-                raise UpgradeGateError(
-                    f"installed broker identity {installed_identity!r} does not match "
-                    f"candidate identity {candidate_identity!r}"
+                post_snapshot = json.loads(
+                    _run_command(
+                        [venv_agc, "--json", "list", "--limit", "100"],
+                        env=client_env,
+                    ).stdout
                 )
-            installed_sha256 = _sha256(INSTALLED_BROKER)
-            if installed_sha256 != built_broker_sha256:
-                raise UpgradeGateError(
-                    f"installed broker sha256 {installed_sha256} does not match "
-                    f"candidate sha256 {built_broker_sha256}"
+                if post_snapshot.get("maintenance") is not None:
+                    raise UpgradeGateError(
+                        "post-upgrade coordinator still has maintenance active: "
+                        f"{post_snapshot.get('maintenance')!r}"
+                    )
+                if post_snapshot.get("broker_pid") is None:
+                    raise UpgradeGateError("post-upgrade snapshot reported broker_pid=None")
+                local_caps = post_snapshot.get("local_runtime", {}).get("capabilities", [])
+                if "bwrap" not in local_caps:
+                    raise UpgradeGateError(
+                        f"post-upgrade local_runtime.capabilities {local_caps!r} "
+                        "is missing 'bwrap'"
+                    )
+                local_image_caps = post_snapshot.get("local_image_capabilities", [])
+                if "bwrap" not in local_image_caps:
+                    raise UpgradeGateError(
+                        f"post-upgrade local_image_capabilities {local_image_caps!r} "
+                        "is missing 'bwrap'"
+                    )
+                missing_after = sorted(
+                    set(pre_upgrade_run_ids) - _snapshot_run_ids(post_snapshot)
                 )
-
-            post_snapshot = json.loads(
-                _run_command(
-                    [venv_agc, "--json", "list", "--limit", "100"],
+                if missing_after:
+                    raise UpgradeGateError(
+                        f"pre-upgrade run IDs lost across upgrade: {missing_after}"
+                    )
+                preserved_log = _run_command(
+                    [venv_agc, "log", pass_one["run_id"]],
                     env=client_env,
                 ).stdout
-            )
-            if post_snapshot.get("maintenance") is not None:
-                raise UpgradeGateError(
-                    f"post-upgrade coordinator still has maintenance active: "
-                    f"{post_snapshot.get('maintenance')!r}"
-                )
-            if post_snapshot.get("broker_pid") is None:
-                raise UpgradeGateError("post-upgrade snapshot reported broker_pid=None")
-            local_caps = post_snapshot.get("local_runtime", {}).get("capabilities", [])
-            if "bwrap" not in local_caps:
-                raise UpgradeGateError(
-                    f"post-upgrade local_runtime.capabilities {local_caps!r} is missing 'bwrap'"
-                )
-            local_image_caps = post_snapshot.get("local_image_capabilities", [])
-            if "bwrap" not in local_image_caps:
-                raise UpgradeGateError(
-                    f"post-upgrade local_image_capabilities {local_image_caps!r} "
-                    "is missing 'bwrap'"
-                )
-            missing_after = sorted(
-                set(pre_upgrade_run_ids) - _snapshot_run_ids(post_snapshot)
-            )
-            if missing_after:
-                raise UpgradeGateError(
-                    f"pre-upgrade run IDs lost across upgrade: {missing_after}"
-                )
-            preserved_log = _run_command(
-                [venv_agc, "log", pass_one["run_id"]],
-                env=client_env,
-            ).stdout
-            if "pre-upgrade-pass-1" not in preserved_log:
-                raise UpgradeGateError(
-                    f"pre-upgrade run {pass_one['run_id']} log was not preserved: {preserved_log!r}"
-                )
+                if "pre-upgrade-pass-1" not in preserved_log:
+                    raise UpgradeGateError(
+                        f"pre-upgrade run {pass_one['run_id']} log was not preserved: "
+                        f"{preserved_log!r}"
+                    )
 
-            post_native_job = json.loads(
-                _run_command(
+                post_native_job = _run_admitted_job(
+                    venv_agc,
                     [
-                        venv_agc,
-                        "--json",
-                        "run",
                         "--checkout",
                         work_repo,
                         "--label",
@@ -1593,25 +1935,23 @@ def run_upgrade_gate(
                         'printf "post-upgrade-native-ok\\n"',
                     ],
                     env=client_env,
-                ).stdout
-            )
-            if (
-                post_native_job.get("status") != "passed"
-                or post_native_job.get("resource_receipt", {})
-                .get("applied", {})
-                .get("cpu")
-                != 1
-            ):
-                raise UpgradeGateError(
-                    f"post-upgrade native check job failed: {post_native_job!r}"
+                    subject="post-upgrade native check",
+                    evidence=evidence,
                 )
+                if (
+                    post_native_job.get("resource_receipt", {})
+                    .get("applied", {})
+                    .get("cpu")
+                    != 1
+                ):
+                    raise UpgradeGateError(
+                        "post-upgrade native check job did not apply cpu=1: "
+                        f"{post_native_job!r}"
+                    )
 
-            post_proof_job = json.loads(
-                _run_command(
+                post_proof_job = _run_admitted_job(
+                    venv_agc,
                     [
-                        venv_agc,
-                        "--json",
-                        "run",
                         "--checkout",
                         work_repo,
                         "--label",
@@ -1622,41 +1962,39 @@ def run_upgrade_gate(
                         staged_probe,
                     ],
                     env=client_env,
-                ).stdout
-            )
-            if (
-                post_proof_job.get("status") != "passed"
-                or post_proof_job.get("resource_receipt", {})
-                .get("applied", {})
-                .get("cpu")
-                != 1
-                or post_proof_job.get("resource_receipt", {})
-                .get("peak", {})
-                .get("cpu", 0)
-                < 1
-            ):
-                raise UpgradeGateError(
-                    f"post-upgrade enforcement proof failed: {post_proof_job!r}"
+                    subject="post-upgrade enforcement proof",
+                    evidence=evidence,
                 )
-            proof_log = _run_command(
-                [venv_agc, "log", post_proof_job["run_id"]],
-                env=client_env,
-            ).stdout.splitlines()
-            if "bubblewrap sandbox widening verified" not in proof_log:
-                raise UpgradeGateError(
-                    "post-upgrade enforcement proof did not verify bubblewrap sandbox widening"
-                )
-            if "bubblewrap preload injection refused" not in proof_log:
-                raise UpgradeGateError(
-                    "post-upgrade enforcement proof did not verify bubblewrap preload refusal"
-                )
+                if (
+                    post_proof_job.get("resource_receipt", {})
+                    .get("applied", {})
+                    .get("cpu")
+                    != 1
+                    or post_proof_job.get("resource_receipt", {})
+                    .get("peak", {})
+                    .get("cpu", 0)
+                    < 1
+                ):
+                    raise UpgradeGateError(
+                        "post-upgrade enforcement proof receipt invalid: "
+                        f"{post_proof_job!r}"
+                    )
+                proof_log = _run_command(
+                    [venv_agc, "log", post_proof_job["run_id"]],
+                    env=client_env,
+                ).stdout.splitlines()
+                if "bubblewrap sandbox widening verified" not in proof_log:
+                    raise UpgradeGateError(
+                        "post-upgrade enforcement proof did not verify bubblewrap sandbox widening"
+                    )
+                if "bubblewrap preload injection refused" not in proof_log:
+                    raise UpgradeGateError(
+                        "post-upgrade enforcement proof did not verify bubblewrap preload refusal"
+                    )
 
-            post_local_image_job = json.loads(
-                _run_command(
+                post_local_image_job = _run_admitted_job(
+                    venv_agc,
                     [
-                        venv_agc,
-                        "--json",
-                        "run",
                         "--checkout",
                         local_img_repo,
                         "--local-image",
@@ -1681,37 +2019,41 @@ def run_upgrade_gate(
                         ),
                     ],
                     env=client_env,
-                ).stdout
-            )
-            if (
-                post_local_image_job.get("status") != "passed"
-                or post_local_image_job.get("local_image") is not True
-            ):
-                raise UpgradeGateError(
-                    f"post-upgrade local-image bwrap check failed: {post_local_image_job!r}"
+                    subject="post-upgrade local-image bwrap check",
+                    evidence=evidence,
                 )
+                if post_local_image_job.get("local_image") is not True:
+                    raise UpgradeGateError(
+                        "post-upgrade local-image bwrap job did not record local_image=True: "
+                        f"{post_local_image_job!r}"
+                    )
 
-            evidence["post_upgrade_runs"] = {
-                "native_run_id": post_native_job["run_id"],
-                "enforcement_proof_run_id": post_proof_job["run_id"],
-                "local_image_bwrap_run_id": post_local_image_job["run_id"],
-            }
+                evidence["post_upgrade_runs"] = {
+                    "native_run_id": post_native_job["run_id"],
+                    "enforcement_proof_run_id": post_proof_job["run_id"],
+                    "local_image_bwrap_run_id": post_local_image_job["run_id"],
+                }
 
-            evidence["stage"] = "verify-concurrent-poller"
-            before_stop = poller.total_polls
-            poller.wait_for_polls(before_stop + 4)
-            poller.stop()
-            poller_report = poller.assert_clean()
-            poller = None
-            evidence["poller"] = poller_report
+                evidence["stage"] = "verify-concurrent-poller"
+                poller.wait_for_post_upgrade_successes(2)
+                poller.stop()
+                poller_report = poller.assert_clean(require_post_upgrade=True)
+                poller = None
+                evidence["poller"] = poller_report
+            finally:
+                # Stop and join the poller inside TemporaryDirectory so scratch/client-venv
+                # removal never races an active background poller subprocess.
+                if poller is not None:
+                    try:
+                        poller.stop()
+                    except UpgradeGateError as stop_exc:
+                        evidence["poller_stop_incident"] = str(stop_exc)
+                    evidence["poller"] = poller.summary()
 
         evidence["stage"] = "passed"
         evidence["state"] = "passed"
         return evidence
     except Exception as exc:
-        if poller is not None:
-            poller.stop()
-            evidence["poller"] = poller.summary()
         evidence["state"] = "failed"
         evidence["incident"] = f"{type(exc).__name__}: {exc}"
         if host_env is not None:

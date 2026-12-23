@@ -6,9 +6,9 @@ versioning; dates use ISO 8601.
 ## [Unreleased]
 
 - New: the `Release` workflow (`.github/workflows/release.yml`) now supports pre-tag
-  `workflow_dispatch` runs (with an optional `previous_version` input) alongside `v*` tags and
-  gates `release-candidate` assembly on a release-only `native-host-upgrade (ubuntu-24.04)` job
-  (`scripts/verify-release-upgrade`), keeping ordinary pull-request and push `CI` runs untouched.
+  `workflow_dispatch` runs (with optional `previous_version` and `require_pin` inputs) alongside
+  `v*` tags and gates `release-candidate` assembly on a release-only
+  `native-host-upgrade (ubuntu-24.04)` job (`scripts/verify-release-upgrade`), keeping ordinary pull-request and push `CI` runs untouched.
   The upgrade gate installs the previous published stable PyPI client and GitHub Release host
   bundle on Ubuntu 24.04 under `kernel.apparmor_restrict_unprivileged_userns=1` and `nsdelegate`
   cgroup v2, populates spool history with real jobs, runs a concurrent background `agc list` /
