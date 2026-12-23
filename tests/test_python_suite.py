@@ -172,6 +172,32 @@ needs_bubblewrap = pytest.mark.skipif(
 
 
 @needs_bubblewrap
+def test_a_module_waits_for_the_processes_its_last_test_left_finishing(
+    checkout: SmallCheckout,
+) -> None:
+    checkout.write(
+        "tests/test_pure.py",
+        "import subprocess\n\n\ndef test_pure():\n"
+        "    subprocess.Popen(['sleep', '1'], start_new_session=True)\n",
+    )
+
+    refused = checkout.run()
+    assert refused.returncode == 1, refused.stdout
+    assert (
+        "tests/test_pure.py has no result: worker left descendant processes running"
+        in refused.stdout
+    )
+
+    shutil.copy2(ROOT / "tests" / "session_processes.py", checkout.root / "tests")
+    checkout.write(
+        "tests/conftest.py", "from session_processes import pytest_sessionfinish  # noqa: F401\n"
+    )
+    waited = checkout.run()
+    assert waited.returncode == 0, waited.stdout
+    assert checkout.outcomes()["pure"] == "executed"
+
+
+@needs_bubblewrap
 def test_a_result_is_reused_until_one_of_its_inputs_changes(checkout: SmallCheckout) -> None:
     executed = {"pure": "executed", "broker": "executed", "host": "executed"}
     cold = checkout.run()

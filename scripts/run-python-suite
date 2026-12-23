@@ -330,6 +330,13 @@ def explain_failures(python: Path, environment: dict[str, str], result: dict[str
         command = [str(python), "-m", "pytest", "--collect-only", "-qq", "-n", "0"]
         _run([*command, *uncollected], environment)
         return
+    unfinished = {
+        (unit["file"], unit["reason"])
+        for unit in result["units"]
+        if unit["outcome"] == "infrastructure_error"
+    }
+    for file, reason in sorted(unfinished):
+        _say(f"{file} has no result: {reason}")
     failed = {unit["case_id"] for unit in result["units"] if unit["outcome"] == "failed"}
     files = sorted({unit["file"] for unit in result["units"] if unit["case_id"] in failed})
     if not files:

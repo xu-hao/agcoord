@@ -24,6 +24,7 @@ from agcoord.queue import (
     queue_paths,
     state_dir_for,
 )
+from session_processes import pytest_sessionfinish  # noqa: F401 - pytest calls this hook
 from state_directory_guard import StateDirectoryGuard
 
 

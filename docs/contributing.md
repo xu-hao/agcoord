@@ -250,21 +250,25 @@ Rust source hold the same bytes. It also makes the suite an environment of its o
 of the installed `test` requirements and an editable install of this checkout. Whatever AGCoord
 the caller's environment has installed therefore never reaches a test.
 
-`pyproject.toml` puts each test module in one of three groups, under `[tool.pytest_telescope]`:
+`pyproject.toml` puts each test in one of three groups, under `[tool.pytest_telescope]`:
 
 | Group | How it runs | What reruns it |
 | --- | --- | --- |
 | Pure Python modules | In a Bubblewrap sandbox that shows the module, what it imports, `src/agcoord`, and the bundles its override names. | A change to any of those files, the module's pytest settings, the interpreter, an installed package version, or the host's system programs. |
 | Native-broker modules, which select the `broker` bundle | The same sandbox, with the staged broker binaries in it. | The same, or a Rust change that alters a staged binary. |
-| Host modules, declared `telescoped = false` | Ordinary pytest on the host, one after another, with its Docker socket, nested namespaces, `.git`, and toolchain. | They run every time. |
+| Host modules and single tests, declared `telescoped = false` | Ordinary pytest on the host, one after another, with its Docker socket, nested namespaces, `.git`, and toolchain. | They run every time. |
 
 A new test module is sandboxed until an override says otherwise. In the sandbox an undeclared
-file does not exist, so a module that reads one fails instead of passing on a stale result: add
-the `repository` bundle for tracked files outside `src` and `tests`, or `broker` if the module
-starts a broker. Declare a module `telescoped = false` when it needs the host itself, or when an
-environment variable enables some of its tests. The runner refuses a suite in which a sandboxed
+file does not exist, so a test that needs one fails instead of passing on a stale result. Add the
+`repository` bundle for tracked files outside `src` and `tests`, `broker` if the module starts a
+broker, `overflow-stand-in` if it runs an executor against the fake clouds, or an `inputs` entry
+for any other file that no import statement names. Declare a module, or a single test as
+`path.py::name`, `telescoped = false` when it needs the host itself, when an environment variable
+enables it, or when it edits a copied checkout file: the sandbox makes those read-only, and a
+copy keeps the mode. The runner refuses a suite in which a sandboxed
 test skipped, because a sandbox can hide the program or service the test looked for, and one in
-which any collected test has no result.
+which any collected test has no result. It also refuses a module that leaves a process running more
+than 30 seconds after its last test.
 
 Results are kept in `$XDG_CACHE_HOME/agcoord/python-suite`, by default
 `~/.cache/agcoord/python-suite`. Every checkout and gate tree of the user shares them, so a branch's
@@ -286,9 +290,9 @@ The Python suite drives a test-owned native broker rather than an in-process ref
 `tests/conftest.py` builds it on first use with `cargo build --locked -p agcoord-broker` and
 stages one private mode-0755 copy for the session, so a fresh checkout needs the pinned Rust
 toolchain; set `AGCOORD_TEST_NATIVE_BROKER` to an absolute prebuilt executable to skip the
-build (a relative path is read from the checkout). The override is for local runs only: a prebuilt broker goes stale as soon as the
-tree it was built from changes, and the repository's gate ignores it. Every test starts and
-stops the brokers it creates.
+build (a relative path is read from the checkout). The override is for local runs only: a prebuilt
+broker goes stale as soon as the tree it was built from changes, and the repository's gate ignores
+it. Every test starts and stops the brokers it creates.
 
 When one admitted gate starts multiple worker-owning tools concurrently, each controller
 must acquire a [child CPU lease](coordinator.md#child-cpu-leases-for-parallel-tools) and use
