@@ -361,11 +361,19 @@ class BatchJob(CloudJobOutput):
         ]
         return str(self.status.get("state") or "STATE_UNSPECIFIED")
 
-    def _task_events(self) -> tuple[dict[str, object], list[dict[str, object]]]:
-        """Return the status of the job's task and its status events."""
+    def _task_events(
+        self, *, complete: bool = False
+    ) -> tuple[dict[str, object], list[dict[str, object]]]:
+        """Return the status of the job's task and its status events.
+
+        ``complete`` refuses an answer that is not a task with a status, for a reader
+        that concludes something from what the status leaves out.
+        """
         task = self.gcloud.json(
             "batch", "tasks", "describe", f"{self.path}/taskGroups/group0/tasks/0", timeout=TELEMETRY_SECONDS
         )
+        if complete and not (isinstance(task, dict) and isinstance(task.get("status"), dict)):
+            raise ExecutorError("Batch returned a task without its status")
         status = (task.get("status") if isinstance(task, dict) else None) or {}
         events = status.get("statusEvents") if isinstance(status, dict) else None
         return (
@@ -389,9 +397,12 @@ class BatchJob(CloudJobOutput):
         state they are in: time the job spent running, a status event of either that names
         ``RUNNING``, a task that is or was running or finished, and any execution of the
         task, with an exit code or without.  A task that Batch never created has no history.
-        A read that fails raises, because it shows nothing either way.
+        A read that fails, or that returns no status, raises, because it shows nothing
+        either way.
         """
         self.state()
+        if not self.status:
+            raise ExecutorError("Batch returned a job without its status")
         duration = str(self.status.get("runDuration") or "")
         if duration and not _NO_DURATION.fullmatch(duration):
             return f"the job ran for {duration}"
@@ -404,7 +415,7 @@ class BatchJob(CloudJobOutput):
                 if state in EXECUTED and str(count) not in {"", "0"}:
                     return f"the job counts a task as {state}"
         try:
-            status, events = self._task_events()
+            status, events = self._task_events(complete=True)
         except ExecutorError as error:
             if "NOT_FOUND" in str(error):
                 return None
@@ -657,6 +668,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
     job: BatchJob | None = None
     submitted = False
     started = False
+    # Why the job being tried was asked to be cancelled, once it was.  From then on its
+    # end is judged by its whole history: the cancellation may have reached it running.
+    cancel_reason: str | None = None
     declared = overflow_memory.protocol()
     measured = False
     stops = stop_on_signals()
@@ -704,9 +718,6 @@ def main(arguments: Sequence[str] | None = None) -> int:
         # and when that job was submitted.
         ran = False
         waiting_since = time.monotonic()
-        # Why the job being tried was asked to be cancelled, once it was.  From then on its
-        # end is judged by its whole history: the cancellation may have reached it running.
-        cancel_reason: str | None = None
 
         def submit_from(index: int) -> int:
             """Submit the job on the first machine type from ``index`` on that Batch accepts.
@@ -815,8 +826,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
             ``asked`` says that Batch accepted the cancellation, so the job is waited for
             until it is no longer waiting, running, being cancelled, or in a state Batch
             does not name.  Otherwise the job is waited for only while Batch shows a
-            cancellation in progress.
+            cancellation in progress.  A job seen ``RUNNING`` on the way has started,
+            whatever its history says once it is cancelled.
             """
+            nonlocal ran
             failures = 0
             while True:
                 try:
@@ -829,6 +842,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
                         ) from error
                 else:
                     failures = 0
+                    if current == "RUNNING" and not ran:
+                        ran = True
+                        note_state(current)
                     if current != "CANCELLATION_IN_PROGRESS" and not (
                         asked and current in WAITING | {"RUNNING", "STATE_UNSPECIFIED"}
                     ):
@@ -842,8 +858,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
             start, ends the attempt without a verdict: the cancellation may have stopped a
             running command, so nothing may run it again.
             """
-            evidence = None
-            for read in range(HISTORY_READS):
+            # What the executor saw itself needs no history to confirm it.
+            evidence = "Batch showed it RUNNING" if ran else None
+            for read in range(0 if ran else HISTORY_READS):
                 try:
                     evidence = job.start_evidence()
                     if evidence is None and measured and job.preparation() is not None:
@@ -1024,8 +1041,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
             started=started,
             unstarted_at_provider=(
                 (
-                    lambda timeout: job.state(timeout=timeout)
-                    in {"STATE_UNSPECIFIED", "QUEUED", "SCHEDULED"}
+                    # A job that was asked to be cancelled may have started since, and a
+                    # state that still shows it waiting does not say that it did not.
+                    lambda timeout: cancel_reason is None
+                    and job.state(timeout=timeout) in {"STATE_UNSPECIFIED", "QUEUED", "SCHEDULED"}
                 )
                 if submitted and job is not None
                 else None

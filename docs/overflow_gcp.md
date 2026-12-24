@@ -113,9 +113,9 @@ as `CPUS_ALL_REGIONS`; `cpu_quota` and `granted_cpu_quota` cover neither. Read a
 quotas from `gcloud compute regions describe REGION` and from the project's quota page, and
 request increases there. A pool that lists several machine types
 [falls back](coordinator.md#gcp-batch-machine-types-and-fallback) to the next one at once when
-the family quota of the one in use is exhausted, or when no zone has such a machine available;
-a job held by `CPUS`, `CPUS_ALL_REGIONS`, or `IN_USE_ADDRESSES` waits for `--fallback-wait`
-instead, because the next machine type may meet those too.
+the family quota of the one in use is exhausted, or when Batch reports a zone without such a
+machine available; a job held by `CPUS`, `CPUS_ALL_REGIONS`, or `IN_USE_ADDRESSES` waits for
+`--fallback-wait` instead, because the next machine type may meet those too.
 
 **Cloud Run jobs** have separate regional CPU, memory, and execution quotas. Size the
 Cloud Run pool from those limits in the target project and region. The Terraform

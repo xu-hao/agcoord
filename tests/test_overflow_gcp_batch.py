@@ -1714,6 +1714,87 @@ def test_a_cancelled_job_whose_history_cannot_be_read_is_never_replaced(cloud: C
     assert len(cloud.called("batch", "tasks", "describe")) == 3
 
 
+def test_a_job_seen_running_while_it_is_being_cancelled_is_never_replaced(cloud: Cloud):
+    # The job starts before the cancellation reaches it, and Batch shows it running once
+    # before it shows it cancelled.  Its history, once cancelled, has no trace of that.
+    cloud.answer_for_job(
+        0, states=["QUEUED"], events=[[STOCKOUT]], cancelled=["RUNNING", "CANCELLED"]
+    )
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 125, completed.stderr
+    assert (
+        "the job on c3d-highcpu-4 started before its cancellation took effect "
+        "(Batch showed it RUNNING)" in completed.stderr
+    )
+    assert "falling back from" not in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    # What the executor saw itself is not asked of the history again.
+    assert not cloud.called("batch", "tasks", "describe")
+    stages = cloud.state.joinpath("stages.log").read_text().split()
+    assert stages == ["image-pushed", "submitted", "running"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [None, [], "task", {"name": "tasks/0"}, {"status": None}, {"status": []}],
+    ids=["null", "list", "text", "no status", "null status", "list status"],
+)
+def test_a_cancelled_job_whose_task_comes_back_without_a_status_is_never_replaced(
+    cloud: Cloud, answer: object
+):
+    # An answer that is not a task with a status shows no start, and shows no absence of
+    # one either.
+    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]], task_answers=[answer])
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 125, completed.stderr
+    assert (
+        "cannot confirm that the cancelled job on c3d-highcpu-4 never started "
+        "(Batch returned a task without its status)" in completed.stderr
+    )
+    assert "falling back from" not in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert len(cloud.called("batch", "tasks", "describe")) == 3
+
+
+@pytest.mark.parametrize(
+    ("answer", "refusal"),
+    [
+        (None, "Batch returned an invalid job"),
+        ([], "Batch returned an invalid job"),
+        ({"name": "job-name"}, "Batch returned a job without its status"),
+        ({"status": None}, "Batch returned a job without its status"),
+        ({"status": {}}, "Batch returned a job without its status"),
+    ],
+    ids=["null", "list", "no status", "null status", "empty status"],
+)
+def test_a_job_that_comes_back_without_a_status_has_no_history_to_judge(
+    answer: object, refusal: str
+):
+    from agcoord import overflow_gcp_batch as batch
+
+    class Gcloud:
+        project = "test-project"
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, ...]] = []
+
+        def json(self, *arguments: str, **options: object) -> object:
+            self.calls.append(arguments)
+            return answer
+
+    gcloud = Gcloud()
+    job = batch.BatchJob(gcloud, "us-central1", "job-name")
+
+    with pytest.raises(batch.ExecutorError, match=refusal):
+        job.start_evidence()
+    # The task is not asked for: the job's own answer already says nothing.
+    assert [call[:3] for call in gcloud.calls] == [("batch", "jobs", "describe")]
+
+
 def test_a_job_seen_running_while_fallback_is_decided_counts_as_started_from_then_on(
     cloud: Cloud,
 ):
@@ -2052,13 +2133,16 @@ def test_a_measured_job_whose_machine_prepared_before_the_cancellation_is_never_
     assert machine_types(cloud) == ["c3d-highcpu-4"]
 
 
+@pytest.mark.parametrize(
+    "state",
+    # Batch takes its time to cancel the job that fallback gives up, and may still show
+    # it waiting, or name no state, when the stop arrives.
+    ["CANCELLATION_IN_PROGRESS", "QUEUED", "STATE_UNSPECIFIED"],
+)
 def test_a_stop_while_a_job_is_being_cancelled_ends_without_the_not_started_verdict(
-    cloud: Cloud,
+    cloud: Cloud, state: str
 ):
-    # Batch takes its time to cancel the job that fallback gives up.
-    cloud.answer_for_job(
-        0, states=["QUEUED"], events=[[STOCKOUT]], cancelled=["CANCELLATION_IN_PROGRESS"]
-    )
+    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]], cancelled=[state])
     process = cloud.start("sleep", "600", options=TWO_MACHINES)
     try:
         cloud.wait_for_gcloud("batch", "jobs", "cancel")

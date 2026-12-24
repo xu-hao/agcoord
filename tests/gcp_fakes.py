@@ -318,7 +318,9 @@ elif verb == ["batch", "tasks", "describe"]:
     # What a test says the task's status is instead.
     name = argv[3].split("/jobs/", 1)[1].split("/", 1)[0]
     status.update(next_for_job("task-status", name, [{{}}]))
-    print(json.dumps({{"status": status}}))
+    # What a test says the whole answer is instead, when it is not a task with a status.
+    answer = next_for_job("task-answer", name, [{{"status": status}}])
+    print(json.dumps(answer))
 elif verb == ["batch", "jobs", "delete"]:
     delete_job(argv[3].rsplit("/", 1)[-1])
 
@@ -658,6 +660,7 @@ class Cloud:
         cancelled: list[str] = (),
         status: dict[str, object] | None = None,
         task: dict[str, object] | None = None,
+        task_answers: list[object] = (),
         preparations: list[object] = (),
     ) -> None:
         """Answer for one Batch job alone: the ``index``-th the executor asks for, from 0.
@@ -670,8 +673,9 @@ class Cloud:
         ``cancelled`` are its states in turn once it is asked to be cancelled (by default
         it is cancelled after one check that shows the cancellation in progress).
         ``status`` adds fields to the job's status and ``task`` to its task's, which is how
-        a test gives a job the history of one that started.  ``preparations`` is the
-        preparation evidence each read of it returns, ``None`` for none.
+        a test gives a job the history of one that started.  ``task_answers`` are what
+        each read of its task returns instead of a task, as they are.  ``preparations`` is
+        the preparation evidence each read of it returns, ``None`` for none.
         """
         self.answer(f"states-{index}", states)
         if events:
@@ -684,6 +688,8 @@ class Cloud:
             self.answer(f"job-status-{index}", [status])
         if task is not None:
             self.answer(f"task-status-{index}", [task])
+        if task_answers:
+            self.answer(f"task-answer-{index}", list(task_answers))
         if preparations:
             self.answer(f"preparations-{index}", list(preparations))
 

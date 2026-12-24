@@ -1600,11 +1600,13 @@ that its task never started:
    the read of its state and the cancellation; a cancelled job stays in Batch with its
    history, which is what makes that visible. A job that is `FAILED` by itself is already at
    rest and is not cancelled.
-3. The executor then reads the job and its task afresh. Any of these counts as a start: time
-   the job spent running (`runDuration`), a status event of the job or of the task that names
-   `RUNNING`, a task that is or was `RUNNING`, `SUCCEEDED`, or `FAILED`, any execution of the
-   task with or without an exit code, and, on a measured placement, the preparation step's
-   report from the machine.
+3. The executor then reads the job and its task afresh. Any of these counts as a start: a
+   `RUNNING` state the executor saw while it waited for the cancellation, time the job spent
+   running (`runDuration`), a status event of the job or of the task that names `RUNNING`, a
+   task that is or was `RUNNING`, `SUCCEEDED`, or `FAILED`, any execution of the task with or
+   without an exit code, and, on a measured placement, the preparation step's report from the
+   machine. An answer that is not a job or a task with its status shows nothing either way,
+   and counts as a read that failed.
 4. Only a job without any of them is deleted, and only then is the next machine type
    submitted. Its deletion also stays in the cleanup that runs when the executor ends, so a
    deletion that fails does not hold up the next machine type: the job can no longer start.
@@ -1628,9 +1630,10 @@ last, and the time Batch takes to cancel a job, well inside `max_start_wait`. Ev
 carries the same maximum run duration. The `submitted`, `scheduled`, and `running` stages are
 reported once for the run, whichever job reaches them. A stop deletes the job in use; when
 that job had not started, the executor exits 123 as described above, whatever was given up
-before it. A stop that arrives while a job is being cancelled cannot say that the job never
-started, so the executor does not report the run as not started. The last machine type ends
-the attempt exactly as the only job of a run without fallback does.
+before it. A stop that arrives once the executor has asked for a job's cancellation cannot
+say that the job never started, whatever state Batch still shows for it, so the executor does
+not report the run as not started. The last machine type ends the attempt exactly as the only
+job of a run without fallback does.
 
 Cancelling needs no further grant: `roles/batch.jobsEditor`, which the
 [executor's account](overflow_gcp.md#gcp-project-for-overflow-executors) already holds, is the
