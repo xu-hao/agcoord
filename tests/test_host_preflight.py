@@ -1288,14 +1288,16 @@ def test_host_preflight_cancel_race_between_poll_and_phase_or_reuse_reslices_cle
     assert client_reuse.set_slices == client_reuse.cleared == 1
 
 
+@pytest.mark.parametrize("published_first", [False, True], ids=["unpublished", "published-first"])
 @pytest.mark.parametrize("gate_exit", [122, 123, 125])
 def test_follower_gate_non_verdict_keeps_rejected_leader_verdict_and_requeues_followers(
-    tmp_path: Path, gate_exit: int
+    tmp_path: Path, gate_exit: int, published_first: bool
 ):
     """A follower slice with no gate verdict leaves the hook-rejected leader's verdict alone.
 
-    Followers, both the one whose gate returned no verdict and the one never tried, are queued
-    again instead of inheriting the leader's `host-preflight-failed`.
+    The batch of four bisects to the leader, then PR #2, then PRs #3 and #4. Every follower not
+    yet judged is queued again instead of inheriting the leader's `host-preflight-failed`,
+    including after PR #2 has already published.
     """
     state = tmp_path / "state"
     broker = RunningCoordinator(state, capacities={"jobs": 2, "cpu": 2})
@@ -1308,6 +1310,7 @@ def test_follower_gate_non_verdict_keeps_rejected_leader_verdict_and_requeues_fo
                 {"pr": 1, "base": "main", "branch": "feat/bad", "files": {"bad.txt": "1\n"}},
                 {"pr": 2, "base": "main", "branch": "feat/two", "files": {"two.txt": "2\n"}},
                 {"pr": 3, "base": "main", "branch": "feat/three", "files": {"three.txt": "3\n"}},
+                {"pr": 4, "base": "main", "branch": "feat/four", "files": {"four.txt": "4\n"}},
             ],
         )
         bin_dir = _install_stateful_gh(repo_dir / "bin", remote, state_file, repo_dir / "gh.jsonl")
@@ -1315,17 +1318,20 @@ def test_follower_gate_non_verdict_keeps_rejected_leader_verdict_and_requeues_fo
         hook_cmd = _python(
             "import sys; from pathlib import Path; sys.exit(7 if Path('bad.txt').exists() else 0)"
         )
+        # The gate returns no verdict exactly once, after `passes` successful runs.
         gate_cmd = _python(
             """
 import sys
 from pathlib import Path
-marker = Path(sys.argv[1])
-if not marker.exists():
-    marker.touch()
+log = Path(sys.argv[1])
+with log.open("a", encoding="utf-8") as fh:
+    fh.write("gate\\n")
+if len(log.read_text(encoding="utf-8").splitlines()) == int(sys.argv[3]) + 1:
     sys.exit(int(sys.argv[2]))
 """,
-            repo_dir / "gate-ran",
+            repo_dir / "gate-runs",
             str(gate_exit),
+            str(int(published_first)),
         )
 
         hold, release = _submit_hold(client, repo_dir, checkouts[1], "non-verdict")
@@ -1335,7 +1341,7 @@ if not marker.exists():
                 resources={"cpu": 1}, caller_pid=os.getpid(), environment=env,
                 gate_environment=["CI"], host_preflight_command=hook_cmd,
             )
-            for pr in (1, 2, 3)
+            for pr in (1, 2, 3, 4)
         ]
         release.touch()
         _wait_terminal(client, hold, "passed")
@@ -1343,11 +1349,24 @@ if not marker.exists():
         leader = _wait_terminal(client, runs[0], "failed")
         assert leader["failure_reason"] == "host-preflight-failed"
         assert leader["exit_status"] == 7
+        batch = leader["batch"]
+        assert [m["run_id"] for m in batch["members"]] == runs
+        unjudged = runs[2:] if published_first else runs[1:]
+        assert {m["run_id"]: m["status"] for m in batch["members"][1:]} == {
+            run: "requeued" if run in unjudged else "passed" for run in runs[1:]
+        }
+        assert [s["outcome"] for s in batch["steps"]] == [
+            "bisected",
+            "bisected",
+            "host-preflight-failed",
+            *(["published"] if published_first else []),
+            "interrupted",
+        ]
         for follower in runs[1:]:
             row = _wait_terminal(client, follower, "passed")
             assert row["failure_reason"] is None
         landed = _git(remote, "ls-tree", "-r", "--name-only", "refs/heads/main").splitlines()
-        assert {"two.txt", "three.txt"} <= set(landed)
+        assert {"two.txt", "three.txt", "four.txt"} <= set(landed)
         assert "bad.txt" not in landed
     finally:
         broker.stop()
