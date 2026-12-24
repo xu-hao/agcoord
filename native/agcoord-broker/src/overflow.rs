@@ -3481,6 +3481,7 @@ mod tests {
             cancellation_reason: None,
             promoted_at: None,
             promoted_seq: None,
+            max_runtime: None,
         }
     }
 

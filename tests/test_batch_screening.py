@@ -65,11 +65,13 @@ with open({str(lock)!r}) as lock:
 
 
 @contextmanager
-def holding_lane(client, tmp_path, checkout, *, jobs=1):
+def holding_lane(client, tmp_path, checkout):
+    # Every slot, not one check in a land's worktree: other worktrees' lands would pass that land.
+    slots = client.snapshot()["capacities"]["jobs"]
     with pause(tmp_path, "hold") as (code, entered):
         hold = client.submit(
             _python(code), kind="check", checkout=str(checkout), label="hold for screening",
-            resources={"jobs": jobs}, environment=caller_environment(),
+            resources={"jobs": slots}, preempt=False, environment=caller_environment(),
         )
         entered()
         yield
@@ -97,7 +99,7 @@ def test_released_0171_client_with_host_gate_path(tmp_path):
             assert result.returncode == 0, result.stderr
             return result.stdout
 
-        with holding_lane(client, tmp_path, checkouts[1], jobs=2):
+        with holding_lane(client, tmp_path, checkouts[1]):
             released("list")
             assert json.loads(released("list", "--json"))["gate_path"] == "/opt/tools:/usr/bin:/bin"
             for pr in (1, 2):
