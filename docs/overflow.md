@@ -137,9 +137,12 @@ files, raw `unshare -U` denied, and nested `/usr/bin/bwrap` requiring both host 
 
 The remote command starts in `/workspace`. The source layer includes tracked files and
 untracked files not excluded by Git's ignore rules. It omits `.git`, ignored untracked
-files, and submodule contents. Do not rely on a local virtual environment, an absolute
-workstation path, Git history, or an ignored configuration file. Ensure secrets are
-untracked and ignored; a tracked secret is still source.
+files, submodule contents, and temporary untracked files that disappear while the build
+context is written. If a file cannot be read (or a tracked file is missing for an
+exact-head run), the row ends `interrupted` with `failure_reason=overflow-build-context-failed`
+naming the file in `agc log` rather than looking like a failed test. Do not rely on a local
+virtual environment, an absolute workstation path, Git history, or an ignored configuration
+file. Ensure secrets are untracked and ignored; a tracked secret is still source.
 
 Commit the declaration and toolchain with your repository. `full` and `land` require a
 clean checkout and ship the exact committed source. `run` can ship working changes.

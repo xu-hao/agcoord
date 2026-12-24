@@ -28,7 +28,18 @@ from .merge import (
     execute as publish,
     prepare,
 )
-from .overflow_image import EXIT_NO_VERDICT, EXIT_NOT_STARTED
+from .overflow_image import (
+    EXIT_BUILD_CONTEXT_FAILED,
+    EXIT_NO_VERDICT,
+    EXIT_NOT_STARTED,
+    OVERFLOW_HEAD_ENV,
+)
+
+_EXECUTOR_NON_VERDICT_EXITS = {
+    EXIT_BUILD_CONTEXT_FAILED,
+    EXIT_NOT_STARTED,
+    EXIT_NO_VERDICT,
+}
 
 
 PhaseChanged = Callable[[str, int | None], None]
@@ -301,19 +312,22 @@ def execute(
     else:
         changed("gating", None)
         print(f"Land coordinator: gate started for {effective_head}", file=out, flush=True)
+        gate_env = dict(selected_environment)
+        if OVERFLOW_HEAD_ENV in gate_env:
+            gate_env[OVERFLOW_HEAD_ENV] = effective_head
         gate_status = _run_gate(
             command,
             checkout=selected,
-            environment=selected_environment,
+            environment=gate_env,
             out=out,
         )
         if gate_status != 0:
             try:
                 changed("gating", gate_status)
             except Exception:
-                if gate_status not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+                if gate_status not in _EXECUTOR_NON_VERDICT_EXITS:
                     raise
-            if gate_status not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+            if gate_status not in _EXECUTOR_NON_VERDICT_EXITS:
                 print(
                     f"Land coordinator: gate failed with exit status {gate_status}; "
                     "publication was not attempted",
@@ -1368,7 +1382,7 @@ class _BatchRunner:
                 attr_tmpdir.cleanup()
 
     def _run_slice_gate(
-        self, merged: list[tuple[_BatchMember, str]]
+        self, merged: list[tuple[_BatchMember, str]], combined_tip: str
     ) -> tuple[int, list[tuple[str, tuple[str, ...]]] | None]:
         parsed_attribution: list[tuple[str, tuple[str, ...]]] | None = None
         base_gate_env = {
@@ -1383,6 +1397,8 @@ class _BatchRunner:
         )
         try:
             gate_env = dict(base_gate_env)
+            if OVERFLOW_HEAD_ENV in gate_env:
+                gate_env[OVERFLOW_HEAD_ENV] = combined_tip
             attr_path: Path | None = None
             if attr_tmpdir is not None:
                 attr_path = Path(attr_tmpdir.name) / "attribution.json"
@@ -1666,7 +1682,9 @@ class _BatchRunner:
                                 file=self.out,
                                 flush=True,
                             )
-                            gate_status, parsed_attribution = self._run_slice_gate(merged)
+                            gate_status, parsed_attribution = self._run_slice_gate(
+                                merged, combined_tip
+                            )
             finally:
                 self.client.clear_batch_slice(
                     self.leader_run_id, worker_pid=self.worker_pid
@@ -1726,7 +1744,9 @@ class _BatchRunner:
                     worker_pid=self.worker_pid,
                 )
                 try:
-                    gate_status, parsed_attribution = self._run_slice_gate(merged)
+                    gate_status, parsed_attribution = self._run_slice_gate(
+                        merged, combined_tip
+                    )
                 finally:
                     self.client.clear_batch_slice(
                         self.leader_run_id, worker_pid=self.worker_pid
@@ -1744,7 +1764,7 @@ class _BatchRunner:
 
         if (
             not failed_in_host_preflight
-            and gate_status in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}
+            and gate_status in _EXECUTOR_NON_VERDICT_EXITS
             and not (
                 self.local_image
                 and gate_status == EXIT_NO_VERDICT
@@ -2439,10 +2459,10 @@ def main(argv: list[str] | None = None) -> int:
                         failure_reason=batch_failure_reason,
                     )
                 except CoordinatorError:
-                    if batch_failure_reason is not None or batch_exit not in {
-                        EXIT_NOT_STARTED,
-                        EXIT_NO_VERDICT,
-                    }:
+                    if (
+                        batch_failure_reason is not None
+                        or batch_exit not in _EXECUTOR_NON_VERDICT_EXITS
+                    ):
                         raise
             return batch_exit
 
@@ -2480,10 +2500,10 @@ def main(argv: list[str] | None = None) -> int:
                 failure_reason=single_failure_reason,
             )
         except CoordinatorError:
-            if single_failure_reason is not None or result not in {
-                EXIT_NOT_STARTED,
-                EXIT_NO_VERDICT,
-            }:
+            if (
+                single_failure_reason is not None
+                or result not in _EXECUTOR_NON_VERDICT_EXITS
+            ):
                 raise
         return result
     except CoordinatorError as exc:
