@@ -3479,6 +3479,8 @@ mod tests {
             worker_start_token: Some("token".to_owned()),
             cancel_requested: false,
             cancellation_reason: None,
+            promoted_at: None,
+            promoted_seq: None,
         }
     }
 

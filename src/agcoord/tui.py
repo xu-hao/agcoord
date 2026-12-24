@@ -160,9 +160,13 @@ _STATUS_STYLES = {
 
 
 def _state_cell(row: dict) -> Text:
-    """STATE: the job's status, or ``preparing`` while a placed job's command has not started."""
+    """STATE: the job's status, or ``preparing`` while a placed job's command has not started.
+
+    An arrow marks a job that waits ahead of ordinary queued jobs because it was promoted.
+    """
     state = "preparing" if preparation_stage(row) is not None else str(row["status"])
-    return _compact_cell(state, style=_STATUS_STYLES.get(state))
+    promoted = state == "queued" and row.get("promoted_at") is not None
+    return _compact_cell(f"{state} ↑" if promoted else state, style=_STATUS_STYLES.get(state))
 
 
 def _compact_cell(value: object, style: str | None = None) -> Text:
@@ -918,6 +922,7 @@ def _detail(row: dict | None) -> str:
     pool += f" · stage: {stage}" if stage is not None else ""
     execution = _execution_label(row, compact=True)
     publication = row["publication"]
+    promoted = f" · promoted: {row['promoted_at']}" if row.get("promoted_at") else ""
     target = (
         f" · publish {publication['adapter']} {publication['request']}"
         if publication
@@ -941,7 +946,7 @@ def _detail(row: dict | None) -> str:
         f"branch: {row['branch']}{batch_branch_suffix}\n"
         f"checkout: {row['checkout']}\n"
         f"{process}{result}{failure}{cancel}{publication_cancel}{preemption} · log {row['log_bytes']} bytes\n"
-        f"created: {row['created_at']}\n"
+        f"created: {row['created_at']}{promoted}\n"
         f"started: {row['started_at'] or '—'} · execution: {execution}\n"
         f"{last_line}"
     )
@@ -952,6 +957,7 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
     reason = row.get("cancellation_reason")
     cancellation = f"Cancellation reason: {reason!r}\n" if reason is not None else ""
     not_batched = f"Not batched: {row['not_batched']}\n" if row.get("not_batched") else ""
+    promoted = f"Promoted: {row['promoted_at']}\n" if row.get("promoted_at") else ""
     image_line = (
         f"Image: {row.get('local_image_id') or '—'}\n"
         if row.get("local_image")
@@ -990,6 +996,7 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
         f"Caller PID: {row['caller_pid']}\n"
         f"Worker PID: {row['worker_pid'] if row['worker_pid'] is not None else '—'}\n"
         f"Created: {row['created_at']}\n"
+        f"{promoted}"
         f"Started: {row['started_at'] or '—'}\n"
         f"Finished: {row['finished_at'] or '—'}\n"
         f"Exit: {row['exit_status'] if row['exit_status'] is not None else '—'}\n"

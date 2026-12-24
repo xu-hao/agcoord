@@ -8686,8 +8686,13 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
 
     let database = state.join("queue.sqlite3");
     let db = Connection::open(&database).unwrap();
-    db.execute_batch("ALTER TABLE runs DROP COLUMN cancellation_reason")
-        .unwrap();
+    db.execute_batch(
+        "ALTER TABLE runs DROP COLUMN cancellation_reason;
+         DROP INDEX runs_promoted;
+         ALTER TABLE runs DROP COLUMN promoted_at;
+         ALTER TABLE runs DROP COLUMN promoted_seq;",
+    )
+    .unwrap();
     db.execute_batch("DROP TABLE claim_samples; DROP TABLE run_claims;")
         .unwrap();
     db.execute("DELETE FROM coordinator_meta WHERE key != 'protocol'", [])
@@ -8780,6 +8785,13 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
     assert_eq!(cancelled["cancellation_reason"], "rollback rehearsal");
     assert!(broker.terminate().success());
     let db = Connection::open(&database).unwrap();
+    // A terminal row keeps the promotion it was queued with.
+    db.execute(
+        "UPDATE runs SET promoted_at = '2026-08-31T00:00:03Z', promoted_seq = 1
+         WHERE run_id = 'native-cancel'",
+        [],
+    )
+    .unwrap();
     db.execute(
         "UPDATE runs SET label = 'tampered after backup' WHERE run_id = 'legacy-full'",
         [],
@@ -8863,18 +8875,21 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
         json!({"changed": true, "from_protocol": 5, "to_protocol": 4})
     );
     let db = Connection::open(&database).unwrap();
-    let restored: (String, Option<String>) = db
+    let restored: (String, Option<String>, Option<String>, Option<i64>) = db
         .query_row(
-            "SELECT status, cancellation_reason FROM runs WHERE run_id = 'native-cancel'",
+            "SELECT status, cancellation_reason, promoted_at, promoted_seq
+             FROM runs WHERE run_id = 'native-cancel'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .unwrap();
     assert_eq!(
         restored,
         (
             "cancelled".to_owned(),
-            Some("rollback rehearsal".to_owned())
+            Some("rollback rehearsal".to_owned()),
+            Some("2026-08-31T00:00:03Z".to_owned()),
+            Some(1)
         )
     );
 }
@@ -21668,4 +21683,561 @@ exit 0
     assert_eq!(parse_candidates(&plain1_argv), vec!["on-plain-2"]);
     // (b) Bwrap leader `on-bwrap-1` offered ONLY `on-bwrap-2`, NEVER `on-plain-2`.
     assert_eq!(parse_candidates(&bwrap1_argv), vec!["on-bwrap-2"]);
+}
+
+fn promote(state: &Path, run_id: &str) -> Value {
+    json_output(&[
+        "promote",
+        "--state-dir",
+        state_argument(state),
+        "--run-id",
+        run_id,
+    ])
+}
+
+/// The refusal of a promotion that must not succeed.
+#[track_caller]
+fn promotion_refusal(state: &Path, run_id: &str) -> Value {
+    let refused = run(&[
+        "promote",
+        "--state-dir",
+        state_argument(state),
+        "--run-id",
+        run_id,
+    ]);
+    assert!(
+        !refused.status.success(),
+        "{}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    serde_json::from_slice(&refused.stderr).unwrap()
+}
+
+/// The run IDs of the snapshot's queue, which must number their positions from one.
+fn queued_ids(state: &Path) -> Vec<String> {
+    let snapshot = snapshot(state).unwrap();
+    let rows = snapshot["queued"].as_array().unwrap();
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row["position"], json!(index + 1));
+        assert_eq!(
+            status(state, row["run_id"].as_str().unwrap())["position"],
+            row["position"]
+        );
+    }
+    rows.iter()
+        .map(|row| row["run_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn promoted_rows_of_every_kind_dispatch_ahead_of_older_queued_rows() {
+    let temporary = TestDirectory::new("promote-order");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let order = temporary.path().join("order");
+    let _releases = ReleaseFiles(vec![release.clone()]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    submit_check(
+        &state,
+        &checkout,
+        "anchor",
+        "repo-anchor",
+        blocking_command(&entered, &release, None),
+        &[],
+    );
+    wait_for(|| entered.exists());
+    for (run_id, kind) in [
+        ("check-old", "check"),
+        ("full-old", "full"),
+        ("check-new", "check"),
+        ("full-new", "full"),
+        ("land-new", "land"),
+    ] {
+        submit_ok(
+            &state,
+            &Submission {
+                run_id,
+                kind,
+                repository: &format!("repo-{run_id}"),
+                checkout: &checkout,
+                command: append_command(&order, run_id),
+                gate_run_id: None,
+            },
+        );
+    }
+    assert!(status(&state, "land-new")["promoted_at"].is_null());
+
+    let first = promote(&state, "land-new");
+    assert_eq!(first["run_id"], "land-new");
+    assert_eq!(first["status"], "queued");
+    assert_eq!(first["position"], 1);
+    let promoted_at = first["promoted_at"].as_str().unwrap().to_owned();
+    // Promoted rows keep the order they were promoted in, and promoting one again neither
+    // moves it nor changes its record.
+    assert_eq!(promote(&state, "full-new")["position"], 2);
+    assert_eq!(promote(&state, "check-new")["position"], 3);
+    let repeated = promote(&state, "land-new");
+    assert_eq!(repeated["promoted_at"], json!(promoted_at));
+    assert_eq!(repeated["position"], 1);
+    let expected = ["land-new", "full-new", "check-new", "check-old", "full-old"];
+    assert_eq!(queued_ids(&state), expected);
+    assert_eq!(status(&state, "anchor")["status"], "running");
+
+    fs::write(&release, "release").unwrap();
+    for run_id in expected {
+        wait_status(&state, run_id, "passed");
+    }
+    let ran = fs::read_to_string(&order).unwrap();
+    assert_eq!(ran.lines().collect::<Vec<_>>(), expected);
+    // The finished row still says that it was promoted.
+    assert_eq!(status(&state, "land-new")["promoted_at"], promoted_at);
+    assert!(status(&state, "check-old")["promoted_at"].is_null());
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn promotion_keeps_lane_serialization_and_active_land_barriers() {
+    let temporary = TestDirectory::new("promote-barrier");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let path = |name: &str| temporary.path().join(name);
+    let _releases = ReleaseFiles(vec![
+        path("first-release"),
+        path("old-release"),
+        path("urgent-release"),
+    ]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 8)]);
+    let land = |run_id: &str, name: &str, worktree: &str| {
+        submit_ok_in_worktree(
+            &state,
+            &Submission {
+                run_id,
+                kind: "land",
+                repository: "repo-a",
+                checkout: &checkout,
+                command: blocking_command(
+                    &path(&format!("{name}-entered")),
+                    &path(&format!("{name}-release")),
+                    None,
+                ),
+                gate_run_id: None,
+            },
+            &[],
+            Some(worktree),
+        );
+    };
+    land("land-first", "first", "worktree-1");
+    wait_for(|| path("first-entered").exists());
+    land("land-old", "old", "worktree-2");
+    land("land-urgent", "urgent", "worktree-3");
+    submit_ok_in_worktree(
+        &state,
+        &Submission {
+            run_id: "check-same",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: touch_command(&path("same")),
+            gate_run_id: None,
+        },
+        &[],
+        Some("worktree-1"),
+    );
+    promote(&state, "land-urgent");
+    promote(&state, "check-same");
+
+    // Seven job slots are free, yet the running land still holds back both promoted rows.
+    let probe = |name: &str| {
+        submit_check(
+            &state,
+            &checkout,
+            name,
+            "repo-probe",
+            touch_command(&path(name)),
+            &[],
+        );
+        wait_status(&state, name, "passed");
+    };
+    probe("probe-first");
+    assert_eq!(
+        status(&state, "land-urgent")["blocked_by"],
+        json!([
+            "gate-tree:active:land-first",
+            "repository:repo-a:active:land-first"
+        ])
+    );
+    assert_eq!(
+        status(&state, "check-same")["blocked_by"],
+        json!(["repository:repo-a:barrier:land-first"])
+    );
+    assert_eq!(
+        status(&state, "land-old")["blocked_by"],
+        json!([
+            "gate-tree:active:land-first",
+            "gate-tree:fifo:land-urgent",
+            "repository:repo-a:active:land-first",
+            "repository:repo-a:fifo:land-urgent"
+        ])
+    );
+    assert!(!path("urgent-entered").exists() && !path("same").exists());
+
+    // The lane goes to the promoted land next, and the older one waits for it alone.
+    fs::write(path("first-release"), "release").unwrap();
+    wait_status(&state, "land-first", "passed");
+    wait_for(|| path("urgent-entered").exists());
+    wait_status(&state, "check-same", "passed");
+    probe("probe-second");
+    assert!(!path("old-entered").exists());
+    assert_eq!(
+        status(&state, "land-old")["blocked_by"],
+        json!([
+            "gate-tree:active:land-urgent",
+            "repository:repo-a:active:land-urgent"
+        ])
+    );
+    fs::write(path("urgent-release"), "release").unwrap();
+    wait_status(&state, "land-urgent", "passed");
+    wait_for(|| path("old-entered").exists());
+    fs::write(path("old-release"), "release").unwrap();
+    wait_status(&state, "land-old", "passed");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn promotion_refuses_rows_that_are_not_queued_and_owners_without_support() {
+    let temporary = TestDirectory::new("promote-refusals");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let _releases = ReleaseFiles(vec![release.clone()]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    for (run_id, command) in [
+        (
+            "check-passed",
+            touch_command(&temporary.path().join("done")),
+        ),
+        ("check-failed", vec!["/usr/bin/false".to_owned()]),
+    ] {
+        submit_check(&state, &checkout, run_id, "repo-a", command, &[]);
+        wait_status(&state, run_id, run_id.strip_prefix("check-").unwrap());
+    }
+    submit_check(
+        &state,
+        &checkout,
+        "check-running",
+        "repo-a",
+        blocking_command(&entered, &release, None),
+        &[],
+    );
+    wait_for(|| entered.exists());
+    for run_id in ["check-cancelled", "check-queued"] {
+        submit_check(
+            &state,
+            &checkout,
+            run_id,
+            "repo-a",
+            touch_command(&temporary.path().join(run_id)),
+            &[],
+        );
+    }
+    json_output(&[
+        "cancel",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "check-cancelled",
+    ]);
+    for current in ["passed", "failed", "running", "cancelled"] {
+        let run_id = format!("check-{current}");
+        assert_eq!(
+            promotion_refusal(&state, &run_id),
+            json!({
+                "code": "broker-run-not-queued",
+                "message": format!(
+                    "run {run_id} is {current}; only a queued run can be promoted"
+                ),
+            })
+        );
+        assert!(status(&state, &run_id)["promoted_at"].is_null());
+    }
+    assert_eq!(
+        promotion_refusal(&state, "check-missing")["code"],
+        "broker-run-unknown"
+    );
+
+    // An owner that does not publish the capability would ignore the new order.
+    let owner = state.join("broker.owner");
+    let published = fs::read_to_string(&owner).unwrap();
+    let earlier = published.replace("queue_promotion=1\n", "");
+    assert_ne!(earlier, published);
+    fs::write(&owner, earlier).unwrap();
+    assert_eq!(
+        promotion_refusal(&state, "check-queued")["code"],
+        "broker-promotion-unsupported"
+    );
+    assert!(status(&state, "check-queued")["promoted_at"].is_null());
+    fs::write(&owner, published).unwrap();
+    promote(&state, "check-queued");
+
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, "check-queued", "passed");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_pre_promotion_spool_upgrades_under_concurrent_readers_and_keeps_promotions() {
+    let temporary = TestDirectory::new("promote-upgrade");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let order = temporary.path().join("order");
+    let executor = write_overflow_executor(temporary.path());
+    // A distant pool makes the rows acceptable, so they stay queued under an owner whose
+    // machine is too small for them, and start under the last one.
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "distant",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "wait_threshold": 86400,
+            "max_runtime": 600,
+        }),
+    );
+    let small = [("jobs", 1), ("cpu", 1)];
+    let mut broker = RunningBroker::start(&state, &small);
+    for run_id in ["check-1", "check-2", "check-3"] {
+        submit_overflow_ok(
+            &state,
+            &Submission {
+                run_id,
+                kind: "check",
+                repository: "repo-a",
+                checkout: &checkout,
+                command: append_command(&order, run_id),
+                gate_run_id: None,
+            },
+            &[("cpu", 2)],
+        );
+    }
+    assert!(broker.terminate().success());
+
+    // The spool as an earlier release leaves it, first opened by several clients at once.
+    Connection::open(state.join("queue.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "DROP INDEX runs_promoted;
+             ALTER TABLE runs DROP COLUMN promoted_at;
+             ALTER TABLE runs DROP COLUMN promoted_seq;",
+        )
+        .unwrap();
+    let readers: Vec<_> = (0..6)
+        .map(|_| {
+            let state = state.clone();
+            thread::spawn(move || status(&state, "check-3"))
+        })
+        .collect();
+    for reader in readers {
+        let row = reader.join().unwrap();
+        assert_eq!(row["status"], "queued");
+        assert_eq!(row["position"], 3);
+        assert!(row["promoted_at"].is_null());
+    }
+
+    let mut broker = RunningBroker::start(&state, &small);
+    let promoted_at = promote(&state, "check-3")["promoted_at"].clone();
+    assert!(promoted_at.is_string());
+    assert!(broker.terminate().success());
+    assert!(!order.exists());
+
+    // The replacement owner schedules by the promotion its predecessor recorded.
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1), ("cpu", 2)]);
+    for run_id in ["check-1", "check-2", "check-3"] {
+        wait_status(&state, run_id, "passed");
+    }
+    assert_eq!(
+        fs::read_to_string(&order).unwrap(),
+        "check-3\ncheck-1\ncheck-2\n"
+    );
+    assert_eq!(status(&state, "check-3")["promoted_at"], promoted_at);
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_promoted_row_is_placed_in_an_overflow_pool_first() {
+    let temporary = TestDirectory::new("promote-overflow");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let order = temporary.path().join("order");
+    let _releases = ReleaseFiles(vec![release.clone()]);
+    let executor = write_overflow_executor(temporary.path());
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "elsewhere",
+            "capacities": {"jobs": 1, "cpu": 2},
+            "executor": [executor.to_str().unwrap()],
+            "wait_threshold": 0,
+            "max_runtime": 600,
+        }),
+    );
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    // Only the pool can hold two CPUs, and it takes one job at a time.
+    let wide = |run_id: &str, command: Vec<String>| {
+        submit_overflow_ok(
+            &state,
+            &Submission {
+                run_id,
+                kind: "check",
+                repository: "repo-a",
+                checkout: &checkout,
+                command,
+                gate_run_id: None,
+            },
+            &[("cpu", 2)],
+        );
+    };
+    wide("over-anchor", blocking_command(&entered, &release, None));
+    wait_for(|| entered.exists());
+    for run_id in ["over-1", "over-2", "over-3"] {
+        wide(run_id, append_command(&order, run_id));
+    }
+    promote(&state, "over-3");
+    fs::write(&release, "release").unwrap();
+    for run_id in ["over-1", "over-2", "over-3"] {
+        assert_eq!(wait_status(&state, run_id, "passed")["pool"], "elsewhere");
+    }
+    assert_eq!(
+        fs::read_to_string(&order).unwrap(),
+        "over-3\nover-1\nover-2\n"
+    );
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_check_promoted_ahead_of_a_starving_row_is_not_preempted_for_it() {
+    let temporary = TestDirectory::new("promote-preemption");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    write_broker_config(&state, json!({"preempt_after": 0}));
+    let mut broker = RunningBroker::start(&state, &[("jobs", 8), ("cpu", 2), ("gpu", 1)]);
+    let path = |name: &str| temporary.path().join(name);
+    let names = ["one", "two", "starving", "urgent"];
+    let _releases = ReleaseFiles(
+        names
+            .iter()
+            .map(|name| path(&format!("{name}-release")))
+            .collect(),
+    );
+    let check = |name: &str, cpu: u64| {
+        submit_check(
+            &state,
+            &checkout,
+            &format!("check-{name}"),
+            "repo-a",
+            attempt_command(
+                &path(&format!("{name}-starts")),
+                &path(&format!("{name}-release")),
+            ),
+            &[("cpu", cpu)],
+        );
+    };
+    for name in ["one", "two"] {
+        check(name, 1);
+        wait_status(&state, &format!("check-{name}"), "running");
+    }
+    check("starving", 2);
+    check("urgent", 1);
+    promote(&state, "check-urgent");
+    fs::write(path("one-release"), "release").unwrap();
+    wait_status(&state, "check-urgent", "running");
+    // Stopping the promoted check, submitted last, would now let the older row start at once.
+    fs::write(path("two-release"), "release").unwrap();
+    wait_status(&state, "check-two", "passed");
+    submit_check(
+        &state,
+        &checkout,
+        "check-probe",
+        "repo-a",
+        touch_command(&path("probe")),
+        &[("gpu", 1)],
+    );
+    wait_status(&state, "check-probe", "passed");
+    let urgent = status(&state, "check-urgent");
+    assert_eq!(urgent["status"], "running");
+    assert_eq!(urgent["cancel_requested"], false);
+    assert_eq!(status(&state, "check-starving")["status"], "queued");
+
+    fs::write(path("urgent-release"), "release").unwrap();
+    assert_eq!(wait_status(&state, "check-urgent", "passed")["attempts"], 1);
+    wait_status(&state, "check-starving", "running");
+    fs::write(path("starving-release"), "release").unwrap();
+    wait_status(&state, "check-starving", "passed");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_promoted_land_is_offered_first_to_a_batch_leader() {
+    let temporary = TestDirectory::new("promote-batch");
+    let state = temporary.path().join("state");
+    let path = |name: &str| temporary.path().join(name);
+    let _releases = ReleaseFiles(vec![path("hold-release"), path("gate-release")]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    fs::create_dir(path("hold")).unwrap();
+    submit_check(
+        &state,
+        &path("hold"),
+        "hold-slot",
+        "repo-hold",
+        blocking_command(&path("hold-entered"), &path("hold-release"), None),
+        &[],
+    );
+    wait_for(|| path("hold-entered").exists());
+    let gate = blocking_command(&path("gate-entered"), &path("gate-release"), None);
+    for (request, run_id) in ["land-1", "land-2", "land-3", "land-4"].iter().enumerate() {
+        fs::create_dir(path(run_id)).unwrap();
+        submit_batch_land(
+            &state,
+            run_id,
+            &path(run_id),
+            &format!("feat/{run_id}"),
+            &(request + 1).to_string(),
+            &gate,
+        );
+    }
+    promote(&state, "land-3");
+    promote(&state, "land-4");
+    fs::write(path("hold-release"), "release").unwrap();
+    wait_for(|| path("gate-entered").exists());
+
+    let recorded = fs::read_to_string(path("land-3").join("agcoord-test-land-python.argv"))
+        .expect("the promoted land leads");
+    let arguments: Vec<&str> = recorded.lines().collect();
+    let offered = arguments
+        .iter()
+        .position(|argument| *argument == "--batch-candidates-json")
+        .unwrap();
+    let candidates: Value = serde_json::from_str(arguments[offered + 1]).unwrap();
+    let ids: Vec<_> = candidates
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["land-4", "land-1", "land-2"]);
+    fs::write(path("gate-release"), "release").unwrap();
+    for run_id in ["land-1", "land-2", "land-3", "land-4"] {
+        wait_status(&state, run_id, "passed");
+    }
+    assert!(broker.terminate().success());
 }

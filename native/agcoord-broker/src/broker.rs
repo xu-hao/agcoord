@@ -516,7 +516,7 @@ impl Broker {
                 )
             })?;
         let owner_metadata = format!(
-            "pid={}\nprocess_start_token={}\nprotocol=5\nimplementation=rust-native\nversion={}\nbuild={}\ncapacities={}\nresource_bindings={}\nresource_capabilities={}\nlocal_runtime={}\nlocal_image=1\nlocal_image_enter={}\nlocal_image_capabilities={}\noverflow_pools={}\n",
+            "pid={}\nprocess_start_token={}\nprotocol=5\nimplementation=rust-native\nversion={}\nbuild={}\ncapacities={}\nresource_bindings={}\nresource_capabilities={}\nlocal_runtime={}\nlocal_image=1\nlocal_image_enter={}\nlocal_image_capabilities={}\noverflow_pools={}\nqueue_promotion=1\n",
             std::process::id(),
             process_start_token,
             env!("CARGO_PKG_VERSION"),
@@ -1046,14 +1046,16 @@ impl Broker {
         }
     }
 
-    /// Decide whether the oldest starving row may preempt now, and which checks stop for it.
+    /// Decide whether the first starving row may preempt now, and which checks stop for it.
     ///
-    /// Only the oldest queued row that fits this machine when idle and lacks nothing but
+    /// Only the first queued row that fits this machine when idle and lacks nothing but
     /// local capacity is considered.  A land may preempt at once, because it holds up every
     /// later landing in its repository; any other row must first have waited
     /// `preempt_after` since it last entered the queue, so a check that was just requeued
     /// does not stop another one in its turn.  Victims are running local checks submitted
-    /// after that row whose environment is still retained, so that they can be requeued.
+    /// after that row whose environment is still retained, so that they can be requeued.  A
+    /// promotion reorders only waiting work: a promoted row never stops a check submitted
+    /// before it, and a check that was promoted ahead of the starving row is not stopped for it.
     fn preemption_plan(
         &self,
         connection: &Connection,
@@ -1086,6 +1088,7 @@ impl Broker {
             .filter(|run| {
                 run.kind == "check"
                     && run.sequence > starving.sequence
+                    && run.queue_order() > starving.queue_order()
                     && !run.cancel_requested
                     && run.worker_pid.is_some()
                     && !state.placed.contains_key(&run.run_id)
@@ -1271,12 +1274,12 @@ impl Broker {
         Ok(())
     }
 
-    /// Choose the first queued row, in submission order across repositories, that can start
+    /// Choose the first queued row, in queue order across repositories, that can start
     /// on this machine now.
     ///
     /// Admission is first fit: a row blocked by a barrier, by its worktree, or by capacity
     /// never holds back a later row that fits, and the blockers themselves keep barriers in
-    /// submission order.
+    /// queue order.
     fn next_admissible(
         &self,
         state: &LiveSchedulerState,

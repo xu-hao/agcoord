@@ -176,7 +176,9 @@ CREATE TABLE runs (
     worker_start_token TEXT,
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     cancel_requested_at TEXT,
-    cancellation_reason TEXT
+    cancellation_reason TEXT,
+    promoted_at TEXT,
+    promoted_seq INTEGER
 );
 CREATE INDEX runs_status_sequence ON runs(status, sequence);
 CREATE INDEX runs_repository_sequence ON runs(repository_id, sequence);
@@ -193,6 +195,7 @@ CREATE INDEX runs_terminal_snapshot
     WHERE status IN ('passed', 'failed', 'cancelled', 'interrupted');
 CREATE INDEX runs_filter_agent ON runs(agent) WHERE agent != '';
 CREATE INDEX runs_filter_kind ON runs(kind) WHERE kind != '';
+CREATE INDEX runs_promoted ON runs(status, promoted_seq) WHERE promoted_seq IS NOT NULL;
 CREATE TABLE coordinator_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 "#;
 
@@ -355,6 +358,8 @@ pub struct OwnerInfo {
     pub local_image_enter: bool,
     pub local_image_capabilities: BTreeSet<String>,
     pub overflow_pools: Vec<Pool>,
+    /// Whether the owner schedules by promotion; one that predates it publishes nothing.
+    pub queue_promotion: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -821,6 +826,19 @@ pub struct RunRecord {
     pub worker_start_token: Option<String>,
     pub cancel_requested: bool,
     pub cancellation_reason: Option<String>,
+    /// When an operator promoted this row, kept for the rest of its life as an audit record.
+    pub promoted_at: Option<String>,
+    /// The rank among promoted rows, in the order they were promoted.
+    pub promoted_seq: Option<i64>,
+}
+
+impl RunRecord {
+    /// Where this row stands in the queue: promoted rows first, in the order they were
+    /// promoted, then every other row in submission order.  Everything that asks which of two
+    /// queued rows goes first compares this key; `sequence` alone is only submission order.
+    pub fn queue_order(&self) -> (i64, i64) {
+        (self.promoted_seq.unwrap_or(i64::MAX), self.sequence)
+    }
 }
 
 pub fn map_database_error(error: rusqlite::Error) -> AppError {
@@ -959,6 +977,55 @@ fn ensure_snapshot_indexes(connection: &Connection) -> Result<()> {
                 .map_err(map_database_error)?;
         }
         Ok(())
+    })
+}
+
+const PROMOTION_COLUMNS: [(&str, &str); 2] = [("promoted_at", "TEXT"), ("promoted_seq", "INTEGER")];
+
+fn promotion_columns_present(connection: &Connection, schema: &str) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT COUNT(*) = 2 FROM pragma_table_info('runs', ?1)
+             WHERE name IN ('promoted_at', 'promoted_seq')",
+            params![schema],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)
+}
+
+fn promotion_schema_present(connection: &Connection) -> Result<bool> {
+    let indexed: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                           WHERE type = 'index' AND name = 'runs_promoted')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    Ok(indexed && promotion_columns_present(connection, "main")?)
+}
+
+/// Add the nullable promotion columns, and the index over the few rows that use them, to a
+/// spool an earlier release wrote.  Its rows keep submission order.
+fn ensure_promotion_schema(connection: &Connection) -> Result<()> {
+    if promotion_schema_present(connection)? {
+        return Ok(());
+    }
+    with_immediate_transaction(connection, "promotion_upgrade", |connection| {
+        let present = table_columns(connection, "runs")?;
+        for (name, definition) in PROMOTION_COLUMNS {
+            if !present.iter().any(|column| column == name) {
+                connection
+                    .execute_batch(&format!("ALTER TABLE runs ADD COLUMN {name} {definition}"))
+                    .map_err(map_database_error)?;
+            }
+        }
+        connection
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS runs_promoted
+                     ON runs(status, promoted_seq) WHERE promoted_seq IS NOT NULL",
+            )
+            .map_err(map_database_error)
     })
 }
 
@@ -2110,6 +2177,7 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
     ensure_land_batch_schema(&connection)?;
     crate::overflow::record_missing_placement_scopes(&connection)?;
     ensure_snapshot_indexes(&connection)?;
+    ensure_promotion_schema(&connection)?;
     connection
         .pragma_update(None, "journal_mode", "WAL")
         .map_err(map_database_error)?;
@@ -2172,6 +2240,7 @@ pub fn open_protocol5(paths: &Paths) -> Result<Connection> {
     crate::preempt::ensure_schema(&connection)?;
     crate::claims::ensure_schema(&connection)?;
     crate::overflow::ensure_stage_columns(&connection)?;
+    ensure_promotion_schema(&connection)?;
     maintenance_record(&connection)?;
     Ok(connection)
 }
@@ -2284,6 +2353,9 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
         .map(|value| crate::overflow::parse_pools_json(value))
         .transpose()?
         .unwrap_or_default();
+    let queue_promotion = fields
+        .get("queue_promotion")
+        .is_some_and(|value| *value == "1");
     let identity = |key: &str| -> Result<String> {
         fields
             .get(key)
@@ -2310,6 +2382,7 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
         local_image_enter,
         local_image_capabilities,
         overflow_pools,
+        queue_promotion,
     })
 }
 
@@ -2603,6 +2676,15 @@ fn run_from_row(row: &Row<'_>) -> Result<RunRecord> {
             Err(rusqlite::Error::InvalidColumnName(_)) => None,
             result => result.map_err(map_database_error)?,
         },
+        // A spool is read once, to validate it, before its upgrade adds these columns.
+        promoted_at: match row.get("promoted_at") {
+            Err(rusqlite::Error::InvalidColumnName(_)) => None,
+            result => result.map_err(map_database_error)?,
+        },
+        promoted_seq: match row.get("promoted_seq") {
+            Err(rusqlite::Error::InvalidColumnName(_)) => None,
+            result => result.map_err(map_database_error)?,
+        },
     })
 }
 
@@ -2863,7 +2945,7 @@ pub fn load_live_scheduler_state(connection: &Connection) -> Result<LiveSchedule
     }
 }
 
-/// Load queued and running rows in submission order.
+/// Load running rows in submission order, then queued rows in queue order.
 ///
 /// Scheduling, observation, and a queued row's position depend only on live work, so these
 /// paths read it through the status index instead of decoding terminal history.
@@ -2876,6 +2958,11 @@ pub fn load_live_runs(connection: &Connection) -> Result<Vec<RunRecord>> {
     while let Some(row) = rows.next().map_err(map_database_error)? {
         selected.push(run_from_row(row)?);
     }
+    // A promotion orders only what still waits; running rows keep submission order.
+    selected.sort_by_key(|run| match run.status.as_str() {
+        "queued" => (true, run.queue_order()),
+        _ => (false, (0, run.sequence)),
+    });
     crate::claims::validate_runs(connection, &selected)?;
     Ok(selected)
 }
@@ -3060,7 +3147,7 @@ fn reported_blockers(
 /// Admission is first fit: a row is blocked by its repository, by an active local-image
 /// preparation for its repository, by a runtime or capability this machine lacks, or by a
 /// shortage of a resource it claims.  While a preemption is stopping its victims, a row
-/// submitted after the row it serves also waits if admitting it would leave that row unable
+/// queued behind the row it serves also waits if admitting it would leave that row unable
 /// to fit once the victims are gone, so the capacity they release reaches that row instead
 /// of a later one.
 #[allow(clippy::too_many_arguments)]
@@ -3094,7 +3181,7 @@ pub fn local_blockers(
     reasons
 }
 
-/// The oldest queued row that fits this machine when idle and lacks only local capacity:
+/// The first queued row that fits this machine when idle and lacks only local capacity:
 /// the one row that may preempt later checks.
 pub fn starving_row<'a>(
     active: &[RunRecord],
@@ -3142,7 +3229,7 @@ pub fn starving_row<'a>(
             );
             !reasons.is_empty() && reasons.iter().all(|reason| reason.starts_with("resource:"))
         })
-        .min_by_key(|candidate| candidate.sequence)
+        .min_by_key(|candidate| candidate.queue_order())
 }
 
 /// The repository, local-image preparation, runtime, capability, and local-resource
@@ -3168,7 +3255,8 @@ fn row_blockers(
     let earlier: Vec<_> = queued
         .iter()
         .filter(|candidate| {
-            candidate.repository_id == run.repository_id && candidate.sequence < run.sequence
+            candidate.repository_id == run.repository_id
+                && candidate.queue_order() < run.queue_order()
         })
         .collect();
     let mut reasons = Vec::new();
@@ -3321,6 +3409,7 @@ pub fn public_run(
         "worker_pid": run.worker_pid,
         "cancel_requested": run.cancel_requested,
         "cancellation_reason": run.cancellation_reason,
+        "promoted_at": run.promoted_at,
         "log_bytes": log_bytes(paths, &run.run_id),
         "position": position,
     });
@@ -3868,13 +3957,23 @@ const WAIT_FRONT_POSITIONS: u32 = 8;
 const WAIT_READ_INTERVAL_MAX: Duration = Duration::from_secs(2);
 
 /// The run's status, attempt count, and queue position, counted no further than `?2` rows:
-/// every position past the one where the interval reaches its cap reads alike.
+/// every position past the one where the interval reaches its cap reads alike.  A promoted row
+/// counts the promoted rows up to its own rank; any other row counts every promoted row, then
+/// the unpromoted rows up to its own sequence.
 const WAIT_READ: &str = "SELECT r.status,
         COALESCE((SELECT attempts FROM run_preemptions WHERE run_id = r.run_id), 1),
         CASE WHEN r.status = 'queued' THEN (
             SELECT COUNT(*) FROM (
+                SELECT 1 FROM runs p
+                WHERE p.status = 'queued'
+                  AND p.promoted_seq <= COALESCE(r.promoted_seq, 9223372036854775807)
+                LIMIT ?2
+            )
+        ) + (
+            SELECT COUNT(*) FROM (
                 SELECT 1 FROM runs q
-                WHERE q.status = 'queued' AND q.sequence <= r.sequence
+                WHERE r.promoted_seq IS NULL AND q.status = 'queued'
+                  AND q.sequence <= r.sequence AND q.promoted_seq IS NULL
                 LIMIT ?2
             )
         ) END
@@ -5567,6 +5666,52 @@ pub fn cancel(
     Ok(receipt)
 }
 
+/// Move one queued run ahead of every queued run that was not promoted before it.
+///
+/// Only the order in which waiting rows are considered changes.  Nothing running is touched,
+/// and a promoted row still waits for its lane, its worktree, active barriers, and capacity.
+/// Promoting a row that is already promoted changes nothing, so a repeated request never
+/// moves a row behind or ahead of other promoted rows.
+pub fn promote(paths: &Paths, run_id: &str) -> Result<Value> {
+    if !owner_info(paths)?.queue_promotion {
+        // An older owner would keep scheduling by submission order and never say so.
+        return Err(AppError::new(
+            "broker-promotion-unsupported",
+            "the running broker does not support queue promotion; upgrade it first",
+        ));
+    }
+    let connection = open_protocol5(paths)?;
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(map_database_error)?;
+    let run = load_run(&connection, run_id)?;
+    if run.status != "queued" {
+        return Err(AppError::new(
+            "broker-run-not-queued",
+            format!(
+                "run {run_id} is {}; only a queued run can be promoted",
+                run.status
+            ),
+        ));
+    }
+    if run.promoted_seq.is_none() {
+        connection
+            .execute(
+                "UPDATE runs SET promoted_at = ?1,
+                     promoted_seq = (SELECT COALESCE(MAX(promoted_seq), 0) + 1 FROM runs
+                                     WHERE promoted_seq IS NOT NULL)
+                 WHERE run_id = ?2",
+                params![now(&connection)?, run_id],
+            )
+            .map_err(map_database_error)?;
+    }
+    let receipt = status_in_transaction(paths, &connection, run_id)?;
+    connection
+        .execute_batch("COMMIT")
+        .map_err(map_database_error)?;
+    Ok(receipt)
+}
+
 pub fn clear(paths: &Paths) -> Result<Value> {
     let _owner = owner_info(paths)?;
     let connection = open_protocol5(paths)?;
@@ -6828,7 +6973,7 @@ impl<'a> BatchSelectionContext<'a> {
             return Some(batch_wait::READINESS.to_owned());
         }
         let earlier_blocker = self.repo_queued.iter().any(|run| {
-            run.sequence < candidate.sequence
+            run.queue_order() < candidate.queue_order()
                 && run.run_id != self.leader.run_id
                 && !seen_branches.contains(&run.branch)
                 && (run.worktree_id == candidate.worktree_id
@@ -8997,17 +9142,25 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
     if backup_has_reason {
         ensure_cancellation_reason_column(&connection)?;
     }
-    let required_columns = REQUIRED_RUN_COLUMNS.join(", ");
-    let native_columns = if cancellation_reason_column_present(&connection, "main")? {
-        format!("{required_columns}, cancellation_reason")
-    } else {
-        required_columns.clone()
+    let backup_has_promotion = promotion_columns_present(&connection, "rollback_backup")?;
+    if backup_has_promotion {
+        ensure_promotion_schema(&connection)?;
+    }
+    let columns = |reason: bool, promotion: bool| {
+        let mut names = REQUIRED_RUN_COLUMNS.to_vec();
+        if reason {
+            names.push("cancellation_reason");
+        }
+        if promotion {
+            names.extend(PROMOTION_COLUMNS.map(|(name, _)| name));
+        }
+        names.join(", ")
     };
-    let backup_columns = if backup_has_reason {
-        &native_columns
-    } else {
-        &required_columns
-    };
+    let native_columns = columns(
+        cancellation_reason_column_present(&connection, "main")?,
+        promotion_columns_present(&connection, "main")?,
+    );
+    let backup_columns = columns(backup_has_reason, backup_has_promotion);
     connection
         .execute_batch(&format!(
             "CREATE TEMP TABLE native_terminal_runs AS
@@ -9380,6 +9533,8 @@ mod tests {
             worker_start_token: Some("tok".to_owned()),
             cancel_requested: false,
             cancellation_reason: None,
+            promoted_at: None,
+            promoted_seq: None,
         }
     }
 
@@ -9574,6 +9729,7 @@ mod tests {
             local_image_enter,
             local_image_capabilities: BTreeSet::new(),
             overflow_pools: Vec::new(),
+            queue_promotion: true,
         };
         let request = SubmitRequest {
             run_id: "img-refused".to_owned(),
@@ -9669,6 +9825,7 @@ mod tests {
                 [crate::overflow::BWRAP_CAPABILITY.to_owned()],
             ),
             overflow_pools: Vec::new(),
+            queue_promotion: true,
         };
         let insert_via_submit =
             |run_id: &str,
@@ -10252,6 +10409,15 @@ mod tests {
                 .execute_batch("ALTER TABLE runs DROP COLUMN cancellation_reason;")
                 .unwrap();
         }
+        if promotion_columns_present(connection, "main").unwrap() {
+            connection
+                .execute_batch(
+                    "DROP INDEX runs_promoted;
+                     ALTER TABLE runs DROP COLUMN promoted_at;
+                     ALTER TABLE runs DROP COLUMN promoted_seq;",
+                )
+                .unwrap();
+        }
         connection
             .execute_batch(
                 "DROP TABLE IF EXISTS claim_samples;
@@ -10399,6 +10565,7 @@ mod tests {
         run_race(crate::local_image::ensure_schema);
         run_race(ensure_gate_environment_schema);
         run_race(ensure_snapshot_indexes);
+        run_race(ensure_promotion_schema);
 
         // Rewind again BEFORE testing nested-savepoint execution inside an already-open
         // `BEGIN IMMEDIATE` caller transaction so every helper performs real DDL/backfill
@@ -10425,6 +10592,7 @@ mod tests {
         );
         assert!(!gate_environment_schema_present(&rewinder).unwrap());
         assert!(!snapshot_indexes_present(&rewinder).unwrap());
+        assert!(!promotion_columns_present(&rewinder, "main").unwrap());
         assert_eq!(
             crate::overflow::placement_scopes(&rewinder, ["check-1"])
                 .unwrap_err()
@@ -10445,6 +10613,7 @@ mod tests {
         crate::local_image::ensure_schema(&outer).unwrap();
         ensure_gate_environment_schema(&outer).unwrap();
         ensure_snapshot_indexes(&outer).unwrap();
+        ensure_promotion_schema(&outer).unwrap();
         assert!(!outer.is_autocommit());
         assert!(cancellation_reason_column_present(&outer, "main").unwrap());
         assert!(land_batch_schema_present(&outer).unwrap());
@@ -10468,6 +10637,7 @@ mod tests {
 
         let rolled_back = connect(&paths).unwrap();
         assert!(!cancellation_reason_column_present(&rolled_back, "main").unwrap());
+        assert!(!promotion_columns_present(&rolled_back, "main").unwrap());
         assert!(!land_batch_schema_present(&rolled_back).unwrap());
         assert!(
             table_columns(&rolled_back, "run_preemptions")
@@ -10568,12 +10738,14 @@ mod tests {
         crate::local_image::ensure_schema(&outer).unwrap();
         ensure_gate_environment_schema(&outer).unwrap();
         ensure_snapshot_indexes(&outer).unwrap();
+        ensure_promotion_schema(&outer).unwrap();
         assert!(!outer.is_autocommit());
         outer.execute_batch("COMMIT").unwrap();
         drop(outer);
 
         let verify = connect(&paths).unwrap();
         assert!(cancellation_reason_column_present(&verify, "main").unwrap());
+        assert!(promotion_schema_present(&verify).unwrap());
         assert!(land_batch_schema_present(&verify).unwrap());
         assert_eq!(
             crate::overflow::placement_scopes(&verify, ["check-1"]).unwrap()["check-1"]
