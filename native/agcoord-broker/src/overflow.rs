@@ -38,8 +38,9 @@ pub const BWRAP_CAPABILITY: &str = "bwrap";
 pub const BUDGET_RESOURCE: &str = "cpu";
 pub const RUNTIME_EXCEEDED: &str = "overflow-runtime-exceeded";
 pub const COLLECTION_EXCEEDED: &str = "overflow-collection-exceeded";
-/// Post-command grace (milliseconds) for draining remote logs and optional telemetry after
-/// `command-finished` is recorded: covers a three-minute log drain plus optional telemetry.
+/// Milliseconds a placed run may keep its executor after the executor reported
+/// `command-finished`, whatever the pool's runtime bound: room for the executor's
+/// three-minute drain of the job's remaining output plus optional telemetry.
 pub const COLLECTION_GRACE_MS: i64 = 240_000;
 pub const RUNTIME_EXCEEDED_EXIT: i64 = 124;
 /// The stop reason of a placed run whose command was not reported running within the pool's
@@ -98,7 +99,11 @@ CREATE TABLE IF NOT EXISTS overflow_placements (
     image_pushed_at TEXT,
     submitted_at TEXT,
     scheduled_at TEXT,
-    running_at TEXT
+    running_at TEXT,
+    command_finished_at TEXT,
+    command_exit_status INTEGER,
+    collector_pid INTEGER,
+    collector_token TEXT
 );
 CREATE INDEX IF NOT EXISTS overflow_placements_budget
     ON overflow_placements(pool, budget_day);
@@ -160,11 +165,17 @@ CREATE TABLE IF NOT EXISTS run_placement_scopes (
 
 /// Columns added after their table was first released, with their definitions, so that a
 /// spool an earlier broker wrote gains them when it is next opened.
-const ADDED_COLUMNS: [(&str, &str, &str); 6] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 10] = [
     ("overflow_placements", "image_pushed_at", "TEXT"),
     ("overflow_placements", "submitted_at", "TEXT"),
     ("overflow_placements", "scheduled_at", "TEXT"),
     ("overflow_placements", "running_at", "TEXT"),
+    // The command verdict an executor reported once its provider finished the job, and the
+    // executor process that is still collecting the job's output and telemetry.
+    ("overflow_placements", "command_finished_at", "TEXT"),
+    ("overflow_placements", "command_exit_status", "INTEGER"),
+    ("overflow_placements", "collector_pid", "INTEGER"),
+    ("overflow_placements", "collector_token", "TEXT"),
     (
         "overflow_pool_state",
         "start_wait_timeouts",
@@ -2916,10 +2927,11 @@ pub fn bound_exceeded(
     now: &str,
 ) -> Result<Option<&'static str>> {
     crate::overflow_memory::clear_finished_land_collector(connection, run_id)?;
-    // Once the provider has returned a command verdict, post-finish output drain and
-    // optional telemetry get their own grace bound. A missing sample cannot erase the verdict.
+    // Once any executor has reported the provider's command verdict, its drain of the
+    // job's output and optional telemetry get their own grace bound instead of the runtime.
+    // A missing sample or late output cannot erase the verdict.
     let collection: Option<i64> = connection.query_row(
-        "SELECT CAST(round((julianday(?2)-julianday(finished_at))*86400000.0) AS INTEGER) FROM overflow_memory_attempts WHERE run_id=?1 AND finished_at IS NOT NULL",
+        "SELECT CAST(round((julianday(?2)-julianday(command_finished_at))*86400000.0) AS INTEGER) FROM overflow_placements WHERE run_id=?1 AND settled=0 AND command_finished_at IS NOT NULL",
         params![run_id, now], |r| r.get(0)).optional().map_err(map_database_error)?;
     if let Some(elapsed) = collection {
         return Ok((elapsed >= COLLECTION_GRACE_MS).then_some(COLLECTION_EXCEEDED));
@@ -2961,10 +2973,12 @@ pub fn request_bound_stop(
                AND cancel_requested = 0
                AND NOT (kind = 'land' AND phase = 'publishing')
                AND (?2 NOT IN ('overflow-runtime-exceeded','overflow-start-wait-exceeded') OR NOT EXISTS (
-                   SELECT 1 FROM overflow_memory_attempts WHERE run_id=?3 AND finished_at IS NOT NULL
+                   SELECT 1 FROM overflow_placements
+                    WHERE run_id=?3 AND settled=0 AND command_finished_at IS NOT NULL
                ))
                AND (?2 != 'overflow-collection-exceeded' OR EXISTS (
-                   SELECT 1 FROM overflow_memory_attempts WHERE run_id=?3 AND finished_at IS NOT NULL
+                   SELECT 1 FROM overflow_placements
+                    WHERE run_id=?3 AND settled=0 AND command_finished_at IS NOT NULL
                ))
                AND (?2 != ?4 OR NOT EXISTS (
                    SELECT 1 FROM overflow_placements
@@ -3570,6 +3584,63 @@ mod tests {
     }
 
     #[test]
+    fn any_placed_attempt_that_reports_its_command_finished_drains_under_the_collection_grace() {
+        // No memory attempt row: a Cloud Run job, or a Batch job that measures nothing.
+        let connection = pre_stage_store(0);
+        ensure_schema(&connection).unwrap();
+        let pool = cloud_pool(json!({"max_start_wait": 900, "max_runtime": 600}));
+        let run = placed_run("check-old", 2);
+        let pid = std::process::id();
+        let request = crate::store::OverflowStageRequest {
+            run_id: "check-old".to_owned(),
+            stage: "command-finished".to_owned(),
+            exit_status: Some(7),
+            owner_pid: pid,
+            owner_start_token: crate::platform::process_start_token(pid).unwrap(),
+        };
+        let finish = |instant: &str| {
+            crate::overflow_memory::record_finished(&connection, &run, &pool, &request, instant)
+        };
+        let at = |instant: &str| bound_exceeded(&connection, "check-old", &pool, instant).unwrap();
+        // A command that was never reported running has no verdict to keep.
+        assert_eq!(
+            finish("2026-12-01T10:00:30.000Z").unwrap_err().code,
+            "broker-overflow-stage-invalid"
+        );
+        record_stage(
+            &connection,
+            &run,
+            &pool,
+            "running",
+            "2026-12-01T10:01:00.000Z",
+        )
+        .unwrap();
+        assert_eq!(
+            finish("2026-12-01T10:10:30.000Z").unwrap(),
+            Some("2026-12-01T10:10:30.000Z".to_owned())
+        );
+        // The runtime bound (10:11:00) no longer stops the executor's drain ...
+        assert_eq!(at("2026-12-01T10:11:00.000Z"), None);
+        assert_eq!(at("2026-12-01T10:14:29.999Z"), None);
+        // ... the collection grace, counted from the verdict, does.
+        assert_eq!(at("2026-12-01T10:14:30.000Z"), Some(COLLECTION_EXCEEDED));
+        // A second verdict is refused while the first stands.
+        assert_eq!(
+            finish("2026-12-01T10:12:00.000Z").unwrap_err().code,
+            "broker-overflow-stage-invalid"
+        );
+        let kept: (i64, String) = connection
+            .query_row(
+                "SELECT command_exit_status, command_finished_at FROM overflow_placements
+                  WHERE run_id = 'check-old' AND settled = 0",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, (7, "2026-12-01T10:10:30.000Z".to_owned()));
+    }
+
+    #[test]
     fn a_report_after_its_bound_is_refused_and_never_extends_the_run() {
         let connection = pre_stage_store(16 * (900 + 3600));
         ensure_schema(&connection).unwrap();
@@ -3753,8 +3824,18 @@ mod tests {
         let first = Connection::open(&database).unwrap();
         let second = Connection::open(&database).unwrap();
         // Both openers see the columns missing before either adds them ...
-        assert_eq!(missing_stage_columns(&first).unwrap().len(), STAGES.len());
-        assert_eq!(missing_stage_columns(&second).unwrap().len(), STAGES.len());
+        let placement_columns = ADDED_COLUMNS
+            .iter()
+            .filter(|(table, _, _)| *table == "overflow_placements")
+            .count();
+        assert_eq!(
+            missing_stage_columns(&first).unwrap().len(),
+            placement_columns
+        );
+        assert_eq!(
+            missing_stage_columns(&second).unwrap().len(),
+            placement_columns
+        );
         // ... the second adds them, and the first, checking again under the lock, adds none.
         ensure_stage_columns(&second).unwrap();
         add_missing_stage_columns(&first).unwrap();

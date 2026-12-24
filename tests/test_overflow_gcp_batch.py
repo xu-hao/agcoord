@@ -769,7 +769,7 @@ class StageRecorder:
         self.reports: list[str] = []
         self.refuse_running = refuse_running
 
-    def __call__(self, stage: str, say) -> bool:
+    def __call__(self, stage: str, say, *, exit_status: int | None = None) -> bool:
         self.reports.append(stage)
         if stage == "running" and self.refuse_running > 0:
             self.refuse_running -= 1
@@ -793,7 +793,8 @@ def test_each_stage_is_reported_once_in_order_as_the_job_is_observed(
 
     assert cloud.run_in_process(monkeypatch, overflow_gcp_batch, "true") == 0
 
-    assert recorder.reports == ["image-pushed", "submitted", "scheduled", "running"]
+    # The verdict is reported once Batch finished the job, before its output is drained.
+    assert recorder.reports == ["image-pushed", "submitted", "scheduled", "running", "command-finished"]
 
 
 def test_a_running_report_the_broker_did_not_accept_is_sent_again_at_the_next_poll(
@@ -807,7 +808,9 @@ def test_a_running_report_the_broker_did_not_accept_is_sent_again_at_the_next_po
 
     assert cloud.run_in_process(monkeypatch, overflow_gcp_batch, "true") == 0
 
-    assert recorder.reports == ["image-pushed", "submitted", "running", "running", "running"]
+    assert recorder.reports == [
+        "image-pushed", "submitted", "running", "running", "running", "command-finished"
+    ]
     assert capsys.readouterr().err.count("cannot report stage running") == 2
 
 
@@ -1678,10 +1681,11 @@ def test_a_machine_that_cannot_be_had_gives_way_to_the_next_before_anything_runs
     reads = [call for call in calls[resubmitted:] if call[:2] == ["logging", "read"]]
     assert reads and all('labels.job_uid="job-uid-2"' in call[2] for call in reads)
 
-    # One image serves both jobs, and the broker hears of one job that was submitted once.
+    # One image serves both jobs, and the broker hears of one job that was submitted once and
+    # of the verdict of the one that ran.
     image = cloud.job_image()
     stages = cloud.state.joinpath("stages.log").read_text().split()
-    assert stages == ["image-pushed", "submitted", "scheduled", "running"]
+    assert stages == ["image-pushed", "submitted", "scheduled", "running", "command-finished"]
     # Nothing is left behind.
     cloud.wait_for_cleanup(image)
     assert cloud.jobs() == set()
@@ -2577,3 +2581,79 @@ def test_batch_unreadable_output_prints_manual_gcloud_logging_read_command(
     assert "--order=asc" in tokens
     assert f"--project={PROJECT}" in tokens
     assert "--account=ops@example.org" in tokens
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_batch_drains_output_even_when_the_broker_refuses_the_command_verdict(
+    cloud: Cloud,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    readable: bool,
+):
+    from agcoord import overflow_gcp_batch as batch
+
+    monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(cloud.state / "reading"))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "refused-verdict-attempt")
+    # The broker accepts every stage but the command verdict, as one that is briefly
+    # unreachable when the job finishes.
+    monkeypatch.setattr(
+        batch,
+        "report_stage",
+        lambda stage, say, *, exit_status=None: stage != "command-finished",
+    )
+    cloud.answer("states", ["RUNNING", "FAILED"])
+    cloud.state.joinpath("exit-code").write_text("5")
+    # Nothing is indexed while the job runs; all of its output arrives after it finished.
+    cloud.answer(
+        "logs",
+        [[], [entry("a1", "collected 7 items"), entry("a2", "FAILED tests/test_x.py::test_y")], []],
+    )
+    if not readable:
+        cloud.fail_logging_reads(kind="output", times=1000, error="UNAVAILABLE: logging down")
+
+    rc = cloud.run_in_process(monkeypatch, batch, "pytest", "-q")
+    captured = capsys.readouterr()
+
+    assert rc == 5, captured.err
+    assert "broker did not accept the command verdict; optional telemetry skipped" in captured.err
+    # Optional memory telemetry stays gated on the broker's acceptance.
+    assert not any("agcoord_memory" in call[2] for call in cloud.called("logging", "read"))
+    if readable:
+        assert captured.out == "collected 7 items\nFAILED tests/test_x.py::test_y\n"
+    else:
+        assert "read it later with: gcloud logging read" in captured.err
+
+
+def test_unmeasured_batch_reports_its_verdict_before_draining_the_output(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from agcoord import overflow_gcp, overflow_gcp_batch as batch
+
+    events: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        batch,
+        "report_stage",
+        lambda stage, say, *, exit_status=None: (events.append((stage, exit_status)), True)[1],
+    )
+    original = overflow_gcp.Gcloud.json
+
+    def recording_json(self, *arguments, **kwargs):
+        if arguments[:2] == ("logging", "read"):
+            events.append(("logging-read", None))
+        return original(self, *arguments, **kwargs)
+
+    monkeypatch.setattr(overflow_gcp.Gcloud, "json", recording_json)
+    cloud.answer("states", ["RUNNING", "FAILED"])
+    cloud.state.joinpath("exit-code").write_text("3")
+    cloud.answer("logs", [[], [entry("a1", "late line one"), entry("a2", "late line two")], []])
+
+    # No preparation protocol: the executor neither measures nor declares.
+    rc = cloud.run_in_process(monkeypatch, batch, "pytest", "-q")
+    captured = capsys.readouterr()
+
+    assert rc == 3, captured.err
+    assert captured.out == "late line one\nlate line two\n"
+    finished = events.index(("command-finished", 3))
+    # The drain that relays the late output runs after the broker knows the verdict, so it
+    # runs under the broker's collection grace rather than the pool's runtime bound.
+    assert ("logging-read", None) in events[finished + 1 :]

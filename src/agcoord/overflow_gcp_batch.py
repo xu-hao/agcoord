@@ -912,7 +912,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return None
 
         def note_state(observed: str) -> None:
-            nonlocal started, command_status, completion_accepted, refused, preparation_ready, relayed_on_poll
+            nonlocal started, preparation_ready, relayed_on_poll
             stages.submitted()
             if observed == "SCHEDULED":
                 stages.once("scheduled")
@@ -930,32 +930,43 @@ def main(arguments: Sequence[str] | None = None) -> int:
             if observed in {"RUNNING", "SUCCEEDED"} and (not measured or preparation_ready is True):
                 started = True
                 stages.running()
-            if declared and observed in {"SUCCEEDED", "FAILED"} and command_status is None:
-                if measured:
-                    prepared = True if observed == "SUCCEEDED" else resolve_preparation()
-                    if prepared is False:
-                        overflow_memory.unavailable("Batch VM could not prepare memory measurement")
-                        refused = True
-                        command_status = EXIT_NOT_STARTED
-                        return
-                    if prepared is None:
-                        raise ExecutorLostContact("Batch ended without preparation evidence; no command verdict")
-                    # Missing evidence is never permission to repeat a command.
-                    started = True
-                    command_status = 0 if observed == "SUCCEEDED" else job.exit_status(started=True)
-                else:
-                    was_started = started
-                    command_status = 0 if observed == "SUCCEEDED" else job.exit_status(started=was_started)
-                    if getattr(job, "runtime_exceeded", False):
-                        if not was_started:
-                            overflow_memory.record_preparation(False)
-                            refused = True
-                        return
-                    started = True
-                if getattr(job, "runtime_exceeded", False):
+
+        def settle(observed: str) -> None:
+            """Decide the command's verdict once Batch finished the job, and report it.
+
+            Every placement reports ``command-finished`` with the verdict before the job's
+            remaining output is drained, so the broker gives the drain its collection grace
+            instead of stopping it at the pool's runtime bound.  Raises when there is no
+            verdict; the caller still drains the output first.
+            """
+            nonlocal started, command_status, completion_accepted, refused
+            if observed not in {"SUCCEEDED", "FAILED"}:
+                raise ExecutorError(f"the Batch job ended as {observed} without a verdict")
+            if measured:
+                prepared = True if observed == "SUCCEEDED" else resolve_preparation()
+                if prepared is False:
+                    overflow_memory.unavailable("Batch VM could not prepare memory measurement")
+                    refused = True
+                    command_status = EXIT_NOT_STARTED
                     return
-                stages.running()
-                completion_accepted = report_stage("command-finished", _say, exit_status=command_status)
+                if prepared is None:
+                    raise ExecutorLostContact("Batch ended without preparation evidence; no command verdict")
+                # Missing evidence is never permission to repeat a command.
+                started = True
+                command_status = 0 if observed == "SUCCEEDED" else job.exit_status(started=True)
+            else:
+                was_started = started
+                command_status = 0 if observed == "SUCCEEDED" else job.exit_status(started=was_started)
+                if getattr(job, "runtime_exceeded", False):
+                    if not was_started and declared:
+                        overflow_memory.record_preparation(False)
+                        refused = True
+                    return
+                started = True
+            if getattr(job, "runtime_exceeded", False):
+                return
+            stages.running()
+            completion_accepted = report_stage("command-finished", _say, exit_status=command_status)
 
         def cancellation_end(asked: bool) -> str:
             """Return the state the job being cancelled comes to rest in.
@@ -1121,11 +1132,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     has_more=job.has_more_output,
                     flush=job.flush_output,
                     on_state=watch,
-                    drain_finished=not declared,
-                    drain_relay=lambda req_timeout, deadline: job.relay_output(
-                        timeout=req_timeout, deadline=deadline
-                    ),
-                    read_command=job.output_read_command,
+                    drain_finished=False,
                 )
             except NextMachine:
                 trying = submit_from(trying + 1)
@@ -1134,37 +1141,35 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 relayed_on_poll = False
                 continue
             break
-        if declared and command_status is None:
-            note_state(state)
-        if command_status is not None:
-            status = command_status
-        elif state == "SUCCEEDED":
-            status = 0
-        elif state == "FAILED":
-            status = job.exit_status(started=started)
-        else:
-            raise ExecutorError(f"the Batch job ended as {state} without a verdict")
-        if declared and not refused and (completion_accepted or getattr(job, "runtime_exceeded", False)):
-            # The broker already knows the command verdict (or Batch stopped the job at
-            # its runtime limit). Drain the full command output first under its own
-            # multi-minute budget; optional memory telemetry runs afterwards under its
-            # separate five-second budget so a slow memory query never skips output.
-            drain_job_output(
-                relay=lambda req_timeout, deadline: job.relay_output(
-                    timeout=req_timeout, deadline=deadline
-                ),
-                poll_interval=options.poll_interval,
-                sleep=stops.sleep,
-                say=_say,
-                has_pending=job.has_pending_output,
-                has_more=job.has_more_output,
-                flush=job.flush_output,
-                read_command=job.output_read_command,
-                budget=LOG_DRAIN_SECONDS,
-                request_timeout=LOG_DRAIN_REQUEST_SECONDS,
-            )
-            collect_memory = measured and not getattr(job, "runtime_exceeded", False)
-            if collect_memory:
+        verdict_error: ExecutorError | None = None
+        try:
+            settle(state)
+        except ExecutorError as error:
+            verdict_error = error
+        runtime_exceeded = getattr(job, "runtime_exceeded", False)
+        # The job's remaining output is drained whatever became of the verdict and of its
+        # report to the broker, under its own multi-minute budget.  Optional memory
+        # telemetry comes afterwards under its separate five-second budget, so a slow
+        # memory query never skips output.
+        drain_job_output(
+            relay=lambda req_timeout, deadline: job.relay_output(
+                timeout=req_timeout, deadline=deadline
+            ),
+            poll_interval=options.poll_interval,
+            sleep=stops.sleep,
+            say=_say,
+            has_pending=job.has_pending_output,
+            has_more=job.has_more_output,
+            flush=job.flush_output,
+            read_command=job.output_read_command,
+            budget=LOG_DRAIN_SECONDS,
+            request_timeout=LOG_DRAIN_REQUEST_SECONDS,
+        )
+        if verdict_error is not None:
+            raise verdict_error
+        status = command_status
+        if measured and not refused and not runtime_exceeded:
+            if completion_accepted:
                 memory_deadline = time.monotonic() + TELEMETRY_SECONDS
                 sampled = False
                 for read_attempt in range(LOST_CONTACT_CHECKS):
@@ -1184,10 +1189,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     stops.sleep(pause)
                 if not sampled:
                     _say("Batch ended without its final parent memory reading; no sample recorded")
-        elif declared and not refused:
-            _say("broker did not accept the command verdict; optional telemetry skipped")
-            if job.flush_output():
-                _say("remote output had missing sequence numbers; remaining lines were written in sequence order")
+            else:
+                _say("broker did not accept the command verdict; optional telemetry skipped")
 
     except Stopped:
         ignore_stop_signals()

@@ -758,7 +758,7 @@ def test_cloud_run_reports_each_stage_once_and_running_until_accepted(
     reports: list[str] = []
     refusals = [1]
 
-    def recorder(stage: str, say) -> bool:
+    def recorder(stage: str, say, *, exit_status: int | None = None) -> bool:
         reports.append(stage)
         if stage == "running" and refusals[0] > 0:
             refusals[0] -= 1
@@ -769,8 +769,9 @@ def test_cloud_run_reports_each_stage_once_and_running_until_accepted(
 
     assert cloud.run_in_process(monkeypatch, overflow_gcp_run, "true") == 0
 
-    # Cloud Run has no scheduling stage to observe.
-    assert reports == ["image-pushed", "submitted", "running", "running"]
+    # Cloud Run has no scheduling stage to observe.  The verdict is reported once the
+    # execution finished, before its remaining output is drained.
+    assert reports == ["image-pushed", "submitted", "running", "running", "command-finished"]
 
 
 def test_a_requeued_attempt_runs_while_the_cleanup_of_the_attempt_before_it_still_runs(
@@ -813,3 +814,38 @@ def test_a_requeued_attempt_runs_while_the_cleanup_of_the_attempt_before_it_stil
                 if process.poll() is None:
                     process.kill()
                 process.communicate()
+
+
+def test_cloud_run_reports_its_verdict_before_draining_the_output(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from agcoord import overflow_gcp, overflow_gcp_run
+
+    events: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        overflow_gcp_run,
+        "report_stage",
+        lambda stage, say, *, exit_status=None: (events.append((stage, exit_status)), True)[1],
+    )
+    original = overflow_gcp.Gcloud.json
+
+    def recording_json(self, *arguments, **kwargs):
+        if arguments[:2] == ("logging", "read"):
+            events.append(("logging-read", None))
+        return original(self, *arguments, **kwargs)
+
+    monkeypatch.setattr(overflow_gcp.Gcloud, "json", recording_json)
+    cloud.answer("states", ["RUNNING", "FAILED"])
+    cloud.state.joinpath("task-result.json").write_text(json.dumps({"exitCode": 3}))
+    cloud.answer(
+        "logs", [[], [entry("a1", "late line one", STDOUT), entry("a2", "late line two", STDOUT)], []]
+    )
+
+    rc = cloud.run_in_process(monkeypatch, overflow_gcp_run, "false")
+    captured = capsys.readouterr()
+
+    assert rc == 3, captured.err
+    assert captured.out == "late line one\nlate line two\n"
+    finished = events.index(("command-finished", 3))
+    # The drain runs after the broker knows the verdict, under its collection grace.
+    assert ("logging-read", None) in events[finished + 1 :]

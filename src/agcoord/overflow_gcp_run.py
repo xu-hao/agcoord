@@ -47,6 +47,7 @@ from agcoord.overflow_gcp import (
     Registry,
     LOST_CONTACT_CHECKS,
     StageReports,
+    drain_job_output,
     follow_job,
     provider_run_limit,
     publish_job_image,
@@ -494,17 +495,39 @@ def main(arguments: Sequence[str] | None = None) -> int:
             has_more=job.has_more_output,
             flush=job.flush_output,
             on_state=note_state,
-            drain_relay=lambda req_timeout, deadline: job.relay_output(
+            drain_finished=False,
+        )
+        verdict_error: ExecutorError | None = None
+        status: int | None = None
+        try:
+            if state == "SUCCEEDED":
+                status = 0
+            elif state == "FAILED":
+                status = job.exit_status(started=started)
+            else:
+                raise ExecutorError(f"the Cloud Run job ended as {state} without a verdict")
+        except ExecutorError as error:
+            verdict_error = error
+        if status is not None:
+            # The verdict reaches the broker before the job's remaining output is drained,
+            # so the drain runs under the broker's collection grace rather than the pool's
+            # runtime bound.
+            stages.running()
+            report_stage("command-finished", _say, exit_status=status)
+        drain_job_output(
+            relay=lambda req_timeout, deadline: job.relay_output(
                 timeout=req_timeout, deadline=deadline
             ),
+            poll_interval=options.poll_interval,
+            sleep=stops.sleep,
+            say=_say,
+            has_pending=job.has_pending_output,
+            has_more=job.has_more_output,
+            flush=job.flush_output,
             read_command=job.output_read_command,
         )
-        if state == "SUCCEEDED":
-            status = 0
-        elif state == "FAILED":
-            status = job.exit_status(started=started)
-        else:
-            raise ExecutorError(f"the Cloud Run job ended as {state} without a verdict")
+        if verdict_error is not None:
+            raise verdict_error
     except Stopped:
         ignore_stop_signals()
         # The execution is cancelled first: that is what stops the container.
