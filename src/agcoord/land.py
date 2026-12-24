@@ -1242,6 +1242,43 @@ class _BatchRunner:
             self._finalize_member(member, 0, None, 0)
         return not dropped
 
+    def _handle_mid_slice_cancellation(
+        self,
+        *,
+        step: int,
+        slice_members: list[_BatchMember],
+        dropped: list[dict[str, str]],
+    ) -> list[_BatchMember] | None:
+        """Poll cancellations mid-slice; return remaining members to re-slice, or None."""
+        remaining = self._poll_cancellations(slice_members)
+        if self.leader_cancelled:
+            self.client.record_batch_step(
+                self.leader_run_id,
+                worker_pid=self.worker_pid,
+                step=step,
+                outcome="cancelled",
+            )
+            return []
+        if len(remaining) == len(slice_members):
+            return None
+        remaining_ids = {member.run_id for member in remaining}
+        updated_dropped = [
+            *dropped,
+            *(
+                {"run_id": member.run_id, "reason": "cancelled"}
+                for member in slice_members
+                if member.run_id not in remaining_ids
+            ),
+        ]
+        self.client.record_batch_step(
+            self.leader_run_id,
+            worker_pid=self.worker_pid,
+            step=step,
+            dropped=updated_dropped,
+            outcome="cancelled",
+        )
+        return remaining
+
     def _try_reuse_singleton(
         self, t0_sha: str, merged: list[tuple[_BatchMember, str]]
     ) -> str | None:
@@ -1561,6 +1598,9 @@ class _BatchRunner:
         failed_in_host_preflight = False
 
         if self.host_preflight_command is not None:
+            from .queue import CoordinatorError
+
+            slice_members = [member for member, _tree in merged]
             pr_list = ", ".join(f"#{member.pull_request}" for member, _tree in merged)
             step = self.client.record_batch_step(
                 self.leader_run_id,
@@ -1578,6 +1618,8 @@ class _BatchRunner:
                 member_run_ids=gated_ids,
                 worker_pid=self.worker_pid,
             )
+            reslice_members: list[_BatchMember] | None = None
+            gate_status = 0
             try:
                 preflight_status, parsed_attribution = self._run_slice_host_preflight(
                     merged, combined_tip
@@ -1586,31 +1628,53 @@ class _BatchRunner:
                     gate_status = preflight_status
                     failed_in_host_preflight = True
                 else:
-                    reused_source = self._try_reuse_singleton(t0_sha, merged)
-                    if reused_source is not None:
-                        singleton = merged[0][0]
-                        singleton.phase = "gating"
-                        singleton.gate_exit_status = 0
-                        print(
-                            f"Land coordinator: gate reused from {reused_source} for PR #{singleton.pull_request}",
-                            file=self.out,
-                            flush=True,
-                        )
-                        gate_status = 0
-                    else:
-                        for member, _tree in merged:
-                            self._advance_phase(member, "gating", None)
-                        print(
-                            f"Land coordinator: batch gate started for {len(merged)} PR(s) ({pr_list}) "
-                            f"at {combined_tip}",
-                            file=self.out,
-                            flush=True,
-                        )
-                        gate_status, parsed_attribution = self._run_slice_gate(merged)
+                    reslice_members = self._handle_mid_slice_cancellation(
+                        step=step,
+                        slice_members=slice_members,
+                        dropped=dropped,
+                    )
+                    if reslice_members is None:
+                        try:
+                            reused_source = self._try_reuse_singleton(t0_sha, merged)
+                            if reused_source is not None:
+                                singleton = merged[0][0]
+                                singleton.phase = "gating"
+                                singleton.gate_exit_status = 0
+                                print(
+                                    f"Land coordinator: gate reused from {reused_source} for PR #{singleton.pull_request}",
+                                    file=self.out,
+                                    flush=True,
+                                )
+                                gate_status = 0
+                            else:
+                                for member, _tree in merged:
+                                    self._advance_phase(member, "gating", None)
+                        except CoordinatorError as exc:
+                            if exc.code != "broker-land-cancelled":
+                                raise
+                            reslice_members = self._handle_mid_slice_cancellation(
+                                step=step,
+                                slice_members=slice_members,
+                                dropped=dropped,
+                            )
+                            if reslice_members is None:
+                                raise
+                        if reslice_members is None and reused_source is None:
+                            print(
+                                f"Land coordinator: batch gate started for {len(merged)} PR(s) ({pr_list}) "
+                                f"at {combined_tip}",
+                                file=self.out,
+                                flush=True,
+                            )
+                            gate_status, parsed_attribution = self._run_slice_gate(merged)
             finally:
                 self.client.clear_batch_slice(
                     self.leader_run_id, worker_pid=self.worker_pid
                 )
+            if reslice_members is not None:
+                if self.leader_cancelled or not reslice_members:
+                    return False
+                return self.bisect_and_land(target_branch, reslice_members)
         else:
             reused_source = self._try_reuse_singleton(t0_sha, merged)
             if reused_source is not None:

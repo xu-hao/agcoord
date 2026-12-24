@@ -18,7 +18,7 @@ use crate::store::{
     starving_row, validate_child_cpu_leases, within_busy_bound,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
-use crate::{cgroup, overflow, preempt, project_quota, resources, socket};
+use crate::{cgroup, overflow, preempt, project_quota, resources, runtime_limit, socket};
 use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
@@ -966,6 +966,8 @@ impl Broker {
                 .and_then(|name| self.overflow_pools.iter().find(|pool| pool.name == *name))
             {
                 self.expire_overflow(&connection, run, pool)?;
+            } else {
+                self.expire_local(&connection, run, &state.placed)?;
             }
             self.observe(&connection, run)?;
         }
@@ -1280,6 +1282,47 @@ impl Broker {
             return Ok(());
         };
         overflow::request_bound_stop(connection, &run.run_id, reason, &now(connection)?)?;
+        Ok(())
+    }
+
+    /// Stop a job of this machine that has run for its whole maximum runtime.  A job whose
+    /// command already ended keeps its own verdict.
+    fn expire_local(
+        &mut self,
+        connection: &Connection,
+        run: &RunRecord,
+        placed: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        if run.cancel_requested || placed.contains_key(&run.run_id) {
+            return Ok(());
+        }
+        let clock = overflow::clock(connection, &self.paths.state_dir)?;
+        let Some(limit) = runtime_limit::reached(connection, &run.run_id, &clock)? else {
+            return Ok(());
+        };
+        let running = match self.children.get_mut(&run.run_id) {
+            Some(child) => child
+                .try_wait()
+                .map_err(|error| {
+                    AppError::new(
+                        "broker-worker-observation-failed",
+                        format!("cannot observe worker {}: {error}", run.run_id),
+                    )
+                })?
+                .is_none(),
+            None => same_worker_process(run.worker_pid, run.worker_start_token.as_deref()),
+        };
+        if running && runtime_limit::request_stop(connection, &run.run_id)? {
+            self.append_run_log(
+                &run.run_id,
+                &[format!(
+                    "AGCoord: {} reached its maximum runtime of {limit} seconds on this machine; \
+                     stopping it ({})",
+                    run.run_id,
+                    runtime_limit::RUNTIME_EXCEEDED,
+                )],
+            );
+        }
         Ok(())
     }
 
@@ -2004,6 +2047,16 @@ impl Broker {
                 )],
             );
         }
+        // A batch leader whose own request was published before a later gate reached the
+        // limit has landed; only the members of that gate and the ones after it failed.
+        let (row_status, row_exit, row_reason) = if failure_reason
+            == Some(runtime_limit::RUNTIME_EXCEEDED)
+            && runtime_limit::already_published(connection, &run.run_id)?
+        {
+            ("passed", 0, None)
+        } else {
+            (status, exit_status, failure_reason)
+        };
         let started_remotely = status == "passed"
             || (status == "failed"
                 && !matches!(
@@ -2023,10 +2076,10 @@ impl Broker {
                  exit_status = ?3, failure_reason = ?4, environment_json = '{}'
                  WHERE run_id = ?5",
                 params![
-                    status,
+                    row_status,
                     now(connection)?,
-                    exit_status,
-                    failure_reason,
+                    row_exit,
+                    row_reason,
                     run.run_id
                 ],
             )
@@ -2041,7 +2094,7 @@ impl Broker {
             &self.paths,
             connection,
             &current,
-            status,
+            row_status,
             exit_status,
             failure_reason,
         )?;
@@ -3924,6 +3977,12 @@ impl Broker {
             ("interrupted", 125, Some("worker-setup-lost"))
         } else if run.failure_reason.as_deref() == Some(BROKER_STOPPED) {
             ("interrupted", 125, Some(BROKER_STOPPED))
+        } else if run.failure_reason.as_deref() == Some(runtime_limit::RUNTIME_EXCEEDED) {
+            (
+                "failed",
+                runtime_limit::RUNTIME_EXCEEDED_EXIT,
+                Some(runtime_limit::RUNTIME_EXCEEDED),
+            )
         } else if run.failure_reason.as_deref() == Some(overflow::RUNTIME_EXCEEDED) {
             (
                 "failed",
@@ -3958,6 +4017,7 @@ impl Broker {
             if batch_followers.contains_key(&run.run_id) {
                 continue;
             }
+            self.expire_local(&connection, run, &placed)?;
             self.observe(&connection, run)?;
         }
         has_running_work_to_stop(&connection)

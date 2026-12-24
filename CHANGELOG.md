@@ -21,6 +21,30 @@ versioning; dates use ISO 8601.
   older broker refuses as `broker-host-preflight-unsupported`. See
   [host-side land preflight hook](docs/coordinator.md#host-side-land-preflight-hook).
   #665 — Add opt-in host-side pre-publish hook for `--local-image` and overflow land gates.
+- **Changed:** every `check`, `full`, and `land` that runs on this machine now has a time limit, so
+  a command that hangs can no longer hold its worktree, its claims, and its repository's lands for
+  good. The default is one hour (`3600` seconds) for a check and three hours (`10800` seconds) for
+  a full gate or a land. The broker stops the whole process group of a job that reaches its limit,
+  releases its claims, and ends it `failed` with exit status `124` and the new
+  `failure_reason=runtime-exceeded`. **Raise the limit before upgrading if you have longer jobs:**
+  pass `--max-runtime SECONDS` to `agc run`, `agc full`, or `agc land`, set `max_runtime` in
+  `[run]` or `[gate]` of `agcoord.toml`, or set `"max_runtime": {"run": …, "gate": …}` in the
+  host's `config.json`. Earlier clients refuse either file with the new key, and earlier brokers
+  refuse such a `config.json`, so add it after upgrading them. A land that is publishing is never stopped, each gate of a land batch has
+  the whole limit, and a job in an overflow pool still follows the pool's `max_runtime`. Existing
+  spools upgrade in place, and their live jobs get the host's defaults. See
+  [maximum runtime on this machine](docs/coordinator.md#maximum-runtime-on-this-machine).
+  #671 — Give jobs on this machine a time limit.
+- New: `agc list` shows a running job that has written no output for ten minutes or longer as
+  `running (no output for 12m)`, `agc show` says so in its status line, and `agc tui` marks it
+  `running !`. The new `output_age_seconds` field in the JSON output has the time for every running
+  job, and `max_runtime` its time limit.
+  #671 — Point out running jobs that have gone silent.
+- Fixed: a land whose own worktree is still busy with a check or a full gate no longer holds up the
+  repository's other lands. Later lands of other worktrees and branches pass it; it keeps its place
+  and is the next land once its worktree is free. See
+  [lands and busy worktrees](docs/coordinator.md#lands-and-busy-worktrees).
+  #671 — Let lands pass one that waits only for its own worktree.
 
 ## 0.20.0 — 2026-12-24
 

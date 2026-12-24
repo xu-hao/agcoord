@@ -178,7 +178,8 @@ CREATE TABLE runs (
     cancel_requested_at TEXT,
     cancellation_reason TEXT,
     promoted_at TEXT,
-    promoted_seq INTEGER
+    promoted_seq INTEGER,
+    max_runtime INTEGER
 );
 CREATE INDEX runs_status_sequence ON runs(status, sequence);
 CREATE INDEX runs_repository_sequence ON runs(repository_id, sequence);
@@ -384,6 +385,8 @@ pub struct SubmitRequest {
     pub command: Vec<String>,
     pub environment: BTreeMap<String, String>,
     pub local_image: bool,
+    /// How long the job may run on this machine, in seconds; `None` only for a merge.
+    pub max_runtime: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -833,6 +836,9 @@ pub struct RunRecord {
     pub promoted_at: Option<String>,
     /// The rank among promoted rows, in the order they were promoted.
     pub promoted_seq: Option<i64>,
+    /// How long the job may run on this machine, in seconds.  A merge has no limit, nor does
+    /// a finished row that an earlier release wrote.
+    pub max_runtime: Option<u64>,
 }
 
 impl RunRecord {
@@ -1067,6 +1073,7 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
         "land_max_batch_size",
         "stop_grace",
         "preempt_after",
+        "max_runtime",
         "native_broker",
         "overflow_pools",
     ];
@@ -1234,6 +1241,7 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
             "preempt_after must be a finite number of seconds from 0 to 2147483.647",
         ));
     }
+    crate::runtime_limit::parse_defaults(object.get(crate::runtime_limit::COLUMN))?;
     crate::overflow::parse_capabilities_field(object.get("capabilities"), "broker configuration")?;
     let Some(value) = object.get("database_timeout") else {
         return Ok(DATABASE_TIMEOUT);
@@ -1474,6 +1482,7 @@ pub fn compute_adaptive_land_batch_size(
                        AND failure_reason IN (
                            'gate-failed',
                            'memory-oom',
+                           'runtime-exceeded',
                            'overflow-runtime-exceeded'
                        )
                    )
@@ -2181,6 +2190,11 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
     crate::overflow::record_missing_placement_scopes(&connection)?;
     ensure_snapshot_indexes(&connection)?;
     ensure_promotion_schema(&connection)?;
+    crate::runtime_limit::ensure_schema(&connection)?;
+    crate::runtime_limit::adopt_unlimited(
+        &connection,
+        crate::runtime_limit::configured_defaults(paths)?,
+    )?;
     connection
         .pragma_update(None, "journal_mode", "WAL")
         .map_err(map_database_error)?;
@@ -2244,6 +2258,7 @@ pub fn open_protocol5(paths: &Paths) -> Result<Connection> {
     crate::claims::ensure_schema(&connection)?;
     crate::overflow::ensure_stage_columns(&connection)?;
     ensure_promotion_schema(&connection)?;
+    crate::runtime_limit::ensure_schema(&connection)?;
     maintenance_record(&connection)?;
     Ok(connection)
 }
@@ -2692,6 +2707,12 @@ fn run_from_row(row: &Row<'_>) -> Result<RunRecord> {
         promoted_seq: match row.get("promoted_seq") {
             Err(rusqlite::Error::InvalidColumnName(_)) => None,
             result => result.map_err(map_database_error)?,
+        },
+        max_runtime: match row.get::<_, Option<i64>>(crate::runtime_limit::COLUMN) {
+            Err(rusqlite::Error::InvalidColumnName(_)) => None,
+            result => result
+                .map_err(map_database_error)?
+                .and_then(|seconds| u64::try_from(seconds).ok()),
         },
     })
 }
@@ -3158,6 +3179,10 @@ fn reported_blockers(
 /// queued behind the row it serves also waits if admitting it would leave that row unable
 /// to fit once the victims are gone, so the capacity they release reaches that row instead
 /// of a later one.
+///
+/// Barriers of one repository start in queue order, with one exception: a barrier does not
+/// wait for an earlier one that waits only for running jobs of its own worktree.  The earlier
+/// one keeps its place, so it goes next once those jobs end.
 #[allow(clippy::too_many_arguments)]
 pub fn local_blockers(
     run: &RunRecord,
@@ -3170,23 +3195,77 @@ pub fn local_blockers(
     local_images: &LocalImageState,
     hold: Option<&crate::preempt::Hold>,
 ) -> Vec<String> {
-    let mut reasons = row_blockers(
-        run,
-        active,
-        queued,
-        local_runtime,
-        used,
-        placed,
-        batch_followers,
-        local_images,
-    );
-    if run.status == "queued"
-        && let Some(hold) = hold
-        && hold.holds(run, used, &local_runtime.capacities)
-    {
-        reasons.push(format!("preemption:{}", hold.run_id));
+    if run.status != "queued" {
+        return Vec::new();
     }
-    reasons
+    let same_active: Vec<_> = active
+        .iter()
+        .filter(|candidate| candidate.repository_id == run.repository_id)
+        .collect();
+    let mut earlier: Vec<_> = queued
+        .iter()
+        .filter(|candidate| {
+            candidate.repository_id == run.repository_id
+                && candidate.queue_order() < run.queue_order()
+        })
+        .collect();
+    let blockers = |run: &RunRecord,
+                    same_active: &[&RunRecord],
+                    earlier: &[&RunRecord],
+                    used: &BTreeMap<String, u64>| {
+        row_blockers(
+            run,
+            same_active,
+            earlier,
+            local_runtime,
+            used,
+            placed,
+            batch_followers,
+            local_images,
+            hold,
+        )
+    };
+    if run.barrier {
+        // Whether `barrier` could start now if the running jobs of its worktree were gone.
+        // `ahead` holds the rows before it, without the barriers already passed.
+        let waits_only_for_its_worktree = |barrier: &RunRecord, ahead: &[&RunRecord]| {
+            let (own, others): (Vec<&RunRecord>, Vec<&RunRecord>) = same_active
+                .iter()
+                .partition(|candidate| candidate.worktree_id == barrier.worktree_id);
+            if own.is_empty() || own.iter().any(|candidate| candidate.barrier) {
+                return false;
+            }
+            let mut left = used.clone();
+            for candidate in own {
+                if placed.contains_key(&candidate.run_id) {
+                    continue;
+                }
+                for (name, units) in &candidate.resources {
+                    if let Some(held) = left.get_mut(name) {
+                        *held = held.saturating_sub(*units);
+                    }
+                }
+            }
+            blockers(barrier, &others, ahead, &left).is_empty()
+        };
+        // Passing one barrier never frees this row from another that does hold the lane, so
+        // the first one that is not passed ends the search.
+        let mut ahead = Vec::with_capacity(earlier.len());
+        let mut passing = true;
+        for candidate in earlier {
+            if passing && candidate.barrier {
+                passing = candidate.worktree_id != run.worktree_id
+                    && candidate.branch != run.branch
+                    && waits_only_for_its_worktree(candidate, &ahead);
+                if passing {
+                    continue;
+                }
+            }
+            ahead.push(candidate);
+        }
+        earlier = ahead;
+    }
+    blockers(run, &same_active, &earlier, used)
 }
 
 /// The first queued row that fits this machine when idle and lacks only local capacity:
@@ -3225,7 +3304,7 @@ pub fn starving_row<'a>(
         .filter(|candidate| {
             // A row that also waits on its repository, barrier, worktree, or local-image
             // preparation could not start even with the capacity, so it preempts nothing.
-            let reasons = row_blockers(
+            let reasons = local_blockers(
                 candidate,
                 active,
                 queued,
@@ -3234,39 +3313,28 @@ pub fn starving_row<'a>(
                 placed,
                 batch_followers,
                 local_images,
+                None,
             );
             !reasons.is_empty() && reasons.iter().all(|reason| reason.starts_with("resource:"))
         })
         .min_by_key(|candidate| candidate.queue_order())
 }
 
-/// The repository, local-image preparation, runtime, capability, and local-resource
-/// blockers of one queued row.
+/// The repository, local-image preparation, runtime, capability, local-resource, and
+/// preemption blockers of one queued row, given its repository's running rows and the queued
+/// rows of that repository it stands behind.
 #[allow(clippy::too_many_arguments)]
 fn row_blockers(
     run: &RunRecord,
-    active: &[RunRecord],
-    queued: &[RunRecord],
+    same_active: &[&RunRecord],
+    earlier: &[&RunRecord],
     local_runtime: &crate::overflow::Runtime,
     used: &BTreeMap<String, u64>,
     placed: &BTreeMap<String, String>,
     batch_followers: &BTreeMap<String, String>,
     local_images: &LocalImageState,
+    hold: Option<&crate::preempt::Hold>,
 ) -> Vec<String> {
-    if run.status != "queued" {
-        return Vec::new();
-    }
-    let same_active: Vec<_> = active
-        .iter()
-        .filter(|candidate| candidate.repository_id == run.repository_id)
-        .collect();
-    let earlier: Vec<_> = queued
-        .iter()
-        .filter(|candidate| {
-            candidate.repository_id == run.repository_id
-                && candidate.queue_order() < run.queue_order()
-        })
-        .collect();
     let mut reasons = Vec::new();
     // Exact-head gates for a branch share a coordinator-owned checkout.  Reserve it
     // from admission through completion, including while the launcher prepares it.
@@ -3356,6 +3424,11 @@ fn row_blockers(
             reasons.push(format!("resource:{name}"));
         }
     }
+    if let Some(hold) = hold
+        && hold.holds(run, used, capacities)
+    {
+        reasons.push(format!("preemption:{}", hold.run_id));
+    }
     reasons
 }
 
@@ -3421,6 +3494,8 @@ pub fn public_run(
         "log_bytes": log_bytes(paths, &run.run_id),
         "position": position,
     });
+    result["max_runtime"] = json!(run.max_runtime);
+    result["output_age_seconds"] = Value::Null;
     result["claim_identity"] = claims["identity"].clone();
     result["submitted_resources"] = claims["submitted"].clone();
     result["learned_resources"] = claims["learned"].clone();
@@ -3730,6 +3805,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
     )?
     .with_capabilities(local_image_capabilities.clone());
     let mut batch_cache: BTreeMap<i64, (String, Value)> = BTreeMap::new();
+    let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
     let mut active_public = Vec::with_capacity(active.len());
     for run in &active {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
@@ -3748,9 +3824,15 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
         row["memory_learning"] =
             crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
+        row["output_age_seconds"] = json!(output_age(
+            &connection,
+            paths,
+            run,
+            &batch_followers,
+            &overflow_clock
+        )?);
         active_public.push(row);
     }
-    let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
     let mut queued_public = Vec::with_capacity(queued.len());
     for (index, run) in queued.iter().enumerate() {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
@@ -3953,6 +4035,13 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
     result["not_batched"] = batch_wait::reason(connection, &run)?;
     result["batch_slice"] = batch_slice(connection, &run.run_id)?;
     result["overflow_stages"] = crate::overflow::stages_of(connection, &run)?;
+    result["output_age_seconds"] = json!(output_age(
+        connection,
+        paths,
+        &run,
+        &batch_followers,
+        &overflow_clock
+    )?);
     Ok(result)
 }
 
@@ -4005,6 +4094,42 @@ fn log_bytes(paths: &Paths, run_id: &str) -> u64 {
     fs::metadata(paths.logs.join(format!("{run_id}.log")))
         .map(|metadata| metadata.len())
         .unwrap_or(0)
+}
+
+/// How many whole seconds a running job has written no output, or `None` for any other row.
+///
+/// The log's modification time says when output last arrived.  An attempt that has written
+/// nothing yet counts from its start, because the log may hold an earlier attempt's output.
+/// The leader of a land batch runs the gate for every follower, so a follower reports the
+/// leader's log.
+fn output_age(
+    connection: &Connection,
+    paths: &Paths,
+    run: &RunRecord,
+    batch_followers: &BTreeMap<String, String>,
+    at: &str,
+) -> Result<Option<u64>> {
+    if run.status != "running" {
+        return Ok(None);
+    }
+    let writer = batch_followers.get(&run.run_id).unwrap_or(&run.run_id);
+    let written = fs::metadata(paths.logs.join(format!("{writer}.log")))
+        .ok()
+        .filter(|metadata| metadata.len() > 0)
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_secs_f64());
+    // 2440587.5 is the Julian day of the Unix epoch.
+    let age: Option<i64> = connection
+        .query_row(
+            "SELECT CAST((julianday(?1) - MAX(
+                 julianday(?2), COALESCE(?3 / 86400.0 + 2440587.5, 0)
+             )) * 86400.0 AS INTEGER)",
+            params![at, run.started_at, written],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    Ok(age.map(|age| age.max(0) as u64))
 }
 
 /// What a blocking `wait` waits for, from the run's last `status` object its caller saw.
@@ -4923,6 +5048,12 @@ fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<(
             "publication metadata does not match the run kind",
         ));
     }
+    if request.max_runtime.is_some() == (request.kind == "merge") {
+        return Err(AppError::new(
+            "broker-submission-invalid",
+            "a check, a full gate, and a land have a maximum runtime, and a merge has none",
+        ));
+    }
     if request.kind != "merge" && request.gate_run_id.is_some() {
         return Err(AppError::new(
             "broker-submission-invalid",
@@ -5275,10 +5406,10 @@ fn insert_request(
                 worktree_id, checkout, branch, head_sha, barrier, resources_json,
                 resource_contract_json, resource_receipt_json, resource_state_json,
                 gate_run_id, publication_adapter, publication_request, caller_pid,
-                command_json, environment_json, created_at
+                command_json, environment_json, created_at, max_runtime
              ) VALUES (
                 ?1, 'queued', ?2, 'queued', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, '{}', ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                ?11, ?12, ?13, ?14, '{}', ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
              )",
             params![
                 request.run_id,
@@ -5305,6 +5436,7 @@ fn insert_request(
                 serde_json::to_string(&request.command).unwrap(),
                 serde_json::to_string(&request.environment).unwrap(),
                 timestamp,
+                request.max_runtime.map(|seconds| seconds as i64),
             ],
         )
         .map_err(map_database_error)?;
@@ -5643,20 +5775,22 @@ pub fn cancel(
     if run.status == "queued" {
         cancel_queued_run(&connection, run_id, &timestamp)?;
     } else {
-        // A preemption or pre-start overflow timeout may already be stopping this row.
+        // A preemption, a runtime limit, or a pre-start overflow timeout may already be
+        // stopping this row.
         // Its caller's cancellation wins: the row ends cancelled instead of returning to
         // the queue.
         connection
             .execute(
                 "UPDATE runs SET cancel_requested = 1, cancel_requested_at = ?1,
-                     failure_reason = CASE WHEN failure_reason IN (?2, ?3, ?4) THEN NULL
+                     failure_reason = CASE WHEN failure_reason IN (?2, ?3, ?4, ?5) THEN NULL
                                            ELSE failure_reason END
-                 WHERE run_id = ?5",
+                 WHERE run_id = ?6",
                 params![
                     timestamp,
                     crate::preempt::PREEMPTED,
                     crate::overflow::RUNTIME_EXCEEDED,
                     crate::overflow::START_WAIT_EXCEEDED,
+                    crate::runtime_limit::RUNTIME_EXCEEDED,
                     run_id,
                 ],
             )
@@ -8620,7 +8754,8 @@ pub fn reconcile_batch_on_leader_exit(
                      WHERE batch_id = ?3 AND member_run_id = ?4",
                     params![
                         leader_status,
-                        leader_failure_reason,
+                        // A leader that already published passes, whatever ended its batch.
+                        leader_failure_reason.filter(|_| leader_status != "passed"),
                         batch_id,
                         leader.run_id
                     ],
@@ -9313,7 +9448,11 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
     if backup_has_promotion {
         ensure_promotion_schema(&connection)?;
     }
-    let columns = |reason: bool, promotion: bool| {
+    let backup_has_limit = crate::runtime_limit::column_present(&connection, "rollback_backup")?;
+    if backup_has_limit {
+        crate::runtime_limit::ensure_schema(&connection)?;
+    }
+    let columns = |reason: bool, promotion: bool, limit: bool| {
         let mut names = REQUIRED_RUN_COLUMNS.to_vec();
         if reason {
             names.push("cancellation_reason");
@@ -9321,13 +9460,17 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
         if promotion {
             names.extend(PROMOTION_COLUMNS.map(|(name, _)| name));
         }
+        if limit {
+            names.push(crate::runtime_limit::COLUMN);
+        }
         names.join(", ")
     };
     let native_columns = columns(
         cancellation_reason_column_present(&connection, "main")?,
         promotion_columns_present(&connection, "main")?,
+        crate::runtime_limit::column_present(&connection, "main")?,
     );
-    let backup_columns = columns(backup_has_reason, backup_has_promotion);
+    let backup_columns = columns(backup_has_reason, backup_has_promotion, backup_has_limit);
     connection
         .execute_batch(&format!(
             "CREATE TEMP TABLE native_terminal_runs AS
@@ -9702,6 +9845,7 @@ mod tests {
             cancellation_reason: None,
             promoted_at: None,
             promoted_seq: None,
+            max_runtime: None,
         }
     }
 
@@ -9732,7 +9876,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 std::slice::from_ref(&land_preflight),
                 std::slice::from_ref(&queued_check),
@@ -9741,6 +9885,7 @@ mod tests {
                 &placed,
                 &BTreeMap::new(),
                 &state_preflight,
+                None,
             ),
             Vec::<String>::new()
         );
@@ -9756,7 +9901,7 @@ mod tests {
             Some("full-1"),
         );
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 std::slice::from_ref(&land_reused),
                 std::slice::from_ref(&queued_check),
@@ -9765,6 +9910,7 @@ mod tests {
                 &placed,
                 &BTreeMap::new(),
                 &state_preflight,
+                None,
             ),
             Vec::<String>::new()
         );
@@ -9772,7 +9918,7 @@ mod tests {
         // 3. Single land actively in `gating` without receipt reuse DOES block while stage is None.
         let land_gating = make_test_run("land-1", 1, "land", "running", "gating", "wt-1", None);
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 std::slice::from_ref(&land_gating),
                 std::slice::from_ref(&queued_check),
@@ -9781,6 +9927,7 @@ mod tests {
                 &placed,
                 &BTreeMap::new(),
                 &state_preflight,
+                None,
             ),
             vec!["local-image-prepare:land-1".to_owned()]
         );
@@ -9801,7 +9948,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 &batch_active,
                 std::slice::from_ref(&queued_check),
@@ -9810,6 +9957,7 @@ mod tests {
                 &placed,
                 &batch_followers,
                 &state_leader_dropped_prep,
+                None,
             ),
             vec!["local-image-prepare:land-1".to_owned()]
         );
@@ -9825,7 +9973,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 &batch_active,
                 std::slice::from_ref(&queued_check),
@@ -9834,6 +9982,7 @@ mod tests {
                 &placed,
                 &batch_followers,
                 &state_leader_dropped_entered,
+                None,
             ),
             Vec::<String>::new()
         );
@@ -9851,7 +10000,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 &batch_active,
                 std::slice::from_ref(&queued_check),
@@ -9860,6 +10009,7 @@ mod tests {
                 &placed,
                 &batch_followers,
                 &state_follower_bisect,
+                None,
             ),
             vec!["local-image-prepare:land-1".to_owned()]
         );
@@ -9918,6 +10068,7 @@ mod tests {
             command: vec!["true".to_owned()],
             environment: BTreeMap::new(),
             local_image: true,
+            max_runtime: Some(3600),
         };
         // A host-managed broker whose installed `agcoord-image` is missing or fails its probe
         // still advertises `userns` when the host's own bwrap passes, and must refuse anyway.
@@ -10022,6 +10173,7 @@ mod tests {
                     command: vec!["true".to_owned()],
                     environment: env_map.clone(),
                     local_image: true,
+                    max_runtime: Some(3600),
                 };
                 let (effective, decision) =
                     crate::claims::recommend(&connection, &req, &owner_stub.resource_bindings)
@@ -10325,6 +10477,7 @@ mod tests {
                     command: vec!["true".to_owned()],
                     environment: env,
                     local_image: false,
+                    max_runtime: Some(3600),
                 }
             };
 
@@ -10785,6 +10938,11 @@ mod tests {
                 )
                 .unwrap();
         }
+        if crate::runtime_limit::column_present(connection, "main").unwrap() {
+            connection
+                .execute_batch("ALTER TABLE runs DROP COLUMN max_runtime;")
+                .unwrap();
+        }
         connection
             .execute_batch(
                 "DROP TABLE IF EXISTS claim_samples;
@@ -10935,6 +11093,7 @@ mod tests {
         run_race(ensure_land_host_preflight_schema);
         run_race(ensure_snapshot_indexes);
         run_race(ensure_promotion_schema);
+        run_race(crate::runtime_limit::ensure_schema);
 
         // Rewind again BEFORE testing nested-savepoint execution inside an already-open
         // `BEGIN IMMEDIATE` caller transaction so every helper performs real DDL/backfill

@@ -2711,3 +2711,36 @@ async def test_promoted_queued_job_is_marked_and_keeps_the_brokers_order():
         await pilot.press("enter")
         await pilot.pause()
         assert "Promoted: 2026-08-30T12:00:40.000Z" in _screen_text(app)
+
+
+@pytest.mark.asyncio
+async def test_a_running_job_without_output_is_marked_and_its_details_say_for_how_long():
+    silent = _row("check-silent", 1, "running")
+    silent.update(output_age_seconds=29_100, max_runtime=36_000)
+    talking = _row("check-talking", 2, "running")
+    talking.update(output_age_seconds=599, max_runtime=3600)
+    # A broker of an earlier release reports neither.
+    legacy = _row("check-legacy", 3, "running")
+    snapshot = dict(_snapshot(), active=[silent, talking, legacy], queued=[], recent=[])
+    app = build_app(lambda: FakeClient(snapshot), refresh_interval=60)
+    async with app.run_test(size=(100, 60)) as pilot:
+        await _settled(pilot)
+        table = _table(app)
+        cells = {str(row.key.value): table.get_row(row.key)[0] for row in table.ordered_rows}
+        assert {key: str(cell) for key, cell in cells.items()} == {
+            "check-silent": "running !",
+            "check-talking": "running",
+            "check-legacy": "running",
+        }
+        assert cells["check-silent"].style != cells["check-talking"].style
+        # The mark is not cut off by the fixed-width STATE column.
+        assert table.ordered_columns[0].width >= len("running !")
+        detail = _widget_text(app.query_one("#gate-detail", Static))
+        assert "no output for 8h 05m" in detail
+        assert "max runtime: 10h" in detail
+        assert len(detail.splitlines()) <= app.query_one("#gate-detail").size.height
+        await pilot.press("enter")
+        await pilot.pause()
+        shown = _screen_text(app)
+        assert "Status: running · no output for 8h 05m" in shown
+        assert "Max runtime: 10h" in shown
