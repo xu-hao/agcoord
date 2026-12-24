@@ -2677,3 +2677,37 @@ async def test_job_modal_displays_the_prior_memory_limit_hit_receipt():
         assert "Memory retry receipt:" in shown
         assert '"code": "memory-max-hit"' in shown
         assert '"peak": {"memory": 2147483648}' in shown
+
+
+@pytest.mark.asyncio
+async def test_promoted_queued_job_is_marked_and_keeps_the_brokers_order():
+    promoted = _row("check-urgent", 5, "queued", position=1)
+    promoted["promoted_at"] = "2026-08-30T12:00:40.000Z"
+    ordinary = _row("check-older", 2, "queued", position=2)
+    ordinary["promoted_at"] = None
+    # A broker of an earlier release reports no promotion at all.
+    legacy = _row("check-legacy", 3, "queued", position=3)
+    finished = _row("check-finished", 1, "passed")
+    finished["promoted_at"] = "2026-08-30T11:00:00.000Z"
+    snapshot = dict(
+        _snapshot(), active=[], queued=[promoted, ordinary, legacy], recent=[finished]
+    )
+    app = build_app(lambda: FakeClient(snapshot), refresh_interval=60)
+    async with app.run_test(size=(100, 60)) as pilot:
+        await _settled(pilot)
+        table = _table(app)
+        assert [(str(row.key.value), str(table.get_row(row.key)[0]))
+                for row in table.ordered_rows] == [
+            ("check-urgent", "queued ↑"),
+            ("check-older", "queued"),
+            ("check-legacy", "queued"),
+            ("check-finished", "passed"),
+        ]
+        # The mark is not cut off by the fixed-width STATE column.
+        assert table.ordered_columns[0].width >= len("queued ↑")
+        detail = _widget_text(app.query_one("#gate-detail", Static))
+        assert "promoted: 2026-08-30T12:00:40.000Z" in detail
+        assert len(detail.splitlines()) <= app.query_one("#gate-detail").size.height
+        await pilot.press("enter")
+        await pilot.pause()
+        assert "Promoted: 2026-08-30T12:00:40.000Z" in _screen_text(app)

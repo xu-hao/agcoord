@@ -5,6 +5,16 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: `agc promote <run-id>` moves one queued run ahead of every queued run that was not
+  promoted before it, without cancelling queued work or stopping a running job. The promoted run
+  still waits for its repository lane, active land barriers, and capacity, and submissions stay
+  first in, first out by default. Runs that are not queued are refused. The new nullable
+  `promoted_at` field in `agc show --json` and `agc list --json` records the promotion across
+  broker restarts, and `agc list`, `agc show`, and `agc tui` mark promoted runs. Existing spools
+  upgrade in place. The running broker must support the command; an older one is refused as
+  `broker-promotion-unsupported`. See
+  [promoting a queued run](docs/coordinator.md#promoting-a-queued-run).
+  #666 — Add operator queue promotion (`agc promote`) for queued runs.
 - New: `agc overflow-gcp-batch` sizes a job's machine from a Compute Engine machine family and
   tries machine types in order. `--machine-family FAMILY` (for example `c3d-highcpu`, or the
   series `c3d`) gives each job the family's smallest predefined machine type that holds its CPU

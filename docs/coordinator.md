@@ -7,8 +7,8 @@ do not launch a job merely because they inserted a row.
 
 The public Python surface uses `CoordinatorBroker` and `CoordinatorClient`. The public CLI is
 installed as `agc`; `python -m agcoord` remains an equivalent module entry point. Both expose
-`run`, `full`, `list`, `show`, `log`, `cancel`, `tui`, `land`, `drain`, `resume`, `migrate`,
-and `clear`. Worker and broker verbs used to detach or validate an admitted process are
+`run`, `full`, `list`, `show`, `log`, `cancel`, `promote`, `tui`, `land`, `drain`, `resume`,
+`migrate`, and `clear`. Worker and broker verbs used to detach or validate an admitted process are
 internal interfaces, not alternate user workflows.
 
 ## Machine state and ownership
@@ -176,7 +176,7 @@ branch below `<state-dir>/gate-trees/`. Checks continue to run in the submitted 
 The broker reserves a branch tree from admission through completion, including pending
 setup. A full is still ordinary lane work; only other gates for its branch serialize.
 Queued gates report `gate-tree:active:<run_id>` while an admitted gate holds their tree,
-and `gate-tree:fifo:<run_id>` while an earlier queued gate for the same branch waits.
+and `gate-tree:fifo:<run_id>` while a queued gate ahead of it for the same branch waits.
 
 After attaching the authenticated launcher and its resources, the launcher materializes
 and resets the tree with plain `git worktree add --detach` and `git reset --hard <head>`.
@@ -355,7 +355,8 @@ labels or commands.
 ### First-fit admission and preemption
 
 Admission is first fit. On each pass the scheduler walks the queue in submission order, across
-all repositories and row kinds, and starts every queued job whose blockers are empty: its
+all repositories and row kinds, after any runs an operator
+[promoted](#promoting-a-queued-run), and starts every queued job whose blockers are empty: its
 repository lane and worktree allow it, this machine offers the runtime and capabilities it
 needs, and each resource it claims fits beside the claims that are already running. A blocked
 job—waiting for a land, for its worktree, or for capacity—never holds back a later job that
@@ -394,8 +395,9 @@ needs a large share of one resource stays short while later, smaller jobs keep f
 Preemption shortens that wait when the later work is checks, which can be stopped and run
 again. It does not bound the wait; see [the starvation gap](#the-starvation-gap) below.
 
-- **The starving job.** Only one queued job may preempt at a time: the oldest job, by
-  submission sequence across all repositories, that is blocked by `resource:*` shortages alone
+- **The starving job.** Only one queued job may preempt at a time: the first job in queue
+  order (submission sequence across all repositories, after any
+  [promoted](#promoting-a-queued-run) runs) that is blocked by `resource:*` shortages alone
   and whose complete claim fits this machine when idle. A job that also waits on its repository
   could not start even with the capacity, and a claim accepted only because an overflow pool
   offers it can never run here, so neither preempts anything.
@@ -478,6 +480,49 @@ victim's attempt is ended by `SIGTERM`, then `SIGKILL` after two seconds, or by 
 cgroup, so it can leave behind state that a clean finish would have removed, such as a stale
 `.git/index.lock`, and its next attempt starts in that state. Submit a check that is not safe
 in either sense with `--no-preempt`.
+
+#### Promoting a queued run
+
+Submissions are first in, first out, and nothing in a submission changes that. When a queued run
+must go first, for example a fix that unblocks the gates behind it, an operator can move it
+without cancelling anything:
+
+```bash
+agc promote <run-id>
+```
+
+A promoted run stands ahead of every queued run that was not promoted. Several promoted runs
+keep the order in which they were promoted, so a later promotion never overtakes an earlier one.
+Promoting a run that is already promoted succeeds, changes nothing, and reports the original
+`promoted_at`. A promotion cannot be withdrawn, and it lasts while the run lives: a promoted run
+that returns to the queue, for example a preempted check, stands ahead again.
+
+Promotion changes only the order in which waiting runs are considered, everywhere that order
+counts: starting here, placement in an [overflow pool](#overflow-pools), a repository's lane, the
+candidates of a [land batch](#batching-and-bisecting-queued-lands), and which starving job may
+preempt. It overrides no rule and disturbs no running job:
+
+- A promoted run still waits for its repository lane, its worktree, a running land's barrier, its
+  branch's gate tree, and capacity, and reports them in `blocked_by`. Once they clear, it goes
+  before the queued runs behind it, and an older queued land in the same lane waits for it.
+- Capacity is not reserved for it. While it does not fit, other runs that fit still start.
+- It never causes a check submitted before it to be preempted, and a running check that was
+  promoted ahead of the starving job is not stopped for that job.
+
+Only a `queued` run can be promoted. A running or finished run is refused as
+`broker-run-not-queued`, and an unknown ID as `broker-run-unknown`; the command then exits `2`
+and changes nothing. A land that a batch has already claimed counts as running. A running broker
+of an earlier release would ignore the new order, so the command is refused as
+`broker-promotion-unsupported`: upgrade the broker first.
+
+The broker records the promotion in the run's row, so it survives a broker restart and stays in
+history. `promoted_at` in `agc show --json`, `agc list --json`, and `agc promote --json` is the
+time of the promotion, or null. `agc list` shows a waiting promoted run as `queued (promoted)`,
+`agc show` prints a `Promoted:` line, and `agc tui` marks its state `queued ↑` and shows the time
+in the selection and modal detail. Rows accepted by an earlier release have no promotion.
+
+Promotion is for operators. An agent should not promote its own run unless it was asked to: if
+every submitter does it, the queue is first in, first out again.
 
 #### The starvation gap
 
@@ -2448,7 +2493,8 @@ day's `used_cpu_hours`, `remaining_cpu_hours`, and `reserved_cpu_hours`. `used_c
 is everything charged to the day: the CPU time finished placements used plus what live
 placements still reserve. `reserved_cpu_hours` is that second part alone, the worst-case
 reservations of jobs still placed in the pool, which return to the budget as those jobs end
-early. Active and queued jobs appear in scheduling order; recent
+early. Active jobs appear in submission order, and queued jobs in the order the scheduler
+considers them, [promoted](#promoting-a-queued-run) runs first; recent
 contains retained terminal history ordered by completion time (`finished_at` descending, tie-broken
 by sequence descending).
 
@@ -2462,7 +2508,8 @@ allowed_runtimes · required_capabilities · pool
 overflow_stages · attempts · preempted_by
 gate_run_id · publication · failure_reason · phase · gate_exit_status
 caller_pid · command · created_at · started_at · finished_at
-exit_status · worker_pid · cancel_requested · cancellation_reason · log_bytes · position
+exit_status · worker_pid · cancel_requested · cancellation_reason
+promoted_at · log_bytes · position
 ```
 
 `kind` is exactly `check`, `full`, `merge`, or `land`; `merge` remains representable for
@@ -2505,7 +2552,8 @@ the same object `agc --json show` reports, or null for a job that never used a p
 [preparing jobs](#preparing-jobs)). `attempts` is the number of the row's current or next attempt: `1` until a
 [preemption](#first-fit-admission-and-preemption) requeues the row, and one more after
 each. `preempted_by` is the run ID of the job that most recently preempted the row, including
-one whose stop is still in progress, or null. Repository and
+one whose stop is still in progress, or null. `promoted_at` is when an operator
+[promoted](#promoting-a-queued-run) the row, or null. Repository and
 worktree IDs are stable opaque identities, while their resolved values remain available for
 operators. `label` is a required, non-empty human-readable string supplied explicitly via `--label`
 on `agc run`, `agc full`, and `agc land` (and as the required keyword-only `label` argument on
@@ -3340,6 +3388,7 @@ agc show [--json] <run-id>
 agc wait [--json] <run-id>
 agc log <run-id> [--follow]
 agc cancel [--json] <run-id> [--reason REASON]
+agc promote [--json] <run-id>
 ```
 
 The non-JSON `list` table shows a placed job whose command has not started as

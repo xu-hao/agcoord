@@ -56,6 +56,22 @@
       }
     },
     {
+      "id": "repositories.operator-promotion",
+      "domain": "repositories",
+      "description": "An operator's promotion moves one queued check, full, or land ahead of every queued row not promoted before it, for local admission, overflow placement, lanes, and land-batch candidates alike, and the snapshot lists that order. A promoted row still waits for its lane, worktree, and active land barrier; promoting it again changes nothing; a row that is not queued, an unknown ID, and an owner without support are refused; a check promoted ahead of a starving row is not preempted for it; and promotions survive owner replacement and an in-place upgrade of an earlier spool.",
+      "tests": {
+        "rust_native": [
+          "scheduler::promoted_rows_of_every_kind_dispatch_ahead_of_older_queued_rows",
+          "scheduler::promotion_keeps_lane_serialization_and_active_land_barriers",
+          "scheduler::promotion_refuses_rows_that_are_not_queued_and_owners_without_support",
+          "scheduler::a_pre_promotion_spool_upgrades_under_concurrent_readers_and_keeps_promotions",
+          "scheduler::a_promoted_row_is_placed_in_an_overflow_pool_first",
+          "scheduler::a_check_promoted_ahead_of_a_starving_row_is_not_preempted_for_it",
+          "scheduler::a_promoted_land_is_offered_first_to_a_batch_leader"
+        ]
+      }
+    },
+    {
       "id": "repositories.worktree-scoped-land-barrier",
       "domain": "repositories",
       "description": "A land excludes other lands in its repository lane and jobs from its own worktree, while work from other worktrees of the same repository overlaps it when capacity allows.",

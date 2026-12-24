@@ -125,7 +125,7 @@ def _table(rows: list[dict], *, color: bool = False) -> str:
         return "(nothing)"
     display = [
         {
-            "status": display_status(row),
+            "status": display_status(row) + (" (promoted)" if _waits_promoted(row) else ""),
             "kind": row["kind"],
             "run": row["run_id"],
             "repository": row["repository"],
@@ -163,6 +163,10 @@ def _table(rows: list[dict], *, color: bool = False) -> str:
             row_cells.append(text)
         lines.append("  ".join(row_cells))
     return "\n".join(lines)
+
+
+def _waits_promoted(row: dict) -> bool:
+    return row["status"] == "queued" and row.get("promoted_at") is not None
 
 
 def _cancellation_reason_suffix(row: dict) -> str:
@@ -234,6 +238,8 @@ def _format_run_show(row: dict) -> str:
         lines.append(f"Not batched: {row['not_batched']}")
     if row.get("position") is not None:
         lines.append(f"Position: {row['position']}")
+    if row.get("promoted_at") is not None:
+        lines.append(f"Promoted: {row['promoted_at']}")
     lines.append(
         f"Attempts: {row.get('attempts', 1)} · Preempted by: {preempted_by or '—'}"
     )
@@ -320,6 +326,16 @@ def build_parser() -> argparse.ArgumentParser:
     cancel = state(commands.add_parser("cancel", help="cancel one live run"))
     cancel.add_argument("run_id")
     cancel.add_argument("--reason", help="record an operator reason in the run and its log")
+    promote = state(
+        commands.add_parser(
+            "promote",
+            help="move one queued run ahead of ordinary queued runs",
+            description="Move one queued run ahead of every queued run that was not promoted "
+            "before it. An operator action: it stops nothing, and the run still waits for its "
+            "repository lane, active land barriers, and capacity.",
+        )
+    )
+    promote.add_argument("run_id")
     state(commands.add_parser("clear", help="clear terminal history and logs while idle"))
     state(commands.add_parser("tui", help="open the machine queue terminal view"))
     drain = state(
@@ -1338,6 +1354,14 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
             f"{row['run_id']}: {row['status']}"
             + (" · cancellation requested" if row["cancel_requested"] else "")
             + _cancellation_reason_suffix(row),
+            file=out,
+        )
+        return 0
+    if args.command == "promote":
+        row = client.promote(args.run_id)
+        emit(row) if emit else print(
+            f"{row['run_id']}: {row['status']} · promoted at {row['promoted_at']} · "
+            f"position {row['position']}",
             file=out,
         )
         return 0

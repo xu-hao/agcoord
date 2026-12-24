@@ -25,7 +25,8 @@ Resource coverage proves the zero-scratch default at the worker boundary — the
 caller temporary-directory variables and creates no managed run scratch path unless a provider is
 declared — and that a worker under a declared scratch policy still verifies its admission.
 It also proves first-fit admission in submission order across repositories and row kinds,
-with no capacity reserved for a waiting row, and the preemption of later checks for such a row.
+with no capacity reserved for a waiting row, operator promotion ahead of that order without
+bypassing a lane or an active land barrier, and the preemption of later checks for such a row.
 The oldest row that lacks only local capacity stops the latest-submitted checks that minimally
 cover its shortage once it has been queued for `preempt_after` since it last entered the queue,
 or at once when it is a land, and they are requeued at their original sequence. Lands, fulls,

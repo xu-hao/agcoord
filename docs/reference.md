@@ -6,6 +6,7 @@
 | `agc drain --cancel-queued [--reason REASON]` | Cancel the queued rows in the guard transaction and let running jobs finish. The default cancellation reason is `maintenance drain`. |
 | `agc resume DRAIN_ID` | Reopen submissions using the exact drain ID. |
 | `agc cancel RUN_ID [--reason REASON]` | Cancel a queued or cancellable running job. Supply a reason to record it in the run and its log. |
+| `agc promote RUN_ID` | Move a queued job ahead of every queued job that was not promoted before it. It still waits for its lane, land barriers, and capacity. See [promoting a queued run](coordinator.md#promoting-a-queued-run). |
 | `agc image prepare [--checkout PATH]` | Build or fetch the image that the repository declares for overflow, and unpack it on this machine unless a complete copy is there. |
 | `agc image list` | Show each unpacked image with its size, last use, and whether a process uses it. |
 | `agc image remove IMAGE` | Delete one unpacked image, given the start of its content ID. An image in use is refused. |

@@ -169,6 +169,7 @@ agc wait check-0123456789ab                                                # blo
 agc show check-0123456789ab                                                # one durable row (--json for JSON)
 agc log land-0123456789ab --follow                                         # one combined log
 agc cancel check-0123456789ab                                              # process-group cancellation
+agc promote check-0123456789ab                                             # move one queued job to the front
 agc tui                                                                    # live view across repositories
 agc repo-config                                                            # validate and print repository defaults
 agc image prepare                                                          # unpack the repository's overflow image here

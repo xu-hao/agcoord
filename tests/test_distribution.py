@@ -21,6 +21,7 @@ PUBLIC_COMMANDS = {
     "show",
     "log",
     "cancel",
+    "promote",
     "tui",
     "land",
     "drain",
