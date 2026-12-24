@@ -103,6 +103,20 @@ decision. Without `cpu_quota`, read the two limits from `gcloud compute project-
 (`CPUS_ALL_REGIONS`) and `gcloud compute regions describe REGION` (`CPUS`). Returning `cpu_quota`
 to `null` removes the requests from Terraform state without lowering either quota.
 
+Those two quotas are not the only CPU limits. Compute Engine also counts the CPUs of each
+machine family in a region: newer series such as `c3d`, `c4`, `c4d`, and `n4` under
+`CPUS_PER_VM_FAMILY`, which has one limit per family, and others under a quota of their own
+such as `C3_CPUS`, `C2D_CPUS`, `N2_CPUS`, `N2D_CPUS`, `T2D_CPUS`, or `E2_CPUS`. Spot machines
+are also counted under `PREEMPTIBLE_CPUS` where a project has that quota. A pool that names a
+family with `--machine-type` or `--machine-family` therefore needs that family's quota as well
+as `CPUS_ALL_REGIONS`; `cpu_quota` and `granted_cpu_quota` cover neither. Read a region's family
+quotas from `gcloud compute regions describe REGION` and from the project's quota page, and
+request increases there. A pool that lists several machine types
+[falls back](coordinator.md#gcp-batch-machine-types-and-fallback) to the next one at once when
+the family quota of the one in use is exhausted, or when Batch reports a zone without such a
+machine available; a job held by `CPUS`, `CPUS_ALL_REGIONS`, or `IN_USE_ADDRESSES` waits for
+`--fallback-wait` instead, because the next machine type may meet those too.
+
 **Cloud Run jobs** have separate regional CPU, memory, and execution quotas. Size the
 Cloud Run pool from those limits in the target project and region. The Terraform
 `granted_cpu_quota` output covers Batch VMs only. See Google's
@@ -489,8 +503,8 @@ key the grants, because an account created in the same apply has no email until 
 such project it gets exactly what a member of `submitters` gets, which covers every call an
 executor makes:
 
-- `roles/batch.jobsEditor` on the project, to submit, describe, and delete Batch jobs and read
-  their tasks;
+- `roles/batch.jobsEditor` on the project, to submit, describe, cancel, and delete Batch jobs
+  and read their tasks;
 - `roles/run.developer` on the project, to create, run, describe, and delete Cloud Run jobs;
 - `roles/logging.viewer` on the project, to read the job's output;
 - `roles/serviceusage.serviceUsageConsumer` on the project, whose `serviceusage.services.use`
@@ -614,6 +628,31 @@ limits; `max_claim` limits one job. Set `"privileged": true` for a trusted Batch
 that provides `userns`. Use `--account` for the executor identity and `--service-account`
 for the runner identity. `--spot` opts into preemptible machines; a loss after the
 command starts yields no verdict. See [Batch options](coordinator.md#gcp-batch-executor).
+
+Without `--machine-type` Batch chooses an `e2` machine. To size each job's machine from a
+family that suits Spot better, and to keep jobs moving when that family is out of stock or out
+of quota, list families and machine types in the order to try them:
+
+```json
+"executor": [
+  "agc", "overflow-gcp-batch",
+  "--project", "my-overflow-project",
+  "--region", "us-central1",
+  "--registry", "us-central1-docker.pkg.dev/my-overflow-project/agcoord-overflow",
+  "--service-account", "agcoord-overflow-runner@my-overflow-project.iam.gserviceaccount.com",
+  "--spot",
+  "--machine-family", "c3d-highcpu",
+  "--machine-family", "n2d-highcpu",
+  "--fallback-auto"
+]
+```
+
+Each job gets the smallest `c3d-highcpu` machine type that holds its claims, then the smallest
+`n2d-highcpu` one, then Batch's own choice. Two kinds of family need a check of your own first:
+`t2a` machines are Arm, so they run only `arm64` images, and `n4`, `c4`, and `c4d` machines
+boot only from Hyperdisk volumes, while the executor leaves the boot disk to Batch.
+[Machine types and fallback](coordinator.md#gcp-batch-machine-types-and-fallback) lists the
+families, the reasons for a fallback, and why the command still runs once.
 
 ### Cloud Run
 

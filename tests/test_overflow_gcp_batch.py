@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import time
 
 import pytest
 
@@ -1228,3 +1229,934 @@ def test_batch_runtime_exceeded_drains_late_logs_without_verdict_warning(cloud: 
     assert completed.returncode == 124, completed.stderr
     assert completed.stdout == "output before timeout\n"
     assert "broker did not accept the command verdict" not in completed.stderr
+
+
+# --- Machine families and the order of machine types to try
+
+GIB = 1024**3
+STOCKOUT = (
+    "Batch Error: code - CODE_GCE_ZONE_RESOURCE_POOL_EXHAUSTED, description - Instance "
+    "'vm-0' creation failed: The zone 'projects/example-project/zones/us-central1-a' does "
+    "not have enough resources available to fulfill the request."
+)
+FAMILY_QUOTA = (
+    "Instance 'vm-0' creation failed: Quota 'CPUS_PER_VM_FAMILY' exceeded. Limit: 8.0 in "
+    "region us-central1."
+)
+#: Two machine types to try for the fake cloud's claim of 4 CPUs and 3 GiB, in this order.
+TWO_MACHINES = ("--machine-family=c3d-highcpu", "--machine-type=e2-standard-4")
+
+
+def machine_types(cloud: Cloud) -> list[str | None]:
+    """Return the machine type of each Batch job the executor asked for, in order."""
+    return [
+        job["allocationPolicy"]["instances"][0]["policy"].get("machineType")
+        for job in cloud.batch_submissions()
+    ]
+
+
+def placed_with(cloud: Cloud, **resources: int):
+    """Return the placement of a job with these claims, as the executor reads it."""
+    from agcoord.overflow_image import placement
+
+    resources = {"jobs": 1, **resources}
+    contract = {
+        name: {"backend": None, "kind": "generic", "mode": "admission-only", "unit": "admission-unit"}
+        for name in resources
+    }
+    return placement(
+        cloud.environment(
+            AGCOORD_OVERFLOW_RESOURCES=json.dumps(resources),
+            AGCOORD_OVERFLOW_CONTRACT=json.dumps(contract),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("family", "cpus", "memory", "expected"),
+    [
+        # CPU counts are the family's own steps, not powers of two.
+        ("c3d-highcpu", 4, 8 * GIB, "c3d-highcpu-4"),
+        ("c3d-highcpu", 5, GIB, "c3d-highcpu-8"),
+        ("c3d-highcpu", 17, GIB, "c3d-highcpu-30"),
+        ("c3d-highcpu", 31, GIB, "c3d-highcpu-60"),
+        ("c3-highcpu", 8, 16 * GIB, "c3-highcpu-8"),
+        ("c3-highcpu", 9, GIB, "c3-highcpu-22"),
+        ("n2-highcpu", 33, GIB, "n2-highcpu-48"),
+        ("c2d-standard", 33, GIB, "c2d-standard-56"),
+        # Memory is each machine type's own, not a ratio: c3d-highcpu-30 has 59 GiB.
+        ("c3d-highcpu", 30, 59 * GIB, "c3d-highcpu-30"),
+        ("c3d-highcpu", 30, 59 * GIB + 1, "c3d-highcpu-60"),
+        ("c4d-highcpu", 8, 15 * GIB, "c4d-highcpu-8"),
+        ("c4d-highcpu", 8, 16 * GIB, "c4d-highcpu-16"),
+        ("c4d-standard", 8, 31 * GIB, "c4d-standard-8"),
+        ("c4d-standard", 8, 32 * GIB, "c4d-standard-16"),
+        ("c4-standard", 2, 7 * GIB, "c4-standard-2"),
+        ("c4-standard", 2, 8 * GIB, "c4-standard-4"),
+        ("e2-highcpu", 4, 4 * GIB, "e2-highcpu-4"),
+        # More memory than the CPU count has moves to a machine type with more CPUs.
+        ("e2-highcpu", 4, 4 * GIB + 1, "e2-highcpu-8"),
+        ("c3d-highcpu", 8, 24 * GIB, "c3d-highcpu-16"),
+        ("e2-highmem", 2, 100 * GIB, "e2-highmem-16"),
+        # A series is all its families: the fewest CPUs first, then the least memory.
+        ("c3d", 8, 4 * GIB, "c3d-highcpu-8"),
+        ("c3d", 8, 24 * GIB, "c3d-standard-8"),
+        ("c3d", 8, 40 * GIB, "c3d-highmem-8"),
+        ("c3d", 8, 65 * GIB, "c3d-highmem-16"),
+        ("c3d", 17, 200 * GIB, "c3d-highmem-30"),
+        ("c3", 9, GIB, "c3-highcpu-22"),
+        ("e2", 2, 4 * GIB, "e2-standard-2"),
+        ("c4d", 2, 4 * GIB, "c4d-standard-2"),
+        ("n4", 2, 4 * GIB, "n4-highcpu-2"),
+        ("c2d", 3, 20 * GIB, "c2d-highmem-4"),
+        ("n2d", 100, GIB, "n2d-highcpu-128"),
+        ("n2", 2, 3 * GIB, "n2-standard-2"),
+        ("t2d", 1, 4 * GIB, "t2d-standard-1"),
+        # A job that claims no CPUs needs one, and one that claims no memory needs none.
+        ("t2a-standard", None, None, "t2a-standard-1"),
+        ("c3d-highcpu", None, 20 * GIB, "c3d-highcpu-16"),
+        ("e2-standard", 16, None, "e2-standard-16"),
+        # Nothing in the family is large enough.
+        ("e2-highcpu", 33, GIB, None),
+        ("e2-highcpu", 2, 33 * GIB, None),
+        ("c3d", 361, GIB, None),
+    ],
+)
+def test_a_machine_family_gives_its_smallest_machine_type_that_holds_the_claim(
+    family: str, cpus: int | None, memory: int | None, expected: str | None
+):
+    from agcoord.overflow_gcp_machines import smallest_shape
+
+    shape = smallest_shape(family, cpus, memory)
+
+    assert (shape.name if shape else None) == expected
+    if shape is not None:
+        assert shape.vcpus >= (cpus or 1)
+        assert shape.memory_mib * 1024**2 >= (memory or 0)
+
+
+def test_every_listed_machine_family_and_series_is_sized_from_its_own_machine_types():
+    from agcoord.overflow_gcp_machines import MACHINE_FAMILIES
+
+    for series in ("e2", "n2", "n2d", "n4", "c2d", "c3", "c3d", "c4", "c4d"):
+        families = {f"{series}-{kind}" for kind in ("highcpu", "standard", "highmem")}
+        assert families <= set(MACHINE_FAMILIES)
+        # A series is exactly the machine types of its families.
+        assert {shape.name for shape in MACHINE_FAMILIES[series]} == {
+            shape.name for family in families for shape in MACHINE_FAMILIES[family]
+        }
+    assert {"t2d", "t2d-standard", "t2a", "t2a-standard"} <= set(MACHINE_FAMILIES)
+    for name, shapes in MACHINE_FAMILIES.items():
+        sizes = [(shape.vcpus, shape.memory_mib) for shape in shapes]
+        assert sizes == sorted(sizes), name
+        assert all(shape.name.startswith(name) for shape in shapes), name
+
+    def sizes_of(family: str) -> list[tuple[int, int]]:
+        return [(shape.vcpus, shape.memory_mib // 1024) for shape in MACHINE_FAMILIES[family]]
+
+    assert sizes_of("c3d-highcpu") == [
+        (4, 8), (8, 16), (16, 32), (30, 59), (60, 118), (90, 177), (180, 354), (360, 708)
+    ]
+    assert sizes_of("c3-highcpu") == [(4, 8), (8, 16), (22, 44), (44, 88), (88, 176), (176, 352)]
+    assert sizes_of("e2-highcpu") == [(2, 2), (4, 4), (8, 8), (16, 16), (32, 32)]
+    assert sizes_of("c4d-highcpu")[:3] == [(2, 3), (4, 7), (8, 15)]
+
+
+def test_machine_types_and_families_are_tried_in_the_order_given_each_once(
+    cloud: Cloud, capsys: pytest.CaptureFixture[str]
+):
+    from agcoord.overflow_gcp_batch import machine_candidates
+
+    placed = placed_with(cloud, cpu=8, memory=40 * GIB)
+    specs = [
+        ("family", "c3d-highcpu"),
+        ("type", "n2-standard-16"),
+        # No e2-highcpu machine type has 40 GiB, so the family is left out.
+        ("family", "e2-highcpu"),
+        ("family", "c3d"),
+        # The same machine type as the first family gave, and one named twice.
+        ("type", "c3d-highcpu-30"),
+        ("type", "n2-standard-16"),
+    ]
+
+    assert machine_candidates(specs, False, placed) == [
+        "c3d-highcpu-30",
+        "n2-standard-16",
+        "c3d-highmem-8",
+    ]
+    assert "machine family e2-highcpu has no machine type with 8 CPUs and 40960 MiB" in (
+        capsys.readouterr().err
+    )
+    # Batch's own choice comes last when it is asked for, and alone when nothing is named.
+    assert machine_candidates(specs, True, placed)[-2:] == ["c3d-highmem-8", None]
+    assert machine_candidates([], False, placed) == [None]
+    # A machine type that is named is tried as it is, whatever the claim.
+    assert machine_candidates([("type", "e2-micro")], False, placed) == ["e2-micro"]
+
+
+def test_a_job_that_no_listed_machine_family_holds_is_refused_unless_batch_may_choose(
+    cloud: Cloud,
+):
+    from agcoord.overflow_gcp_batch import machine_candidates
+    from agcoord.overflow_image import PlacementRefused
+
+    placed = placed_with(cloud, cpu=64, memory=GIB)
+    specs = [("family", "e2-highcpu"), ("family", "e2")]
+
+    with pytest.raises(PlacementRefused, match="64 CPUs and 1024 MiB"):
+        machine_candidates(specs, False, placed)
+    assert machine_candidates(specs, True, placed) == [None]
+
+
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        ([STOCKOUT], "Batch reported a zone without that machine type available"),
+        (["The zone does not have enough resources available"], "a zone without that machine"),
+        (["Instance creation failed: ZONE_RESOURCE_POOL_EXHAUSTED"], "a zone without that"),
+        ([FAMILY_QUOTA], "machine-family quota CPUS_PER_VM_FAMILY is exhausted"),
+        (["Instance 'vm-0' creation failed: Quota 'C3_CPUS' exceeded."], "quota C3_CPUS"),
+        (["Instance 'vm-0' creation failed: Quota 'E2_CPUS' exceeded."], "quota E2_CPUS"),
+        (
+            [
+                "Job state is set from QUEUED to SCHEDULED for job j-1.",
+                "Quota checking process decides to delay scheduling for the job j-1 due to "
+                "inadequate quotas [Quota: N2D_CPUS, limit: 8, usage: 8, wanted: 4.].",
+            ],
+            "machine-family quota N2D_CPUS is exhausted",
+        ),
+        (["Instance 'vm-0' creation failed: Quota 'N2_CPUS' exceeded."], "quota N2_CPUS"),
+        # Quotas that are no family's own: another machine type may meet them too.
+        (["Instance 'vm-0' creation failed: Quota 'CPUS_ALL_REGIONS' exceeded."], None),
+        (["Instance 'vm-0' creation failed: Quota 'IN_USE_ADDRESSES' exceeded."], None),
+        (["Instance 'vm-0' creation failed: Quota 'CPUS' exceeded. Limit: 24.0"], None),
+        (["Instance 'vm-0' creation failed: Quota 'COMMITTED_C3_CPUS' exceeded."], None),
+        (["inadequate quotas [Quota: PREEMPTIBLE_CPUS, limit: 8, usage: 8, wanted: 4.]"], None),
+        (["Job state is set from QUEUED to SCHEDULED for job j-1."], None),
+        ([], None),
+    ],
+)
+def test_only_a_shortage_of_the_machine_type_itself_is_a_reason_to_fall_back_at_once(
+    events: list[str], expected: str | None
+):
+    from agcoord.overflow_gcp_batch import machine_shortage
+
+    reason = machine_shortage(events)
+
+    assert (reason is None) if expected is None else (reason is not None and expected in reason)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (("--machine-family=c9-turbo",), "unknown machine family 'c9-turbo'"),
+        (("--machine-family=c3d-highcpu-8",), "unknown machine family 'c3d-highcpu-8'"),
+        (("--machine-family=",), "unknown machine family ''"),
+        (("--machine-type=",), "'' is not a Compute Engine machine type name"),
+        (("--machine-type=  ",), "is not a Compute Engine machine type name"),
+        (("--machine-type=C3D-HIGHCPU-8",), "is not a Compute Engine machine type name"),
+        (("--machine-type=e2-standard-4,e2-standard-8",), "is not a Compute Engine machine type"),
+        (("--machine-type=e2-standard-4", "--fallback-wait=0"), "not a positive number of seconds"),
+        (("--fallback-wait=-5",), "not a positive number of seconds"),
+        (("--fallback-wait=soon",), "not a positive number of seconds"),
+        (("--fallback-wait=nan",), "not a positive number of seconds"),
+        (("--fallback-wait=inf",), "not a positive number of seconds"),
+        (("--fallback-auto",), "--fallback-auto needs a --machine-type or --machine-family"),
+    ],
+)
+def test_invalid_machine_options_are_refused_before_anything_is_built(
+    cloud: Cloud, options: tuple[str, ...], message: str
+):
+    completed = cloud.run("true", options=options)
+
+    assert completed.returncode == 2
+    assert message in completed.stderr
+    assert cloud.docker() == []
+    assert cloud.gcloud() == []
+
+
+def test_a_machine_family_sizes_the_one_batch_job_of_a_run_without_fallback(cloud: Cloud):
+    completed = cloud.run("true", options=("--spot", "--machine-family=c3d-highcpu"))
+
+    assert completed.returncode == 0, completed.stderr
+    # 4 CPUs and 3 GiB fit the family's smallest machine type.
+    assert cloud.job()["allocationPolicy"]["instances"] == [
+        {"policy": {"provisioningModel": "SPOT", "machineType": "c3d-highcpu-4"}}
+    ]
+    # One machine type to try is one job, named as it always was.
+    assert ATTEMPT.fullmatch(cloud.job_name().removeprefix("agcoord-"))
+    assert f"submitted Batch job {cloud.job_name()}; waiting for a machine" in completed.stderr
+
+
+def test_a_claim_larger_than_every_listed_family_is_refused_before_the_image_is_built(
+    cloud: Cloud,
+):
+    completed = cloud.run(
+        "true",
+        options=("--machine-family=e2-highcpu", "--machine-family=t2d"),
+        AGCOORD_OVERFLOW_RESOURCES=json.dumps({**RESOURCES, "cpu": 64}),
+    )
+
+    assert completed.returncode == 125
+    assert "machine family e2-highcpu has no machine type with 64 CPUs" in completed.stderr
+    assert "no configured machine family has a machine type with 64 CPUs" in completed.stderr
+    assert cloud.docker() == []
+    assert cloud.gcloud() == []
+
+
+def test_mixed_machine_options_keep_their_order_across_refused_submissions(cloud: Cloud):
+    # Batch refuses the machine type of the first two jobs it is asked for.
+    cloud.refuse_submissions(
+        "INVALID_ARGUMENT: machine type c3d-highcpu-4 is not available in us-central1",
+        "RESOURCE_EXHAUSTED: Quota 'CPUS' exceeded for e2-standard-4",
+        None,
+    )
+
+    completed = cloud.run(
+        "true",
+        options=(
+            "--machine-family=c3d-highcpu",
+            "--machine-type=e2-standard-4",
+            # The series gives the machine type the family before it gave, so it adds none.
+            "--machine-family=c3d",
+            "--machine-type=n2-standard-4",
+            "--machine-type=e2-standard-4",
+            "--fallback-auto",
+        ),
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4", "e2-standard-4", "n2-standard-4"]
+    # Every job asks Batch for one machine type, which is all the released service takes.
+    assert all(
+        len(job["allocationPolicy"]["instances"]) == 1 for job in cloud.batch_submissions()
+    )
+    first, second, third = cloud.job_names()
+    assert ATTEMPT.fullmatch(first.removeprefix("agcoord-"))
+    assert (second, third) == (f"{first}-f1", f"{first}-f2")
+    assert "Batch refused c3d-highcpu-4" in completed.stderr
+    assert "falling back to e2-standard-4" in completed.stderr
+    assert "Batch refused e2-standard-4" in completed.stderr
+    assert "falling back to n2-standard-4" in completed.stderr
+    # The image is built and pushed once for all of them.
+    cloud.job_image()
+    cloud.wait_for_cleanup(cloud.job_image())
+    assert cloud.jobs() == set()
+
+
+def test_batch_chooses_the_machine_last_when_every_listed_one_is_refused(cloud: Cloud):
+    cloud.refuse_submissions("INVALID_ARGUMENT: machine type c3d-highcpu-4 is not supported", None)
+
+    completed = cloud.run("true", options=("--machine-family=c3d-highcpu", "--fallback-auto"))
+
+    assert completed.returncode == 0, completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4", None]
+    assert "falling back to Batch's own choice of machine type" in completed.stderr
+
+
+@pytest.mark.parametrize(
+    "refusals",
+    [
+        # Not about the machine: the next machine type would be refused the same way.
+        ["PERMISSION_DENIED: batch.jobs.create denied on machine type quota project", None],
+        ["fake gcloud failure", None],
+        # The last machine type to try has nothing to fall back to.
+        [
+            "INVALID_ARGUMENT: machine type c3d-highcpu-4 is not supported",
+            "INVALID_ARGUMENT: machine type e2-standard-4 is not supported",
+        ],
+    ],
+)
+def test_a_submission_refused_for_good_ends_the_attempt_as_not_started(
+    cloud: Cloud, refusals: list[str | None]
+):
+    cloud.refuse_submissions(*refusals)
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 123
+    assert len(machine_types(cloud)) == sum(refusal is not None for refusal in refusals)
+    assert refusals[len(machine_types(cloud)) - 1] in completed.stderr
+    assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
+
+
+SHORTAGE = "Batch reported a zone without that machine type available"
+
+
+def job_path_of(name: str) -> str:
+    return f"projects/{PROJECT}/locations/us-central1/jobs/{name}"
+
+
+def first_call(cloud: Cloud, *prefix: str) -> int:
+    """Return the position of the first ``gcloud`` call that starts with ``prefix``."""
+    calls = cloud.gcloud()
+    return next(index for index, call in enumerate(calls) if call[: len(prefix)] == list(prefix))
+
+
+@pytest.mark.parametrize(
+    ("states", "events", "options", "reason", "cancels"),
+    [
+        (["QUEUED"], [[STOCKOUT]], (), SHORTAGE, True),
+        (
+            ["SCHEDULED"],
+            [[FAMILY_QUOTA]],
+            (),
+            "its machine-family quota CPUS_PER_VM_FAMILY is exhausted",
+            True,
+        ),
+        # A job that failed by itself is already at rest, so there is nothing to cancel.
+        (["QUEUED", "FAILED"], [], (), "the job failed before it started", False),
+        (["QUEUED"], [], ("--fallback-wait=0.2",), "no machine started within 0.2 seconds", True),
+    ],
+)
+def test_a_machine_that_cannot_be_had_gives_way_to_the_next_before_anything_runs(
+    cloud: Cloud,
+    states: list[str],
+    events: list[list[str]],
+    options: tuple[str, ...],
+    reason: str,
+    cancels: bool,
+):
+    cloud.answer_for_job(0, states=states, events=events)
+    cloud.answer_for_job(
+        1,
+        states=["QUEUED", "SCHEDULED", "RUNNING", "SUCCEEDED"],
+        logs=[[entry("a1", "3 passed")], []],
+    )
+
+    completed = cloud.run("python", "-m", "pytest", "-q", options=(*TWO_MACHINES, *options))
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "3 passed\n"
+    assert machine_types(cloud) == ["c3d-highcpu-4", "e2-standard-4"]
+    first, second = cloud.job_names()
+    assert ATTEMPT.fullmatch(first.removeprefix("agcoord-"))
+    assert second == f"{first}-f1"
+    assert (
+        f"falling back from c3d-highcpu-4 ({reason}) to e2-standard-4; "
+        f"Batch job {first} never started" in completed.stderr
+    )
+    assert f"submitted Batch job {second} on e2-standard-4; waiting for a machine" in completed.stderr
+
+    # The first job is cancelled, its history is read once it is at rest, and only then is
+    # it deleted and the second asked for.
+    calls = cloud.gcloud()
+    history = first_call(cloud, "batch", "tasks", "describe", f"{job_path_of(first)}/taskGroups/group0/tasks/0")
+    deleted = first_call(cloud, "batch", "jobs", "delete", job_path_of(first))
+    resubmitted = first_call(cloud, "batch", "jobs", "submit", second)
+    assert history < deleted < resubmitted
+    if cancels:
+        assert first_call(cloud, "batch", "jobs", "cancel", job_path_of(first)) < history
+    else:
+        assert not cloud.called("batch", "jobs", "cancel")
+    # From then on the output that is read is the second job's, which is the one that ran.
+    reads = [call for call in calls[resubmitted:] if call[:2] == ["logging", "read"]]
+    assert reads and all('labels.job_uid="job-uid-2"' in call[2] for call in reads)
+
+    # One image serves both jobs, and the broker hears of one job that was submitted once.
+    image = cloud.job_image()
+    stages = cloud.state.joinpath("stages.log").read_text().split()
+    assert stages == ["image-pushed", "submitted", "scheduled", "running"]
+    # Nothing is left behind.
+    cloud.wait_for_cleanup(image)
+    assert cloud.jobs() == set()
+    assert cloud.called("batch", "jobs", "delete", job_path_of(second))
+
+
+#: Histories of a cancelled job whose task started before the cancellation reached it.
+STARTED = {
+    "run duration": {"status": {"runDuration": "2.500s"}},
+    "job event": {"events": [[STOCKOUT], [STOCKOUT], [STOCKOUT, "Job state is set from SCHEDULED to RUNNING for job j-1."]]},
+    "task count": {"status": {"taskGroups": {"group0": {"counts": {"RUNNING": "1"}}}}},
+    "task state": {"task": {"state": "RUNNING"}},
+    "task event": {"task": {"statusEvents": [{"type": "STATUS_CHANGED", "taskState": "RUNNING"}]}},
+    "task event text": {
+        "task": {"statusEvents": [{"description": "Task state is updated from ASSIGNED to RUNNING"}]}
+    },
+    # An execution counts whether or not it has an exit code.
+    "execution": {"task": {"statusEvents": [{"type": "STATUS_CHANGED", "taskExecution": {}}]}},
+}
+
+
+@pytest.mark.parametrize("history", sorted(STARTED))
+def test_a_job_that_started_before_its_cancellation_took_effect_is_never_replaced(
+    cloud: Cloud, history: str
+):
+    # Batch shows the job queued when its state is read again, and the job starts before
+    # the cancellation reaches it.  Only its history, once it is cancelled, shows that.
+    answers = {"events": [[STOCKOUT]], **STARTED[history]}
+    cloud.answer_for_job(0, states=["QUEUED"], **answers)
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 125, completed.stderr
+    assert "the job on c3d-highcpu-4 started before its cancellation took effect" in completed.stderr
+    assert "falling back from" not in completed.stderr
+    # Nothing more is submitted, and the job is deleted only by the cleanup.
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    (name,) = cloud.job_names()
+    assert cloud.wait_for_gcloud("batch", "jobs", "delete")[3] == job_path_of(name)
+    cloud.wait_for_cleanup(cloud.job_image())
+    assert cloud.jobs() == set()
+    assert len(cloud.called("batch", "jobs", "delete")) == 1
+
+
+def test_a_cancelled_job_whose_history_cannot_be_read_is_never_replaced(cloud: Cloud):
+    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]])
+    # Every read of the task fails, so nothing says that the job never started.
+    cloud.fail_times("tasks", 1000)
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 125, completed.stderr
+    assert "cannot confirm that the cancelled job on c3d-highcpu-4 never started" in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert len(cloud.called("batch", "tasks", "describe")) == 3
+
+
+def test_a_job_seen_running_while_it_is_being_cancelled_is_never_replaced(cloud: Cloud):
+    # The job starts before the cancellation reaches it, and Batch shows it running once
+    # before it shows it cancelled.  Its history, once cancelled, has no trace of that.
+    cloud.answer_for_job(
+        0, states=["QUEUED"], events=[[STOCKOUT]], cancelled=["RUNNING", "CANCELLED"]
+    )
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 125, completed.stderr
+    assert (
+        "the job on c3d-highcpu-4 started before its cancellation took effect "
+        "(Batch showed it RUNNING)" in completed.stderr
+    )
+    assert "falling back from" not in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    # What the executor saw itself is not asked of the history again.
+    assert not cloud.called("batch", "tasks", "describe")
+    stages = cloud.state.joinpath("stages.log").read_text().split()
+    assert stages == ["image-pushed", "submitted", "running"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [None, [], "task", {"name": "tasks/0"}, {"status": None}, {"status": []}],
+    ids=["null", "list", "text", "no status", "null status", "list status"],
+)
+def test_a_cancelled_job_whose_task_comes_back_without_a_status_is_never_replaced(
+    cloud: Cloud, answer: object
+):
+    # An answer that is not a task with a status shows no start, and shows no absence of
+    # one either.
+    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]], task_answers=[answer])
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 125, completed.stderr
+    assert (
+        "cannot confirm that the cancelled job on c3d-highcpu-4 never started "
+        "(Batch returned a task without its status)" in completed.stderr
+    )
+    assert "falling back from" not in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert len(cloud.called("batch", "tasks", "describe")) == 3
+
+
+@pytest.mark.parametrize(
+    ("answer", "refusal"),
+    [
+        (None, "Batch returned an invalid job"),
+        ([], "Batch returned an invalid job"),
+        ({"name": "job-name"}, "Batch returned a job without its status"),
+        ({"status": None}, "Batch returned a job without its status"),
+        ({"status": {}}, "Batch returned a job without its status"),
+    ],
+    ids=["null", "list", "no status", "null status", "empty status"],
+)
+def test_a_job_that_comes_back_without_a_status_has_no_history_to_judge(
+    answer: object, refusal: str
+):
+    from agcoord import overflow_gcp_batch as batch
+
+    class Gcloud:
+        project = "test-project"
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, ...]] = []
+
+        def json(self, *arguments: str, **options: object) -> object:
+            self.calls.append(arguments)
+            return answer
+
+    gcloud = Gcloud()
+    job = batch.BatchJob(gcloud, "us-central1", "job-name")
+
+    with pytest.raises(batch.ExecutorError, match=refusal):
+        job.start_evidence()
+    # The task is not asked for: the job's own answer already says nothing.
+    assert [call[:3] for call in gcloud.calls] == [("batch", "jobs", "describe")]
+
+
+def test_a_job_seen_running_while_fallback_is_decided_counts_as_started_from_then_on(
+    cloud: Cloud,
+):
+    # Batch reports a stockout while the job is queued; the job is running when its state
+    # is read again, and its Spot machine is preempted before the next poll.
+    cloud.answer_for_job(0, states=["QUEUED", "RUNNING", "FAILED"], events=[[STOCKOUT]])
+    cloud.state.joinpath("exit-code").write_text("50001")
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    # The command started, so the run ends without a verdict and is not requeued.
+    assert completed.returncode == 125, completed.stderr
+    assert "the job on c3d-highcpu-4 started after all" in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert not cloud.called("batch", "jobs", "cancel")
+    stages = cloud.state.joinpath("stages.log").read_text().split()
+    assert stages == ["image-pushed", "submitted", "running"]
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        {"state": "FAILED", "statusEvents": [{"type": "STATUS_CHANGED", "taskState": "RUNNING"}]},
+        {"statusEvents": [{"type": "STATUS_CHANGED", "taskExecution": {}}]},
+        {"statusEvents": [{"description": "Task state is updated from RUNNING to FAILED"}]},
+    ],
+)
+def test_a_failed_job_whose_task_ran_without_an_exit_code_is_never_replaced(
+    cloud: Cloud, task: dict[str, object]
+):
+    cloud.answer_for_job(0, states=["QUEUED", "FAILED"], task=task)
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    # The job failed by itself, so it ends as it does without fallback.
+    assert completed.returncode == 123
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert "falling back" not in completed.stderr
+    assert not cloud.called("batch", "jobs", "cancel")
+
+
+@pytest.mark.parametrize(
+    "states",
+    [
+        # Batch names no state while it reports the stockout.
+        ["STATE_UNSPECIFIED", "STATE_UNSPECIFIED", "RUNNING", "SUCCEEDED"],
+        # Batch names no state when the state is read again to give the job up.
+        ["QUEUED", "STATE_UNSPECIFIED", "RUNNING", "SUCCEEDED"],
+    ],
+)
+def test_a_job_whose_state_batch_does_not_name_is_never_given_up(cloud: Cloud, states: list[str]):
+    cloud.answer_for_job(0, states=states, events=[[STOCKOUT]])
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 0, completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert "falling back" not in completed.stderr
+    assert not cloud.called("batch", "jobs", "cancel")
+    # The job is deleted only by the cleanup, after it has finished.
+    deleted = first_call(cloud, *cloud.wait_for_gcloud("batch", "jobs", "delete")[:3])
+    assert all(call[:3] != ["batch", "jobs", "describe"] for call in cloud.gcloud()[deleted:])
+
+
+def test_a_job_that_starts_as_fallback_is_decided_is_followed_and_never_replaced(cloud: Cloud):
+    # Batch reports a stockout while the job is queued, and the job is running by the time
+    # its state is read again to confirm that it has not started.
+    cloud.answer_for_job(0, states=["QUEUED", "RUNNING", "RUNNING", "SUCCEEDED"], events=[[STOCKOUT]])
+    cloud.answer("logs", [[entry("a1", "ran once")], []])
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "ran once\n"
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert "the job on c3d-highcpu-4 started after all" in completed.stderr
+    assert "falling back from" not in completed.stderr
+    # The job is deleted only by the cleanup, after it has finished.
+    cloud.wait_for_gcloud("batch", "jobs", "delete")
+    calls = cloud.gcloud()
+    deleted = calls.index(next(call for call in calls if call[:3] == ["batch", "jobs", "delete"]))
+    assert all(call[:3] != ["batch", "jobs", "describe"] for call in calls[deleted:])
+
+
+def test_a_quota_that_is_no_family_s_own_waits_for_the_fallback_wait(cloud: Cloud):
+    quota = "Instance 'vm-0' creation failed: Quota 'CPUS_ALL_REGIONS' exceeded. Limit: 32.0"
+    cloud.answer_for_job(0, states=["QUEUED", "QUEUED", "QUEUED", "RUNNING", "SUCCEEDED"], events=[[quota]])
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 0, completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert "falling back" not in completed.stderr
+
+
+def test_a_job_that_failed_after_its_task_ran_is_never_replaced(cloud: Cloud):
+    # Batch shows the job failed before the executor ever saw it running, but its task has
+    # an exit code, so its machine did run something.
+    cloud.answer_for_job(0, states=["QUEUED", "FAILED"])
+    cloud.state.joinpath("exit-code").write_text("50001")
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 123
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert "falling back" not in completed.stderr
+
+
+def test_a_job_that_cannot_be_cancelled_keeps_its_place_until_it_can(cloud: Cloud):
+    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]])
+    cloud.answer_for_job(1, states=["RUNNING", "SUCCEEDED"])
+    # The first cancellation fails, so the job is followed on and nothing else is asked for
+    # until a later one is accepted.
+    cloud.fail_times("cancel", 1)
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 0, completed.stderr
+    assert "cannot cancel the job on c3d-highcpu-4" in completed.stderr
+    first, second = cloud.job_names()
+    calls = cloud.gcloud()
+    cancellations = [
+        index for index, call in enumerate(calls) if call[:4] == ["batch", "jobs", "cancel", job_path_of(first)]
+    ]
+    assert len(cancellations) == 2
+    assert cancellations[1] < first_call(cloud, "batch", "jobs", "submit", second)
+    cloud.wait_for_cleanup(cloud.job_image())
+    assert cloud.jobs() == set()
+
+
+def test_a_job_being_cancelled_is_awaited_until_batch_shows_it_cancelled(cloud: Cloud):
+    # After the cancellation is accepted Batch still shows the job waiting, then names no
+    # state, then shows the cancellation in progress for a while.
+    cloud.answer_for_job(
+        0,
+        states=["QUEUED"],
+        events=[[STOCKOUT]],
+        cancelled=[
+            "SCHEDULED",
+            "STATE_UNSPECIFIED",
+            "CANCELLATION_IN_PROGRESS",
+            "CANCELLATION_IN_PROGRESS",
+            "CANCELLED",
+        ],
+    )
+    cloud.answer_for_job(1, states=["RUNNING", "SUCCEEDED"])
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 0, completed.stderr
+    first, second = cloud.job_names()
+    # The job's history is read only once it is cancelled: five checks of its state after
+    # the request, then the job and its task are read for the history.
+    calls = cloud.gcloud()
+    cancelled = first_call(cloud, "batch", "jobs", "cancel", job_path_of(first))
+    history = first_call(cloud, "batch", "tasks", "describe")
+    assert [call[:3] for call in calls[cancelled + 1 : history]] == [["batch", "jobs", "describe"]] * 6
+    assert history < first_call(cloud, "batch", "jobs", "submit", second)
+
+
+def test_a_cancelled_job_that_cannot_be_deleted_yet_is_left_to_the_cleanup(cloud: Cloud):
+    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]])
+    cloud.answer_for_job(1, states=["RUNNING", "SUCCEEDED"])
+    # The cancelled job never started and can no longer start, so a deletion that fails
+    # does not hold up the next machine type.
+    cloud.fail_times("delete", 1)
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 0, completed.stderr
+    first, second = cloud.job_names()
+    assert f"cannot delete Batch job {first} yet" in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4", "e2-standard-4"]
+    # Its deletion stayed in the cleanup, which deletes both jobs.
+    cloud.wait_for_cleanup(cloud.job_image())
+    assert cloud.jobs() == set()
+    assert len(cloud.called("batch", "jobs", "delete", job_path_of(first))) == 2
+
+
+@pytest.mark.parametrize(
+    ("second_state", "protocol", "expected"),
+    [
+        ("QUEUED", False, 123),
+        ("SCHEDULED", True, 123),
+        ("RUNNING", False, 128 + signal.SIGTERM),
+    ],
+)
+def test_stopping_after_a_fallback_deletes_the_job_in_use_and_keeps_the_stop_verdict(
+    cloud: Cloud, second_state: str, protocol: bool, expected: int
+):
+    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]])
+    cloud.answer_for_job(1, states=[second_state])
+    overrides = (
+        {
+            "AGCOORD_OVERFLOW_PREPARATION": str(cloud.state / "preparation"),
+            "AGCOORD_OVERFLOW_ATTEMPT": "stopped-after-fallback",
+        }
+        if protocol
+        else {}
+    )
+    process = cloud.start("sleep", "600", options=TWO_MACHINES, leader=True, **overrides)
+    try:
+        # The second job is the one in use once its state has been read.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (
+            len(cloud.job_names()) == 2
+            and any(
+                call[:3] == ["batch", "jobs", "describe"] and call[3].endswith("-f1")
+                for call in cloud.gcloud()
+            )
+        ):
+            assert process.poll() is None, process.communicate()
+            time.sleep(0.01)
+        first, second = cloud.job_names()
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == expected
+        stderr = process.stderr.read()
+        assert ("stopped before the Batch job started" in stderr) == (expected == 123)
+        second_path = f"projects/{PROJECT}/locations/us-central1/jobs/{second}"
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not cloud.called("batch", "jobs", "delete", second_path):
+            time.sleep(0.02)
+        assert cloud.called("batch", "jobs", "delete", second_path)
+        cloud.wait_for_cleanup(cloud.job_image())
+        assert cloud.jobs() == set()
+        if protocol:
+            preparation = json.loads(cloud.state.joinpath("preparation").read_text())
+            assert preparation == {"attempt": "stopped-after-fallback", "prepared": False}
+    finally:
+        cloud.reap(process)
+
+
+def test_a_last_machine_refused_after_a_fallback_reports_not_started(cloud: Cloud):
+    # The first job is deleted unstarted, and Batch refuses the second, which is the last.
+    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]])
+    cloud.refuse_submissions(None, "RESOURCE_EXHAUSTED: Quota 'CPUS' exceeded")
+
+    completed = cloud.run(
+        "true",
+        options=TWO_MACHINES,
+        AGCOORD_OVERFLOW_PREPARATION=str(cloud.state / "preparation"),
+        AGCOORD_OVERFLOW_ATTEMPT="refused-after-fallback",
+    )
+
+    assert completed.returncode == 123
+    assert machine_types(cloud) == ["c3d-highcpu-4", "e2-standard-4"]
+    preparation = json.loads(cloud.state.joinpath("preparation").read_text())
+    assert preparation == {"attempt": "refused-after-fallback", "prepared": False}
+    cloud.wait_for_cleanup(cloud.job_image())
+    assert cloud.jobs() == set()
+
+
+def test_stage_reports_and_measured_evidence_follow_the_job_that_runs_after_a_fallback(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+):
+    from agcoord import overflow_gcp_batch
+
+    result = cloud.state / "memory-result"
+    # The first job's machine never ran its preparation step.
+    cloud.answer_for_job(0, states=["SCHEDULED"], events=[[STOCKOUT]], preparations=[None])
+    cloud.answer_for_job(1, states=["QUEUED", "SCHEDULED", "RUNNING", "RUNNING", "SUCCEEDED"])
+    cloud.answer("memory-readings", [{"limit": MEMORY, "peak": MEMORY // 2, "oom_kill": 0}])
+    recorder = StageRecorder(refuse_running=1)
+    monkeypatch.setattr(overflow_gcp_batch, "report_stage", lambda stage, say, **_: recorder(stage, say))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(result))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "measured-fallback")
+
+    assert cloud.run_in_process(monkeypatch, overflow_gcp_batch, "true", options=TWO_MACHINES) == 0
+
+    # The stages of the run are reported once each, whichever job reached them, and a
+    # running report the broker refused is still sent again.
+    assert recorder.reports == [
+        "image-pushed", "submitted", "scheduled", "running", "running", "command-finished"
+    ]
+    assert machine_types(cloud) == ["c3d-highcpu-4", "e2-standard-4"]
+    assert json.loads(result.read_text())["peak"] == MEMORY // 2
+    assert json.loads(cloud.state.joinpath("preparation").read_text())["prepared"] is True
+
+
+def test_fallback_job_names_stay_distinct_within_the_provider_limit(cloud: Cloud):
+    import re
+
+    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]])
+    cloud.answer_for_job(1, states=["RUNNING", "SUCCEEDED"])
+
+    completed = cloud.run(
+        "true", options=TWO_MACHINES, AGCOORD_RUN_ID="check-" + "long-run-name-" * 6 + "0123456789ab"
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    first, second = cloud.job_names()
+    assert first != second and second.endswith("-f1")
+    for name in (first, second):
+        assert len(name) <= 63
+        assert re.fullmatch(r"[a-z](?:[a-z0-9-]*[a-z0-9])?", name)
+
+
+def test_a_measured_job_that_fails_before_running_is_never_given_another_machine(cloud: Cloud):
+    # A measured placement that ends without its preparation evidence fails closed: nothing
+    # says that its command did not run, so no other machine type may run it.
+    cloud.answer_for_job(0, states=["QUEUED", "FAILED"])
+    cloud.answer("preparations", [None])
+
+    completed = cloud.run(
+        "true",
+        options=TWO_MACHINES,
+        AGCOORD_OVERFLOW_READING=str(cloud.state / "reading"),
+        AGCOORD_OVERFLOW_ATTEMPT="measured-prestart-failure",
+    )
+
+    assert completed.returncode == 125, completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert "falling back" not in completed.stderr
+
+
+def test_a_measured_job_whose_machine_prepared_before_the_cancellation_is_never_replaced(
+    cloud: Cloud,
+):
+    # The cancelled job's history shows no start, but its machine reported the preparation
+    # step, which on a measured placement is evidence that the task began.
+    cloud.answer_for_job(
+        0, states=["QUEUED"], events=[[STOCKOUT]], preparations=[{"attempt": "prepared-then-cancelled", "prepared": True}]
+    )
+
+    completed = cloud.run(
+        "true",
+        options=TWO_MACHINES,
+        AGCOORD_OVERFLOW_READING=str(cloud.state / "reading"),
+        AGCOORD_OVERFLOW_ATTEMPT="prepared-then-cancelled",
+    )
+
+    assert completed.returncode == 125, completed.stderr
+    assert "its machine reported the preparation step" in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+
+
+@pytest.mark.parametrize(
+    "state",
+    # Batch takes its time to cancel the job that fallback gives up, and may still show
+    # it waiting, or name no state, when the stop arrives.
+    ["CANCELLATION_IN_PROGRESS", "QUEUED", "STATE_UNSPECIFIED"],
+)
+def test_a_stop_while_a_job_is_being_cancelled_ends_without_the_not_started_verdict(
+    cloud: Cloud, state: str
+):
+    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]], cancelled=[state])
+    process = cloud.start("sleep", "600", options=TWO_MACHINES)
+    try:
+        cloud.wait_for_gcloud("batch", "jobs", "cancel")
+        assert process.poll() is None
+
+        process.send_signal(signal.SIGTERM)
+
+        # Whether the job started is known only once it is cancelled, so the stop does not
+        # say that it never did.
+        assert process.wait(timeout=10) == 128 + signal.SIGTERM
+        assert "stopped before the Batch job started" not in process.stderr.read()
+        # The job is deleted by the cleanup, and no other was asked for.
+        cloud.wait_for_cleanup(cloud.job_image())
+        assert cloud.jobs() == set()
+        assert machine_types(cloud) == ["c3d-highcpu-4"]
+    finally:
+        cloud.reap(process)

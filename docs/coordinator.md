@@ -1094,7 +1094,9 @@ records a 2 GiB corrective sample and reruns once at 8 GiB; the next recommendat
 
 Batch machine selection is unchanged: `computeResource.cpuMilli` is the CPU claim
 times 1000 and `memoryMib` is memory rounded up to MiB. `--machine-type` fixes the VM
-type; otherwise Batch chooses a type satisfying these requirements. Reduced memory
+type; `--machine-family` takes the family's smallest machine type that holds these
+requirements ([machine types and fallback](#gcp-batch-machine-types-and-fallback)); otherwise
+Batch chooses a type satisfying them. Reduced memory
 can lower the request but does not guarantee a smaller or cheaper machine: CPU and
 available machine shapes may keep it unchanged. With a fixed machine type there is
 no machine-price saving from memory learning alone.
@@ -1479,7 +1481,10 @@ everything through that `gcloud`. It acts as `gcloud`'s active account unless `-
 ACCOUNT` names another signed-in account, which every `gcloud` call of the executor then uses,
 including the cleanup after the job, so a pool in a project of another Google account keeps
 acting as that account whichever account is active. `--machine-type` fixes the Compute Engine machine type; without
-it Batch chooses one that fits the job. `--spot` uses a Spot machine, which is cheaper but can be
+it Batch chooses one that fits the job. `--machine-family`, `--fallback-auto`, and
+`--fallback-wait` size the machine from a family and list machine types to try in order, as
+[GCP Batch machine types and fallback](#gcp-batch-machine-types-and-fallback) describes.
+`--spot` uses a Spot machine, which is cheaper but can be
 preempted. `--runtime` selects the local container tool, `--privileged` adds `--privileged` to
 the Batch container's `options` (also enabled automatically when `AGCOORD_OVERFLOW_PRIVILEGED=1`
 is set for a `"privileged": true` pool), `--env NAME` passes one environment
@@ -1539,6 +1544,148 @@ What `gcloud` said is shown only when one of its commands fails, as part of the 
 Both Google Cloud executors keep following a job through `gcloud` calls that fail for a while:
 a failed check of the job's state is repeated at the next poll, and only twelve failures in a
 row end the run without a verdict.
+
+#### GCP Batch machine types and fallback
+
+Without `--machine-type` Batch chooses the machine itself, from the `e2` series. One
+`--machine-type NAME` puts every job of the pool on that machine type, whatever the job claims.
+Two further choices sit between those:
+
+- `--machine-family FAMILY` sizes the machine to each job. The job gets the family's smallest
+  predefined machine type that has at least the job's CPUs and memory, the same requirements
+  the Batch task carries: the fewest CPUs first and, among those, the least memory. A job that
+  claims no CPUs needs one, and a job that claims no memory needs none.
+- Repeating `--machine-type` and `--machine-family`, in any mix, lists machine types to try in
+  the order given. `--fallback-auto` adds Batch's own choice after them, and needs at least one
+  of the two options before it.
+
+The families are `e2`, `n2`, `n2d`, `n4`, `c2d`, `c3`, `c3d`, `c4`, and `c4d`, each as
+`-highcpu`, `-standard`, and `-highmem`, and `t2d-standard` and `t2a-standard`. Two of them
+need care, and neither was run on real Batch machines for this option:
+
+- `t2a` machines are Arm (`arm64`). The job's image is built on the machine the executor runs
+  on, so an `x86_64` image fails there; list `t2a` only when that machine builds `arm64` or
+  multi-architecture images.
+- `n4`, `c4`, and `c4d` machines boot only from Hyperdisk volumes, not from standard
+  Persistent Disks. The executor names no boot disk, so the disk is Batch's default for the
+  job. Check that a job starts on these series in your project before relying on them. A job
+  whose machine cannot be created never starts, and is treated like any other machine type
+  that cannot be had.
+
+The machine
+types are listed one by one, as `gcloud compute machine-types list` reports them, because
+neither the CPU counts nor the memory follow one rule: `c3d` goes from 16 to 30 CPUs and `c3`
+from 8 to 22, and `c3d-highcpu-30` has 59 GiB, not 60. A job that needs more memory than a
+family gives its CPU count therefore gets a machine type of that family with more CPUs: 8 CPUs
+and 24 GiB make `c3d-highcpu-16`. A series name without a family, such as `c3d`, stands for
+all its families together, so the same job makes `c3d-standard-8`, and 8 CPUs with 4 GiB make
+`c3d-highcpu-8`. An unknown family, a machine type name that is blank or malformed, a
+`--fallback-wait` that is not a positive number, and `--fallback-auto` alone are refused when
+the executor starts, before it builds anything.
+
+A family with no machine type large enough for a job is left out for that job, with a line in
+the job's log, and a machine type that two options give is tried once. When every listed family
+is too small and `--fallback-auto` is absent, the job is refused before its image is built and
+ends without a verdict (exit 125); set the pool's `max_claim` so that such a job is not placed
+there.
+
+```json
+"executor": [
+  "agc", "overflow-gcp-batch",
+  "--project", "my-overflow-project",
+  "--region", "us-central1",
+  "--registry", "us-central1-docker.pkg.dev/my-overflow-project/agcoord-overflow",
+  "--spot",
+  "--machine-family", "c3d-highcpu",
+  "--machine-family", "n2d-highcpu",
+  "--fallback-auto"
+]
+```
+
+The released Batch API takes one machine type per job, so the order is kept by the executor
+rather than by Batch. The job's image is built and pushed once. The first machine type is
+submitted as the job `agcoord-RUN_ID-TOKEN`, exactly as a run without fallback is, and the
+machine type at position *N* in the list, counted from zero, as `agcoord-RUN_ID-TOKEN-fN`. While
+another machine type is left to try, the executor gives up the one in use when:
+
+- Batch refuses the submission with an error that names the machine type, a quota, or
+  exhausted resources. A refused login or permission (`PERMISSION_DENIED`, `UNAUTHENTICATED`),
+  or any other failure of the submission, ends the attempt as it does without fallback.
+- The job is `QUEUED` or `SCHEDULED` and its status events report a zone without such a
+  machine available (`ZONE_RESOURCE_POOL_EXHAUSTED`, "does not have enough resources"), or that
+  a CPU quota of the machine's family is exhausted: `CPUS_PER_VM_FAMILY`, or a family's own
+  quota such as `C3_CPUS` or `N2D_CPUS`. The event may name one zone of the region; the
+  executor does not wait for Batch to try the others.
+- The job becomes `FAILED` without the executor having seen it `RUNNING` and without any
+  execution of its task. This applies to unmeasured placements only: a measured placement
+  whose job ends keeps the evidence rule described above, and is never given another machine
+  type.
+- The job is still `QUEUED` or `SCHEDULED` `--fallback-wait` seconds after it was submitted
+  (default 180). The wait counts from the job's submission, so it leaves out the image build
+  and push that the three to five minutes measured under
+  [start wait and runtime](#start-wait-and-runtime) include. The default is a judgement, not a
+  measurement: a wait shorter than a machine takes to start gives up machines that were about
+  to start, so raise it for a pool whose machines start slowly.
+
+A quota that is no family's own, such as `CPUS`, `CPUS_ALL_REGIONS`, or `IN_USE_ADDRESSES`,
+is not a reason to fall back at once, because the next machine type may meet it too; such a
+job waits for the fallback wait like any other that has not started. The last machine type in
+the list is never given up: it waits for its machine until the pool's
+[start wait](#start-wait-and-runtime) stops the executor, as a run without fallback does.
+
+The command never runs twice, because a job is replaced only when its whole history shows
+that its task never started:
+
+1. The executor reads the job's state again. A job that has become `RUNNING` or `SUCCEEDED`
+   is followed to its end from that state, and no other machine type is tried. A state that
+   cannot be read, or that Batch does not name (`STATE_UNSPECIFIED`), confirms nothing: the
+   job keeps its place and the check is made again at the next poll.
+2. A job that is `QUEUED` or `SCHEDULED` is cancelled (`gcloud batch jobs cancel`), not
+   deleted, and the executor waits until Batch shows it `CANCELLED`. A job can start between
+   the read of its state and the cancellation; a cancelled job stays in Batch with its
+   history, which is what makes that visible. A job that is `FAILED` by itself is already at
+   rest and is not cancelled.
+3. The executor then reads the job and its task afresh. Any of these counts as a start: a
+   `RUNNING` state the executor saw while it waited for the cancellation, time the job spent
+   running (`runDuration`), a status event of the job or of the task that names `RUNNING`, a
+   task that is or was `RUNNING`, `SUCCEEDED`, or `FAILED`, any execution of the task with or
+   without an exit code, and, on a measured placement, the preparation step's report from the
+   machine. An answer that is not a job or a task with its status shows nothing either way,
+   and counts as a read that failed.
+4. Only a job without any of them is deleted, and only then is the next machine type
+   submitted. Its deletion also stays in the cleanup that runs when the executor ends, so a
+   deletion that fails does not hold up the next machine type: the job can no longer start.
+
+A job that the executor cancelled and that turns out to have started, or whose history cannot
+be read after three tries, ends the attempt without a verdict (exit 125) and nothing more is
+submitted: the cancellation may have stopped a running command, so it must not run again. A
+job that failed by itself and whose task ran is not replaced either, and ends as it does
+without fallback. A cancellation that Batch refuses leaves the job in its place, and it is
+asked for again at the next poll. Each fallback is one line in the job's log that names the
+machine type given up, the reason, and the machine type tried next.
+
+What remains outside this guarantee is what Batch itself reports: the check trusts that a
+task that started leaves at least one of the traces above in the cancelled job or its task.
+It was exercised against a stand-in for Batch, not against a real job that started during its
+cancellation.
+
+Fallback changes none of the run's bounds. All machine types share the one start wait, which
+the broker counts from placement, so keep the fallback waits of the machine types before the
+last, and the time Batch takes to cancel a job, well inside `max_start_wait`. Every job
+carries the same maximum run duration. The `submitted`, `scheduled`, and `running` stages are
+reported once for the run, whichever job reaches them. A stop deletes the job in use; when
+that job had not started, the executor exits 123 as described above, whatever was given up
+before it. A stop that arrives once the executor has asked for a job's cancellation cannot
+say that the job never started, whatever state Batch still shows for it, so the executor does
+not report the run as not started. The last machine type ends the attempt exactly as the only
+job of a run without fallback does.
+
+Cancelling needs no further grant: `roles/batch.jobsEditor`, which the
+[executor's account](overflow_gcp.md#gcp-project-for-overflow-executors) already holds, is the
+role Google documents for it.
+
+Spot capacity and quotas differ by machine family. A project needs CPU quota for every family
+it lists, as [the project guide](overflow_gcp.md#gcp-project-for-overflow-executors) describes.
 
 #### GCP Cloud Run executor
 

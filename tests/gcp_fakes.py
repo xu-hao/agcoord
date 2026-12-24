@@ -68,6 +68,18 @@ def ask_for_job(name):
         log.write(name + "\\n")
 
 
+def asked_for():
+    names = state / "job-names.log"
+    return names.read_text().splitlines() if names.exists() else []
+
+
+def next_for_job(kind, name, default):
+    # A test may answer for one job alone, by its place among the jobs asked for, from 0.
+    names = asked_for()
+    own = f"{{kind}}-{{names.index(name) if name in names else 0}}"
+    return next_of(own if (state / (own + ".json")).exists() else kind, default)
+
+
 def delete_job(name):
     # Deleting a job takes a while; while the test holds deletions, the job still exists.
     deadline = time.monotonic() + 20
@@ -151,7 +163,13 @@ elif argv[:2] == ["logging", "read"]:
     if 'jsonPayload.agcoord_preparation:*' in query:
         doc = json.loads((state / "job.json").read_text())
         token = doc["taskGroups"][0]["taskSpec"]["runnables"][-1]["labels"]["agcoord-reading"]
-        result = next_of("preparations", [{{"attempt": token, "prepared": True}}])
+        # A test may give one Batch job preparation evidence of its own, by its place.
+        of_job = re.search(r'labels\\.job_uid="job-uid-(\\d+)"', query)
+        own = f"preparations-{{int(of_job.group(1)) - 1}}" if of_job else "preparations"
+        result = next_of(
+            own if (state / (own + ".json")).exists() else "preparations",
+            [{{"attempt": token, "prepared": True}}],
+        )
         print(json.dumps([] if result is None else [{{"labels": {{"agcoord-preparation": token}}, "jsonPayload": {{"agcoord_preparation": result}}}}]))
         raise SystemExit(0)
     if 'jsonPayload.agcoord_memory:*' in query:
@@ -176,8 +194,11 @@ elif argv[:2] == ["logging", "read"]:
 
     min_ts = re.search(r'\\btimestamp>="([^"]+)"', query)
     min_rx = re.search(r'\\breceiveTimestamp>="([^"]+)"', query)
+    # A test may give one Batch job output of its own, by its place among the jobs asked for.
+    of_job = re.search(r'labels\\.job_uid="job-uid-(\\d+)"', query)
+    own = f"logs-{{int(of_job.group(1)) - 1}}" if of_job else "logs"
     selected = []
-    for item in next_of("logs", [[]]):
+    for item in next_of(own if (state / (own + ".json")).exists() else "logs", [[]]):
         if min_ts and "timestamp" in item and stamp_key(item["timestamp"]) < stamp_key(min_ts.group(1)):
             continue
         if min_rx and "receiveTimestamp" in item and stamp_key(item["receiveTimestamp"]) < stamp_key(min_rx.group(1)):
@@ -242,6 +263,9 @@ elif verb == ["batch", "jobs", "submit"]:
     ask_for_job(argv[3])
     if (jobs / argv[3]).exists():
         refuse(f"ALREADY_EXISTS: Job {{argv[3]}} already exists")
+    refusal = next_of("submit-refusals", [None])
+    if refusal:
+        refuse(refusal)
     (jobs / argv[3]).touch()
     (state / "job.json").write_text(stdin)
     if (state / "simulate-chunked-logs.json").exists():
@@ -259,17 +283,44 @@ elif verb == ["batch", "jobs", "submit"]:
         (state / "states.json").write_text(
             json.dumps(["RUNNING"] * max(2, chunk_count) + ["SUCCEEDED" if rc == 0 else "FAILED"])
         )
-    print(json.dumps({{"uid": "job-uid-1", "createTime": "2026-11-11T00:00:00Z"}}))
+    # Each job the provider creates has an identity of its own.
+    uid = f"job-uid-{{len(asked_for())}}"
+    print(json.dumps({{"uid": uid, "createTime": "2026-11-11T00:00:00Z"}}))
 elif verb == ["batch", "jobs", "describe"]:
     answer_slowly()
-    state_name = next_of("states", ["QUEUED", "RUNNING", "SUCCEEDED"])
-    print(json.dumps({{"status": {{"state": state_name}}}}))
+    name = argv[3].rsplit("/", 1)[-1]
+    if (state / "cancelled" / name).exists():
+        # Cancelling takes a while, and the cancelled job stays until it is deleted.
+        answers = ["CANCELLATION_IN_PROGRESS", "CANCELLED"]
+        status = {{"state": next_for_job("cancelled-states", name, answers)}}
+    else:
+        status = {{"state": next_for_job("states", name, ["QUEUED", "RUNNING", "SUCCEEDED"])}}
+    events = next_for_job("events", name, [[]])
+    if events:
+        status["statusEvents"] = [
+            {{"type": "STATUS_CHANGED", "description": description}} for description in events
+        ]
+    # What else a test says the job's status holds, such as its run duration.
+    status.update(next_for_job("job-status", name, [{{}}]))
+    print(json.dumps({{"status": status}}))
+elif verb == ["batch", "jobs", "cancel"]:
+    name = argv[3].rsplit("/", 1)[-1]
+    if not (jobs / name).exists():
+        refuse(f"NOT_FOUND: Job {{name}} does not exist")
+    (state / "cancelled").mkdir(exist_ok=True)
+    (state / "cancelled" / name).touch()
 elif verb == ["batch", "tasks", "describe"]:
     events = [{{"type": "STATUS_CHANGED"}}]
     if (state / "exit-code").exists():
         code = int((state / "exit-code").read_text())
         events.append({{"taskExecution": {{"exitCode": code}}}})
-    print(json.dumps({{"status": {{"statusEvents": events}}}}))
+    status = {{"statusEvents": events}}
+    # What a test says the task's status is instead.
+    name = argv[3].split("/jobs/", 1)[1].split("/", 1)[0]
+    status.update(next_for_job("task-status", name, [{{}}]))
+    # What a test says the whole answer is instead, when it is not a task with a status.
+    answer = next_for_job("task-answer", name, [{{"status": status}}])
+    print(json.dumps(answer))
 elif verb == ["batch", "jobs", "delete"]:
     delete_job(argv[3].rsplit("/", 1)[-1])
 
@@ -599,6 +650,56 @@ class Cloud:
         """Make the fake ``gcloud`` give these answers in turn; the last one repeats."""
         self.state.joinpath(f"{name}.json").write_text(json.dumps(answers))
 
+    def answer_for_job(
+        self,
+        index: int,
+        *,
+        states: list[str],
+        events: list[list[str]] = (),
+        logs: list[list[dict[str, str]]] = (),
+        cancelled: list[str] = (),
+        status: dict[str, object] | None = None,
+        task: dict[str, object] | None = None,
+        task_answers: list[object] = (),
+        preparations: list[object] = (),
+    ) -> None:
+        """Answer for one Batch job alone: the ``index``-th the executor asks for, from 0.
+
+        ``states`` are its states in turn, ``events`` the descriptions of its status events
+        at each check of its state, and ``logs`` what each read of its output returns; the
+        last answer of each repeats.  A job without answers of its own shares the ones
+        given to :meth:`answer`.
+
+        ``cancelled`` are its states in turn once it is asked to be cancelled (by default
+        it is cancelled after one check that shows the cancellation in progress).
+        ``status`` adds fields to the job's status and ``task`` to its task's, which is how
+        a test gives a job the history of one that started.  ``task_answers`` are what
+        each read of its task returns instead of a task, as they are.  ``preparations`` is
+        the preparation evidence each read of it returns, ``None`` for none.
+        """
+        self.answer(f"states-{index}", states)
+        if events:
+            self.answer(f"events-{index}", list(events))
+        if logs:
+            self.answer(f"logs-{index}", list(logs))
+        if cancelled:
+            self.answer(f"cancelled-states-{index}", list(cancelled))
+        if status is not None:
+            self.answer(f"job-status-{index}", [status])
+        if task is not None:
+            self.answer(f"task-status-{index}", [task])
+        if task_answers:
+            self.answer(f"task-answer-{index}", list(task_answers))
+        if preparations:
+            self.answer(f"preparations-{index}", list(preparations))
+
+    def refuse_submissions(self, *refusals: str | None) -> None:
+        """Refuse Batch submissions in turn with these messages; ``None`` accepts one.
+
+        The last answer repeats, so end with ``None`` to accept the submissions after.
+        """
+        self.answer("submit-refusals", list(refusals))
+
     def simulate_chunked_logs(self, *, chunk_lines: int = 10) -> None:
         """Run the submitted container command and deliver its logs in out-of-order chunks."""
         self.state.joinpath("simulate-chunked-logs.json").write_text(
@@ -876,6 +977,7 @@ class Cloud:
         monkeypatch: pytest.MonkeyPatch,
         module: object,
         *command: str,
+        options: tuple[str, ...] = (),
     ) -> int:
         """Run the executor's ``main`` in this process, so a test can replace its parts.
 
@@ -891,7 +993,7 @@ class Cloud:
         wakeup = signal.set_wakeup_fd(-1)
         signal.set_wakeup_fd(wakeup)
         try:
-            return module.main(self.command(*command)[4:])
+            return module.main(self.command(*command, options=options)[4:])
         finally:
             for number, handler in handlers.items():
                 signal.signal(number, handler)
@@ -912,6 +1014,14 @@ class Cloud:
     def job(self) -> dict[str, object]:
         """Return the job definition the executor sent, whichever service it was for."""
         return json.loads(self.state.joinpath("job.json").read_text())
+
+    def batch_submissions(self) -> list[dict[str, object]]:
+        """Return the definition of each Batch job the executor asked for, in order."""
+        return [
+            json.loads(record["stdin"])
+            for record in self._log("gcloud")
+            if record["argv"][:3] == ["batch", "jobs", "submit"]
+        ]
 
     def called(self, *prefix: str) -> list[list[str]]:
         return [call for call in self.gcloud() if call[: len(prefix)] == list(prefix)]
