@@ -72,6 +72,34 @@
       }
     },
     {
+      "id": "repositories.worktree-blocked-land-bypass",
+      "domain": "repositories",
+      "description": "A queued land that waits only for running work in its own worktree lets later lands of other worktrees and branches pass, keeps its queue position, and is the next land once the worktree is free. A land that also waits for anything else still holds up the lands behind it, and two lands of one repository never overlap.",
+      "tests": {
+        "rust_native": [
+          "scheduler::a_land_passes_one_that_waits_only_for_its_own_worktree_and_that_one_goes_next",
+          "scheduler::a_land_does_not_pass_one_that_waits_for_more_than_its_worktree"
+        ]
+      }
+    },
+    {
+      "id": "resources.local-runtime-limit",
+      "domain": "resources",
+      "description": "A check, full, or land that runs on this machine is stopped at its recorded maximum runtime, by default 3600 seconds for a check and 10800 for a full or a land: its whole process group ends, its claims are released, a land waiting for its worktree starts, and the row is failed with exit status 124 and runtime-exceeded. A publishing land is never stopped, each gate of a land batch has the longest limit of its members, a caller's cancellation wins, a placed row follows its pool's limit, and live rows of an earlier spool get the host's defaults.",
+      "tests": {
+        "rust_native": [
+          "scheduler::a_job_that_never_ends_is_stopped_at_its_limit_and_its_worktree_lands",
+          "scheduler::a_submission_records_the_limit_it_names_or_the_default_of_its_kind",
+          "scheduler::invalid_default_limits_refuse_the_broker_configuration",
+          "scheduler::a_callers_cancellation_wins_over_a_stop_at_the_limit",
+          "scheduler::a_job_in_an_overflow_pool_follows_the_limit_of_the_pool",
+          "scheduler::each_gate_of_a_land_batch_has_the_longest_limit_of_its_members",
+          "scheduler::a_publishing_land_is_never_stopped_but_a_later_batch_gate_is",
+          "scheduler::a_spool_without_limits_upgrades_and_gives_live_jobs_the_default"
+        ]
+      }
+    },
+    {
       "id": "repositories.worktree-scoped-land-barrier",
       "domain": "repositories",
       "description": "A land excludes other lands in its repository lane and jobs from its own worktree, while work from other worktrees of the same repository overlaps it when capacity allows.",

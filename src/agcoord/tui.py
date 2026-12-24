@@ -17,6 +17,7 @@ from .queue import (
     CoordinatorClient,
     TERMINAL_STATUSES,
     display_status,
+    quiet_notice,
     format_batch_history,
     preparation_stage,
 )
@@ -157,13 +158,18 @@ _STATUS_STYLES = {
     "cancelled": "magenta",
     "interrupted": "bold magenta",
 }
+_QUIET_STYLE = "bold red"
 
 
 def _state_cell(row: dict) -> Text:
     """STATE: the job's status, or ``preparing`` while a placed job's command has not started.
 
-    An arrow marks a job that waits ahead of ordinary queued jobs because it was promoted.
+    An arrow marks a job that waits ahead of ordinary queued jobs because it was promoted. An
+    exclamation mark marks a running job that has written no output for a long time; the
+    details say for how long.
     """
+    if quiet_notice(row):
+        return _compact_cell("running !", style=_QUIET_STYLE)
     state = "preparing" if preparation_stage(row) is not None else str(row["status"])
     promoted = state == "queued" and row.get("promoted_at") is not None
     return _compact_cell(f"{state} ↑" if promoted else state, style=_STATUS_STYLES.get(state))
@@ -884,9 +890,17 @@ def _execution_label(row: dict, *, compact: bool = False) -> str:
     return "native"
 
 
+def _runtime_limit(row: dict) -> str | None:
+    """The job's time limit on this machine; a job placed in a pool follows the pool's."""
+    if row.get("pool") or row.get("max_runtime") is None:
+        return None
+    return _span(row["max_runtime"])
+
+
 def _detail(row: dict | None) -> str:
     if row is None:
         return "no coordinated runs"
+    quiet = quiet_notice(row)
     process = f"caller {row['caller_pid']}"
     if row["worker_pid"] is not None:
         process += f" · worker {row['worker_pid']}"
@@ -928,6 +942,8 @@ def _detail(row: dict | None) -> str:
         if publication
         else ""
     )
+    limit = _runtime_limit(row)
+    limit = f" · max runtime: {limit}" if limit else ""
     batch_phase_suffix, batch_branch_suffix = _compact_batch_detail(row)
     # A queued land has no finish time. Keep the compact pane at ten lines.
     last_line = (
@@ -945,9 +961,10 @@ def _detail(row: dict | None) -> str:
         f"may run on: {placement_summary(row)}\n"
         f"branch: {row['branch']}{batch_branch_suffix}\n"
         f"checkout: {row['checkout']}\n"
-        f"{process}{result}{failure}{cancel}{publication_cancel}{preemption} · log {row['log_bytes']} bytes\n"
+        f"{process}{result}{failure}{cancel}{publication_cancel}{preemption} · log {row['log_bytes']} bytes"
+        f"{f' · {quiet}' if quiet else ''}\n"
         f"created: {row['created_at']}{promoted}\n"
-        f"started: {row['started_at'] or '—'} · execution: {execution}\n"
+        f"started: {row['started_at'] or '—'} · execution: {execution}{limit}\n"
         f"{last_line}"
     )
 
@@ -963,8 +980,11 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
         if row.get("local_image")
         else ""
     )
+    quiet = quiet_notice(row)
+    limit = _runtime_limit(row)
+    limit = f"Max runtime: {limit}\n" if limit else ""
     base = (
-        f"Status: {display_status(row)}\n"
+        f"Status: {display_status(row)}{f' · {quiet}' if quiet else ''}\n"
         f"Kind: {row['kind']}\n"
         f"Phase: {row['phase']}\n"
         f"Pool: {_pool_label(row)}\n"
@@ -999,6 +1019,7 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
         f"{promoted}"
         f"Started: {row['started_at'] or '—'}\n"
         f"Finished: {row['finished_at'] or '—'}\n"
+        f"{limit}"
         f"Exit: {row['exit_status'] if row['exit_status'] is not None else '—'}\n"
         f"Command: {command}"
     )
