@@ -1411,9 +1411,9 @@ def test_a_job_that_no_listed_machine_family_holds_is_refused_unless_batch_may_c
 @pytest.mark.parametrize(
     ("events", "expected"),
     [
-        ([STOCKOUT], "no zone has a machine of that type available"),
-        (["The zone does not have enough resources available"], "no zone has a machine"),
-        (["Instance creation failed: ZONE_RESOURCE_POOL_EXHAUSTED"], "no zone has a machine"),
+        ([STOCKOUT], "Batch reported a zone without that machine type available"),
+        (["The zone does not have enough resources available"], "a zone without that machine"),
+        (["Instance creation failed: ZONE_RESOURCE_POOL_EXHAUSTED"], "a zone without that"),
         ([FAMILY_QUOTA], "machine-family quota CPUS_PER_VM_FAMILY is exhausted"),
         (["Instance 'vm-0' creation failed: Quota 'C3_CPUS' exceeded."], "quota C3_CPUS"),
         (["Instance 'vm-0' creation failed: Quota 'E2_CPUS' exceeded."], "quota E2_CPUS"),
@@ -1580,18 +1580,33 @@ def test_a_submission_refused_for_good_ends_the_attempt_as_not_started(
     assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
 
 
+SHORTAGE = "Batch reported a zone without that machine type available"
+
+
+def job_path_of(name: str) -> str:
+    return f"projects/{PROJECT}/locations/us-central1/jobs/{name}"
+
+
+def first_call(cloud: Cloud, *prefix: str) -> int:
+    """Return the position of the first ``gcloud`` call that starts with ``prefix``."""
+    calls = cloud.gcloud()
+    return next(index for index, call in enumerate(calls) if call[: len(prefix)] == list(prefix))
+
+
 @pytest.mark.parametrize(
-    ("states", "events", "options", "reason"),
+    ("states", "events", "options", "reason", "cancels"),
     [
-        (["QUEUED"], [[STOCKOUT]], (), "no zone has a machine of that type available"),
+        (["QUEUED"], [[STOCKOUT]], (), SHORTAGE, True),
         (
             ["SCHEDULED"],
             [[FAMILY_QUOTA]],
             (),
             "its machine-family quota CPUS_PER_VM_FAMILY is exhausted",
+            True,
         ),
-        (["QUEUED", "FAILED"], [], (), "the job failed before it started"),
-        (["QUEUED"], [], ("--fallback-wait=0.2",), "no machine started within 0.2 seconds"),
+        # A job that failed by itself is already at rest, so there is nothing to cancel.
+        (["QUEUED", "FAILED"], [], (), "the job failed before it started", False),
+        (["QUEUED"], [], ("--fallback-wait=0.2",), "no machine started within 0.2 seconds", True),
     ],
 )
 def test_a_machine_that_cannot_be_had_gives_way_to_the_next_before_anything_runs(
@@ -1600,6 +1615,7 @@ def test_a_machine_that_cannot_be_had_gives_way_to_the_next_before_anything_runs
     events: list[list[str]],
     options: tuple[str, ...],
     reason: str,
+    cancels: bool,
 ):
     cloud.answer_for_job(0, states=states, events=events)
     cloud.answer_for_job(
@@ -1618,19 +1634,21 @@ def test_a_machine_that_cannot_be_had_gives_way_to_the_next_before_anything_runs
     assert second == f"{first}-f1"
     assert (
         f"falling back from c3d-highcpu-4 ({reason}) to e2-standard-4; "
-        f"deleted unstarted Batch job {first}" in completed.stderr
+        f"Batch job {first} never started" in completed.stderr
     )
     assert f"submitted Batch job {second} on e2-standard-4; waiting for a machine" in completed.stderr
 
-    # The first job is confirmed unstarted and deleted before the second is asked for.
+    # The first job is cancelled, its history is read once it is at rest, and only then is
+    # it deleted and the second asked for.
     calls = cloud.gcloud()
-    first_path = f"projects/{PROJECT}/locations/us-central1/jobs/{first}"
-    deleted = calls.index(next(call for call in calls if call[:4] == ["batch", "jobs", "delete", first_path]))
-    resubmitted = calls.index(next(call for call in calls if call[:4] == ["batch", "jobs", "submit", second]))
-    assert calls[deleted - 1][:4] == ["batch", "jobs", "describe", first_path] or calls[deleted - 1][:3] == [
-        "batch", "tasks", "describe"
-    ]
-    assert deleted < resubmitted
+    history = first_call(cloud, "batch", "tasks", "describe", f"{job_path_of(first)}/taskGroups/group0/tasks/0")
+    deleted = first_call(cloud, "batch", "jobs", "delete", job_path_of(first))
+    resubmitted = first_call(cloud, "batch", "jobs", "submit", second)
+    assert history < deleted < resubmitted
+    if cancels:
+        assert first_call(cloud, "batch", "jobs", "cancel", job_path_of(first)) < history
+    else:
+        assert not cloud.called("batch", "jobs", "cancel")
     # From then on the output that is read is the second job's, which is the one that ran.
     reads = [call for call in calls[resubmitted:] if call[:2] == ["logging", "read"]]
     assert reads and all('labels.job_uid="job-uid-2"' in call[2] for call in reads)
@@ -1639,11 +1657,125 @@ def test_a_machine_that_cannot_be_had_gives_way_to_the_next_before_anything_runs
     image = cloud.job_image()
     stages = cloud.state.joinpath("stages.log").read_text().split()
     assert stages == ["image-pushed", "submitted", "scheduled", "running"]
-    # Nothing is left behind, and the deleted job is not deleted again.
+    # Nothing is left behind.
     cloud.wait_for_cleanup(image)
     assert cloud.jobs() == set()
-    assert len(cloud.called("batch", "jobs", "delete", first_path)) == 1
-    assert cloud.called("batch", "jobs", "delete", f"projects/{PROJECT}/locations/us-central1/jobs/{second}")
+    assert cloud.called("batch", "jobs", "delete", job_path_of(second))
+
+
+#: Histories of a cancelled job whose task started before the cancellation reached it.
+STARTED = {
+    "run duration": {"status": {"runDuration": "2.500s"}},
+    "job event": {"events": [[STOCKOUT], [STOCKOUT], [STOCKOUT, "Job state is set from SCHEDULED to RUNNING for job j-1."]]},
+    "task count": {"status": {"taskGroups": {"group0": {"counts": {"RUNNING": "1"}}}}},
+    "task state": {"task": {"state": "RUNNING"}},
+    "task event": {"task": {"statusEvents": [{"type": "STATUS_CHANGED", "taskState": "RUNNING"}]}},
+    "task event text": {
+        "task": {"statusEvents": [{"description": "Task state is updated from ASSIGNED to RUNNING"}]}
+    },
+    # An execution counts whether or not it has an exit code.
+    "execution": {"task": {"statusEvents": [{"type": "STATUS_CHANGED", "taskExecution": {}}]}},
+}
+
+
+@pytest.mark.parametrize("history", sorted(STARTED))
+def test_a_job_that_started_before_its_cancellation_took_effect_is_never_replaced(
+    cloud: Cloud, history: str
+):
+    # Batch shows the job queued when its state is read again, and the job starts before
+    # the cancellation reaches it.  Only its history, once it is cancelled, shows that.
+    answers = {"events": [[STOCKOUT]], **STARTED[history]}
+    cloud.answer_for_job(0, states=["QUEUED"], **answers)
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 125, completed.stderr
+    assert "the job on c3d-highcpu-4 started before its cancellation took effect" in completed.stderr
+    assert "falling back from" not in completed.stderr
+    # Nothing more is submitted, and the job is deleted only by the cleanup.
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    (name,) = cloud.job_names()
+    assert cloud.wait_for_gcloud("batch", "jobs", "delete")[3] == job_path_of(name)
+    cloud.wait_for_cleanup(cloud.job_image())
+    assert cloud.jobs() == set()
+    assert len(cloud.called("batch", "jobs", "delete")) == 1
+
+
+def test_a_cancelled_job_whose_history_cannot_be_read_is_never_replaced(cloud: Cloud):
+    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]])
+    # Every read of the task fails, so nothing says that the job never started.
+    cloud.fail_times("tasks", 1000)
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 125, completed.stderr
+    assert "cannot confirm that the cancelled job on c3d-highcpu-4 never started" in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert len(cloud.called("batch", "tasks", "describe")) == 3
+
+
+def test_a_job_seen_running_while_fallback_is_decided_counts_as_started_from_then_on(
+    cloud: Cloud,
+):
+    # Batch reports a stockout while the job is queued; the job is running when its state
+    # is read again, and its Spot machine is preempted before the next poll.
+    cloud.answer_for_job(0, states=["QUEUED", "RUNNING", "FAILED"], events=[[STOCKOUT]])
+    cloud.state.joinpath("exit-code").write_text("50001")
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    # The command started, so the run ends without a verdict and is not requeued.
+    assert completed.returncode == 125, completed.stderr
+    assert "the job on c3d-highcpu-4 started after all" in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert not cloud.called("batch", "jobs", "cancel")
+    stages = cloud.state.joinpath("stages.log").read_text().split()
+    assert stages == ["image-pushed", "submitted", "running"]
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        {"state": "FAILED", "statusEvents": [{"type": "STATUS_CHANGED", "taskState": "RUNNING"}]},
+        {"statusEvents": [{"type": "STATUS_CHANGED", "taskExecution": {}}]},
+        {"statusEvents": [{"description": "Task state is updated from RUNNING to FAILED"}]},
+    ],
+)
+def test_a_failed_job_whose_task_ran_without_an_exit_code_is_never_replaced(
+    cloud: Cloud, task: dict[str, object]
+):
+    cloud.answer_for_job(0, states=["QUEUED", "FAILED"], task=task)
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    # The job failed by itself, so it ends as it does without fallback.
+    assert completed.returncode == 123
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert "falling back" not in completed.stderr
+    assert not cloud.called("batch", "jobs", "cancel")
+
+
+@pytest.mark.parametrize(
+    "states",
+    [
+        # Batch names no state while it reports the stockout.
+        ["STATE_UNSPECIFIED", "STATE_UNSPECIFIED", "RUNNING", "SUCCEEDED"],
+        # Batch names no state when the state is read again to give the job up.
+        ["QUEUED", "STATE_UNSPECIFIED", "RUNNING", "SUCCEEDED"],
+    ],
+)
+def test_a_job_whose_state_batch_does_not_name_is_never_given_up(cloud: Cloud, states: list[str]):
+    cloud.answer_for_job(0, states=states, events=[[STOCKOUT]])
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 0, completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert "falling back" not in completed.stderr
+    assert not cloud.called("batch", "jobs", "cancel")
+    # The job is deleted only by the cleanup, after it has finished.
+    deleted = first_call(cloud, *cloud.wait_for_gcloud("batch", "jobs", "delete")[:3])
+    assert all(call[:3] != ["batch", "jobs", "describe"] for call in cloud.gcloud()[deleted:])
 
 
 def test_a_job_that_starts_as_fallback_is_decided_is_followed_and_never_replaced(cloud: Cloud):
@@ -1690,24 +1822,75 @@ def test_a_job_that_failed_after_its_task_ran_is_never_replaced(cloud: Cloud):
     assert "falling back" not in completed.stderr
 
 
-def test_an_unstarted_job_that_cannot_be_deleted_keeps_its_place_until_it_is(cloud: Cloud):
+def test_a_job_that_cannot_be_cancelled_keeps_its_place_until_it_can(cloud: Cloud):
     cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]])
     cloud.answer_for_job(1, states=["RUNNING", "SUCCEEDED"])
-    # The first deletion fails, so the next machine type is not asked for yet.
+    # The first cancellation fails, so the job is followed on and nothing else is asked for
+    # until a later one is accepted.
+    cloud.fail_times("cancel", 1)
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 0, completed.stderr
+    assert "cannot cancel the job on c3d-highcpu-4" in completed.stderr
+    first, second = cloud.job_names()
+    calls = cloud.gcloud()
+    cancellations = [
+        index for index, call in enumerate(calls) if call[:4] == ["batch", "jobs", "cancel", job_path_of(first)]
+    ]
+    assert len(cancellations) == 2
+    assert cancellations[1] < first_call(cloud, "batch", "jobs", "submit", second)
+    cloud.wait_for_cleanup(cloud.job_image())
+    assert cloud.jobs() == set()
+
+
+def test_a_job_being_cancelled_is_awaited_until_batch_shows_it_cancelled(cloud: Cloud):
+    # After the cancellation is accepted Batch still shows the job waiting, then names no
+    # state, then shows the cancellation in progress for a while.
+    cloud.answer_for_job(
+        0,
+        states=["QUEUED"],
+        events=[[STOCKOUT]],
+        cancelled=[
+            "SCHEDULED",
+            "STATE_UNSPECIFIED",
+            "CANCELLATION_IN_PROGRESS",
+            "CANCELLATION_IN_PROGRESS",
+            "CANCELLED",
+        ],
+    )
+    cloud.answer_for_job(1, states=["RUNNING", "SUCCEEDED"])
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 0, completed.stderr
+    first, second = cloud.job_names()
+    # The job's history is read only once it is cancelled: five checks of its state after
+    # the request, then the job and its task are read for the history.
+    calls = cloud.gcloud()
+    cancelled = first_call(cloud, "batch", "jobs", "cancel", job_path_of(first))
+    history = first_call(cloud, "batch", "tasks", "describe")
+    assert [call[:3] for call in calls[cancelled + 1 : history]] == [["batch", "jobs", "describe"]] * 6
+    assert history < first_call(cloud, "batch", "jobs", "submit", second)
+
+
+def test_a_cancelled_job_that_cannot_be_deleted_yet_is_left_to_the_cleanup(cloud: Cloud):
+    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]])
+    cloud.answer_for_job(1, states=["RUNNING", "SUCCEEDED"])
+    # The cancelled job never started and can no longer start, so a deletion that fails
+    # does not hold up the next machine type.
     cloud.fail_times("delete", 1)
 
     completed = cloud.run("true", options=TWO_MACHINES)
 
     assert completed.returncode == 0, completed.stderr
-    assert "cannot delete the unstarted job on c3d-highcpu-4" in completed.stderr
     first, second = cloud.job_names()
-    calls = cloud.gcloud()
-    first_path = f"projects/{PROJECT}/locations/us-central1/jobs/{first}"
-    deletions = [index for index, call in enumerate(calls) if call[:4] == ["batch", "jobs", "delete", first_path]]
-    resubmitted = calls.index(next(call for call in calls if call[:4] == ["batch", "jobs", "submit", second]))
-    assert len(deletions) == 2 and deletions[1] < resubmitted
+    assert f"cannot delete Batch job {first} yet" in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4", "e2-standard-4"]
+    # Its deletion stayed in the cleanup, which deletes both jobs.
     cloud.wait_for_cleanup(cloud.job_image())
     assert cloud.jobs() == set()
+    assert len(cloud.called("batch", "jobs", "delete", job_path_of(first))) == 2
 
 
 @pytest.mark.parametrize(
@@ -1791,7 +1974,8 @@ def test_stage_reports_and_measured_evidence_follow_the_job_that_runs_after_a_fa
     from agcoord import overflow_gcp_batch
 
     result = cloud.state / "memory-result"
-    cloud.answer_for_job(0, states=["SCHEDULED"], events=[[STOCKOUT]])
+    # The first job's machine never ran its preparation step.
+    cloud.answer_for_job(0, states=["SCHEDULED"], events=[[STOCKOUT]], preparations=[None])
     cloud.answer_for_job(1, states=["QUEUED", "SCHEDULED", "RUNNING", "RUNNING", "SUCCEEDED"])
     cloud.answer("memory-readings", [{"limit": MEMORY, "peak": MEMORY // 2, "oom_kill": 0}])
     recorder = StageRecorder(refuse_running=1)
@@ -1847,28 +2031,48 @@ def test_a_measured_job_that_fails_before_running_is_never_given_another_machine
     assert "falling back" not in completed.stderr
 
 
-def test_a_stop_while_a_job_is_being_given_up_reports_not_started_and_submits_nothing_more(
+def test_a_measured_job_whose_machine_prepared_before_the_cancellation_is_never_replaced(
     cloud: Cloud,
 ):
-    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]])
-    # Batch takes its time to delete the job that fallback gives up.
-    cloud.hold_job_deletions()
+    # The cancelled job's history shows no start, but its machine reported the preparation
+    # step, which on a measured placement is evidence that the task began.
+    cloud.answer_for_job(
+        0, states=["QUEUED"], events=[[STOCKOUT]], preparations=[{"attempt": "prepared-then-cancelled", "prepared": True}]
+    )
+
+    completed = cloud.run(
+        "true",
+        options=TWO_MACHINES,
+        AGCOORD_OVERFLOW_READING=str(cloud.state / "reading"),
+        AGCOORD_OVERFLOW_ATTEMPT="prepared-then-cancelled",
+    )
+
+    assert completed.returncode == 125, completed.stderr
+    assert "its machine reported the preparation step" in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+
+
+def test_a_stop_while_a_job_is_being_cancelled_ends_without_the_not_started_verdict(
+    cloud: Cloud,
+):
+    # Batch takes its time to cancel the job that fallback gives up.
+    cloud.answer_for_job(
+        0, states=["QUEUED"], events=[[STOCKOUT]], cancelled=["CANCELLATION_IN_PROGRESS"]
+    )
     process = cloud.start("sleep", "600", options=TWO_MACHINES)
     try:
-        cloud.wait_for_gcloud("batch", "jobs", "delete")
+        cloud.wait_for_gcloud("batch", "jobs", "cancel")
         assert process.poll() is None
 
         process.send_signal(signal.SIGTERM)
 
-        assert process.wait(timeout=10) == 123
-        assert "stopped before the Batch job started" in process.stderr.read()
-        # The job was still there to be deleted by the cleanup, and no other was asked for.
-        (name,) = cloud.job_names()
-        assert cloud.jobs() == {name}
-        cloud.release_job_deletions()
+        # Whether the job started is known only once it is cancelled, so the stop does not
+        # say that it never did.
+        assert process.wait(timeout=10) == 128 + signal.SIGTERM
+        assert "stopped before the Batch job started" not in process.stderr.read()
+        # The job is deleted by the cleanup, and no other was asked for.
         cloud.wait_for_cleanup(cloud.job_image())
         assert cloud.jobs() == set()
         assert machine_types(cloud) == ["c3d-highcpu-4"]
     finally:
-        cloud.release_job_deletions()
         cloud.reap(process)

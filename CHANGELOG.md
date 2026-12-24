@@ -15,8 +15,13 @@ versioning; dates use ISO 8601.
   refuses, that is out of stock (`ZONE_RESOURCE_POOL_EXHAUSTED`), whose family CPU quota is
   exhausted (`CPUS_PER_VM_FAMILY`, `C3_CPUS`, and the like), whose job fails before it starts,
   or that starts no machine within `--fallback-wait` seconds (default 180) gives way to the
-  next. The Batch job is deleted first, and only once Batch confirms that it has not started,
-  so the command never runs twice. An unset or single `--machine-type` behaves as before; a
+  next. A waiting Batch job is cancelled first, and only when the cancelled job's whole
+  history (run duration, status events, and its task's state and executions) shows that its
+  task never started is it deleted and the next machine type submitted. A cancelled job that
+  did start, or whose history cannot be read, ends the attempt without a verdict (exit 125)
+  and nothing more is submitted, so the command never runs twice. `t2a` machines are Arm, and
+  `n4`, `c4`, and `c4d` boot only from Hyperdisk volumes; check both in your project before
+  listing them. An unset or single `--machine-type` behaves as before; a
   repeated `--machine-type`, of which only the last one used to count, is now such a list. An
   unknown family, a malformed machine type, and a job that no listed family holds are refused
   before anything is built. A pool that names a family needs that family's regional CPU quota

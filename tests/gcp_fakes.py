@@ -163,7 +163,13 @@ elif argv[:2] == ["logging", "read"]:
     if 'jsonPayload.agcoord_preparation:*' in query:
         doc = json.loads((state / "job.json").read_text())
         token = doc["taskGroups"][0]["taskSpec"]["runnables"][-1]["labels"]["agcoord-reading"]
-        result = next_of("preparations", [{{"attempt": token, "prepared": True}}])
+        # A test may give one Batch job preparation evidence of its own, by its place.
+        of_job = re.search(r'labels\\.job_uid="job-uid-(\\d+)"', query)
+        own = f"preparations-{{int(of_job.group(1)) - 1}}" if of_job else "preparations"
+        result = next_of(
+            own if (state / (own + ".json")).exists() else "preparations",
+            [{{"attempt": token, "prepared": True}}],
+        )
         print(json.dumps([] if result is None else [{{"labels": {{"agcoord-preparation": token}}, "jsonPayload": {{"agcoord_preparation": result}}}}]))
         raise SystemExit(0)
     if 'jsonPayload.agcoord_memory:*' in query:
@@ -283,19 +289,36 @@ elif verb == ["batch", "jobs", "submit"]:
 elif verb == ["batch", "jobs", "describe"]:
     answer_slowly()
     name = argv[3].rsplit("/", 1)[-1]
-    status = {{"state": next_for_job("states", name, ["QUEUED", "RUNNING", "SUCCEEDED"])}}
+    if (state / "cancelled" / name).exists():
+        # Cancelling takes a while, and the cancelled job stays until it is deleted.
+        answers = ["CANCELLATION_IN_PROGRESS", "CANCELLED"]
+        status = {{"state": next_for_job("cancelled-states", name, answers)}}
+    else:
+        status = {{"state": next_for_job("states", name, ["QUEUED", "RUNNING", "SUCCEEDED"])}}
     events = next_for_job("events", name, [[]])
     if events:
         status["statusEvents"] = [
             {{"type": "STATUS_CHANGED", "description": description}} for description in events
         ]
+    # What else a test says the job's status holds, such as its run duration.
+    status.update(next_for_job("job-status", name, [{{}}]))
     print(json.dumps({{"status": status}}))
+elif verb == ["batch", "jobs", "cancel"]:
+    name = argv[3].rsplit("/", 1)[-1]
+    if not (jobs / name).exists():
+        refuse(f"NOT_FOUND: Job {{name}} does not exist")
+    (state / "cancelled").mkdir(exist_ok=True)
+    (state / "cancelled" / name).touch()
 elif verb == ["batch", "tasks", "describe"]:
     events = [{{"type": "STATUS_CHANGED"}}]
     if (state / "exit-code").exists():
         code = int((state / "exit-code").read_text())
         events.append({{"taskExecution": {{"exitCode": code}}}})
-    print(json.dumps({{"status": {{"statusEvents": events}}}}))
+    status = {{"statusEvents": events}}
+    # What a test says the task's status is instead.
+    name = argv[3].split("/jobs/", 1)[1].split("/", 1)[0]
+    status.update(next_for_job("task-status", name, [{{}}]))
+    print(json.dumps({{"status": status}}))
 elif verb == ["batch", "jobs", "delete"]:
     delete_job(argv[3].rsplit("/", 1)[-1])
 
@@ -632,6 +655,10 @@ class Cloud:
         states: list[str],
         events: list[list[str]] = (),
         logs: list[list[dict[str, str]]] = (),
+        cancelled: list[str] = (),
+        status: dict[str, object] | None = None,
+        task: dict[str, object] | None = None,
+        preparations: list[object] = (),
     ) -> None:
         """Answer for one Batch job alone: the ``index``-th the executor asks for, from 0.
 
@@ -639,12 +666,26 @@ class Cloud:
         at each check of its state, and ``logs`` what each read of its output returns; the
         last answer of each repeats.  A job without answers of its own shares the ones
         given to :meth:`answer`.
+
+        ``cancelled`` are its states in turn once it is asked to be cancelled (by default
+        it is cancelled after one check that shows the cancellation in progress).
+        ``status`` adds fields to the job's status and ``task`` to its task's, which is how
+        a test gives a job the history of one that started.  ``preparations`` is the
+        preparation evidence each read of it returns, ``None`` for none.
         """
         self.answer(f"states-{index}", states)
         if events:
             self.answer(f"events-{index}", list(events))
         if logs:
             self.answer(f"logs-{index}", list(logs))
+        if cancelled:
+            self.answer(f"cancelled-states-{index}", list(cancelled))
+        if status is not None:
+            self.answer(f"job-status-{index}", [status])
+        if task is not None:
+            self.answer(f"task-status-{index}", [task])
+        if preparations:
+            self.answer(f"preparations-{index}", list(preparations))
 
     def refuse_submissions(self, *refusals: str | None) -> None:
         """Refuse Batch submissions in turn with these messages; ``None`` accepts one.

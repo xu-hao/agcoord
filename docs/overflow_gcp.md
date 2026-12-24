@@ -503,8 +503,8 @@ key the grants, because an account created in the same apply has no email until 
 such project it gets exactly what a member of `submitters` gets, which covers every call an
 executor makes:
 
-- `roles/batch.jobsEditor` on the project, to submit, describe, and delete Batch jobs and read
-  their tasks;
+- `roles/batch.jobsEditor` on the project, to submit, describe, cancel, and delete Batch jobs
+  and read their tasks;
 - `roles/run.developer` on the project, to create, run, describe, and delete Cloud Run jobs;
 - `roles/logging.viewer` on the project, to read the job's output;
 - `roles/serviceusage.serviceUsageConsumer` on the project, whose `serviceusage.services.use`
@@ -648,7 +648,9 @@ of quota, list families and machine types in the order to try them:
 ```
 
 Each job gets the smallest `c3d-highcpu` machine type that holds its claims, then the smallest
-`n2d-highcpu` one, then Batch's own choice.
+`n2d-highcpu` one, then Batch's own choice. Two kinds of family need a check of your own first:
+`t2a` machines are Arm, so they run only `arm64` images, and `n4`, `c4`, and `c4d` machines
+boot only from Hyperdisk volumes, while the executor leaves the boot disk to Batch.
 [Machine types and fallback](coordinator.md#gcp-batch-machine-types-and-fallback) lists the
 families, the reasons for a fallback, and why the command still runs once.
 

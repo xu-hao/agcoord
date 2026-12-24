@@ -15,8 +15,9 @@ pulls the image with its own Google Cloud identity; it never holds forge credent
 
 ``--machine-type`` and ``--machine-family`` name the machines to try, in the order given.
 Batch itself takes one machine type per job, so the order is kept here: the image is pushed
-once, and a job whose machine cannot be had is deleted, once Batch confirms that it never
-started, before the next machine type is asked for.  The command therefore runs once.
+once, and a job whose machine cannot be had is cancelled.  Only when the cancelled job's
+whole history shows that its task never started is the next machine type asked for; a job
+that started is never replaced, so the command runs once.
 
 Everything Google Cloud does is asked for through the operator's ``gcloud`` login.  The
 project, repository, and service account are what the Terraform module in
@@ -101,12 +102,17 @@ BATCH_RESERVED = 50000
 BATCH_RUNTIME_EXCEEDED = 50005
 TELEMETRY_SECONDS = 5.0
 FINISHED = {"SUCCEEDED", "FAILED", "CANCELLED", "DELETION_IN_PROGRESS"}
-#: The states of a job whose task has not started.
-PRE_START = frozenset({"STATE_UNSPECIFIED", "QUEUED", "SCHEDULED"})
-#: Seconds a machine type that is not the last one to try may take to start a machine.  A
-#: Batch machine commonly takes a minute or two to start, and a shorter wait would give up
-#: on machines that were about to.
+#: The states in which a job waits for its machine.  Fallback gives up a job only from
+#: these: a state Batch does not name confirms nothing.
+WAITING = frozenset({"QUEUED", "SCHEDULED"})
+#: The task states that say the task was executed.
+EXECUTED = frozenset({"RUNNING", "SUCCEEDED", "FAILED"})
+#: Seconds a machine type that is not the last one to try may take to start a machine,
+#: counted from its job's submission.  A judgement, not a measurement: it is meant to be
+#: longer than a machine usually takes to start, so that machines about to start are kept.
 DEFAULT_FALLBACK_WAIT = 180.0
+#: Reads of a cancelled job's history before its start counts as unconfirmed.
+HISTORY_READS = 3
 #: A Compute Engine machine type name: predefined (``c3d-highcpu-8``) or custom.
 MACHINE_TYPE = re.compile(r"[a-z][a-z0-9]*(-[a-z0-9]+)+")
 #: What Compute Engine says when a zone has no machine of the type left to give.
@@ -116,6 +122,10 @@ _QUOTA = re.compile(r"\bQuota:? '?([A-Z][A-Z0-9_]*)'?")
 #: The CPU quotas that count one machine family: ``CPUS_PER_VM_FAMILY`` and the likes of
 #: ``C3_CPUS``.  ``CPUS``, ``CPUS_ALL_REGIONS``, and ``IN_USE_ADDRESSES`` are no family's own.
 _FAMILY_QUOTA = re.compile(r"CPUS_PER_VM_FAMILY|[A-Z][0-9]+[A-Z]?_CPUS")
+#: A run duration of no time at all, as Batch writes it.
+_NO_DURATION = re.compile(r"0*(\.0*)?s")
+#: The state a status event names when the job or its task started.
+_RUNNING = re.compile(r"\bRUNNING\b")
 #: What a refused submission says when the machine type, not the job, is what was refused.
 _MACHINE_REFUSED = re.compile(
     r"machine[ _]?type|quota(?! project)|RESOURCE_EXHAUSTED|ZONE_RESOURCE_POOL_EXHAUSTED"
@@ -189,7 +199,7 @@ def machine_shortage(events: Sequence[str]) -> str | None:
     """
     for description in events:
         if _STOCKOUT.search(description):
-            return "no zone has a machine of that type available"
+            return "Batch reported a zone without that machine type available"
         for quota in _QUOTA.findall(description):
             if _FAMILY_QUOTA.fullmatch(quota):
                 return f"its machine-family quota {quota} is exhausted"
@@ -308,7 +318,8 @@ class BatchJob(CloudJobOutput):
         self.path = f"projects/{gcloud.project}/locations/{region}/jobs/{name}"
         self.uid = ""
         self.runtime_exceeded = False
-        #: What the job's status events said at the last check of its state.
+        #: The job's status at the last check of its state, and what its status events said.
+        self.status: dict[str, object] = {}
         self.events: list[str] = []
 
     def submit(self, config: dict[str, object]) -> None:
@@ -341,26 +352,73 @@ class BatchJob(CloudJobOutput):
         job = self.gcloud.json("batch", "jobs", "describe", self.path, timeout=timeout)
         if not isinstance(job, dict):
             raise ExecutorError("Batch returned an invalid job")
-        status = job.get("status") or {}
+        status = job.get("status")
+        self.status = status if isinstance(status, dict) else {}
         self.events = [
             str(event["description"])
-            for event in status.get("statusEvents") or []
+            for event in self.status.get("statusEvents") or []
             if isinstance(event, dict) and event.get("description")
         ]
-        return str(status.get("state") or "STATE_UNSPECIFIED")
+        return str(self.status.get("state") or "STATE_UNSPECIFIED")
 
-    def execution_codes(self) -> list[int]:
-        """Return the exit code of each execution of the task; none means it never ran."""
+    def _task_events(self) -> tuple[dict[str, object], list[dict[str, object]]]:
+        """Return the status of the job's task and its status events."""
         task = self.gcloud.json(
             "batch", "tasks", "describe", f"{self.path}/taskGroups/group0/tasks/0", timeout=TELEMETRY_SECONDS
         )
-        events = ((task or {}).get("status") or {}).get("statusEvents") or []
+        status = (task.get("status") if isinstance(task, dict) else None) or {}
+        events = status.get("statusEvents") if isinstance(status, dict) else None
+        return (
+            status if isinstance(status, dict) else {},
+            [event for event in events or [] if isinstance(event, dict)],
+        )
+
+    def execution_codes(self) -> list[int]:
+        """Return the exit code of each finished execution of the task."""
         return [
             event["taskExecution"]["exitCode"]
-            for event in events
+            for event in self._task_events()[1]
             if isinstance(event.get("taskExecution"), dict)
             and isinstance(event["taskExecution"].get("exitCode"), int)
         ]
+
+    def start_evidence(self) -> str | None:
+        """Return what shows that the job's task ever started, or ``None`` when nothing does.
+
+        The job and its task are read afresh and their whole history counts, not only the
+        state they are in: time the job spent running, a status event of either that names
+        ``RUNNING``, a task that is or was running or finished, and any execution of the
+        task, with an exit code or without.  A task that Batch never created has no history.
+        A read that fails raises, because it shows nothing either way.
+        """
+        self.state()
+        duration = str(self.status.get("runDuration") or "")
+        if duration and not _NO_DURATION.fullmatch(duration):
+            return f"the job ran for {duration}"
+        if any(_RUNNING.search(description) for description in self.events):
+            return "a status event of the job names RUNNING"
+        groups = self.status.get("taskGroups")
+        for group in (groups.values() if isinstance(groups, dict) else ()):
+            counts = group.get("counts") if isinstance(group, dict) else None
+            for state, count in (counts.items() if isinstance(counts, dict) else ()):
+                if state in EXECUTED and str(count) not in {"", "0"}:
+                    return f"the job counts a task as {state}"
+        try:
+            status, events = self._task_events()
+        except ExecutorError as error:
+            if "NOT_FOUND" in str(error):
+                return None
+            raise
+        if status.get("state") in EXECUTED:
+            return f"the task is {status['state']}"
+        for event in events:
+            if event.get("taskState") in EXECUTED:
+                return f"a status event of the task names {event['taskState']}"
+            if event.get("taskExecution") is not None:
+                return "the task has an execution"
+            if _RUNNING.search(str(event.get("description") or "")):
+                return "a status event of the task names RUNNING"
+        return None
 
     def exit_status(self, *, started: bool = True) -> int:
         """Return the command's exit status, or report why Batch produced no verdict."""
@@ -424,8 +482,16 @@ class BatchJob(CloudJobOutput):
     def delete_command(self) -> list[str]:
         return self.gcloud.command("batch", "jobs", "delete", self.path)
 
+    def cancel(self) -> None:
+        """Ask Batch to cancel the job.
+
+        Batch stops the job's task if it runs and keeps the cancelled job, with its history,
+        until the job is deleted.
+        """
+        self.gcloud.run("batch", "jobs", "cancel", self.path)
+
     def delete(self) -> None:
-        """Ask Batch to delete the job, which also keeps an unstarted job from starting."""
+        """Ask Batch to delete the job."""
         self.gcloud.run("batch", "jobs", "delete", self.path)
 
 
@@ -591,8 +657,6 @@ def main(arguments: Sequence[str] | None = None) -> int:
     job: BatchJob | None = None
     submitted = False
     started = False
-    # Whether Batch was asked to delete ``job`` after confirming that it had not started.
-    retiring = False
     declared = overflow_memory.protocol()
     measured = False
     stops = stop_on_signals()
@@ -640,6 +704,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
         # and when that job was submitted.
         ran = False
         waiting_since = time.monotonic()
+        # Why the job being tried was asked to be cancelled, once it was.  From then on its
+        # end is judged by its whole history: the cancellation may have reached it running.
+        cancel_reason: str | None = None
 
         def submit_from(index: int) -> int:
             """Submit the job on the first machine type from ``index`` on that Batch accepts.
@@ -647,13 +714,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
             Return the index of that machine type.  The first job has the attempt's name, as
             the only job of a run without fallback does, and each later one adds its index.
             """
-            nonlocal job, submitted, retiring, ran, waiting_since
+            nonlocal job, submitted, cancel_reason, ran, waiting_since
             while True:
                 name = attempt if index == 0 else f"{attempt}-f{index}"
                 job = BatchJob(gcloud, args.region, resource_name("agcoord", name))
-                retiring = False
-                # Kept even when the submission is refused: deleting a job that was never
-                # created does nothing.
+                cancel_reason = None
+                # Kept to the end, whatever becomes of the job: deleting a job that was never
+                # created, or is already deleted, does nothing.
                 cleanup.append(job.delete_command())
                 try:
                     job.submit(
@@ -742,63 +809,141 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 stages.running()
                 completion_accepted = report_stage("command-finished", _say, exit_status=command_status)
 
-        def retire(reason: str) -> bool:
-            """Delete the job being tried, once Batch confirms that it has not started.
+        def cancellation_end(asked: bool) -> str:
+            """Return the state the job being cancelled comes to rest in.
 
-            The state is read again first, because the job may have started since the poll
-            that gave ``reason``.  A job that is running, or whose state or deletion cannot
-            be had, is followed on as it is, and its machine type stays the one in use: the
-            next one is asked for only after this job can no longer start, so the command
-            never runs twice.  A failed job counts as unstarted only when its task was never
-            executed, and never on a measured placement, where a job that ended is unstarted
-            only by the evidence of its own preparation step.
+            ``asked`` says that Batch accepted the cancellation, so the job is waited for
+            until it is no longer waiting, running, being cancelled, or in a state Batch
+            does not name.  Otherwise the job is waited for only while Batch shows a
+            cancellation in progress.
             """
-            nonlocal ran, submitted, retiring
+            failures = 0
+            while True:
+                try:
+                    current = job.state()
+                except ExecutorError as error:
+                    failures += 1
+                    if failures >= LOST_CONTACT_CHECKS:
+                        raise ExecutorLostContact(
+                            f"lost contact with the job being cancelled: {error}"
+                        ) from error
+                else:
+                    failures = 0
+                    if current != "CANCELLATION_IN_PROGRESS" and not (
+                        asked and current in WAITING | {"RUNNING", "STATE_UNSPECIFIED"}
+                    ):
+                        return current
+                stops.sleep(options.poll_interval)
+
+        def never_started(tried: str, cancelled: bool) -> bool:
+            """Say whether the ended job's whole history shows that its task never started.
+
+            A job that was cancelled here and whose history cannot be read, or shows a
+            start, ends the attempt without a verdict: the cancellation may have stopped a
+            running command, so nothing may run it again.
+            """
+            evidence = None
+            for read in range(HISTORY_READS):
+                try:
+                    evidence = job.start_evidence()
+                    if evidence is None and measured and job.preparation() is not None:
+                        evidence = "its machine reported the preparation step"
+                    break
+                except (ExecutorError, OSError, ValueError) as error:
+                    if not cancelled:
+                        _say(f"cannot read the history of the job on {tried} ({error}); following it")
+                        return False
+                    if read == HISTORY_READS - 1:
+                        raise ExecutorLostContact(
+                            f"cannot confirm that the cancelled job on {tried} never started "
+                            f"({error}); no other machine type is tried"
+                        ) from error
+                    stops.sleep(options.poll_interval)
+            if evidence is not None and cancelled:
+                raise ExecutorLostContact(
+                    f"the job on {tried} started before its cancellation took effect "
+                    f"({evidence}); no other machine type is tried"
+                )
+            return evidence is None
+
+        def give_up(reason: str, observed: str) -> str:
+            """Replace the job being tried by the next machine type, if it never started.
+
+            Raise :class:`NextMachine` once the job is known never to have started and to
+            be unable to start.  Otherwise return the newest state Batch showed, for the job
+            to be followed on from.
+
+            A waiting job is cancelled first and awaited until it is cancelled, because a
+            job can start between a read of its state and anything done about it; a
+            cancelled job stays in Batch, so its history then says for certain whether its
+            task started.  A job that failed by itself is judged by the same history, and
+            on a measured placement only by the evidence of its own preparation step.
+            """
+            nonlocal ran, submitted, cancel_reason
             tried = machine_label(candidates[trying])
             try:
                 current = job.state()
-                unstarted = current in PRE_START or (
-                    current == "FAILED" and not measured and not job.execution_codes()
-                )
             except ExecutorError as error:
-                _say(f"cannot confirm that the job on {tried} has not started ({error}); following it")
-                return False
-            if not unstarted:
+                _say(f"cannot read the state of the job on {tried} ({error}); following it")
+                return observed
+            if current in {"RUNNING", "SUCCEEDED"}:
+                ran = True
+                _say(f"the job on {tried} started after all ({reason}); following it")
+                return current
+            asked = False
+            if current in WAITING:
+                cancel_reason = reason
+                try:
+                    job.cancel()
+                    asked = True
+                except ExecutorError as error:
+                    _say(f"cannot cancel the job on {tried} ({error})")
+            if cancel_reason is not None:
+                current = cancellation_end(asked)
+                if current == "DELETION_IN_PROGRESS":
+                    # Deleted by someone else, so its history is gone with it.
+                    raise ExecutorLostContact(
+                        f"the job on {tried} was deleted while it was being cancelled; "
+                        "no other machine type is tried"
+                    )
+            cancelled = cancel_reason is not None and current == "CANCELLED"
+            failed = current == "FAILED" and not measured
+            if not (cancelled or failed) or not never_started(tried, cancel_reason is not None):
                 if current in {"RUNNING", "SUCCEEDED"}:
                     ran = True
-                    _say(f"the job on {tried} started after all ({reason}); following it")
-                return False
+                return current
             try:
-                retiring = True
                 job.delete()
             except ExecutorError as error:
-                retiring = False
-                _say(f"cannot delete the unstarted job on {tried} ({error}); following it")
-                return False
-            cleanup.remove(job.delete_command())
+                # The job can no longer start, and its deletion is still in the cleanup.
+                _say(f"cannot delete Batch job {job.name} yet ({error}); the cleanup deletes it")
             submitted = False
             overflow_memory.record_preparation(False)
             _say(
                 f"falling back from {tried} ({reason}) to "
-                f"{machine_label(candidates[trying + 1])}; deleted unstarted Batch job {job.name}"
+                f"{machine_label(candidates[trying + 1])}; Batch job {job.name} never started"
             )
-            return True
+            raise NextMachine()
 
         def watch(observed: str) -> None:
             """Give up a machine type that cannot be had while another is left to try."""
             nonlocal ran
             if observed in {"RUNNING", "SUCCEEDED"}:
                 ran = True
-            if not ran and trying + 1 < len(candidates):
-                reason = None
-                if observed in PRE_START:
+            reason = None
+            if cancel_reason is not None and observed in {"CANCELLATION_IN_PROGRESS", "CANCELLED"}:
+                # A cancellation that was asked for earlier has taken effect after all.
+                reason = cancel_reason
+            elif not ran and trying + 1 < len(candidates):
+                if observed in WAITING:
                     reason = machine_shortage(job.events)
                     if reason is None and time.monotonic() - waiting_since >= args.fallback_wait:
                         reason = f"no machine started within {args.fallback_wait:g} seconds"
                 elif observed == "FAILED" and not measured:
                     reason = "the job failed before it started"
-                if reason is not None and retire(reason):
-                    raise NextMachine()
+            if reason is not None:
+                # The state read while giving up is newer than the one this poll saw.
+                observed = give_up(reason, observed)
             note_state(observed)
 
         while True:
@@ -879,9 +1024,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             started=started,
             unstarted_at_provider=(
                 (
-                    # A job that fallback is deleting was confirmed unstarted first.
                     lambda timeout: job.state(timeout=timeout)
-                    in (PRE_START | {"DELETION_IN_PROGRESS"} if retiring else PRE_START)
+                    in {"STATE_UNSPECIFIED", "QUEUED", "SCHEDULED"}
                 )
                 if submitted and job is not None
                 else None
