@@ -5,6 +5,16 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.20.0 — 2026-12-24
+
+- **Upgrade:** crossing from 0.19.x to 0.20.0 crosses a release line, so upgrade the Python
+  client and the host's broker together: a 0.19 client refuses a 0.20.0 broker, and a 0.20.0
+  client refuses a 0.19 broker. Drain the running 0.19 broker with the installed 0.19 client
+  (`agc drain`) until `drained`, upgrade the Python client to `agcoord==0.20.0`, then run
+  `agc host upgrade --download`, which keeps the host's nested Bubblewrap setting. Existing
+  spools upgrade in place when the 0.20.0 broker first starts. See
+  [upgrading across release lines](docs/native_host.md#upgrading-across-release-lines).
+
 - New: `agc promote <run-id>` moves one queued run ahead of every queued run that was not
   promoted before it, without cancelling queued work or stopping a running job. The promoted run
   still waits for its repository lane, active land barriers, and capacity, and submissions stay
