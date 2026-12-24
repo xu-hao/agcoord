@@ -733,8 +733,16 @@ on that signal at once, even during a wait of their own (between checks of a Goo
 or between the SSH executor's `running` reports) and even when it arrives just as the wait
 begins.
 
-Executors separate pre-start failures from post-start losses:
+Executors separate build-context failures, pre-start failures, and post-start losses:
 
+- **Exit status `122` (`EXIT_BUILD_CONTEXT_FAILED`):** writing the working tree's build context
+  failed before the remote command started—for example, a file in the working tree could not be
+  read, or a tracked file was missing for a run bound to an exact head. The job ends `interrupted`
+  at once with exit status `125` and `failure_reason=overflow-build-context-failed`, without
+  counting a pre-start failure against the pool or excluding the job from it; for a `land`
+  nothing is published and no gate verdict is claimed, while innocent batch followers return to
+  `queued`. A command that already reported `running` and then exited `122` keeps its own `failed`
+  verdict and exit status `122`.
 - **Exit status `123` (`EXIT_NOT_STARTED`):** nothing started remotely—for example, image build or
   push failed, registry or cloud authentication failed, job submission failed, the remote job
   ended before ever entering a running state, or the pool's `max_start_wait` stopped the executor
@@ -1202,7 +1210,17 @@ The built-in executors run a job from an image made of that toolchain plus the j
 one copied layer at `/workspace`, which is also the working directory. Nothing is compiled when
 the image is built. The source is the working tree's tracked files and untracked files not
 ignored by Git. Ignored untracked files are excluded, so keep local `.env` and credential
-files untracked and ignored; a tracked secret is still shipped. A job that needs excluded
+files untracked and ignored; a tracked secret is still shipped. An untracked file that
+disappears between listing and reading (such as a temporary `.merge_file_XXXXXX` written and
+deleted by Git during a concurrent merge-driver operation in the worktree) is omitted and the
+job runs with every other file. A tracked file that disappears between listing and reading is
+treated like one deleted before the listing: omitted for an ordinary working-tree `check`, while
+for a run bound to an exact head (`full`, `land`, or a `check` submitted with `head_sha`, where
+the broker passes `AGCOORD_OVERFLOW_HEAD`) the executor reports in one sentence which tracked
+file is missing and exits `122` (`EXIT_BUILD_CONTEXT_FAILED`). Any other error while reading or
+writing the build context (such as an unreadable file or non-regular special file) likewise exits
+`122` with a single-line diagnostic rather than a traceback, ending the row `interrupted` with
+exit status `125` and `failure_reason=overflow-build-context-failed`. A job that needs excluded
 files cannot overflow. A `full` or `land` runs from a clean exact head, so its image holds
 exactly that commit. Submodule contents are not included.
 

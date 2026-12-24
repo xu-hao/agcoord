@@ -28,7 +28,18 @@ from .merge import (
     execute as publish,
     prepare,
 )
-from .overflow_image import EXIT_NO_VERDICT, EXIT_NOT_STARTED
+from .overflow_image import (
+    EXIT_BUILD_CONTEXT_FAILED,
+    EXIT_NO_VERDICT,
+    EXIT_NOT_STARTED,
+    OVERFLOW_HEAD_ENV,
+)
+
+_EXECUTOR_NON_VERDICT_EXITS = {
+    EXIT_BUILD_CONTEXT_FAILED,
+    EXIT_NOT_STARTED,
+    EXIT_NO_VERDICT,
+}
 
 
 PhaseChanged = Callable[[str, int | None], None]
@@ -205,19 +216,22 @@ def execute(
     else:
         changed("gating", None)
         print(f"Land coordinator: gate started for {effective_head}", file=out, flush=True)
+        gate_env = dict(selected_environment)
+        if OVERFLOW_HEAD_ENV in gate_env:
+            gate_env[OVERFLOW_HEAD_ENV] = effective_head
         gate_status = _run_gate(
             command,
             checkout=selected,
-            environment=selected_environment,
+            environment=gate_env,
             out=out,
         )
         if gate_status != 0:
             try:
                 changed("gating", gate_status)
             except Exception:
-                if gate_status not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+                if gate_status not in _EXECUTOR_NON_VERDICT_EXITS:
                     raise
-            if gate_status not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+            if gate_status not in _EXECUTOR_NON_VERDICT_EXITS:
                 print(
                     f"Land coordinator: gate failed with exit status {gate_status}; "
                     "publication was not attempted",
@@ -1390,6 +1404,8 @@ class _BatchRunner:
             )
             try:
                 gate_env = dict(base_gate_env)
+                if OVERFLOW_HEAD_ENV in gate_env:
+                    gate_env[OVERFLOW_HEAD_ENV] = combined_tip
                 attr_path: Path | None = None
                 if attr_tmpdir is not None:
                     attr_path = Path(attr_tmpdir.name) / "attribution.json"
@@ -1426,7 +1442,7 @@ class _BatchRunner:
                 target_branch, t0_sha, merged, step=step, dropped=dropped
             )
 
-        if gate_status in {EXIT_NOT_STARTED, EXIT_NO_VERDICT} and not (
+        if gate_status in _EXECUTOR_NON_VERDICT_EXITS and not (
             self.local_image
             and gate_status == EXIT_NO_VERDICT
             and self._slice_local_image_entered([member for member, _tree in merged])
@@ -2049,7 +2065,7 @@ def main(argv: list[str] | None = None) -> int:
                         worker_pid=os.getpid(),
                     )
                 except CoordinatorError:
-                    if batch_result not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+                    if batch_result not in _EXECUTOR_NON_VERDICT_EXITS:
                         raise
             return batch_result
 
@@ -2077,7 +2093,7 @@ def main(argv: list[str] | None = None) -> int:
                 worker_pid=os.getpid(),
             )
         except CoordinatorError:
-            if result not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+            if result not in _EXECUTOR_NON_VERDICT_EXITS:
                 raise
         return result
     except CoordinatorError as exc:
