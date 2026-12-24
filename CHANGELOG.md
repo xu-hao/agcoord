@@ -29,6 +29,21 @@ versioning; dates use ISO 8601.
   and is the next land once its worktree is free. See
   [lands and busy worktrees](docs/coordinator.md#lands-and-busy-worktrees).
   #671 — Let lands pass one that waits only for its own worktree.
+- Fixed: overflow executors (`agc overflow-ssh`, `agc overflow-gcp-batch`, and
+  `agc overflow-gcp-run`) no longer abort with a `FileNotFoundError` traceback and exit status 1
+  when a temporary untracked file (such as Git's `.merge_file_XXXXXX` during a concurrent merge
+  or `git show --remerge-diff`) disappears between listing the working tree and writing the
+  image build context. Vanished untracked files are omitted cleanly and the check runs. A
+  tracked file that disappears at that moment is treated like one deleted before the listing:
+  omitted for an ordinary working-tree check, and reported in one sentence naming the missing
+  tracked file when the run is bound to an exact head. Any build-context read or packaging error
+  (including unreadable files and missing exact-head tracked files) now exits `122`
+  (`EXIT_BUILD_CONTEXT_FAILED`) and ends the row `interrupted` with exit status `125` and
+  `failure_reason=overflow-build-context-failed` without counting against pool availability or
+  looking like a failed test. See
+  [repository opt-in and the job image](docs/coordinator.md#repository-opt-in-and-the-job-image).
+  #670 — Keep a remote check alive when a temporary file disappears while its build context is
+  written.
 
 ## 0.20.0 — 2026-12-24
 

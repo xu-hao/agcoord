@@ -209,6 +209,7 @@ inputs = [
 "tests/test_native_host_upgrade.py" = { bundles = ["broker"] }
 "tests/test_native_toolchain.py" = { bundles = ["repository"] }
 "tests/test_overflow_budget.py" = { bundles = ["broker"] }
+"tests/test_overflow_build_context.py" = { bundles = ["broker"] }
 "tests/test_overflow_circuit_breaker.py" = { bundles = ["broker"] }
 "tests/test_overflow_gcp_account.py" = { bundles = ["overflow-stand-in"] }
 "tests/test_overflow_gcp_batch.py" = { bundles = ["overflow-stand-in"] }
