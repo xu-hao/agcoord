@@ -351,10 +351,11 @@
     {
       "id": "protocol.spool-inspection",
       "domain": "protocol",
-      "description": "The broker reports its spool's generation, live owner identity, and durable drain through one command that succeeds when nothing owns the state directory, so a client never reads the spool itself.",
+      "description": "The broker reports its spool's generation, live owner identity, and durable drain through one command that succeeds when nothing owns the state directory, while ordinary inspection and commands refuse a starting owner until phase=serving is published.",
       "tests": {
         "rust_native": [
-          "scheduler::inspect_reports_the_spool_generation_and_its_owner_without_requiring_one"
+          "scheduler::inspect_reports_the_spool_generation_and_its_owner_without_requiring_one",
+          "scheduler::starting_owner_refuses_ordinary_commands_and_readiness_until_serving_is_published"
         ]
       }
     },

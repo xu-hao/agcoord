@@ -685,6 +685,7 @@ impl Broker {
         let stop_grace = configured_stop_grace(&paths)?;
         let preempt_after = configured_preempt_after(&paths)?;
         let socket = socket::SocketListener::bind(&paths.state_dir)?;
+        Self::stop_if_requested(options.stop_after.as_deref(), "socket-bind");
         owner.publish(&format!(
             "{owner_metadata}phase=serving\nstarted_at={started_at}\n"
         ))?;
@@ -781,13 +782,17 @@ impl Broker {
 
     /// Stop this process at a point a debug build was asked to stop at, until it is
     /// continued.  A test uses the pause to act between two steps of one owner.
-    fn stop_at(&self, point: &str) {
-        if self.stop_after.as_deref() == Some(point) {
+    fn stop_if_requested(stop_after: Option<&str>, point: &str) {
+        if stop_after == Some(point) {
             // SAFETY: raise only delivers a signal to the calling process.
             unsafe {
                 libc::raise(libc::SIGSTOP);
             }
         }
+    }
+
+    fn stop_at(&self, point: &str) {
+        Self::stop_if_requested(self.stop_after.as_deref(), point);
     }
 
     pub fn serve(mut self) -> Result<()> {

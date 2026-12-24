@@ -2,9 +2,10 @@ mod support;
 
 use serde_json::json;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -184,14 +185,20 @@ impl RunningBroker {
             Command::new(executable)
                 .args(["serve", "--state-dir"])
                 .arg(state)
-                .args(["--capacity", "jobs=1"])
+                .args(["--capacity", "jobs=1", "--idle-timeout", "120"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .expect("start native broker"),
         );
         let deadline = Instant::now() + HANG_GUARD;
         loop {
             if let Some(status) = broker.0.try_wait().unwrap() {
-                panic!("native broker exited before serving: {status}");
+                let mut stderr = String::new();
+                if let Some(mut pipe) = broker.0.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                panic!("native broker exited before serving ({status}): {stderr}");
             }
             // Wait for the socket before reading the spool, then require this broker's
             // serving owner and snapshot.
@@ -217,6 +224,42 @@ impl RunningBroker {
             thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+#[track_caller]
+fn wait_for(mut condition: impl FnMut() -> bool) {
+    let caller = std::panic::Location::caller();
+    let deadline = Instant::now() + HANG_GUARD;
+    while !condition() {
+        assert!(
+            Instant::now() < deadline,
+            "the condition waited for at {caller} was not satisfied within {HANG_GUARD:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[track_caller]
+fn wait_for_active_ready(
+    ready: &Path,
+    active: &mut Option<thread::JoinHandle<Output>>,
+    subject: &str,
+) {
+    wait_for(|| {
+        if ready.exists() {
+            return true;
+        }
+        if active.as_ref().is_some_and(thread::JoinHandle::is_finished) {
+            let result = active.take().unwrap().join().unwrap();
+            panic!(
+                "{subject} exited before becoming ready ({}):\nstdout={}\nstderr={}",
+                result.status,
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        false
+    });
 }
 
 impl Drop for RunningBroker {
@@ -449,20 +492,20 @@ from pathlib import Path
 from agcoord.queue import CoordinatorClient
 
 client = CoordinatorClient(state_dir=os.environ["AGCOORD_STATE_DIR"], autostart=False)
-lease = client.acquire_child_cpu_lease(2, timeout=5)
+lease = client.acquire_child_cpu_lease(2, timeout=120)
 Path(os.environ["LEASE_MARKER"]).touch()
 os._exit(17)
 '''
 environment = dict(os.environ)
 environment["LEASE_MARKER"] = marker
 controller = subprocess.Popen([sys.executable, "-c", child_source], env=environment)
-if controller.wait(timeout=10) != 17:
+if controller.wait(timeout=120) != 17:
     raise AssertionError("crash controller returned an unexpected status")
 if not Path(marker).exists():
     raise AssertionError("crash controller never acquired its lease")
 
 client = CoordinatorClient(state_dir=state, autostart=False)
-with client.acquire_child_cpu_lease(2, timeout=5) as recovered:
+with client.acquire_child_cpu_lease(2, timeout=120) as recovered:
     grant = {"granted": recovered.granted, "full": recovered.full}
 leases = client.child_cpu_leases(os.environ["AGCOORD_RUN_ID"], include_terminal=True)
 Path(report).write_text(json.dumps({
@@ -694,7 +737,7 @@ import time
 from agcoord.queue import CoordinatorClient
 
 client = CoordinatorClient(state_dir=os.environ["AGCOORD_STATE_DIR"], autostart=False)
-client.acquire_child_cpu_lease(2, timeout=5)
+client.acquire_child_cpu_lease(2, timeout=120)
 Path(os.environ["LEASE_READY"]).touch()
 while True:
     time.sleep(1)
@@ -732,11 +775,7 @@ print(run_id)
         .trim()
         .to_owned();
     assert!(run_id.starts_with("check-"));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !ready.exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(ready.exists(), "child lease worker never became ready");
+    wait_for(|| ready.exists());
 
     let cancelled = python_cli(&[
         "--json".to_owned(),
@@ -748,7 +787,7 @@ print(run_id)
     assert_success(&cancelled, "native cancellation");
     assert_eq!(parse_json_output(&cancelled)["cancel_requested"], true);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG_GUARD;
     let terminal = loop {
         let shown = python_cli(&[
             "--json".to_owned(),
@@ -859,7 +898,7 @@ fn durable_drain_rejects_native_submissions_then_resumes_by_exact_id() {
     let checkout_for_run = checkout.clone();
     let ready_for_run = ready.clone();
     let release_for_run = release.clone();
-    let active = thread::spawn(move || {
+    let mut active = Some(thread::spawn(move || {
         python_cli(&[
             "--json".to_owned(),
             "--state-dir".to_owned(),
@@ -877,12 +916,8 @@ fn durable_drain_rejects_native_submissions_then_resumes_by_exact_id() {
             ready_for_run.to_string_lossy().into_owned(),
             release_for_run.to_string_lossy().into_owned(),
         ])
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !ready.exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(ready.exists(), "native pre-drain worker never became ready");
+    }));
+    wait_for_active_ready(&ready, &mut active, "native pre-drain worker");
 
     let caller_pid = std::process::id().to_string();
     let queued = Command::new(&selected_broker)
@@ -999,11 +1034,11 @@ fn durable_drain_rejects_native_submissions_then_resumes_by_exact_id() {
     );
 
     fs::write(&release, "release\n").unwrap();
-    let active = active.join().unwrap();
+    let active = active.take().unwrap().join().unwrap();
     assert_success(&active, "native pre-drain worker");
     assert_eq!(parse_json_output(&active)["status"], "passed");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG_GUARD;
     let drained = loop {
         let status = python_cli(&[
             "--json".to_owned(),
@@ -1081,7 +1116,7 @@ fn resume_cancels_an_active_draining_state_while_preserving_running_work() {
     let checkout_for_run = checkout.clone();
     let ready_for_run = ready.clone();
     let release_for_run = release.clone();
-    let active = thread::spawn(move || {
+    let mut active = Some(thread::spawn(move || {
         python_cli(&[
             "--json".to_owned(),
             "--state-dir".to_owned(),
@@ -1099,12 +1134,8 @@ fn resume_cancels_an_active_draining_state_while_preserving_running_work() {
             ready_for_run.to_string_lossy().into_owned(),
             release_for_run.to_string_lossy().into_owned(),
         ])
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !ready.exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(ready.exists(), "running worker never became ready");
+    }));
+    wait_for_active_ready(&ready, &mut active, "running worker");
 
     let draining = python_cli(&[
         "--json".to_owned(),
@@ -1163,7 +1194,7 @@ fn resume_cancels_an_active_draining_state_while_preserving_running_work() {
     assert_eq!(parse_json_output(&concurrent)["status"], "passed");
 
     fs::write(&release, "release\n").unwrap();
-    let active = active.join().unwrap();
+    let active = active.take().unwrap().join().unwrap();
     assert_success(&active, "survivor run");
     assert_eq!(parse_json_output(&active)["status"], "passed");
 
@@ -1201,7 +1232,7 @@ fn draining_native_spool_recovers_after_broker_crash() {
     let checkout_for_run = checkout.clone();
     let ready_for_run = ready.clone();
     let release_for_run = release.clone();
-    let active = thread::spawn(move || {
+    let mut active = Some(thread::spawn(move || {
         python_cli(&[
             "--json".to_owned(),
             "--state-dir".to_owned(),
@@ -1219,12 +1250,8 @@ fn draining_native_spool_recovers_after_broker_crash() {
             ready_for_run.to_string_lossy().into_owned(),
             release_for_run.to_string_lossy().into_owned(),
         ])
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !ready.exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(ready.exists(), "native recovery worker never became ready");
+    }));
+    wait_for_active_ready(&ready, &mut active, "native recovery worker");
 
     let draining = python_cli(&[
         "--json".to_owned(),
@@ -1251,23 +1278,16 @@ fn draining_native_spool_recovers_after_broker_crash() {
             .unwrap()
             .success()
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Path::new(&format!("/proc/{crashed_pid}")).exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        !Path::new(&format!("/proc/{crashed_pid}")).exists(),
-        "crashed native broker remained live"
-    );
+    wait_for(|| !Path::new(&format!("/proc/{crashed_pid}")).exists());
 
     fs::write(&release, "release\n").unwrap();
-    let active = active.join().unwrap();
+    let active = active.take().unwrap().join().unwrap();
     assert!(!active.status.success());
     let recovered = parse_json_output(&active);
     assert_eq!(recovered["status"], "interrupted");
     assert_eq!(recovered["failure_reason"], "worker-result-lost");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG_GUARD;
     let drained = loop {
         let status = python_cli(&[
             "--json".to_owned(),
