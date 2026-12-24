@@ -537,7 +537,8 @@ class StageReports:
     failed report is sent again at each later observation, up to ``attempts`` reports.
     ``running`` starts the broker's runtime bound, so it is retried the same way, and after
     ``attempts`` failures the job ends without a verdict rather than run on until the start
-    wait stops it.
+    wait stops it.  A job that finishes before any ``running`` report is accepted ends
+    without a verdict too, since the broker takes none for it.
     """
 
     def __init__(

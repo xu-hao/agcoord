@@ -763,11 +763,15 @@ def test_log_relay_holds_out_of_order_chunks_and_flushes_sequence_gaps(capsys):
 
 
 class StageRecorder:
-    """Stands in for the broker's stage callback: records each report and answers it."""
+    """Stands in for the broker's stage callback: records each report and answers it.
+
+    As the broker does, it refuses a command's verdict unless it accepted ``running``.
+    """
 
     def __init__(self, refuse_running: int = 0) -> None:
         self.reports: list[str] = []
         self.refuse_running = refuse_running
+        self.running_accepted = False
 
     def __call__(self, stage: str, say, *, exit_status: int | None = None) -> bool:
         self.reports.append(stage)
@@ -775,6 +779,10 @@ class StageRecorder:
             self.refuse_running -= 1
             say(f"cannot report stage {stage} to the broker: refused")
             return False
+        if stage == "running":
+            self.running_accepted = True
+        if stage == "command-finished":
+            return self.running_accepted
         return True
 
 
@@ -2659,19 +2667,23 @@ def test_unmeasured_batch_reports_its_verdict_before_draining_the_output(
     assert ("logging-read", None) in events[finished + 1 :]
 
 
+# With two reports allowed, the last refusal comes once the job finished.  With the
+# production limit, the job finishes while refused reports are still allowed.
+@pytest.mark.parametrize("allowed_reports", [2, None], ids=["limit-reached", "below-limit"])
 @pytest.mark.parametrize("final_state", ["FAILED", "SUCCEEDED"])
 def test_batch_drains_a_finished_job_when_the_broker_refuses_running(
     cloud: Cloud,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     final_state: str,
+    allowed_reports: int | None,
 ):
     from agcoord import overflow_gcp_batch as batch
 
     recorder = StageRecorder(refuse_running=1000)
     monkeypatch.setattr(batch, "report_stage", recorder)
-    # The second refusal is the last one allowed, and it comes once the job finished.
-    monkeypatch.setattr(batch, "LOST_CONTACT_CHECKS", 2)
+    if allowed_reports is not None:
+        monkeypatch.setattr(batch, "LOST_CONTACT_CHECKS", allowed_reports)
     cloud.answer("states", ["RUNNING", final_state])
     cloud.state.joinpath("exit-code").write_text("3")
     cloud.answer("logs", [[], [entry("a1", "late line one"), entry("a2", "late line two")], []])

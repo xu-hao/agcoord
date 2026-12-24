@@ -3073,15 +3073,16 @@ class CoordinatorClient:
     def report_overflow_stage(self, stage: str, *, exit_status: int | None = None) -> str | None:
         """Report that the placed job this overflow executor carries reached ``stage``.
 
-        ``stage`` is ``image-pushed``, ``submitted``, ``scheduled``, or ``running``.
-        The broker counts the pool's runtime bound from ``running``.  An executor whose
-        provider finished the job may also report ``command-finished`` with
-        ``exit_status``, before it drains the job's remaining output and any optional
+        ``stage`` is ``image-pushed``, ``submitted``, ``scheduled``, ``running``, or
+        ``command-finished``.  The broker counts the pool's runtime bound from ``running``.
+        An executor whose provider finished the job may also report ``command-finished``
+        with ``exit_status``, before it drains the job's remaining output and any optional
         telemetry: that work then has the broker's four-minute collection grace
-        (``COLLECTION_GRACE_MS``, 240 seconds) instead of the runtime bound.  Only a
-        process inside the admitted run's worker tree may report, while the run is placed
-        and running.  Returns the recorded time of the stage, which is the first report's
-        when it was reported before.
+        (``COLLECTION_GRACE_MS``, 240 seconds) instead of the runtime bound.  The broker
+        refuses ``command-finished`` unless it accepted ``running``.  Only a process inside
+        the admitted run's worker tree may report, while the run is placed and running.
+        Returns the recorded time of the stage, which is the first report's when it was
+        reported before.
         """
         run_id = self._admitted_callback_run_id()
         # Overflow executors run in the host namespace, not the restricted admitted

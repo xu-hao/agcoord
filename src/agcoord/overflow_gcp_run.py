@@ -525,6 +525,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
             # so the drain runs under the broker's collection grace rather than the pool's
             # runtime bound.
             stages.running()
+            if not stages.running_accepted:
+                raise ExecutorLostContact(
+                    "the broker did not accept that the job is running, "
+                    "so there is no command verdict"
+                )
             report_stage("command-finished", _say, exit_status=status)
         except ExecutorError as error:
             verdict_error = error

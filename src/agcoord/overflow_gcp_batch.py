@@ -981,6 +981,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
             if getattr(job, "runtime_exceeded", False):
                 return
             stages.running()
+            if not stages.running_accepted:
+                raise ExecutorLostContact(
+                    "the broker did not accept that the job is running, "
+                    "so there is no command verdict"
+                )
             completion_accepted = report_stage("command-finished", _say, exit_status=command_status)
 
         def cancellation_end(asked: bool) -> str:

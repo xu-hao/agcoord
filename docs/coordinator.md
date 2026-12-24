@@ -1017,6 +1017,9 @@ state poll, up to 12 reports, so a lost report does not turn a wait for a machin
 failure. A `running` report that fails or is refused is retried: the Batch and Cloud Run executors
 send it again at each later state poll, and after 12 failed reports they end the job without a
 verdict (exit status 125, `failure_reason=overflow-executor-failed`) and delete the remote job.
+A job that finishes before any of those reports is accepted ends the same way, however few
+failed, after its output is drained: the broker takes no `command-finished` verdict for a job
+it has not recorded as running.
 The SSH executor sends it up to three times, a second apart, before it starts the container, and
 if none is accepted it exits 123 without starting anything, so the job is requeued. An executor
 that never reports `running`, such as one written before this callback existed, is bounded by the
@@ -1642,7 +1645,7 @@ remaining output, so the broker gives the drain its four-minute collection grace
 stopping it at the pool's runtime bound (see [overflow claims](#overflow-claims)); the output is
 drained even when that report fails, and a job that ends without a verdict is drained before
 the executor exits without one. That includes a finished job whose `running` report the broker
-never accepted. `agc overflow-ssh` also merges standard
+never accepted, which ends without a verdict. `agc overflow-ssh` also merges standard
 error into standard output inside the container before streaming. The executor
 exits with the command's status. Operational failures or stops before the Batch job enters
 `RUNNING` (such as registry login, image push, `gcloud` submission, stops while `QUEUED` or
@@ -1860,8 +1863,9 @@ command printed as JSON is relayed as JSON. Reads page, catch up, report transie
 print a recovery `gcloud logging read` command exactly as for Batch, and once the execution
 finished with a command verdict the executor reports `command-finished` before draining the
 remaining output, so the drain runs under the broker's four-minute collection grace rather than
-the pool's runtime bound. A finished execution is drained too when it ends without a verdict, or
-when the broker never accepted that it was running. The executor exits with the command's status. Pre-start failures or stops before the Cloud Run
+the pool's runtime bound. A finished execution is drained too when it ends without a verdict, as
+one does when the broker never accepted that it was running. The executor exits with the command's
+status. Pre-start failures or stops before the Cloud Run
 execution enters `RUNNING` (such as registry login, image push, job creation, `maxRetries`
 refusal, or `PENDING` failure/cancellation/stop) exit 123 so the job is requeued and counts
 toward the pool's pre-start circuit breaker. Once the execution has started, when Cloud Run ends

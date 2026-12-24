@@ -23,7 +23,7 @@ versioning; dates use ISO 8601.
   verdict with the live placement for any placed attempt reported running, and the output is still
   drained (with optional memory telemetry skipped) when the broker refuses or misses the report.
   A finished job's output is also drained when the broker never accepted that the job was running;
-  that run still ends without a verdict.
+  that run ends without a verdict (exit status 125), even when its command completed.
   Existing spools gain the placement's verdict columns in place.
   See [GCP Batch executor](docs/coordinator.md#gcp-batch-executor) and
   [overflow claims](docs/coordinator.md#overflow-claims).

@@ -851,12 +851,16 @@ def test_cloud_run_reports_its_verdict_before_draining_the_output(
     assert ("logging-read", None) in events[finished + 1 :]
 
 
+# With two reports allowed, the last refusal comes once the execution finished.  With the
+# production limit, the execution finishes while refused reports are still allowed.
+@pytest.mark.parametrize("allowed_reports", [2, None], ids=["limit-reached", "below-limit"])
 @pytest.mark.parametrize("final_state", ["FAILED", "SUCCEEDED"])
 def test_cloud_run_drains_a_finished_job_when_the_broker_refuses_running(
     cloud: Cloud,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     final_state: str,
+    allowed_reports: int | None,
 ):
     from agcoord import overflow_gcp_run
 
@@ -864,11 +868,12 @@ def test_cloud_run_drains_a_finished_job_when_the_broker_refuses_running(
 
     def recorder(stage: str, say, *, exit_status: int | None = None) -> bool:
         reports.append(stage)
-        return stage != "running"
+        # As the broker does: it takes no verdict for a job it never recorded as running.
+        return stage not in {"running", "command-finished"}
 
     monkeypatch.setattr(overflow_gcp_run, "report_stage", recorder)
-    # The second refusal is the last one allowed, and it comes once the execution finished.
-    monkeypatch.setattr(overflow_gcp_run, "LOST_CONTACT_CHECKS", 2)
+    if allowed_reports is not None:
+        monkeypatch.setattr(overflow_gcp_run, "LOST_CONTACT_CHECKS", allowed_reports)
     cloud.answer("states", ["RUNNING", final_state])
     cloud.state.joinpath("task-result.json").write_text(json.dumps({"exitCode": 3}))
     cloud.answer(
