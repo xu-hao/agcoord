@@ -9,6 +9,7 @@ environment the broker gives an executor, without knowing how the target is reac
 from __future__ import annotations
 
 from dataclasses import dataclass
+import contextlib
 import io
 import json
 import os
@@ -19,6 +20,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import tarfile
 import time
@@ -29,6 +31,8 @@ REPOSITORY_CONFIG = ".agcoord/overflow.json"
 WORKSPACE = "/workspace"
 CACHE_DIR = "/cache"
 CACHE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+#: The exit status with which an executor reports a working-tree build-context failure.
+EXIT_BUILD_CONTEXT_FAILED = 122
 #: The exit status with which an executor reports that nothing started remotely,
 #: so the job can keep its queue position and the pool can count a pre-start failure.
 EXIT_NOT_STARTED = 123
@@ -67,6 +71,10 @@ class ExecutorError(RuntimeError):
 
 class PlacementRefused(ExecutorError):
     """A static refusal of one job's placement or claims rather than a broken pool."""
+
+
+class BuildContextError(ExecutorError):
+    """Writing the working tree's build context failed before anything ran remotely."""
 
 
 class Stopped(Exception):
@@ -478,30 +486,178 @@ def load_repository_config(root: Path) -> RepositoryOverflow:
     )
 
 
-def source_files(root: Path) -> list[str]:
-    """List the working tree's tracked and untracked files, never its ignored ones.
-
-    A clean exact head lists exactly the commit; a check lists the working state.  Ignored
-    files, which is where local secrets live, never leave this machine.
-    """
+def _git_listed_files(root: Path, *flags: str) -> set[str]:
     completed = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(root),
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ],
+        ["git", "-C", str(root), "ls-files", "-z", *flags],
         capture_output=True,
     )
     if completed.returncode != 0:
-        raise ExecutorError("cannot list the working tree's files")
-    names = [os.fsdecode(name) for name in completed.stdout.split(b"\0") if name]
-    # A tracked file deleted in the working tree is listed but no longer exists.
-    return sorted(name for name in set(names) if os.path.lexists(root / name))
+        raise BuildContextError("cannot list the working tree's files")
+    return {os.fsdecode(name) for name in completed.stdout.split(b"\0") if name}
+
+
+def _listed_source_files(root: Path) -> tuple[list[str], set[str]]:
+    """Return sorted working-tree candidate paths together with the tracked subset."""
+    tracked = _git_listed_files(root, "--cached")
+    untracked = _git_listed_files(root, "--others", "--exclude-standard") - tracked
+    return sorted(tracked | untracked), tracked
+
+
+def _missing_tracked_file_error(name: str, exact_head: str | bool) -> BuildContextError:
+    if isinstance(exact_head, str) and exact_head:
+        return BuildContextError(
+            f"cannot build the job's image for exact head {exact_head} because tracked "
+            f"file {name} is missing from the working tree"
+        )
+    return BuildContextError(
+        f"cannot build the job's image because tracked file {name} is missing from the "
+        "exact-head working tree"
+    )
+
+
+def source_files(root: Path, *, exact_head: str | bool = False) -> list[str]:
+    """List the working tree's tracked and untracked files, never its ignored ones.
+
+    A clean exact head lists every tracked file of the commit; a check without an exact
+    head lists the working state, omitting deleted files.  Ignored files, which is where
+    local secrets live, never leave this machine.
+    """
+    names, tracked = _listed_source_files(root)
+    present: list[str] = []
+    for name in names:
+        try:
+            os.lstat(root / name)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            if name in tracked and exact_head:
+                raise _missing_tracked_file_error(name, exact_head) from exc
+            continue
+        except OSError as exc:
+            raise BuildContextError(
+                f"cannot inspect {name} for the build context: {exc.strerror or exc}"
+            ) from exc
+        present.append(name)
+    return present
+
+
+class _ContextFileReader:
+    """Wrap an open worktree file so read errors become :class:`BuildContextError`."""
+
+    def __init__(self, handle: IO[bytes], name: str) -> None:
+        self._handle = handle
+        self._name = name
+
+    def read(self, size: int = -1) -> bytes:
+        try:
+            return self._handle.read(size)
+        except OSError as exc:
+            raise BuildContextError(
+                f"cannot read {self._name} for the build context: {exc.strerror or exc}"
+            ) from exc
+
+
+def _write_tar_entry(
+    archive: tarfile.TarFile,
+    entry: tarfile.TarInfo,
+    fileobj: IO[bytes] | _ContextFileReader | None,
+    *,
+    name: str,
+) -> None:
+    try:
+        archive.addfile(entry, fileobj)  # type: ignore[arg-type]
+    except (BrokenPipeError, BuildContextError):
+        raise
+    except (OSError, tarfile.TarError) as exc:
+        detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+        raise BuildContextError(
+            f"cannot write {name} to the build context: {detail}"
+        ) from exc
+
+
+def _add_context_entry(
+    archive: tarfile.TarFile,
+    root: Path,
+    name: str,
+    *,
+    is_tracked: bool,
+    exact_head: str | bool,
+) -> bool:
+    """Add one working-tree path to ``archive``; return False when a vanished file is skipped."""
+    path = root / name
+    arcname = f"workspace/{name}"
+    try:
+        details = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        if is_tracked and exact_head:
+            raise _missing_tracked_file_error(name, exact_head) from exc
+        return False
+    except OSError as exc:
+        raise BuildContextError(
+            f"cannot inspect {name} for the build context: {exc.strerror or exc}"
+        ) from exc
+
+    if stat.S_ISLNK(details.st_mode):
+        try:
+            target = os.readlink(path)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            if is_tracked and exact_head:
+                raise _missing_tracked_file_error(name, exact_head) from exc
+            return False
+        except OSError as exc:
+            raise BuildContextError(
+                f"cannot read symbolic link {name} for the build context: {exc.strerror or exc}"
+            ) from exc
+        entry = tarfile.TarInfo(arcname)
+        entry.type = tarfile.SYMTYPE
+        entry.linkname = target
+        entry.mode = 0o777
+        entry.mtime = int(details.st_mtime)
+        _write_tar_entry(archive, entry, None, name=name)
+        return True
+
+    if stat.S_ISDIR(details.st_mode):
+        entry = tarfile.TarInfo(arcname)
+        entry.type = tarfile.DIRTYPE
+        entry.mode = stat.S_IMODE(details.st_mode)
+        entry.mtime = int(details.st_mtime)
+        _write_tar_entry(archive, entry, None, name=name)
+        return True
+
+    if not stat.S_ISREG(details.st_mode):
+        raise BuildContextError(
+            f"cannot include non-regular file {name} in the build context"
+        )
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, open_flags)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        if is_tracked and exact_head:
+            raise _missing_tracked_file_error(name, exact_head) from exc
+        return False
+    except OSError as exc:
+        raise BuildContextError(
+            f"cannot read {name} for the build context: {exc.strerror or exc}"
+        ) from exc
+
+    with os.fdopen(fd, "rb") as handle:
+        try:
+            opened_details = os.fstat(handle.fileno())
+        except OSError as exc:
+            raise BuildContextError(
+                f"cannot inspect {name} for the build context: {exc.strerror or exc}"
+            ) from exc
+        if not stat.S_ISREG(opened_details.st_mode):
+            raise BuildContextError(
+                f"cannot include non-regular file {name} in the build context"
+            )
+        try:
+            entry = archive.gettarinfo(arcname=arcname, fileobj=handle)
+        except (OSError, tarfile.TarError) as exc:
+            raise BuildContextError(
+                f"cannot add {name} to the build context: {exc}"
+            ) from exc
+        _write_tar_entry(archive, entry, _ContextFileReader(handle, name), name=name)
+    return True
 
 
 def write_build_context(
@@ -510,6 +666,7 @@ def write_build_context(
     stream: IO[bytes],
     *,
     caches: Sequence[str] | None = None,
+    exact_head: str | bool = False,
 ) -> int:
     """Write a build context that adds the source as one layer on the toolchain image.
 
@@ -535,30 +692,44 @@ def write_build_context(
         f"{cache_instruction}"
         f"WORKDIR {WORKSPACE}\n"
     ).encode()
-    names = source_files(root)
-    with tarfile.open(fileobj=stream, mode="w|") as archive:
-        info = tarfile.TarInfo("Dockerfile")
-        info.size = len(dockerfile)
-        info.mode = 0o644
-        archive.addfile(info, io.BytesIO(dockerfile))
-        directory = tarfile.TarInfo("workspace")
-        directory.type = tarfile.DIRTYPE
-        directory.mode = 0o755
-        archive.addfile(directory)
-        for name in names:
-            archive.add(root / name, arcname=f"workspace/{name}", recursive=False)
-        if sorted_caches:
-            cache_root = tarfile.TarInfo("cache")
-            cache_root.type = tarfile.DIRTYPE
-            cache_root.mode = 0o755
-            archive.addfile(cache_root)
-            for cache_name in sorted_caches:
-                entry = tarfile.TarInfo(f"cache/{cache_name}")
-                entry.type = tarfile.DIRTYPE
-                # Non-root USER images need writable /cache/<NAME> without changing USER.
-                entry.mode = 0o777
-                archive.addfile(entry)
-    return len(names)
+    names, tracked = _listed_source_files(root)
+    written = 0
+    try:
+        with tarfile.open(fileobj=stream, mode="w|") as archive:
+            info = tarfile.TarInfo("Dockerfile")
+            info.size = len(dockerfile)
+            info.mode = 0o644
+            _write_tar_entry(archive, info, io.BytesIO(dockerfile), name="Dockerfile")
+            directory = tarfile.TarInfo("workspace")
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o755
+            _write_tar_entry(archive, directory, None, name="workspace")
+            for name in names:
+                if _add_context_entry(
+                    archive,
+                    root,
+                    name,
+                    is_tracked=name in tracked,
+                    exact_head=exact_head,
+                ):
+                    written += 1
+            if sorted_caches:
+                cache_root = tarfile.TarInfo("cache")
+                cache_root.type = tarfile.DIRTYPE
+                cache_root.mode = 0o755
+                _write_tar_entry(archive, cache_root, None, name="cache")
+                for cache_name in sorted_caches:
+                    entry = tarfile.TarInfo(f"cache/{cache_name}")
+                    entry.type = tarfile.DIRTYPE
+                    # Non-root USER images need writable /cache/<NAME> without changing USER.
+                    entry.mode = 0o777
+                    _write_tar_entry(archive, entry, None, name=f"cache/{cache_name}")
+    except (BrokenPipeError, BuildContextError):
+        raise
+    except (OSError, tarfile.TarError) as exc:
+        detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+        raise BuildContextError(f"cannot write the build context: {detail}") from exc
+    return written
 
 
 @dataclass(frozen=True)
@@ -642,8 +813,18 @@ def container_limits(
 
 
 OVERFLOW_PRIVILEGED_ENV = "AGCOORD_OVERFLOW_PRIVILEGED"
+#: The exact 40-hex commit SHA when the placed run is bound to an exact head.
+OVERFLOW_HEAD_ENV = "AGCOORD_OVERFLOW_HEAD"
 #: The declared gate environment of a placed full or land gate: a JSON list of names.
 OVERFLOW_GATE_ENVIRONMENT_ENV = "AGCOORD_OVERFLOW_GATE_ENVIRONMENT"
+
+
+def exact_head_from_environment(environment: Mapping[str, str]) -> str | bool:
+    """Return the exact commit SHA (or True for full/land) when bound to an exact head."""
+    head = environment.get(OVERFLOW_HEAD_ENV, "").strip()
+    if head:
+        return head
+    return environment.get("AGCOORD_RUN_KIND") in {"full", "land"}
 
 
 @dataclass(frozen=True)
@@ -656,6 +837,7 @@ class Placement:
     resources: Mapping[str, int]
     limits: ContainerLimits
     privileged: bool = False
+    exact_head: str | bool = False
 
     def machine_cpus(self) -> int | None:
         """CPUs a machine created for this job needs.
@@ -703,6 +885,7 @@ def placement(
         resources=resources,
         limits=container_limits(resources, contract, target),
         privileged=raw_privileged == "1",
+        exact_head=exact_head_from_environment(environment),
     )
 
 
@@ -784,6 +967,7 @@ def build_job_image(
     image: str,
     *,
     caches: Sequence[str] | None = None,
+    exact_head: str | bool = False,
 ) -> int:
     """Build the job's image on this machine and return the number of source files in it."""
     build = subprocess.Popen(
@@ -793,10 +977,18 @@ def build_job_image(
     )
     assert build.stdin is not None
     try:
-        count = write_build_context(root, toolchain, build.stdin, caches=caches)
+        count = write_build_context(
+            root, toolchain, build.stdin, caches=caches, exact_head=exact_head
+        )
         build.stdin.close()
     except BrokenPipeError:
         count = 0
+    except BaseException:
+        build.kill()
+        with contextlib.suppress(OSError):
+            build.stdin.close()
+        build.wait()
+        raise
     if build.wait() != 0:
         raise ExecutorError("cannot build the job's image")
     return count

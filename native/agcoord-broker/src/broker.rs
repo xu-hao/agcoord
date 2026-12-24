@@ -1424,6 +1424,9 @@ impl Broker {
                     && (!run.cancel_requested
                         || overflow::stopped_at_bound(run.failure_reason.as_deref())))
                     || overflow::stopped_waiting_for_capacity(connection, &run, &self.paths.logs)?);
+            let executor_build_context_failed = placed
+                && completed.is_none()
+                && overflow::executor_build_context_failed(connection, &run, exit_status)?;
             let executor_failed =
                 placed && completed.is_none() && overflow::executor_failed(&run, exit_status);
             let local_image_failed = if !placed && completed.is_none() {
@@ -1450,6 +1453,12 @@ impl Broker {
                 )
             } else if run.cancel_requested {
                 Self::requested_stop_outcome(&run)
+            } else if executor_build_context_failed {
+                (
+                    "interrupted",
+                    overflow::EXECUTOR_FAILED_EXIT,
+                    Some(overflow::BUILD_CONTEXT_FAILED),
+                )
             } else if executor_failed {
                 (
                     "interrupted",
@@ -1585,6 +1594,12 @@ impl Broker {
             )
         } else if run.cancel_requested {
             Self::requested_stop_outcome(&run)
+        } else if placed && overflow::executor_build_context_failed(connection, &run, -1)? {
+            (
+                "interrupted",
+                overflow::EXECUTOR_FAILED_EXIT,
+                Some(overflow::BUILD_CONTEXT_FAILED),
+            )
         } else if placed && overflow::executor_failed(&run, -1) {
             (
                 "interrupted",
@@ -3458,6 +3473,9 @@ impl Broker {
                     overflow::OVERFLOW_PRIVILEGED_ENV.to_owned(),
                     if pool.privileged { "1" } else { "0" }.to_owned(),
                 );
+                if let Some(head) = &current.head_sha {
+                    environment.insert(overflow::OVERFLOW_HEAD_ENV.to_owned(), head.clone());
+                }
                 if let Some(names) = &declared_gate {
                     environment.insert(
                         OVERFLOW_GATE_ENVIRONMENT_ENV.to_owned(),

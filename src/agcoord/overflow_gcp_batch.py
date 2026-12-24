@@ -74,6 +74,8 @@ from agcoord.overflow_gcp_key import (
 )
 from agcoord.overflow_gcp_machines import MACHINE_FAMILIES, MIB, smallest_shape
 from agcoord.overflow_image import (
+    BuildContextError,
+    EXIT_BUILD_CONTEXT_FAILED,
     EXIT_NOT_STARTED,
     EXIT_NO_VERDICT,
     EXIT_RUNTIME_EXCEEDED,
@@ -791,7 +793,14 @@ def main(arguments: Sequence[str] | None = None) -> int:
         with images.in_use():
             toolchain = build_toolchain(tool, root, config)
             reference, count = publish_job_image(
-                registry, root, config, toolchain, attempt, cleanup, images
+                registry,
+                root,
+                config,
+                toolchain,
+                attempt,
+                cleanup,
+                images,
+                exact_head=placed.exact_head,
             )
         _say(f"pushed the job image, built from {count} source files")
         stages = StageReports(report_stage, _say, LOST_CONTACT_CHECKS)
@@ -1224,6 +1233,14 @@ def main(arguments: Sequence[str] | None = None) -> int:
             _say("stopped before the Batch job started")
             return EXIT_NOT_STARTED if overflow_memory.refused() or not overflow_memory.protocol() else EXIT_NO_VERDICT
         return 128 + signal.SIGTERM
+    except BuildContextError as error:
+        if declared:
+            overflow_memory.record_preparation(False)
+        _say(str(error))
+        run_detached(list(reversed(cleanup)))
+        if images is not None:
+            images.tidy()
+        return EXIT_BUILD_CONTEXT_FAILED
     except PlacementRefused as error:
         _say(str(error))
         run_detached(list(reversed(cleanup)))

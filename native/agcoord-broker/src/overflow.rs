@@ -28,6 +28,8 @@ pub const RUNTIMES_ENV: &str = "_AGCOORD_RUNTIMES";
 pub const LOCAL_ENVIRONMENT_ENV: &str = "_AGCOORD_LOCAL_ENVIRONMENT";
 /// Executor placement variable set to `"1"` on privileged pools and `"0"` on unprivileged pools.
 pub const OVERFLOW_PRIVILEGED_ENV: &str = "AGCOORD_OVERFLOW_PRIVILEGED";
+/// Executor placement variable carrying the run's exact 40-character head SHA when bound to one.
+pub const OVERFLOW_HEAD_ENV: &str = "AGCOORD_OVERFLOW_HEAD";
 /// Reserved runtime name for the native host execution target.
 pub const LOCAL_RUNTIME: &str = "local";
 /// Standard capability indicating user-namespace / unprivileged sandbox creation support.
@@ -83,6 +85,11 @@ pub const DEFAULT_PROBE_AFTER: u64 = 300;
 pub const MAX_CAPACITY_BACKOFF: u64 = 1800;
 /// Maximum pre-start returns per run before it ends interrupted instead of looping.
 pub const MAX_UNSTARTED_RETURNS: u64 = 3;
+/// The exit status with which an executor reports that writing the working tree's build
+/// context failed before anything started remotely, so the row ends interrupted under its
+/// own reason rather than as a failed test or a broken pool.
+pub const BUILD_CONTEXT_FAILED_EXIT: i64 = 122;
+pub const BUILD_CONTEXT_FAILED: &str = "overflow-build-context-failed";
 /// The exit status with which an executor reports that it could not obtain a verdict,
 /// such as a lost connection or a preempted machine.
 pub const EXECUTOR_FAILED_EXIT: i64 = 125;
@@ -1556,6 +1563,37 @@ pub fn stopped_waiting_for_capacity(
         .optional()
         .map_err(map_database_error)?
         .unwrap_or(false))
+}
+
+/// Whether a placed run's executor reported that writing the build context failed before
+/// the remote command started.  A command that already reported `running` and then exited
+/// with `BUILD_CONTEXT_FAILED_EXIT` keeps its own failed verdict.
+pub fn executor_build_context_failed(
+    connection: &Connection,
+    run: &RunRecord,
+    exit_status: i64,
+) -> Result<bool> {
+    if run.kind == "land" {
+        return Ok(run.gate_exit_status == Some(BUILD_CONTEXT_FAILED_EXIT)
+            || (run.gate_exit_status.is_none() && exit_status == BUILD_CONTEXT_FAILED_EXIT));
+    }
+    if exit_status != BUILD_CONTEXT_FAILED_EXIT {
+        return Ok(false);
+    }
+    if !schema_present(connection)? {
+        return Ok(true);
+    }
+    let started: bool = connection
+        .query_row(
+            "SELECT running_at IS NOT NULL
+               FROM overflow_placements WHERE run_id = ?1 AND settled = 0",
+            params![run.run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_database_error)?
+        .unwrap_or(false);
+    Ok(!started)
 }
 
 /// Whether a placed run's executor reported that it could not obtain a verdict.  A land
@@ -4025,5 +4063,35 @@ mod tests {
         let msg = diag.expect("failure should return stderr diagnostic");
         assert!(msg.contains("exit status 7"), "unexpected msg: {msg}");
         assert!(msg.contains("probe-diag-marker"), "unexpected msg: {msg}");
+    }
+
+    #[test]
+    fn executor_build_context_failed_distinguishes_prestart_from_running_command_exit() {
+        let connection = pre_stage_store(16 * (900 + 3600));
+        ensure_schema(&connection).unwrap();
+        let pool = cloud_pool(json!({}));
+        let run = placed_run("check-old", 16);
+
+        assert!(
+            executor_build_context_failed(&connection, &run, BUILD_CONTEXT_FAILED_EXIT).unwrap()
+        );
+        assert!(!executor_build_context_failed(&connection, &run, 1).unwrap());
+
+        record_stage(
+            &connection,
+            &run,
+            &pool,
+            "running",
+            "2026-12-01T10:01:00.000Z",
+        )
+        .unwrap();
+        assert!(
+            !executor_build_context_failed(&connection, &run, BUILD_CONTEXT_FAILED_EXIT).unwrap()
+        );
+
+        let mut land = placed_run("land-ctx", 16);
+        land.kind = "land".to_owned();
+        land.gate_exit_status = Some(BUILD_CONTEXT_FAILED_EXIT);
+        assert!(executor_build_context_failed(&connection, &land, -1).unwrap());
     }
 }

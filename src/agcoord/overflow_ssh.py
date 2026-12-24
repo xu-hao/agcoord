@@ -37,7 +37,9 @@ import time
 from typing import Callable, Iterator, Sequence
 
 from agcoord.overflow_image import (
+    BuildContextError,
     ContainerLimits,
+    EXIT_BUILD_CONTEXT_FAILED,
     EXIT_NOT_STARTED,
     EXIT_NO_VERDICT,
     ExecutorError,
@@ -350,6 +352,7 @@ class SshExecutor:
         image: str,
         *,
         caches: Sequence[str] | None = None,
+        exact_head: str | bool = False,
     ) -> None:
         """Build the job's image on the destination from a streamed build context."""
         build = self.remote(
@@ -359,10 +362,18 @@ class SshExecutor:
         )
         assert build.stdin is not None
         try:
-            count = write_build_context(root, toolchain, build.stdin, caches=caches)
+            count = write_build_context(
+                root, toolchain, build.stdin, caches=caches, exact_head=exact_head
+            )
             build.stdin.close()
         except BrokenPipeError:
             count = 0
+        except BaseException:
+            build.kill()
+            with contextlib.suppress(OSError):
+                build.stdin.close()
+            build.wait()
+            raise
         if build.wait() != 0:
             raise ExecutorError("cannot build the job's image on the destination")
         self.built_images.add(image)
@@ -658,7 +669,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
             except (OSError, ExecutorError):
                 pass
         executor.prepare_memory(name, placed.limits, placed.max_start_wait + placed.max_runtime + STOP_GRACE)
-        executor.build_run_image(root, toolchain, image, caches=config.caches)
+        executor.build_run_image(
+            root, toolchain, image, caches=config.caches, exact_head=placed.exact_head
+        )
         report_stage("image-pushed", _say)
         # The broker counts the runtime from this report and the destination's own limit
         # from the container's start, which follows it, so the broker ends the job first.
@@ -690,6 +703,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
             _say("stopped before the remote container started")
             return EXIT_NOT_STARTED if overflow_memory.refused() or not overflow_memory.protocol() else EXIT_NO_VERDICT
         return 128 + signal.SIGTERM
+    except BuildContextError as error:
+        _say(str(error))
+        if executor is not None and name is not None and image is not None:
+            executor.cleanup(name, image, detached=False)
+        if images is not None:
+            images.tidy()
+        return EXIT_BUILD_CONTEXT_FAILED
     except PlacementRefused as error:
         _say(str(error))
         if executor is not None and name is not None and image is not None:

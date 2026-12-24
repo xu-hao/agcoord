@@ -891,6 +891,8 @@ def publish_job_image(
     attempt: str,
     cleanup: list[list[str]],
     images: LocalImages,
+    *,
+    exact_head: str | bool = False,
 ) -> tuple[str, int]:
     """Build an attempt's job image, push it, and return its reference and source file count.
 
@@ -900,7 +902,9 @@ def publish_job_image(
     at ``images``' next tidy, which keeps the toolchain pushed here as the pool's current one.
     """
     image = registry.job_image(attempt)
-    count = build_job_image(registry.tool, root, toolchain, image, caches=config.caches)
+    count = build_job_image(
+        registry.tool, root, toolchain, image, caches=config.caches, exact_head=exact_head
+    )
     with registry.login() as environment:
         if config.dockerfile is None:
             images.keep(root, [])
