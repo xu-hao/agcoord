@@ -6,7 +6,7 @@ use crate::platform::{
     signal_process_group, worker_identity_conflicts,
 };
 use crate::store::{
-    GateEnvironmentMode, LAND_GATE_ENVIRONMENT_ENV, LiveSchedulerState,
+    GateEnvironmentMode, HOST_PREFLIGHT_FAILED, LAND_GATE_ENVIRONMENT_ENV, LiveSchedulerState,
     OVERFLOW_GATE_ENVIRONMENT_ENV, Paths, RunRecord, configured_preempt_after,
     configured_stop_grace, connect, has_running_work_to_stop, initialize_native, load_live_runs,
     load_live_scheduler_state, load_run, load_running_state, load_runs, local_allocations,
@@ -14,8 +14,8 @@ use crate::store::{
     map_database_error, mark_maintenance_drained, narrow_gate_environment, now,
     parse_gate_environment, parse_land_options, parse_local_image_environment,
     publication_failure_reason, reconcile_batch_on_leader_exit, record_gate_environment,
-    retry_pending_batch_logs, select_land_batch_candidates, starving_row,
-    validate_child_cpu_leases, within_busy_bound,
+    record_land_host_preflight_command, retry_pending_batch_logs, select_land_batch_candidates,
+    starving_row, validate_child_cpu_leases, within_busy_bound,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
 use crate::{cgroup, overflow, preempt, project_quota, resources, socket};
@@ -181,6 +181,15 @@ fn land_request_options(run: &RunRecord) -> Result<Vec<String>> {
     }
     for sha in parsed.avoid {
         options.extend(["--avoid".to_owned(), sha]);
+    }
+    if let Some(preflight) = parsed.host_preflight_command {
+        options.push("--host-preflight-command-json".to_owned());
+        options.push(serde_json::to_string(&preflight).map_err(|error| {
+            AppError::new(
+                "broker-row-invalid",
+                format!("cannot encode land host preflight command: {error}"),
+            )
+        })?);
     }
     Ok(options)
 }
@@ -516,7 +525,7 @@ impl Broker {
                 )
             })?;
         let owner_metadata = format!(
-            "pid={}\nprocess_start_token={}\nprotocol=5\nimplementation=rust-native\nversion={}\nbuild={}\ncapacities={}\nresource_bindings={}\nresource_capabilities={}\nlocal_runtime={}\nlocal_image=1\nlocal_image_enter={}\nlocal_image_capabilities={}\noverflow_pools={}\nqueue_promotion=1\n",
+            "pid={}\nprocess_start_token={}\nprotocol=5\nimplementation=rust-native\nversion={}\nbuild={}\ncapacities={}\nresource_bindings={}\nresource_capabilities={}\nlocal_runtime={}\nlocal_image=1\nlocal_image_enter={}\nlocal_image_capabilities={}\noverflow_pools={}\nqueue_promotion=1\nhost_preflight=1\n",
             std::process::id(),
             process_start_token,
             env!("CARGO_PKG_VERSION"),
@@ -1369,7 +1378,10 @@ impl Broker {
                 exit_status
             };
             let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
+            let host_preflight_failed =
+                run.kind == "land" && run.failure_reason.as_deref() == Some(HOST_PREFLIGHT_FAILED);
             let executor_not_started = placed
+                && !host_preflight_failed
                 && completed.is_none()
                 && ((overflow::executor_not_started(&run, exit_status)
                     && (!crate::overflow_memory::requires_refusal(connection, &run)?
@@ -1381,9 +1393,11 @@ impl Broker {
                     && (!run.cancel_requested
                         || overflow::stopped_at_bound(run.failure_reason.as_deref())))
                     || overflow::stopped_waiting_for_capacity(connection, &run, &self.paths.logs)?);
-            let executor_failed =
-                placed && completed.is_none() && overflow::executor_failed(&run, exit_status);
-            let local_image_failed = if !placed && completed.is_none() {
+            let executor_failed = placed
+                && !host_preflight_failed
+                && completed.is_none()
+                && overflow::executor_failed(&run, exit_status);
+            let local_image_failed = if !placed && completed.is_none() && !host_preflight_failed {
                 crate::local_image::load(connection, &run.run_id)?.filter(|record| {
                     if record.stage.as_deref() == Some("enter") {
                         return false;
@@ -1505,7 +1519,9 @@ impl Broker {
         let completed = crate::overflow_memory::finish_collection(connection, run)?;
         let run = load_run(connection, &run.run_id)?;
         let placed = overflow::live_placements(connection)?.contains_key(&run.run_id);
-        let local_image_failed = if !placed && completed.is_none() {
+        let host_preflight_failed =
+            run.kind == "land" && run.failure_reason.as_deref() == Some(HOST_PREFLIGHT_FAILED);
+        let local_image_failed = if !placed && completed.is_none() && !host_preflight_failed {
             crate::local_image::load(connection, &run.run_id)?.filter(|record| {
                 if record.stage.as_deref() == Some("enter") {
                     return false;
@@ -1524,6 +1540,7 @@ impl Broker {
         let (status, exit_status, failure_reason) = if let Some(code) = completed {
             (if code == 0 { "passed" } else { "failed" }, code, None)
         } else if placed
+            && !host_preflight_failed
             && ((overflow::executor_not_started(&run, -1)
                 && (!crate::overflow_memory::requires_refusal(connection, &run)?
                     || crate::overflow_memory::refusal_evidence(
@@ -1542,7 +1559,7 @@ impl Broker {
             )
         } else if run.cancel_requested {
             Self::requested_stop_outcome(&run)
-        } else if placed && overflow::executor_failed(&run, -1) {
+        } else if placed && !host_preflight_failed && overflow::executor_failed(&run, -1) {
             (
                 "interrupted",
                 overflow::EXECUTOR_FAILED_EXIT,
@@ -1991,7 +2008,11 @@ impl Broker {
             || (status == "failed"
                 && !matches!(
                     failure_reason,
-                    Some("worker-start-failed" | "resource-enforcement-failed")
+                    Some(
+                        "worker-start-failed"
+                            | "resource-enforcement-failed"
+                            | HOST_PREFLIGHT_FAILED
+                    )
                 )
                 && !failure_reason.is_some_and(|reason| {
                     reason.starts_with("gate-tree-") || reason.starts_with("worker-")
@@ -3450,6 +3471,12 @@ impl Broker {
         };
         if matches!(current.kind.as_str(), "full" | "land") {
             record_gate_environment(&connection, &current, gate_mode)?;
+        }
+        if current.kind == "land"
+            && let Some(preflight) =
+                parse_land_options(&current.environment)?.host_preflight_command
+        {
+            record_land_host_preflight_command(&connection, &current.run_id, &preflight)?;
         }
         crate::local_image::reset_attempt(&connection, &current.run_id)?;
         let worker_command = self.worker_command(&connection, &current, pool)?;

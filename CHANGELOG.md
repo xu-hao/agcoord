@@ -5,6 +5,23 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: repositories can declare `[gate] host_preflight_command` in `agcoord.toml` (or
+  `[tool.agcoord.gate]` in `pyproject.toml`, and `host_preflight_command=` in
+  `CoordinatorClient.submit_land`) to run an opt-in, forge-neutral host-side pre-publish hook
+  on `agc land`. The hook executes on the host gate checkout (with `.git`, normal host
+  credentials, `AGCOORD_RUN_ID`, `AGCOORD_RUN_KIND`, `AGCOORD_STATE_DIR`, and
+  `AGCOORD_BATCH_ATTRIBUTION_FILE` for multi-PR slices) **before** `--reuse-full` substitution
+  or the isolated `--local-image` / overflow / native gate command, failing fast before spending
+  container gate time while keeping the isolated gate container completely free of `.git` and
+  host credentials. Non-zero exit prevents publication with `failure_reason =
+  "host-preflight-failed"`, integrates with cross-worktree land batching (`batch_slice`,
+  bisection, and `AGCOORD_BATCH_ATTRIBUTION_FILE` culprit eviction), and still executes on
+  `--reuse-full` lands so pull-request metadata changes after `agc full` are always checked.
+  Repositories without `host_preflight_command` see zero behavior change; submitting one to an
+  older broker refuses as `broker-host-preflight-unsupported`. See
+  [host-side land preflight hook](docs/coordinator.md#host-side-land-preflight-hook).
+  #665 — Add opt-in host-side pre-publish hook for `--local-image` and overflow land gates.
+
 ## 0.20.0 — 2026-12-24
 
 - **Upgrade:** crossing from 0.19.x to 0.20.0 crosses a release line, so upgrade the Python

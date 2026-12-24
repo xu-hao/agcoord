@@ -20,6 +20,7 @@ POLICY = """\
 [gate]
 command = "python -m pytest -q -k 'not slow'"
 docs_command = ["make", "docs"]
+host_preflight_command = ["python3", "scripts/check_land.py"]
 no_overflow = true
 require_capabilities = ["userns"]
 
@@ -439,6 +440,10 @@ def test_repo_config_json_prints_the_normalized_policy_offline(capsys, tmp_path)
         "not slow",
     ]
     assert printed["gate"]["docs_command"] == ["make", "docs"]
+    assert printed["gate"]["host_preflight_command"] == [
+        "python3",
+        "scripts/check_land.py",
+    ]
     assert printed["gate"]["no_overflow"] is True
     assert printed["gate"]["require_capabilities"] == ["userns"]
     assert printed["gate"]["resources"]["memory"] == {
@@ -604,6 +609,42 @@ def test_outside_git_the_checkout_itself_holds_the_policy(
         ('[gate]\ncommand = ["x\\u0000"]\n', "[gate] command must be a non-empty"),
         ("[gate]\ncommand = \"say 'open\"\n", "[gate] command cannot be split"),
         ("[gate]\ndocs_command = []\n", "[gate] docs_command must be a non-empty"),
+        (
+            "[gate]\nhost_preflight_command = ''\n",
+            "[gate] host_preflight_command must be a non-empty",
+        ),
+        (
+            "[gate]\nhost_preflight_command = []\n",
+            "[gate] host_preflight_command must be a non-empty",
+        ),
+        (
+            "[gate]\nhost_preflight_command = ['', 'x']\n",
+            "[gate] host_preflight_command must be a non-empty",
+        ),
+        (
+            "[gate]\nhost_preflight_command = ['x', 1]\n",
+            "[gate] host_preflight_command must be a non-empty",
+        ),
+        (
+            "[gate]\nhost_preflight_command = 3\n",
+            "[gate] host_preflight_command must be a non-empty",
+        ),
+        (
+            '[gate]\nhost_preflight_command = ["x\\u0000"]\n',
+            "[gate] host_preflight_command must be a non-empty",
+        ),
+        (
+            "[gate]\nhost_preflight_command = \"say 'open\"\n",
+            "[gate] host_preflight_command cannot be split",
+        ),
+        (
+            "[gate]\nenvironment = ['_AGCOORD_LAND_HOST_PREFLIGHT_COMMAND']\n",
+            "'_AGCOORD_LAND_HOST_PREFLIGHT_COMMAND' is set by AGCoord",
+        ),
+        (
+            "[run]\nhost_preflight_command = ['true']\n",
+            "[run] has unknown keys: host_preflight_command",
+        ),
         ("[gate]\nno_overflow = 'yes'\n", "[gate] no_overflow must be a boolean"),
         ("[gate]\nenvironment = 'PATH'\n", "[gate] environment must be a list"),
         ("[gate]\nenvironment = ['PATH', 1]\n", "[gate] environment: 1 is not a valid"),

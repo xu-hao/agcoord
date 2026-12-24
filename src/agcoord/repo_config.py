@@ -47,6 +47,7 @@ _GATE_KEYS = frozenset(
         "command",
         "docs_command",
         "environment",
+        "host_preflight_command",
         "local_image",
         "no_overflow",
         "require_capabilities",
@@ -85,6 +86,7 @@ class GateConfig:
 
     command: tuple[str, ...] | None = None
     docs_command: tuple[str, ...] | None = None
+    host_preflight_command: tuple[str, ...] | None = None
     #: The only submitter variables a gate receives, sorted; ``None`` when undeclared.
     environment: tuple[str, ...] | None = None
     local_image: bool | None = None
@@ -345,6 +347,9 @@ def _parse(root: Path, path: Path, document: object, *, prefix: str) -> RepoConf
         gate=GateConfig(
             command=_command(path, gate, "command", dotted("gate")),
             docs_command=_command(path, gate, "docs_command", dotted("gate")),
+            host_preflight_command=_command(
+                path, gate, "host_preflight_command", dotted("gate")
+            ),
             environment=_gate_environment(path, gate, dotted("gate")),
             local_image=_boolean(path, gate, "local_image", f"[{dotted('gate')}]"),
             no_overflow=_boolean(path, gate, "no_overflow", f"[{dotted('gate')}]"),

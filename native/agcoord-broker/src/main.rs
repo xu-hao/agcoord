@@ -1348,6 +1348,7 @@ fn parse_land_result(arguments: &[String]) -> Result<(Paths, LandResultRequest)>
     let mut worker_pid = None;
     let mut worker_start_token = None;
     let mut exit_status = None;
+    let mut failure_reason = None;
     let mut index = 0;
     while index < arguments.len() {
         let option = arguments[index].clone();
@@ -1356,7 +1357,8 @@ fn parse_land_result(arguments: &[String]) -> Result<(Paths, LandResultRequest)>
             | "--run-id"
             | "--worker-pid"
             | "--worker-start-token"
-            | "--exit-status" => option_value(arguments, &mut index, &option)?,
+            | "--exit-status"
+            | "--failure-reason" => option_value(arguments, &mut index, &option)?,
             option => return Err(AppError::usage(format!("unknown option: {option}"))),
         };
         match option.as_str() {
@@ -1381,6 +1383,7 @@ fn parse_land_result(arguments: &[String]) -> Result<(Paths, LandResultRequest)>
                         .map_err(|_| AppError::usage("--exit-status must be an integer"))?,
                 );
             }
+            "--failure-reason" => failure_reason = Some(value),
             _ => unreachable!(),
         }
         index += 1;
@@ -1395,6 +1398,7 @@ fn parse_land_result(arguments: &[String]) -> Result<(Paths, LandResultRequest)>
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| AppError::usage("--worker-start-token is required"))?,
             exit_status: exit_status.ok_or_else(|| AppError::usage("--exit-status is required"))?,
+            failure_reason,
         },
     ))
 }

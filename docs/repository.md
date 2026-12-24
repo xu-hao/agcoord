@@ -58,6 +58,7 @@ overflow pools):
 ```toml
 [gate]
 command = ["pytest", "-q"]
+host_preflight_command = ["python3", "scripts/check_land_hygiene.py"]
 local_image = true
 environment = ["CI"]
 
@@ -89,7 +90,17 @@ and overflow pools start with empty writable `/cache/NAME` directories; if it de
 `"read_only_rootfs": true`, local-image runs mount `/` read-only (`EROFS` on image paths while
 keeping `/workspace`, `/tmp`, `/var/tmp`, `/cache/NAME`, and `$HOME` writable). Two queued local-image
 lands batch whenever their declared `[gate] environment` values match (excluding `PATH` and
-`HOME`), even from different worktrees and shells. Pass `--no-local-image` to run a single
+`HOME`), even from different worktrees and shells.
+
+Optional `[gate] host_preflight_command` declares a fast host-side check (such as pull-request
+metadata verification or `git diff --check`) that `agc land` runs on the host gate checkout—with
+`.git`, normal host credentials, `AGCOORD_RUN_ID`, `AGCOORD_RUN_KIND`, `AGCOORD_STATE_DIR`, and
+`AGCOORD_BATCH_ATTRIBUTION_FILE` (for multi-PR batches)—**before** entering the isolated
+`--local-image` or overflow gate container and before `--reuse-full` publication. The isolated
+gate container itself still receives neither `.git` nor host credentials, and cross-worktree
+land batching continues to work whenever queued requests declare the same
+`host_preflight_command`. See [host-side land preflight hook](coordinator.md#host-side-land-preflight-hook).
+Pass `--no-local-image` to run a single
 `agc run`, `agc full`, or `agc land` natively (for example, a check that talks to a host daemon),
 or `--local-image` to opt one submission in.
 
