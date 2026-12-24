@@ -1,7 +1,7 @@
 //! Preemption of running local checks.
 //!
 //! Admission is first fit: a queued row starts whenever its complete claim fits this machine,
-//! and nothing is reserved for a row that does not fit yet.  The oldest queued row that lacks
+//! and nothing is reserved for a row that does not fit yet.  The first queued row that lacks
 //! only local capacity may therefore keep waiting while later rows keep fitting.  Once it has
 //! waited long enough, the broker stops the latest-submitted checks that together free what
 //! it lacks and returns each of them to the queue at its original sequence, so a waiting
@@ -104,14 +104,14 @@ impl Live {
                     .iter()
                     .any(|stop| !stop.abandoned && stop.preemptor == run.run_id)
             })
-            .min_by_key(|run| run.sequence)
+            .min_by_key(|run| run.queue_order())
             .map(Hold::of)
     }
 }
 
 /// What a preemption keeps later rows from taking while its victims stop.
 ///
-/// The capacity the victims release is meant for the starving row.  A row submitted after it
+/// The capacity the victims release is meant for the starving row.  A row queued behind it
 /// waits if admitting it would leave the starving row unable to fit once the victims are
 /// gone: for some resource both claim, what is held now (the stopping victims included) plus
 /// both claims exceeds the capacity.  A row that claims nothing the starving row claims, or
@@ -119,7 +119,8 @@ impl Live {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Hold {
     pub run_id: String,
-    pub sequence: i64,
+    /// The starving row's place in the queue.
+    order: (i64, i64),
     /// The starving row's complete claim.
     resources: BTreeMap<String, u64>,
 }
@@ -128,7 +129,7 @@ impl Hold {
     pub fn of(starving: &RunRecord) -> Self {
         Self {
             run_id: starving.run_id.clone(),
-            sequence: starving.sequence,
+            order: starving.queue_order(),
             resources: starving.resources.clone(),
         }
     }
@@ -141,7 +142,7 @@ impl Hold {
         used: &BTreeMap<String, u64>,
         capacities: &BTreeMap<String, u64>,
     ) -> bool {
-        run.sequence > self.sequence
+        run.queue_order() > self.order
             && self.resources.iter().any(|(name, starving)| {
                 let Some(later) = run.resources.get(name).filter(|units| **units > 0) else {
                     return false;
@@ -783,6 +784,8 @@ mod tests {
             worker_start_token: Some("token".to_owned()),
             cancel_requested: false,
             cancellation_reason: None,
+            promoted_at: None,
+            promoted_seq: None,
         }
     }
 

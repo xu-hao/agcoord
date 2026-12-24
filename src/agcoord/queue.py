@@ -2751,6 +2751,32 @@ class CoordinatorClient:
             raise CoordinatorError("native broker returned an invalid cancellation receipt reason")
         return result
 
+    def promote(self, run_id: str) -> dict[str, Any]:
+        """Move one queued run ahead of every queued run not promoted before it.
+
+        Lanes, active land barriers, and capacity still decide when it may start. Promoting
+        a promoted run changes nothing. Returns the run's row, with its ``promoted_at``.
+        """
+        self._ensure_readable_spool()
+        try:
+            result = self._native_invoke("promote", ("--run-id", run_id))
+        except CoordinatorError as exc:
+            if exc.code != "broker-command-invalid":
+                raise
+            # A broker of an earlier release has no such command.
+            raise CoordinatorError(
+                "the running broker does not support queue promotion; upgrade it first",
+                code="broker-promotion-unsupported",
+            ) from exc
+        if (
+            not isinstance(result, dict)
+            or result.get("run_id") != run_id
+            or result.get("status") != "queued"
+            or not isinstance(result.get("promoted_at"), str)
+        ):
+            raise CoordinatorError("native broker returned an invalid promotion receipt")
+        return result
+
     def clear(self) -> dict[str, int]:
         maintenance = self._maintenance_if_active()
         if maintenance is not None:

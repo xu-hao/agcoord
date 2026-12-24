@@ -73,7 +73,8 @@ are ceilings: the broker can learn smaller effective claims from receipts, using
 claim that no allowed runtime can hold, is refused at submission.
 
 Jobs are admitted *first fit* in submission order: whatever fits starts, and nothing is held
-back for a job that does not fit yet. A large job can therefore keep waiting while later,
+back for a job that does not fit yet. An operator can move one queued job to the front with
+[`agc promote`](coordinator.md#promoting-a-queued-run). A large job can therefore keep waiting while later,
 smaller ones keep fitting. To shorten that wait, the oldest job that lacks only capacity may
 *preempt* later checks once it has been queued for `preempt_after` since it last entered the
 queue, and a land may do so at once. The checks submitted last are stopped like cancelled jobs

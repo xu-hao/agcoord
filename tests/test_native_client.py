@@ -1455,6 +1455,49 @@ def test_named_cancel_validates_the_returned_receipt(monkeypatch, tmp_path, reas
             client.cancel("check-1", reason=reason)
 
 
+@pytest.mark.parametrize(
+    ("fields", "accepted"),
+    [
+        ({}, True),
+        ({"run_id": "check-other"}, False),
+        ({"status": "running"}, False),
+        ({"promoted_at": None}, False),
+    ],
+)
+def test_promote_validates_the_returned_receipt(monkeypatch, tmp_path, fields, accepted):
+    client = CoordinatorClient(state_dir=tmp_path, autostart=False)
+    receipt = {"run_id": "check-1", "status": "queued", "promoted_at": "now", **fields}
+    monkeypatch.setattr(client, "_ensure_readable_spool", lambda: None)
+    monkeypatch.setattr(client, "_native_invoke", lambda command, arguments: receipt)
+    if accepted:
+        assert client.promote("check-1") == receipt
+    else:
+        with pytest.raises(CoordinatorError, match="invalid promotion receipt"):
+            client.promote("check-1")
+
+
+@pytest.mark.parametrize(
+    ("answered", "reported"),
+    [
+        # What a broker without the command answers.
+        ("broker-command-invalid", "broker-promotion-unsupported"),
+        ("broker-run-not-queued", "broker-run-not-queued"),
+    ],
+)
+def test_promote_names_a_broker_that_predates_it(monkeypatch, tmp_path, answered, reported):
+    client = CoordinatorClient(state_dir=tmp_path, autostart=False)
+    monkeypatch.setattr(client, "_ensure_readable_spool", lambda: None)
+
+    def refuse(command, arguments):
+        assert (command, arguments) == ("promote", ("--run-id", "check-1"))
+        raise CoordinatorError("refused", code=answered)
+
+    monkeypatch.setattr(client, "_native_invoke", refuse)
+    with pytest.raises(CoordinatorError) as refused:
+        client.promote("check-1")
+    assert refused.value.code == reported
+
+
 def test_client_reads_inspect_once_per_operation_and_once_across_multipage_read_log(
     tmp_path: Path,
 ):

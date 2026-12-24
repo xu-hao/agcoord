@@ -14,6 +14,7 @@ description: Use agcoord (agc) to run resource-bounded local or overflow checks,
 7. Treat exit 75 as a client stream disconnect, not a failed gate. The job was not cancelled; wait for its result with `agc wait <id>` and read its output with `agc log <id>`. Follow structured landing handbacks without rewriting commits.
 8. A check can be preempted: stopped and requeued, at most twice, so that an older job can start. `agc run` keeps waiting and returns the final attempt, so never resubmit a check that is still queued or running. Pass `--no-preempt` to a check that is not safe to run twice or to restart after being killed (for example, one that can leave a stale `.git/index.lock`).
 9. To submit without keeping a client running, add `--detach` to `agc run`, `agc full`, or `agc land`: it prints `AGCoord: accepted <id>` and exits 0. Later, `agc wait <id>` blocks without streaming and exits with the job's result as the submitting command would; read the output with `agc log <id>`. A client waiting for its job, or following one that runs, costs the host almost nothing, so never pause, stop, or kill a waiting or streaming `agc` client to save CPU. SIGINT on `agc run`, `agc full`, or `agc land`, with or without `--json`, cancels its job and exits 130; on `agc wait` it only ends the client.
+10. `agc promote <id>` moves a queued job ahead of other queued work. It is an operator action: use it only when the user asks for that run to go first, never to speed up your own submissions.
 
 ## Making lands batch
 

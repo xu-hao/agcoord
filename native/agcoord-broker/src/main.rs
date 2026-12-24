@@ -58,6 +58,7 @@ fn print_help() {
             "  {NAME} submit --state-dir PATH [OPTIONS] -- COMMAND...\n",
             "  {NAME} snapshot|status|log|clear|pool-reset --state-dir PATH [OPTIONS]\n",
             "  {NAME} cancel --state-dir PATH --run-id ID [--reason TEXT]\n",
+            "  {NAME} promote --state-dir PATH --run-id ID\n",
             "  {NAME} wait --state-dir PATH --run-id ID --status STATUS --attempts N\n",
             "       [--log-offset BYTES]\n",
             "  {NAME} verify|phase|report --state-dir PATH [OPTIONS]\n",
@@ -85,6 +86,7 @@ fn print_help() {
             "                   read it; ends when input closes\n",
             "  log              Read one bounded run-log page\n",
             "  cancel           Request durable cancellation\n",
+            "  promote          Move one queued run ahead of ordinary queued runs\n",
             "  clear            Remove terminal history while the queue is idle\n",
             "  pool-reset       Clear pre-start failure state for a configured overflow pool\n",
             "  verify           Verify an admitted publication worker identity\n",
@@ -1858,6 +1860,10 @@ pub(crate) fn dispatch_command(
         "cancel" => {
             let (paths, run_id, reason, crash_after) = parse_run_selector(rest, true)?;
             store::cancel(&paths, &run_id, reason.as_deref(), crash_after)
+        }
+        "promote" => {
+            let (paths, run_id, _, _) = parse_run_selector(rest, false)?;
+            store::promote(&paths, &run_id)
         }
         "clear" => {
             let paths = Paths::new(&parse_state_only(rest)?).configured()?;

@@ -88,6 +88,7 @@ ROW_KEYS = {
     "worker_pid",
     "cancel_requested",
     "cancellation_reason",
+    "promoted_at",
     "log_bytes",
     "position",
 }
@@ -4335,3 +4336,78 @@ def test_queue_cli_submit_requires_explicit_label_before_starting_broker(tmp_pat
                         os.kill(int(line.removeprefix("pid=")), signal.SIGTERM)
                     except (ProcessLookupError, ValueError):
                         pass
+
+
+def test_promoted_run_is_visible_and_dispatches_ahead_of_older_queued_runs(tmp_path: Path):
+    state_dir = tmp_path / "state"
+    running = RunningCoordinator(state_dir, capacities={"jobs": 1})
+    client = running.start()
+    checkout = _repository(tmp_path / "repository")
+    entered = tmp_path / "entered"
+    release = tmp_path / "release"
+    order = tmp_path / "order"
+    record = "import pathlib, sys; pathlib.Path(sys.argv[1]).open('a').write(sys.argv[2])"
+
+    def agc(*arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "agcoord", "--state-dir", str(state_dir), *arguments],
+            check=False, capture_output=True, text=True, env=caller_environment(),
+        )
+
+    def refusal(run_id: str) -> tuple[str, str]:
+        plain = agc("promote", run_id)
+        structured = agc("promote", "--json", run_id)
+        assert (plain.returncode, structured.returncode) == (2, 2)
+        assert plain.stdout == structured.stdout == ""
+        value = json.loads(structured.stderr)
+        assert plain.stderr == f"error: {value['message']}\n"
+        return value["code"], value["message"]
+
+    try:
+        active = _submit(client, _blocking_command(entered, release, "blocker"), checkout)
+        wait_for(entered.exists, "the blocker did not start")
+        first, second, third = (
+            _submit(client, _python(record, order, name), checkout) for name in "abc"
+        )
+
+        promoted = agc("promote", third)
+        assert promoted.returncode == 0, promoted.stderr
+        receipt = json.loads(agc("promote", "--json", third).stdout)
+        assert receipt["run_id"] == third
+        assert receipt["status"] == "queued"
+        assert receipt["position"] == 1
+        assert promoted.stdout == (
+            f"{third}: queued · promoted at {receipt['promoted_at']} · position 1\n"
+        )
+
+        listed = json.loads(agc("list", "--json").stdout)
+        assert [(row["run_id"], row["promoted_at"]) for row in listed["queued"]] == [
+            (third, receipt["promoted_at"]), (first, None), (second, None),
+        ]
+        table = agc("list").stdout.splitlines()
+        marked = [line for line in table if "queued (promoted)" in line]
+        assert len(marked) == 1 and third in marked[0]
+        shown = agc("show", third).stdout
+        assert f"Promoted: {receipt['promoted_at']}\n" in shown
+        assert "Promoted:" not in agc("show", first).stdout
+
+        assert refusal(active) == (
+            "broker-run-not-queued",
+            f"run {active} is running; only a queued run can be promoted",
+        )
+        assert refusal("check-missing")[0] == "broker-run-unknown"
+
+        release.touch()
+        for run_id in (first, second, third):
+            _row(client, run_id, "passed")
+        assert order.read_text(encoding="utf-8") == "cab"
+        assert refusal(third) == (
+            "broker-run-not-queued",
+            f"run {third} is passed; only a queued run can be promoted",
+        )
+        finished = json.loads(agc("show", "--json", third).stdout)
+        assert finished["promoted_at"] == receipt["promoted_at"]
+        assert "queued (promoted)" not in agc("list").stdout
+    finally:
+        release.touch()
+        running.stop()
