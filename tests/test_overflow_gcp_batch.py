@@ -2657,3 +2657,30 @@ def test_unmeasured_batch_reports_its_verdict_before_draining_the_output(
     # The drain that relays the late output runs after the broker knows the verdict, so it
     # runs under the broker's collection grace rather than the pool's runtime bound.
     assert ("logging-read", None) in events[finished + 1 :]
+
+
+@pytest.mark.parametrize("final_state", ["FAILED", "SUCCEEDED"])
+def test_batch_drains_a_finished_job_when_the_broker_refuses_running(
+    cloud: Cloud,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    final_state: str,
+):
+    from agcoord import overflow_gcp_batch as batch
+
+    recorder = StageRecorder(refuse_running=1000)
+    monkeypatch.setattr(batch, "report_stage", recorder)
+    # The second refusal is the last one allowed, and it comes once the job finished.
+    monkeypatch.setattr(batch, "LOST_CONTACT_CHECKS", 2)
+    cloud.answer("states", ["RUNNING", final_state])
+    cloud.state.joinpath("exit-code").write_text("3")
+    cloud.answer("logs", [[], [entry("a1", "late line one"), entry("a2", "late line two")], []])
+
+    rc = cloud.run_in_process(monkeypatch, batch, "pytest", "-q")
+    captured = capsys.readouterr()
+
+    assert captured.out == "late line one\nlate line two\n", captured.err
+    assert rc == 125, captured.err
+    assert "the broker did not accept that the job is running" in captured.err
+    assert "command-finished" not in recorder.reports
+    cloud.wait_for_gcloud("batch", "jobs", "delete")

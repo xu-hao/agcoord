@@ -1623,7 +1623,8 @@ not, the executor reports `command-finished` with that exit status before it dra
 remaining output, so the broker gives the drain its four-minute collection grace instead of
 stopping it at the pool's runtime bound (see [overflow claims](#overflow-claims)); the output is
 drained even when that report fails, and a job that ends without a verdict is drained before
-the executor exits without one. `agc overflow-ssh` also merges standard
+the executor exits without one. That includes a finished job whose `running` report the broker
+never accepted. `agc overflow-ssh` also merges standard
 error into standard output inside the container before streaming. The executor
 exits with the command's status. Operational failures or stops before the Batch job enters
 `RUNNING` (such as registry login, image push, `gcloud` submission, stops while `QUEUED` or
@@ -1841,7 +1842,8 @@ command printed as JSON is relayed as JSON. Reads page, catch up, report transie
 print a recovery `gcloud logging read` command exactly as for Batch, and once the execution
 finished with a command verdict the executor reports `command-finished` before draining the
 remaining output, so the drain runs under the broker's four-minute collection grace rather than
-the pool's runtime bound. The executor exits with the command's status. Pre-start failures or stops before the Cloud Run
+the pool's runtime bound. A finished execution is drained too when it ends without a verdict, or
+when the broker never accepted that it was running. The executor exits with the command's status. Pre-start failures or stops before the Cloud Run
 execution enters `RUNNING` (such as registry login, image push, job creation, `maxRetries`
 refusal, or `PENDING` failure/cancellation/stop) exit 123 so the job is requeued and counts
 toward the pool's pre-start circuit breaker. Once the execution has started, when Cloud Run ends

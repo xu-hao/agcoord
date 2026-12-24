@@ -482,7 +482,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
             stages.submitted()
             if observed in {"RUNNING", "SUCCEEDED"}:
                 started = True
-                stages.running()
+                try:
+                    stages.running()
+                except ExecutorLostContact:
+                    # A finished job still has output to drain, so its refusal waits for
+                    # the report made after follow_job returns.
+                    if observed not in FINISHED:
+                        raise
 
         state = follow_job(
             state=job.state,
@@ -506,14 +512,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 status = job.exit_status(started=started)
             else:
                 raise ExecutorError(f"the Cloud Run job ended as {state} without a verdict")
-        except ExecutorError as error:
-            verdict_error = error
-        if status is not None:
             # The verdict reaches the broker before the job's remaining output is drained,
             # so the drain runs under the broker's collection grace rather than the pool's
             # runtime bound.
             stages.running()
             report_stage("command-finished", _say, exit_status=status)
+        except ExecutorError as error:
+            verdict_error = error
         drain_job_output(
             relay=lambda req_timeout, deadline: job.relay_output(
                 timeout=req_timeout, deadline=deadline

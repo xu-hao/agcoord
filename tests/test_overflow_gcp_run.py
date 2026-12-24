@@ -849,3 +849,37 @@ def test_cloud_run_reports_its_verdict_before_draining_the_output(
     finished = events.index(("command-finished", 3))
     # The drain runs after the broker knows the verdict, under its collection grace.
     assert ("logging-read", None) in events[finished + 1 :]
+
+
+@pytest.mark.parametrize("final_state", ["FAILED", "SUCCEEDED"])
+def test_cloud_run_drains_a_finished_job_when_the_broker_refuses_running(
+    cloud: Cloud,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    final_state: str,
+):
+    from agcoord import overflow_gcp_run
+
+    reports: list[str] = []
+
+    def recorder(stage: str, say, *, exit_status: int | None = None) -> bool:
+        reports.append(stage)
+        return stage != "running"
+
+    monkeypatch.setattr(overflow_gcp_run, "report_stage", recorder)
+    # The second refusal is the last one allowed, and it comes once the execution finished.
+    monkeypatch.setattr(overflow_gcp_run, "LOST_CONTACT_CHECKS", 2)
+    cloud.answer("states", ["RUNNING", final_state])
+    cloud.state.joinpath("task-result.json").write_text(json.dumps({"exitCode": 3}))
+    cloud.answer(
+        "logs", [[], [entry("a1", "late line one", STDOUT), entry("a2", "late line two", STDOUT)], []]
+    )
+
+    rc = cloud.run_in_process(monkeypatch, overflow_gcp_run, "false")
+    captured = capsys.readouterr()
+
+    assert captured.out == "late line one\nlate line two\n", captured.err
+    assert rc == 125, captured.err
+    assert "the broker did not accept that the job is running" in captured.err
+    assert "command-finished" not in reports
+    cloud.wait_for_gcloud("run", "jobs", "delete")

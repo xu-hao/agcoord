@@ -929,7 +929,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     pass
             if observed in {"RUNNING", "SUCCEEDED"} and (not measured or preparation_ready is True):
                 started = True
-                stages.running()
+                try:
+                    stages.running()
+                except ExecutorLostContact:
+                    # A finished job still has output to drain, so its refusal waits for
+                    # the report that settle makes.
+                    if observed not in FINISHED:
+                        raise
 
         def settle(observed: str) -> None:
             """Decide the command's verdict once Batch finished the job, and report it.
