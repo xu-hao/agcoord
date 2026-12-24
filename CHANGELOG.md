@@ -5,6 +5,17 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Changed: adaptive land batch sizing now computes every power-of-two doubling threshold from the
+  exact deductive binary-splitting golden-ratio curve (`p < 1 - phi^(-2/B)`) using a Laplace-smoothed
+  failure-rate estimator (`(f + 1) / (n + 2)`) over the last 4096 gate-bearing `land` outcomes on
+  the repository (preserving cold-start `B = 4` for `< 4` outcomes), instead of three hardcoded
+  thresholds over 16 runs. `land_max_batch_size` in `config.json` removes its fixed `1024` upper
+  limit, accepts any positive signed 64-bit integer or explicit `null` for an unbounded ceiling
+  (bounded only by the adaptive curve and queue length), and continues to default to `8` when
+  omitted (`1` still disables batching). See
+  [batching and bisecting queued lands](docs/coordinator.md#batching-and-bisecting-queued-lands).
+  #674 — Adaptive golden-ratio doubling curve and unbounded ceiling for land batch sizing.
+
 ## 0.20.0 — 2026-12-24
 
 - **Upgrade:** crossing from 0.19.x to 0.20.0 crosses a release line, so upgrade the Python

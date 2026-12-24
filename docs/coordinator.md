@@ -254,9 +254,12 @@ cannot set this key.
 
 `land_gate_reuse_max_age` is a finite number of seconds from `0` to `2147483.647`, defaults to
 `3600`, and bounds how long a passed `full` receipt may stand in for a land gate; `0` refuses
-every reuse on that host even when a caller asks for one. `land_max_batch_size` is an integer from
-`1` to `1024`, defaults to `8`, and bounds the adaptive power-of-two batch size ceiling (`1`
-disables batch claiming so queued lands execute one at a time). `stop_grace` is a finite number of
+every reuse on that host even when a caller asks for one. `land_max_batch_size` is either a
+positive signed 64-bit integer (`>= 1`) or `null`, defaults to `8` when omitted, and bounds the
+adaptive power-of-two batch size ceiling: `1` disables batch claiming so queued lands execute one
+at a time, any larger integer clamps the ceiling to the largest power of two `<= land_max_batch_size`,
+and `null` removes the configured ceiling so batch size is bounded only by the adaptive failure-rate
+curve and ready queue length. `stop_grace` is a finite number of
 seconds from `0` to `2147483.647`, defaults to `600`, and bounds how long a gracefully stopping
 broker lets running jobs finish before it interrupts them; `0` interrupts them at once.
 `preempt_after` is a finite number of seconds from `0` to `2147483.647` and is how long the
@@ -3109,21 +3112,44 @@ waits for publishing and records its authoritative result.
 When an admitted `land` row starts while other queued `land` rows target the same repository,
 target branch, normalized gate command, compatible resource envelope, and
 [identical gate environment](#one-gate-environment-per-batch), the coordinator bounds the
-batch to an adaptive power-of-two size $B = 2^k$ (clamped by `land_max_batch_size`, default `8`)
-from the sliding window of the last 16 gate-bearing `land` outcomes on that `repository_id`
+batch to an adaptive power-of-two size $B = 2^k$ (clamped by `land_max_batch_size`, default `8`,
+or unbounded when `land_max_batch_size` is `null`)
+from the sliding window of the last 4096 gate-bearing `land` outcomes on that `repository_id`
 (`status = 'passed'`, plus `status = 'failed'` rows whose `failure_reason` is a genuine gate or
 claim-limit failure: `gate-failed`, `memory-oom`, or `overflow-runtime-exceeded`; pre-gate
 merge/preflight refusals such as `merge-error`, `stale-main`, `head-changed`, `pr-not-ready`, and
 `avoided-commit`, post-gate `publish-failed` errors, and infrastructure/host failures such as
 `resource-enforcement-failed`, `gate-tree-setup-failed`, `gate-tree-checkout-missing`,
 `batch-leader-failed`, or `interrupted` rows are excluded so they neither inflate $\hat{p}$ nor
-displace real gate runs):
-cold-start (`< 4` runs) uses $B = 4$; failure rate $\hat{p} < 0.11 \rightarrow B = 8$ (or the
-configured power-of-two ceiling); $0.11 \le \hat{p} < 0.21 \rightarrow B = 4$;
-$0.21 \le \hat{p} < 0.38 \rightarrow B = 2$; and $\hat{p} \ge 0.38 \rightarrow B = 1$ (falling back
-to sequential single-PR runs above Ungar's ~38.2% group-testing crossover until pass rate recovers).
-When $Q$ ready compatible `land` requests are available, the leader claims the largest power of two
-$\le \min(Q, B)$ (leaving trailing requests queued for the next batch):
+displace real gate runs).
+
+With fewer than 4 gate-bearing outcomes (`n < 4`), cold-start uses $B = 4$ (clamped by
+`land_max_batch_size`). Once `n >= 4`, the coordinator estimates the repository gate failure rate
+with Laplace smoothing $\hat{p} = (f + 1) / (n + 2)$ and selects the largest power-of-two batch
+size $B = 2^k$ on the exact deductive binary-splitting golden-ratio doubling curve
+(Sobel-Groll / Hwang / Ungar), where doubling from $B/2$ to $B$ reduces expected gate runs per PR
+iff $(1 - \hat{p})^{B/2} > 1 / \phi$ ($\phi = (1 + \sqrt{5}) / 2$), equivalently
+$\hat{p} < 1 - \phi^{-2/B}$ (falling back to $B = 1$ for $\hat{p} \ge 1 - 1/\phi \approx 0.381966$):
+
+| Batch $B$ | Exact doubling threshold $1 - \phi^{-2/B}$ | Clean streak (`f = 0`) to reach $B$ |
+| --- | --- | --- |
+| `2` | `0.381966` | — (cold-start starts at `4`) |
+| `4` | `0.213849` | `0/4` (`1/6 = 0.1667`, continuous with cold-start) |
+| `8` | `0.113348` | `0/7` (`1/9 = 0.1111`) |
+| `16` | `0.058378` | `0/16` (`1/18 = 0.0556`) |
+| `32` | `0.029628` | `0/32` (`1/34 = 0.0294`) |
+| `64` | `0.014925` | `0/66` (`1/68 = 0.0147`) |
+| `128` | `0.007491` | `0/132` (`1/134 = 0.0075`) |
+| `256` | `0.003752` | `0/265` (`1/267 = 0.0037`) |
+| `512` | `0.001878` | `0/531` (`1/533 = 0.0019`) |
+| `1024` | `0.000939` | `0/1063` (`1/1065 = 0.0009`) |
+| `2048` | `0.000470` | `0/2127` (`1/2129 = 0.0005`) |
+
+Because Laplace smoothing keeps $\hat{p} > 0$, short clean streaks remain at $B = 4$ without a
+discontinuous jump, longer clean streaks earn successive powers of two smoothly, and individual
+failures halve $B$ smoothly (for example `0/16 -> 16`, `1/16 -> 8`, `2/16 -> 4`, `3/16 -> 2`,
+`6/16 -> 1`). When $Q$ ready compatible `land` requests are available, the leader claims the
+largest power of two $\le \min(Q, B)$ (leaving trailing requests queued for the next batch):
 
 1. **Pre-claim screening and pre-gate assembly (`T_i = merge(T_{i-1}, P_i)`):**
    Starting from the fetched target `T_0`, the leader checks its own readiness, live
