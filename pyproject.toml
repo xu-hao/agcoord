@@ -197,6 +197,7 @@ inputs = [
 "tests/test_gate_tree.py" = { bundles = ["repository"] }
 "tests/test_gcp_fakes.py" = { bundles = ["overflow-stand-in"] }
 "tests/test_github_publish_retry.py" = { bundles = ["broker"] }
+"tests/test_host_preflight.py" = { bundles = ["broker"] }
 "tests/test_install_rust_toolchain.py" = { bundles = ["repository"] }
 "tests/test_land.py" = { bundles = ["broker"] }
 "tests/test_land_batch.py" = { bundles = ["broker"] }
@@ -246,6 +247,8 @@ inputs = [
 "tests/test_batch_screening.py::test_released_0171_client_with_host_gate_path" = { telescoped = false }
 "tests/test_batch_screening.py::test_offline_status_of_queued_land_before_upgrade" = { telescoped = false }
 "tests/test_broker_stop_cleanup.py::test_stopping_a_kill_mode_mixed_service_keeps_the_handed_off_cleanup" = { telescoped = false }
+# Needs nested Bubblewrap.
+"tests/test_host_preflight.py::test_local_image_land_host_preflight_isolation_batch_and_reuse_full" = { telescoped = false }
 # Needs systemd's credential socket.
 "tests/test_native_host_assets.py::test_native_user_service_passes_systemd_verification" = { telescoped = false }
 # Edit copies of checkout files, which the sandbox makes read-only.
