@@ -1286,3 +1286,68 @@ def test_host_preflight_cancel_race_between_poll_and_phase_or_reuse_reslices_cle
     assert client_reuse.finished == {"land-2": (130, "cancelled")}
     assert [s["outcome"] for s in client_reuse.steps] == ["cancelled"]
     assert client_reuse.set_slices == client_reuse.cleared == 1
+
+
+@pytest.mark.parametrize("gate_exit", [122, 123, 125])
+def test_follower_gate_non_verdict_keeps_rejected_leader_verdict_and_requeues_followers(
+    tmp_path: Path, gate_exit: int
+):
+    """A follower slice with no gate verdict leaves the hook-rejected leader's verdict alone.
+
+    Followers, both the one whose gate returned no verdict and the one never tried, are queued
+    again instead of inheriting the leader's `host-preflight-failed`.
+    """
+    state = tmp_path / "state"
+    broker = RunningCoordinator(state, capacities={"jobs": 2, "cpu": 2})
+    client = broker.start()
+    try:
+        repo_dir = tmp_path / "non-verdict"
+        remote, state_file, checkouts, _ = _setup_remote_and_worktrees(
+            repo_dir,
+            [
+                {"pr": 1, "base": "main", "branch": "feat/bad", "files": {"bad.txt": "1\n"}},
+                {"pr": 2, "base": "main", "branch": "feat/two", "files": {"two.txt": "2\n"}},
+                {"pr": 3, "base": "main", "branch": "feat/three", "files": {"three.txt": "3\n"}},
+            ],
+        )
+        bin_dir = _install_stateful_gh(repo_dir / "bin", remote, state_file, repo_dir / "gh.jsonl")
+        env = _env_with_gh(bin_dir, {"CI": "1"})
+        hook_cmd = _python(
+            "import sys; from pathlib import Path; sys.exit(7 if Path('bad.txt').exists() else 0)"
+        )
+        gate_cmd = _python(
+            """
+import sys
+from pathlib import Path
+marker = Path(sys.argv[1])
+if not marker.exists():
+    marker.touch()
+    sys.exit(int(sys.argv[2]))
+""",
+            repo_dir / "gate-ran",
+            str(gate_exit),
+        )
+
+        hold, release = _submit_hold(client, repo_dir, checkouts[1], "non-verdict")
+        runs = [
+            client.submit_land(
+                "github", pr, gate_cmd, checkout=str(checkouts[pr]), label=f"land #{pr}",
+                resources={"cpu": 1}, caller_pid=os.getpid(), environment=env,
+                gate_environment=["CI"], host_preflight_command=hook_cmd,
+            )
+            for pr in (1, 2, 3)
+        ]
+        release.touch()
+        _wait_terminal(client, hold, "passed")
+
+        leader = _wait_terminal(client, runs[0], "failed")
+        assert leader["failure_reason"] == "host-preflight-failed"
+        assert leader["exit_status"] == 7
+        for follower in runs[1:]:
+            row = _wait_terminal(client, follower, "passed")
+            assert row["failure_reason"] is None
+        landed = _git(remote, "ls-tree", "-r", "--name-only", "refs/heads/main").splitlines()
+        assert {"two.txt", "three.txt"} <= set(landed)
+        assert "bad.txt" not in landed
+    finally:
+        broker.stop()

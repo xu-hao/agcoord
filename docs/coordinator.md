@@ -3464,6 +3464,10 @@ During `agc land`:
   container gate time for the bad PR. Without attribution, the batch bisects normally into
   smaller slices without deductive tree skipping so each slice's live metadata and checkout are
   checked directly.
+  A leader rejected by the hook keeps `host-preflight-failed` and the hook's exit status even
+  if a later follower-only slice gets no verdict from the gate (`122`, `123`, or `125`).
+  Followers still unjudged when that leader exits are queued again; they never inherit its
+  verdict.
 
 ### Reusing a full receipt as the land gate
 

@@ -8812,6 +8812,9 @@ pub fn reconcile_batch_on_leader_exit(
     let leader_requeue = (leader.cancel_requested
         || matches!(leader_status, "cancelled" | "interrupted" | "requeued"))
         && !crate::claims::publication_authority(connection, leader)?;
+    // The hook's rejection is the leader's own. A follower still active behind it was never
+    // judged, even when an earlier member of the batch already published.
+    let leader_rejected = leader_failure_reason == Some(HOST_PREFLIGHT_FAILED);
     for (member_id, orig_checkout, orig_env) in entries {
         if member_id == leader.run_id {
             continue;
@@ -8840,7 +8843,9 @@ pub fn reconcile_batch_on_leader_exit(
             }
             continue;
         }
-        if leader_requeue && !member.cancel_requested {
+        if (leader_requeue || (leader_rejected && member.phase != "publishing"))
+            && !member.cancel_requested
+        {
             connection
                 .execute(
                     "UPDATE runs
@@ -8876,7 +8881,11 @@ pub fn reconcile_batch_on_leader_exit(
                 (
                     "failed",
                     leader_exit_status,
-                    Some(leader_failure_reason.unwrap_or("batch-leader-failed")),
+                    Some(
+                        leader_failure_reason
+                            .filter(|_| !leader_rejected)
+                            .unwrap_or("batch-leader-failed"),
+                    ),
                 )
             };
             match copy_leader_log_to_member(paths, &leader.run_id, &member) {

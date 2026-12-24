@@ -1811,7 +1811,14 @@ class _BatchRunner:
                 )
             except Exception:
                 pass
-            self.leader_outcome = (gate_status, gate_status, None)
+            # A leader the host preflight already rejected keeps that verdict when a
+            # follower-only slice ends without one. The broker queues the followers again.
+            if not (
+                self.leader_outcome is not None
+                and self.leader_outcome[2] == HOST_PREFLIGHT_FAILED
+                and all(not member.is_leader for member, _tree in merged)
+            ):
+                self.leader_outcome = (gate_status, gate_status, None)
             self.batch_aborted = True
             return False
 
