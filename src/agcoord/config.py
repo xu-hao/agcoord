@@ -9,7 +9,7 @@ types; capacity semantics stay in :mod:`agcoord.queue`, binding semantics in
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import json
 import math
@@ -23,6 +23,8 @@ MAX_DATABASE_TIMEOUT = 2_147_483.647
 DEFAULT_LAND_MAX_BATCH_SIZE = 8
 MAX_LAND_MAX_BATCH_SIZE = (1 << 63) - 1
 DEFAULT_NATIVE_BROKER_PATH = "/usr/libexec/agcoord/agcoord-broker"
+#: The longest runtime limit a submission or a configuration may name, in seconds.
+LONGEST_RUNTIME = 2_147_483_647
 _CAPABILITY_NAME = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}$")
 _CONFIG_KEYS = frozenset(
     {
@@ -36,6 +38,7 @@ _CONFIG_KEYS = frozenset(
         "land_max_batch_size",
         "stop_grace",
         "preempt_after",
+        "max_runtime",
         "native_broker",
         "overflow_pools",
     }
@@ -71,6 +74,8 @@ class BrokerConfig:
     capabilities: tuple[str, ...] = ()
     land_max_batch_size: int | None = DEFAULT_LAND_MAX_BATCH_SIZE
     preempt_after: float | None = None
+    #: The host's default runtime limits in seconds, by `agcoord.toml` section.
+    max_runtime: Mapping[str, int] = field(default_factory=dict)
 
 
 def config_path(state_dir: str | os.PathLike[str]) -> Path:
@@ -133,6 +138,7 @@ def parse_broker_config(
     land_max_batch_size = _land_max_batch_size(document, source=source)
     stop_grace = _stop_grace(document, source=source)
     preempt_after = _preempt_after(document, source=source)
+    max_runtime = _max_runtime(document, source=source)
     native_broker = _native_broker_section(document, source=source)
     overflow_pools = _overflow_pools_section(document, source=source)
     cgroup_root = document.get("cgroup_root")
@@ -155,6 +161,7 @@ def parse_broker_config(
         capabilities=capabilities,
         land_max_batch_size=land_max_batch_size,
         preempt_after=preempt_after,
+        max_runtime=max_runtime,
     )
 
 
@@ -366,6 +373,36 @@ def _preempt_after(
 ) -> float | None:
     """How long the oldest starving row waits, since it last entered the queue, to preempt."""
     return _nonnegative_seconds(document, "preempt_after", source=source)
+
+
+def _max_runtime(
+    document: Mapping[str, Any],
+    *,
+    source: str | os.PathLike[str],
+) -> Mapping[str, int]:
+    """How long a job may run on this machine unless its submission says otherwise."""
+    section = _section(document, "max_runtime", source=source) or {}
+    unknown = sorted(set(section) - {"run", "gate"})
+    if unknown:
+        raise BrokerConfigError(
+            f"broker configuration {source} max_runtime has unknown keys: {', '.join(unknown)}"
+        )
+    for name, value in section.items():
+        if not valid_max_runtime(value):
+            raise BrokerConfigError(
+                f"broker configuration {source} max_runtime.{name} must be "
+                f"whole seconds from 1 to {LONGEST_RUNTIME}"
+            )
+    return dict(section)
+
+
+def valid_max_runtime(value: object) -> bool:
+    """Whether ``value`` is a runtime limit: whole seconds that the broker can count."""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= LONGEST_RUNTIME
+    )
 
 
 def _nonnegative_seconds(

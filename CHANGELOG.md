@@ -5,14 +5,46 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
-- Changed: adaptive land batch sizing now computes every power-of-two doubling threshold from the
-  exact deductive binary-splitting golden-ratio curve (`p < 1 - phi^(-2/B)`) using a Laplace-smoothed
-  failure-rate estimator (`(f + 1) / (n + 2)`) over the last 4096 gate-bearing `land` outcomes on
-  the repository (preserving cold-start `B = 4` for `< 4` outcomes), instead of three hardcoded
-  thresholds over 16 runs. `land_max_batch_size` in `config.json` removes its fixed `1024` upper
-  limit, accepts any positive signed 64-bit integer or explicit `null` for an unbounded ceiling
-  (bounded only by the adaptive curve and queue length), and continues to default to `8` when
-  omitted (`1` still disables batching). See
+- **Changed:** every `check`, `full`, and `land` that runs on this machine now has a time limit, so
+  a command that hangs can no longer hold its worktree, its claims, and its repository's lands for
+  good. The default is one hour (`3600` seconds) for a check and three hours (`10800` seconds) for
+  a full gate or a land. The broker stops the whole process group of a job that reaches its limit,
+  releases its claims, and ends it `failed` with exit status `124` and the new
+  `failure_reason=runtime-exceeded`. **Raise the limit before upgrading if you have longer jobs:**
+  pass `--max-runtime SECONDS` to `agc run`, `agc full`, or `agc land`, set `max_runtime` in
+  `[run]` or `[gate]` of `agcoord.toml`, or set `"max_runtime": {"run": …, "gate": …}` in the
+  host's `config.json`. Earlier clients refuse either file with the new key, and earlier brokers
+  refuse such a `config.json`, so add it after upgrading them. A land that is publishing is never stopped, each gate of a land batch has
+  the whole limit, and a job in an overflow pool still follows the pool's `max_runtime`. Existing
+  spools upgrade in place, and their live jobs get the host's defaults. See
+  [maximum runtime on this machine](docs/coordinator.md#maximum-runtime-on-this-machine).
+  #671 — Give jobs on this machine a time limit.
+- New: `agc list` shows a running job that has written no output for ten minutes or longer as
+  `running (no output for 12m)`, `agc show` says so in its status line, and `agc tui` marks it
+  `running !`. The new `output_age_seconds` field in the JSON output has the time for every running
+  job, and `max_runtime` its time limit.
+  #671 — Point out running jobs that have gone silent.
+- Fixed: a land whose own worktree is still busy with a check or a full gate no longer holds up the
+  repository's other lands. Later lands of other worktrees and branches pass it; it keeps its place
+  and is the next land once its worktree is free. See
+  [lands and busy worktrees](docs/coordinator.md#lands-and-busy-worktrees).
+  #671 — Let lands pass one that waits only for its own worktree.
+- Changed: adaptive land batch sizing now picks each power-of-two batch size from the exact
+  deductive binary-splitting golden-ratio curve (double from `B/2` to `B` while
+  `p < 1 - phi^(-2/B)`), instead of three hardcoded failure-rate cutoffs over the last 16 runs. The
+  failure rate is a multi-horizon estimate over the repository's gate-bearing `land` outcomes in
+  submission order: the largest of `1 / (max(4, s) + 2)` for the current clean streak `s` and
+  `(j + 1) / (max(4, d_j) + 2)` for the `j`-th most recent gate failure at age `d_j` within the last
+  4096 outcomes. One gate failure after any clean streak drops `B` to `2` at once, a second within
+  four outcomes drops it to `1`, and clean streaks double `B` again (`16` clean outcomes earn `16`,
+  `4256` earn `4096`, and so on, without an upper bound). Fewer than four outcomes still use
+  `B = 4`, and a `runtime-exceeded` gate counts as a gate failure. `land_max_batch_size` in
+  `config.json` no longer stops at `1024`: it accepts any positive signed 64-bit integer, or `null`
+  for no configured ceiling (batches are then bounded only by the curve and the queue), still
+  defaults to `8`, and `1` still disables batching. Earlier brokers and clients refuse `null` and
+  values above `1024`, so set them only after upgrading both. In the Python API,
+  `BrokerConfig.land_max_batch_size` is now `8` when the key is omitted and `None` only for an
+  explicit `null`. See
   [batching and bisecting queued lands](docs/coordinator.md#batching-and-bisecting-queued-lands).
   #674 — Adaptive golden-ratio doubling curve and unbounded ceiling for land batch sizing.
 

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 
 import pytest
 
-from conftest import caller_environment, wait_for
+from conftest import HANG_GUARD, caller_environment, wait_for
 
 GIT = shutil.which("git") or "git"
 
@@ -354,6 +356,11 @@ def _env_with_gh(bin_dir: Path, extra: dict[str, str] | None = None) -> dict[str
 
 
 def _submit_hold(client, tmp_path: Path, checkout: Path, suffix: str) -> tuple[str, Path]:
+    """Keep every later land queued until the release file exists.
+
+    The check claims the whole ``jobs`` capacity: a check that only runs in one land's worktree
+    would let the lands of other worktrees pass that land.
+    """
     entered = tmp_path / f"hold-entered-{suffix}"
     release = tmp_path / f"hold-release-{suffix}"
     hold_id = client.submit(
@@ -371,7 +378,8 @@ while not Path(sys.argv[2]).exists():
         kind="check",
         checkout=str(checkout),
         label=f"hold {suffix}",
-        resources={"jobs": 1},
+        resources={"jobs": client.snapshot()["capacities"]["jobs"]},
+        preempt=False,
         caller_pid=os.getpid(),
         environment=caller_environment(),
     )
@@ -1741,8 +1749,40 @@ def test_land_batch_ignores_merge_error_failures_in_adaptive_window(
     assert row9["batch"]["max_batch_size"] == 4
 
 
-def test_land_batch_unbounded_config_and_large_max_batch_rendering(tmp_path: Path):
-    """Unbounded land_max_batch_size (null) and > 1024 ceilings work through broker, CLI, and TUI."""
+def _clone_terminal_land(state_dir: Path, template: str, copies: int) -> None:
+    """Record ``copies`` more finished lands exactly like ``template``, after it."""
+    with closing(sqlite3.connect(state_dir / "queue.sqlite3", timeout=HANG_GUARD)) as db:
+        columns = ", ".join(
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM pragma_table_info('runs') "
+                "WHERE name NOT IN ('sequence', 'run_id') ORDER BY cid"
+            )
+        )
+        db.execute("BEGIN IMMEDIATE")
+        for index in range(copies):
+            run_id = f"{template}-copy-{index}"
+            db.execute(
+                f"INSERT INTO runs (run_id, {columns}) SELECT ?, {columns} FROM runs WHERE run_id = ?",
+                (run_id, template),
+            )
+            db.execute(
+                "INSERT INTO run_claims (run_id, decision_json) "
+                "SELECT ?, decision_json FROM run_claims WHERE run_id = ?",
+                (run_id, template),
+            )
+            db.execute(
+                "INSERT INTO run_placement_scopes "
+                "(run_id, allowed_runtimes_json, required_capabilities_json) "
+                "SELECT ?, allowed_runtimes_json, required_capabilities_json "
+                "FROM run_placement_scopes WHERE run_id = ?",
+                (run_id, template),
+            )
+        db.commit()
+
+
+def test_land_batch_unbounded_config_claims_more_than_eight_after_a_clean_streak(tmp_path: Path):
+    """With ``land_max_batch_size: null``, 16 clean gate outcomes earn a batch of 16 lands."""
     from agcoord.queue import format_batch_history
     from agcoord.tui import _compact_batch_detail
     from conftest import RunningCoordinator, write_broker_config
@@ -1753,35 +1793,43 @@ def test_land_batch_unbounded_config_and_large_max_batch_rendering(tmp_path: Pat
     client = broker.start()
     try:
         repo_dir = tmp_path / "unbounded-repo"
+        prs = range(1, 18)
         remote, state_file, checkouts, _ = _setup_remote_and_worktrees(
             repo_dir,
             [
                 {"pr": pr, "base": "main", "branch": f"feat/p{pr}", "files": {f"p{pr}.txt": f"{pr}\n"}}
-                for pr in (1, 2)
+                for pr in prs
             ],
         )
         bin_dir = _install_stateful_gh(repo_dir / "bin", remote, state_file, repo_dir / "gh.jsonl")
         env = _env_with_gh(bin_dir)
         gate = _python("import sys; sys.exit(0)")
 
-        hold, release = _submit_hold(client, repo_dir, checkouts[1], "unbounded")
-        r1 = client.submit_land(
+        # One real clean land, recorded 16 times: a clean streak of 16 -> p_hat = 1/18 -> B = 16.
+        first = client.submit_land(
             "github", 1, gate, checkout=str(checkouts[1]),
-            label="land #1 unbounded",
+            label="land #1 clean history",
             resources={"jobs": 1}, caller_pid=os.getpid(), environment=env,
         )
-        r2 = client.submit_land(
-            "github", 2, gate, checkout=str(checkouts[2]),
-            label="land #2 unbounded",
-            resources={"jobs": 1}, caller_pid=os.getpid(), environment=env,
-        )
+        _wait_terminal(client, first, "passed")
+        _clone_terminal_land(state_dir, first, 15)
+
+        hold, release = _submit_hold(client, repo_dir, checkouts[2], "unbounded")
+        ids = {
+            pr: client.submit_land(
+                "github", pr, gate, checkout=str(checkouts[pr]),
+                label=f"land #{pr} unbounded",
+                resources={"jobs": 1}, caller_pid=os.getpid(), environment=env,
+            )
+            for pr in prs[1:]
+        }
         release.touch()
         _wait_terminal(client, hold, "passed")
-        row1 = _wait_terminal(client, r1, "passed")
-        row2 = _wait_terminal(client, r2, "passed")
-        assert row1["batch"] is not None
-        assert row2["batch"] is not None
-        assert row1["batch"]["max_batch_size"] == 4
+        rows = {pr: _wait_terminal(client, run_id, "passed") for pr, run_id in ids.items()}
+        batch = rows[2]["batch"]
+        assert batch is not None
+        assert batch["max_batch_size"] == 16
+        assert [member["run_id"] for member in batch["members"]] == list(ids.values())
     finally:
         broker.stop()
 

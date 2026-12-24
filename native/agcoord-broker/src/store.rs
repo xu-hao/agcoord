@@ -33,6 +33,8 @@ const DEFAULT_LAND_MAX_BATCH_SIZE: u64 = 8;
 /// Largest power of two representable as a positive SQLite `INTEGER` (`i64`).
 const MAX_SAFE_LAND_BATCH_POWER_OF_TWO: u64 = 1_u64 << 62;
 const LAND_BATCH_HISTORY_WINDOW: usize = 4096;
+/// Most gate-bearing outcomes one estimate reads while counting a clean streak past the window.
+const LAND_BATCH_MAX_STREAK_SCAN: u64 = 1 << 24;
 const LAND_BATCH_COLD_START_MIN_RUNS: usize = 4;
 const BATCH_LOG_UNAVAILABLE: &str = "broker-batch-log-unavailable";
 const STOP_GRACE: Duration = Duration::from_secs(600);
@@ -179,7 +181,8 @@ CREATE TABLE runs (
     cancel_requested_at TEXT,
     cancellation_reason TEXT,
     promoted_at TEXT,
-    promoted_seq INTEGER
+    promoted_seq INTEGER,
+    max_runtime INTEGER
 );
 CREATE INDEX runs_status_sequence ON runs(status, sequence);
 CREATE INDEX runs_repository_sequence ON runs(repository_id, sequence);
@@ -383,6 +386,8 @@ pub struct SubmitRequest {
     pub command: Vec<String>,
     pub environment: BTreeMap<String, String>,
     pub local_image: bool,
+    /// How long the job may run on this machine, in seconds; `None` only for a merge.
+    pub max_runtime: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -831,6 +836,9 @@ pub struct RunRecord {
     pub promoted_at: Option<String>,
     /// The rank among promoted rows, in the order they were promoted.
     pub promoted_seq: Option<i64>,
+    /// How long the job may run on this machine, in seconds.  A merge has no limit, nor does
+    /// a finished row that an earlier release wrote.
+    pub max_runtime: Option<u64>,
 }
 
 impl RunRecord {
@@ -1065,6 +1073,7 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
         "land_max_batch_size",
         "stop_grace",
         "preempt_after",
+        "max_runtime",
         "native_broker",
         "overflow_pools",
     ];
@@ -1224,6 +1233,7 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
             "preempt_after must be a finite number of seconds from 0 to 2147483.647",
         ));
     }
+    crate::runtime_limit::parse_defaults(object.get(crate::runtime_limit::COLUMN))?;
     crate::overflow::parse_capabilities_field(object.get("capabilities"), "broker configuration")?;
     let Some(value) = object.get("database_timeout") else {
         return Ok(DATABASE_TIMEOUT);
@@ -1471,50 +1481,107 @@ pub fn adaptive_batch_size_for_failure_rate(p_hat: f64) -> u64 {
     batch
 }
 
+/// Leading clean gate-bearing outcomes needed before the estimator can reach `ceiling`, with
+/// margin: a clean streak `s` earns `B` once `1 / (s + 2) < 1 - phi^(-2/B)`, i.e. near
+/// `s = B / (2 ln phi) ~= 1.04 B`.
+fn land_batch_streak_scan_limit(ceiling: u64) -> u64 {
+    ceiling
+        .saturating_add(ceiling / 8)
+        .saturating_add(16)
+        .min(LAND_BATCH_MAX_STREAK_SCAN)
+}
+
+/// Multi-horizon suffix-max failure-rate estimate over gate-bearing outcomes, newest first.
+///
+/// `streak` is the count of leading passes and `failure_ages` the 1-indexed ages of the
+/// failures within the lookback window, ascending:
+/// `p_hat = max(1 / (max(4, s) + 2), max_j (j + 1) / (max(4, d_j) + 2))`.
+fn land_batch_failure_estimate(streak: u64, failure_ages: &[u64]) -> f64 {
+    let floor = LAND_BATCH_COLD_START_MIN_RUNS as u64;
+    let mut p_hat = 1.0 / (streak.max(floor) as f64 + 2.0);
+    for (index, age) in failure_ages.iter().enumerate() {
+        let suffix = (index as f64 + 2.0) / ((*age).max(floor) as f64 + 2.0);
+        p_hat = p_hat.max(suffix);
+    }
+    p_hat
+}
+
+/// The adaptive power-of-two batch ceiling for one repository's next land batch.
+///
+/// `demand` is how many lands the caller could batch at most (the leader plus its candidates);
+/// it only bounds how far a clean streak is counted beyond the lookback window, so it never
+/// lowers the result below what that many lands could use.
 pub fn compute_adaptive_land_batch_size(
     paths: &Paths,
     connection: &Connection,
     repository_id: &str,
+    demand: Option<u64>,
 ) -> Result<u64> {
     let cap_b = configured_land_max_batch_size(paths)?.map(largest_power_of_two_le);
     if cap_b == Some(1) {
         return Ok(1);
     }
+    let ceiling = cap_b
+        .unwrap_or(MAX_SAFE_LAND_BATCH_POWER_OF_TWO)
+        .min(demand.map_or(MAX_SAFE_LAND_BATCH_POWER_OF_TWO, largest_power_of_two_le));
+    let window = LAND_BATCH_HISTORY_WINDOW as u64;
+    // A window of clean outcomes already earns 2048; count further only when more could be used.
+    let scan_limit = if ceiling > 2048 {
+        window.max(land_batch_streak_scan_limit(ceiling))
+    } else {
+        window
+    };
     // Count only genuine gate outcomes so pre-gate merge/preflight refusals,
     // post-gate publication failures, and infrastructure/host failures do not
     // distort the group-testing failure rate or displace real gate runs.
-    let (total, failed): (i64, i64) = connection
-        .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
-             FROM (
-                 SELECT status FROM runs
-                 WHERE kind = 'land'
-                   AND repository_id = ?1
-                   AND (
-                       status = 'passed'
-                       OR (
-                           status = 'failed'
-                           AND failure_reason IN (
-                               'gate-failed',
-                               'memory-oom',
-                               'overflow-runtime-exceeded'
-                           )
+    let mut statement = connection
+        .prepare(
+            "SELECT status FROM runs
+             WHERE kind = 'land'
+               AND repository_id = ?1
+               AND (
+                   status = 'passed'
+                   OR (
+                       status = 'failed'
+                       AND failure_reason IN (
+                           'gate-failed',
+                           'memory-oom',
+                           'runtime-exceeded',
+                           'overflow-runtime-exceeded'
                        )
                    )
-                 ORDER BY sequence DESC
-                 LIMIT ?2
-             )",
-            params![repository_id, LAND_BATCH_HISTORY_WINDOW as i64],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+               )
+             ORDER BY sequence DESC
+             LIMIT ?2",
         )
         .map_err(map_database_error)?;
-    let total = total.max(0) as u64;
-    let failed = failed.max(0) as u64;
+    let scan_limit_i64 = i64::try_from(scan_limit).unwrap_or(i64::MAX);
+    let mut rows = statement
+        .query(params![repository_id, scan_limit_i64])
+        .map_err(map_database_error)?;
+    let mut total = 0_u64;
+    let mut streak = 0_u64;
+    let mut failure_ages = Vec::new();
+    while let Some(row) = rows.next().map_err(map_database_error)? {
+        let status: String = row.get(0).map_err(map_database_error)?;
+        let passed = status == "passed";
+        if total >= window && (!passed || !failure_ages.is_empty()) {
+            // Beyond the window only the leading clean streak matters, and it has ended.
+            break;
+        }
+        total += 1;
+        if passed {
+            if failure_ages.is_empty() {
+                streak += 1;
+            }
+        } else {
+            failure_ages.push(total);
+        }
+    }
     let raw_b = if total < LAND_BATCH_COLD_START_MIN_RUNS as u64 {
         4
     } else {
-        let p_hat = (failed as f64 + 1.0) / (total as f64 + 2.0);
-        adaptive_batch_size_for_failure_rate(p_hat)
+        adaptive_batch_size_for_failure_rate(land_batch_failure_estimate(streak, &failure_ages))
     };
     let bounded = match cap_b {
         Some(cap) => raw_b.min(cap),
@@ -2196,6 +2263,11 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
     crate::overflow::record_missing_placement_scopes(&connection)?;
     ensure_snapshot_indexes(&connection)?;
     ensure_promotion_schema(&connection)?;
+    crate::runtime_limit::ensure_schema(&connection)?;
+    crate::runtime_limit::adopt_unlimited(
+        &connection,
+        crate::runtime_limit::configured_defaults(paths)?,
+    )?;
     connection
         .pragma_update(None, "journal_mode", "WAL")
         .map_err(map_database_error)?;
@@ -2259,6 +2331,7 @@ pub fn open_protocol5(paths: &Paths) -> Result<Connection> {
     crate::claims::ensure_schema(&connection)?;
     crate::overflow::ensure_stage_columns(&connection)?;
     ensure_promotion_schema(&connection)?;
+    crate::runtime_limit::ensure_schema(&connection)?;
     maintenance_record(&connection)?;
     Ok(connection)
 }
@@ -2702,6 +2775,12 @@ fn run_from_row(row: &Row<'_>) -> Result<RunRecord> {
         promoted_seq: match row.get("promoted_seq") {
             Err(rusqlite::Error::InvalidColumnName(_)) => None,
             result => result.map_err(map_database_error)?,
+        },
+        max_runtime: match row.get::<_, Option<i64>>(crate::runtime_limit::COLUMN) {
+            Err(rusqlite::Error::InvalidColumnName(_)) => None,
+            result => result
+                .map_err(map_database_error)?
+                .and_then(|seconds| u64::try_from(seconds).ok()),
         },
     })
 }
@@ -3168,6 +3247,10 @@ fn reported_blockers(
 /// queued behind the row it serves also waits if admitting it would leave that row unable
 /// to fit once the victims are gone, so the capacity they release reaches that row instead
 /// of a later one.
+///
+/// Barriers of one repository start in queue order, with one exception: a barrier does not
+/// wait for an earlier one that waits only for running jobs of its own worktree.  The earlier
+/// one keeps its place, so it goes next once those jobs end.
 #[allow(clippy::too_many_arguments)]
 pub fn local_blockers(
     run: &RunRecord,
@@ -3180,23 +3263,77 @@ pub fn local_blockers(
     local_images: &LocalImageState,
     hold: Option<&crate::preempt::Hold>,
 ) -> Vec<String> {
-    let mut reasons = row_blockers(
-        run,
-        active,
-        queued,
-        local_runtime,
-        used,
-        placed,
-        batch_followers,
-        local_images,
-    );
-    if run.status == "queued"
-        && let Some(hold) = hold
-        && hold.holds(run, used, &local_runtime.capacities)
-    {
-        reasons.push(format!("preemption:{}", hold.run_id));
+    if run.status != "queued" {
+        return Vec::new();
     }
-    reasons
+    let same_active: Vec<_> = active
+        .iter()
+        .filter(|candidate| candidate.repository_id == run.repository_id)
+        .collect();
+    let mut earlier: Vec<_> = queued
+        .iter()
+        .filter(|candidate| {
+            candidate.repository_id == run.repository_id
+                && candidate.queue_order() < run.queue_order()
+        })
+        .collect();
+    let blockers = |run: &RunRecord,
+                    same_active: &[&RunRecord],
+                    earlier: &[&RunRecord],
+                    used: &BTreeMap<String, u64>| {
+        row_blockers(
+            run,
+            same_active,
+            earlier,
+            local_runtime,
+            used,
+            placed,
+            batch_followers,
+            local_images,
+            hold,
+        )
+    };
+    if run.barrier {
+        // Whether `barrier` could start now if the running jobs of its worktree were gone.
+        // `ahead` holds the rows before it, without the barriers already passed.
+        let waits_only_for_its_worktree = |barrier: &RunRecord, ahead: &[&RunRecord]| {
+            let (own, others): (Vec<&RunRecord>, Vec<&RunRecord>) = same_active
+                .iter()
+                .partition(|candidate| candidate.worktree_id == barrier.worktree_id);
+            if own.is_empty() || own.iter().any(|candidate| candidate.barrier) {
+                return false;
+            }
+            let mut left = used.clone();
+            for candidate in own {
+                if placed.contains_key(&candidate.run_id) {
+                    continue;
+                }
+                for (name, units) in &candidate.resources {
+                    if let Some(held) = left.get_mut(name) {
+                        *held = held.saturating_sub(*units);
+                    }
+                }
+            }
+            blockers(barrier, &others, ahead, &left).is_empty()
+        };
+        // Passing one barrier never frees this row from another that does hold the lane, so
+        // the first one that is not passed ends the search.
+        let mut ahead = Vec::with_capacity(earlier.len());
+        let mut passing = true;
+        for candidate in earlier {
+            if passing && candidate.barrier {
+                passing = candidate.worktree_id != run.worktree_id
+                    && candidate.branch != run.branch
+                    && waits_only_for_its_worktree(candidate, &ahead);
+                if passing {
+                    continue;
+                }
+            }
+            ahead.push(candidate);
+        }
+        earlier = ahead;
+    }
+    blockers(run, &same_active, &earlier, used)
 }
 
 /// The first queued row that fits this machine when idle and lacks only local capacity:
@@ -3235,7 +3372,7 @@ pub fn starving_row<'a>(
         .filter(|candidate| {
             // A row that also waits on its repository, barrier, worktree, or local-image
             // preparation could not start even with the capacity, so it preempts nothing.
-            let reasons = row_blockers(
+            let reasons = local_blockers(
                 candidate,
                 active,
                 queued,
@@ -3244,39 +3381,28 @@ pub fn starving_row<'a>(
                 placed,
                 batch_followers,
                 local_images,
+                None,
             );
             !reasons.is_empty() && reasons.iter().all(|reason| reason.starts_with("resource:"))
         })
         .min_by_key(|candidate| candidate.queue_order())
 }
 
-/// The repository, local-image preparation, runtime, capability, and local-resource
-/// blockers of one queued row.
+/// The repository, local-image preparation, runtime, capability, local-resource, and
+/// preemption blockers of one queued row, given its repository's running rows and the queued
+/// rows of that repository it stands behind.
 #[allow(clippy::too_many_arguments)]
 fn row_blockers(
     run: &RunRecord,
-    active: &[RunRecord],
-    queued: &[RunRecord],
+    same_active: &[&RunRecord],
+    earlier: &[&RunRecord],
     local_runtime: &crate::overflow::Runtime,
     used: &BTreeMap<String, u64>,
     placed: &BTreeMap<String, String>,
     batch_followers: &BTreeMap<String, String>,
     local_images: &LocalImageState,
+    hold: Option<&crate::preempt::Hold>,
 ) -> Vec<String> {
-    if run.status != "queued" {
-        return Vec::new();
-    }
-    let same_active: Vec<_> = active
-        .iter()
-        .filter(|candidate| candidate.repository_id == run.repository_id)
-        .collect();
-    let earlier: Vec<_> = queued
-        .iter()
-        .filter(|candidate| {
-            candidate.repository_id == run.repository_id
-                && candidate.queue_order() < run.queue_order()
-        })
-        .collect();
     let mut reasons = Vec::new();
     // Exact-head gates for a branch share a coordinator-owned checkout.  Reserve it
     // from admission through completion, including while the launcher prepares it.
@@ -3366,6 +3492,11 @@ fn row_blockers(
             reasons.push(format!("resource:{name}"));
         }
     }
+    if let Some(hold) = hold
+        && hold.holds(run, used, capacities)
+    {
+        reasons.push(format!("preemption:{}", hold.run_id));
+    }
     reasons
 }
 
@@ -3431,6 +3562,8 @@ pub fn public_run(
         "log_bytes": log_bytes(paths, &run.run_id),
         "position": position,
     });
+    result["max_runtime"] = json!(run.max_runtime);
+    result["output_age_seconds"] = Value::Null;
     result["claim_identity"] = claims["identity"].clone();
     result["submitted_resources"] = claims["submitted"].clone();
     result["learned_resources"] = claims["learned"].clone();
@@ -3740,6 +3873,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
     )?
     .with_capabilities(local_image_capabilities.clone());
     let mut batch_cache: BTreeMap<i64, (String, Value)> = BTreeMap::new();
+    let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
     let mut active_public = Vec::with_capacity(active.len());
     for run in &active {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
@@ -3758,9 +3892,15 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
         row["memory_learning"] =
             crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
+        row["output_age_seconds"] = json!(output_age(
+            &connection,
+            paths,
+            run,
+            &batch_followers,
+            &overflow_clock
+        )?);
         active_public.push(row);
     }
-    let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
     let mut queued_public = Vec::with_capacity(queued.len());
     for (index, run) in queued.iter().enumerate() {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
@@ -3963,6 +4103,13 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
     result["not_batched"] = batch_wait::reason(connection, &run)?;
     result["batch_slice"] = batch_slice(connection, &run.run_id)?;
     result["overflow_stages"] = crate::overflow::stages_of(connection, &run)?;
+    result["output_age_seconds"] = json!(output_age(
+        connection,
+        paths,
+        &run,
+        &batch_followers,
+        &overflow_clock
+    )?);
     Ok(result)
 }
 
@@ -4015,6 +4162,42 @@ fn log_bytes(paths: &Paths, run_id: &str) -> u64 {
     fs::metadata(paths.logs.join(format!("{run_id}.log")))
         .map(|metadata| metadata.len())
         .unwrap_or(0)
+}
+
+/// How many whole seconds a running job has written no output, or `None` for any other row.
+///
+/// The log's modification time says when output last arrived.  An attempt that has written
+/// nothing yet counts from its start, because the log may hold an earlier attempt's output.
+/// The leader of a land batch runs the gate for every follower, so a follower reports the
+/// leader's log.
+fn output_age(
+    connection: &Connection,
+    paths: &Paths,
+    run: &RunRecord,
+    batch_followers: &BTreeMap<String, String>,
+    at: &str,
+) -> Result<Option<u64>> {
+    if run.status != "running" {
+        return Ok(None);
+    }
+    let writer = batch_followers.get(&run.run_id).unwrap_or(&run.run_id);
+    let written = fs::metadata(paths.logs.join(format!("{writer}.log")))
+        .ok()
+        .filter(|metadata| metadata.len() > 0)
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_secs_f64());
+    // 2440587.5 is the Julian day of the Unix epoch.
+    let age: Option<i64> = connection
+        .query_row(
+            "SELECT CAST((julianday(?1) - MAX(
+                 julianday(?2), COALESCE(?3 / 86400.0 + 2440587.5, 0)
+             )) * 86400.0 AS INTEGER)",
+            params![at, run.started_at, written],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    Ok(age.map(|age| age.max(0) as u64))
 }
 
 /// What a blocking `wait` waits for, from the run's last `status` object its caller saw.
@@ -4933,6 +5116,12 @@ fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<(
             "publication metadata does not match the run kind",
         ));
     }
+    if request.max_runtime.is_some() == (request.kind == "merge") {
+        return Err(AppError::new(
+            "broker-submission-invalid",
+            "a check, a full gate, and a land have a maximum runtime, and a merge has none",
+        ));
+    }
     if request.kind != "merge" && request.gate_run_id.is_some() {
         return Err(AppError::new(
             "broker-submission-invalid",
@@ -5276,10 +5465,10 @@ fn insert_request(
                 worktree_id, checkout, branch, head_sha, barrier, resources_json,
                 resource_contract_json, resource_receipt_json, resource_state_json,
                 gate_run_id, publication_adapter, publication_request, caller_pid,
-                command_json, environment_json, created_at
+                command_json, environment_json, created_at, max_runtime
              ) VALUES (
                 ?1, 'queued', ?2, 'queued', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, '{}', ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                ?11, ?12, ?13, ?14, '{}', ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
              )",
             params![
                 request.run_id,
@@ -5306,6 +5495,7 @@ fn insert_request(
                 serde_json::to_string(&request.command).unwrap(),
                 serde_json::to_string(&request.environment).unwrap(),
                 timestamp,
+                request.max_runtime.map(|seconds| seconds as i64),
             ],
         )
         .map_err(map_database_error)?;
@@ -5644,20 +5834,22 @@ pub fn cancel(
     if run.status == "queued" {
         cancel_queued_run(&connection, run_id, &timestamp)?;
     } else {
-        // A preemption or pre-start overflow timeout may already be stopping this row.
+        // A preemption, a runtime limit, or a pre-start overflow timeout may already be
+        // stopping this row.
         // Its caller's cancellation wins: the row ends cancelled instead of returning to
         // the queue.
         connection
             .execute(
                 "UPDATE runs SET cancel_requested = 1, cancel_requested_at = ?1,
-                     failure_reason = CASE WHEN failure_reason IN (?2, ?3, ?4) THEN NULL
+                     failure_reason = CASE WHEN failure_reason IN (?2, ?3, ?4, ?5) THEN NULL
                                            ELSE failure_reason END
-                 WHERE run_id = ?5",
+                 WHERE run_id = ?6",
                 params![
                     timestamp,
                     crate::preempt::PREEMPTED,
                     crate::overflow::RUNTIME_EXCEEDED,
                     crate::overflow::START_WAIT_EXCEEDED,
+                    crate::runtime_limit::RUNTIME_EXCEEDED,
                     run_id,
                 ],
             )
@@ -7029,8 +7221,6 @@ pub fn select_land_batch_candidates(
     leader: &RunRecord,
     target_runtime: &crate::overflow::Runtime,
 ) -> Result<(u64, Vec<Value>, bool)> {
-    let max_batch_size =
-        compute_adaptive_land_batch_size(paths, connection, &leader.repository_id)?;
     let live = load_live_runs(connection)?;
     let local_images: BTreeSet<String> = crate::local_image::load_many(
         connection,
@@ -7083,6 +7273,9 @@ pub fn select_land_batch_candidates(
             selected.push(member_descriptor(candidate, false)?);
         }
     }
+    let demand = u64::try_from(selected.len()).map_or(u64::MAX, |count| count.saturating_add(1));
+    let max_batch_size =
+        compute_adaptive_land_batch_size(paths, connection, &leader.repository_id, Some(demand))?;
     Ok((max_batch_size, selected, screened))
 }
 
@@ -7662,7 +7855,10 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
             "batch target branch must be non-empty without NUL",
         ));
     }
-    let adaptive_max = compute_adaptive_land_batch_size(paths, &connection, &leader.repository_id)?;
+    let demand = u64::try_from(request.member_run_ids.len())
+        .map_or(u64::MAX, |count| count.saturating_add(1));
+    let adaptive_max =
+        compute_adaptive_land_batch_size(paths, &connection, &leader.repository_id, Some(demand))?;
     let effective_max_batch_size = match request.max_batch_size {
         Some(explicit) => {
             if !(1..=MAX_SAFE_LAND_BATCH_POWER_OF_TWO).contains(&explicit)
@@ -8481,7 +8677,8 @@ pub fn reconcile_batch_on_leader_exit(
                      WHERE batch_id = ?3 AND member_run_id = ?4",
                     params![
                         leader_status,
-                        leader_failure_reason,
+                        // A leader that already published passes, whatever ended its batch.
+                        leader_failure_reason.filter(|_| leader_status != "passed"),
                         batch_id,
                         leader.run_id
                     ],
@@ -9174,7 +9371,11 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
     if backup_has_promotion {
         ensure_promotion_schema(&connection)?;
     }
-    let columns = |reason: bool, promotion: bool| {
+    let backup_has_limit = crate::runtime_limit::column_present(&connection, "rollback_backup")?;
+    if backup_has_limit {
+        crate::runtime_limit::ensure_schema(&connection)?;
+    }
+    let columns = |reason: bool, promotion: bool, limit: bool| {
         let mut names = REQUIRED_RUN_COLUMNS.to_vec();
         if reason {
             names.push("cancellation_reason");
@@ -9182,13 +9383,17 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
         if promotion {
             names.extend(PROMOTION_COLUMNS.map(|(name, _)| name));
         }
+        if limit {
+            names.push(crate::runtime_limit::COLUMN);
+        }
         names.join(", ")
     };
     let native_columns = columns(
         cancellation_reason_column_present(&connection, "main")?,
         promotion_columns_present(&connection, "main")?,
+        crate::runtime_limit::column_present(&connection, "main")?,
     );
-    let backup_columns = columns(backup_has_reason, backup_has_promotion);
+    let backup_columns = columns(backup_has_reason, backup_has_promotion, backup_has_limit);
     connection
         .execute_batch(&format!(
             "CREATE TEMP TABLE native_terminal_runs AS
@@ -9398,20 +9603,45 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn adaptive_land_batch_size_excludes_pre_gate_publication_and_infra_failures() {
+    fn adaptive_test_store(label: &str, config: Option<&str>) -> (PathBuf, Paths, Connection) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let state_dir = std::env::temp_dir().join(format!(
-            "agcoord-store-adaptive-batch-{}-{nonce}",
+            "agcoord-store-{label}-{}-{nonce}",
             std::process::id()
         ));
         fs::create_dir_all(&state_dir).unwrap();
+        if let Some(config) = config {
+            fs::write(state_dir.join("config.json"), config).unwrap();
+        }
         let paths = Paths::new(&state_dir);
         let connection =
             initialize_native(&paths, &BTreeMap::from([("jobs".to_owned(), 4)])).unwrap();
+        (state_dir, paths, connection)
+    }
+
+    /// Record gate-bearing outcomes oldest first: `true` passed, `false` failed its gate.
+    fn seed_gate_outcomes(connection: &Connection, repo: &str, outcomes: &[bool]) {
+        let start: i64 = connection
+            .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
+            .unwrap();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for (index, passed) in outcomes.iter().enumerate() {
+            let run_id = format!("{repo}-{}", start + index as i64);
+            if *passed {
+                insert_land_outcome(connection, repo, &run_id, "passed", None);
+            } else {
+                insert_land_outcome(connection, repo, &run_id, "failed", Some("gate-failed"));
+            }
+        }
+        connection.execute_batch("COMMIT").unwrap();
+    }
+
+    #[test]
+    fn adaptive_land_batch_size_excludes_pre_gate_publication_and_infra_failures() {
+        let (state_dir, paths, connection) = adaptive_test_store("adaptive-batch", None);
 
         // 1. Cold-start (< 4 gate outcomes) stays at B = 4 even with many pre-gate/infra failures.
         let repo_cold = "repo-cold-start";
@@ -9427,22 +9657,14 @@ mod tests {
             );
         }
         assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_cold).unwrap(),
+            compute_adaptive_land_batch_size(&paths, &connection, repo_cold, None).unwrap(),
             4
         );
 
         // 2. Non-gate failures (pre-gate refusals, publish-failed, infra failures) neither count
-        // as gate failures nor displace older passed runs out of the sliding window.
+        // as gate failures nor break the clean streak.
         let repo_clean = "repo-non-gate-excluded";
-        for idx in 0..4 {
-            insert_land_outcome(
-                &connection,
-                repo_clean,
-                &format!("clean-p{idx}"),
-                "passed",
-                None,
-            );
-        }
+        seed_gate_outcomes(&connection, repo_clean, &[true; 4]);
         let non_gate_failures = [
             ("failed", Some("merge-error")),
             ("failed", Some("merge-error")),
@@ -9469,75 +9691,40 @@ mod tests {
                 *reason,
             );
         }
-        // 0 / 4 real gate runs -> Laplace p_hat = 1/6 = 0.1667 => B = 4 (continuous with cold start).
+        // A clean streak of 4 -> p_hat = 1/6 => B = 4 (continuous with cold start).
         assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
+            compute_adaptive_land_batch_size(&paths, &connection, repo_clean, None).unwrap(),
             4
         );
-        for idx in 4..7 {
-            insert_land_outcome(
-                &connection,
-                repo_clean,
-                &format!("clean-p{idx}"),
-                "passed",
-                None,
-            );
-        }
-        // 0 / 7 real gate runs -> Laplace p_hat = 1/9 = 0.1111 < 0.113348 => B = 8.
+        seed_gate_outcomes(&connection, repo_clean, &[true; 3]);
+        // A clean streak of 7 -> p_hat = 1/9 < 0.113348 => B = 8.
         assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
+            compute_adaptive_land_batch_size(&paths, &connection, repo_clean, None).unwrap(),
             8
         );
 
-        // 3. Real gate failures (gate-failed, memory-oom, overflow-runtime-exceeded) still step down B.
-        insert_land_outcome(
-            &connection,
-            repo_clean,
-            "clean-gf-1",
-            "failed",
-            Some("gate-failed"),
-        );
-        // 1 / 8 -> Laplace p_hat = 2/10 = 0.200 (< 0.213849) => B = 4
-        assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
-            4
-        );
-        insert_land_outcome(
-            &connection,
-            repo_clean,
-            "clean-oom-1",
-            "failed",
-            Some("memory-oom"),
-        );
-        // 2 / 9 -> Laplace p_hat = 3/11 = 0.2727 (< 0.381966) => B = 2
-        assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
-            2
-        );
-        insert_land_outcome(
-            &connection,
-            repo_clean,
-            "clean-rt-1",
-            "failed",
-            Some("overflow-runtime-exceeded"),
-        );
-        // 3 / 10 -> Laplace p_hat = 4/12 = 0.3333 (< 0.381966) => B = 2
-        assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
-            2
-        );
-        insert_land_outcome(
-            &connection,
-            repo_clean,
-            "clean-gf-2",
-            "failed",
-            Some("gate-failed"),
-        );
-        // 4 / 11 -> Laplace p_hat = 5/13 = 0.3846 (>= 0.381966) => B = 1
-        assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
-            1
-        );
+        // 3. Every genuine gate failure reason counts: one failure after a clean streak => B = 2.
+        for reason in [
+            "gate-failed",
+            "memory-oom",
+            "runtime-exceeded",
+            "overflow-runtime-exceeded",
+        ] {
+            let repo = format!("repo-gate-reason-{reason}");
+            seed_gate_outcomes(&connection, &repo, &[true; 7]);
+            insert_land_outcome(
+                &connection,
+                &repo,
+                &format!("{repo}-f"),
+                "failed",
+                Some(reason),
+            );
+            assert_eq!(
+                compute_adaptive_land_batch_size(&paths, &connection, &repo, None).unwrap(),
+                2,
+                "{reason} must count as a gate failure"
+            );
+        }
 
         let _ = fs::remove_dir_all(&state_dir);
     }
@@ -9597,129 +9784,96 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_land_batch_size_scales_with_laplace_smoothing_and_recovers_from_failures() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let state_dir = std::env::temp_dir().join(format!(
-            "agcoord-store-adaptive-curve-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::write(
-            state_dir.join("config.json"),
-            r#"{"land_max_batch_size":null}"#,
-        )
-        .unwrap();
-        let paths = Paths::new(&state_dir);
-        let connection =
-            initialize_native(&paths, &BTreeMap::from([("jobs".to_owned(), 4)])).unwrap();
-
-        let seed_outcomes = |repo: &str, passed: usize, failed: usize| {
-            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-            for idx in 0..failed {
-                insert_land_outcome(
-                    &connection,
-                    repo,
-                    &format!("{repo}-f-{idx}"),
-                    "failed",
-                    Some("gate-failed"),
-                );
-            }
-            for idx in 0..passed {
-                insert_land_outcome(
-                    &connection,
-                    repo,
-                    &format!("{repo}-p-{idx}"),
-                    "passed",
-                    None,
-                );
-            }
-            connection.execute_batch("COMMIT").unwrap();
+    fn adaptive_land_batch_size_follows_multi_horizon_suffix_max_estimator() {
+        let (state_dir, paths, connection) =
+            adaptive_test_store("adaptive-curve", Some(r#"{"land_max_batch_size":null}"#));
+        let estimate = |repo: &str, demand: Option<u64>| {
+            compute_adaptive_land_batch_size(&paths, &connection, repo, demand).unwrap()
         };
 
-        // Clean streaks & single-failure halving across 0/0..0/2127 with unbounded config.
-        for (label, passed, failed, expected) in [
-            ("cold-0-0", 0, 0, 4),
-            ("cold-0-3", 3, 0, 4),
-            ("clean-0-4", 4, 0, 4), // 1/6 = 0.1667 -> 4 (matches cold start)
-            ("clean-0-7", 7, 0, 8), // 1/9 = 0.1111 -> 8
-            ("clean-0-16", 16, 0, 16), // 1/18 = 0.0556 -> 16
-            ("fail-1-16", 15, 1, 8), // 2/18 = 0.1111 -> 8 (smooth halving)
-            ("fail-2-16", 14, 2, 4), // 3/18 = 0.1667 -> 4
-            ("fail-3-16", 13, 3, 2), // 4/18 = 0.2222 -> 2
-            ("fail-6-16", 10, 6, 1), // 7/18 = 0.3889 -> 1
-            ("clean-0-32", 32, 0, 32), // 1/34 = 0.0294 -> 32
-            ("clean-0-64", 64, 0, 32), // 1/66 = 0.01515 -> 32
-            ("clean-0-66", 66, 0, 64), // 1/68 = 0.01471 -> 64
-            ("fail-1-66", 65, 1, 32), // 2/68 = 0.02941 -> 32 (smooth halving)
-            ("clean-0-128", 128, 0, 64), // 1/130 = 0.00769 -> 64
-            ("clean-0-132", 132, 0, 128), // 1/134 = 0.00746 -> 128
-            ("clean-0-265", 265, 0, 256), // 1/267 = 0.00375 -> 256
-            ("clean-0-531", 531, 0, 512), // 1/533 = 0.00188 -> 512
-            ("clean-0-1063", 1063, 0, 1024),
-            ("clean-0-2127", 2127, 0, 2048), // scales past the former 1024 cap!
+        // Clean streaks follow 1 / (s + 2) and keep growing past the lookback window.
+        for (streak, expected) in [
+            (0_usize, 4_u64),
+            (3, 4),
+            (4, 4),
+            (7, 8),
+            (16, 16),
+            (32, 32),
+            (66, 64),
+            (132, 128),
+            (2127, 2048),
+            (4096, 2048),
+            (4256, 4096),
+            (8512, 8192),
         ] {
-            seed_outcomes(label, passed, failed);
+            let repo = format!("clean-{streak}");
+            seed_gate_outcomes(&connection, &repo, &vec![true; streak]);
+            assert_eq!(estimate(&repo, None), expected, "clean streak {streak}");
+        }
+
+        // The demand bounds only how far a clean streak is counted past the window.
+        assert_eq!(estimate("clean-8512", Some(2)), 2048);
+        assert_eq!(estimate("clean-8512", Some(5000)), 4096);
+
+        // Failure onset after a long clean history reacts at once.
+        let mut onset = vec![true; 4096];
+        onset.push(false);
+        seed_gate_outcomes(&connection, "onset-one", &onset);
+        assert_eq!(estimate("onset-one", None), 2);
+        onset.extend([true, false]);
+        seed_gate_outcomes(&connection, "onset-two", &onset);
+        assert_eq!(estimate("onset-two", None), 1);
+
+        // A single flake recovers by doubling as its clean streak grows.
+        for (streak, expected) in [(0, 2), (8, 4), (16, 8), (32, 16), (66, 32), (132, 64)] {
+            let repo = format!("flake-{streak}");
+            let mut outcomes = vec![true; 200];
+            outcomes.push(false);
+            outcomes.extend(vec![true; streak]);
+            seed_gate_outcomes(&connection, &repo, &outcomes);
+            assert_eq!(estimate(&repo, None), expected, "flake then {streak} clean");
+        }
+
+        // A failure counts while it is within the last 4096 gate outcomes, and not after.
+        let mut inside = vec![true; 100];
+        inside.push(false);
+        inside.extend(vec![true; 4095]);
+        seed_gate_outcomes(&connection, "lookback-4096", &inside);
+        assert_eq!(estimate("lookback-4096", None), 1024);
+        let mut outside = vec![true; 100];
+        outside.push(false);
+        outside.extend(vec![true; 4096]);
+        seed_gate_outcomes(&connection, "lookback-4097", &outside);
+        assert_eq!(estimate("lookback-4097", None), 2048);
+
+        // A burst of failures collapses to B = 1 and recovers monotonically.
+        let mut burst = vec![false; 6];
+        assert_eq!(
+            {
+                seed_gate_outcomes(&connection, "burst-0", &burst);
+                estimate("burst-0", None)
+            },
+            1
+        );
+        for (added, expected) in [(12, 2), (15, 4), (29, 8), (58, 16)] {
+            burst.extend(vec![true; added]);
+            let repo = format!("burst-{}", burst.len());
+            seed_gate_outcomes(&connection, &repo, &burst);
             assert_eq!(
-                compute_adaptive_land_batch_size(&paths, &connection, label).unwrap(),
+                estimate(&repo, None),
                 expected,
-                "case {label} ({failed}/{})",
-                passed + failed
+                "burst then {} clean",
+                burst.len() - 6
             );
         }
 
-        // High-failure recovery: 6 consecutive failures collapse to B = 1, then clean runs
-        // recover monotonically through 2 -> 4 -> 8 -> 16 and old failures eventually age out.
-        let repo_recover = "repo-high-failure-recovery";
-        seed_outcomes(repo_recover, 0, 6);
-        assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_recover).unwrap(),
-            1
-        );
-        let mut next_pass = 0_usize;
-        let mut append_passes = |count: usize| {
-            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-            for _ in 0..count {
-                insert_land_outcome(
-                    &connection,
-                    repo_recover,
-                    &format!("{repo_recover}-pass-{next_pass}"),
-                    "passed",
-                    None,
-                );
-                next_pass += 1;
-            }
-            connection.execute_batch("COMMIT").unwrap();
-        };
-        append_passes(12); // 6/18 -> 7/20 = 0.350 -> B = 2
-        assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_recover).unwrap(),
-            2
-        );
-        append_passes(15); // 6/33 -> 7/35 = 0.200 -> B = 4
-        assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_recover).unwrap(),
-            4
-        );
-        append_passes(29); // 6/62 -> 7/64 = 0.109 -> B = 8
-        assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_recover).unwrap(),
-            8
-        );
-        append_passes(58); // 6/120 -> 7/122 = 0.0574 -> B = 16
-        assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_recover).unwrap(),
-            16
-        );
-        // Pushing 4096 total clean passes slides all 6 early failures completely out of the window.
-        let total_passes_so_far = 12 + 15 + 29 + 58;
-        append_passes(LAND_BATCH_HISTORY_WINDOW - total_passes_so_far);
-        assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_recover).unwrap(),
-            2048
-        );
+        // A configured ceiling clamps the estimate.
+        fs::write(
+            state_dir.join("config.json"),
+            r#"{"land_max_batch_size":3000}"#,
+        )
+        .unwrap();
+        assert_eq!(estimate("clean-8512", None), 2048);
 
         let _ = fs::remove_dir_all(&state_dir);
     }
@@ -9845,6 +9999,7 @@ mod tests {
             cancellation_reason: None,
             promoted_at: None,
             promoted_seq: None,
+            max_runtime: None,
         }
     }
 
@@ -9875,7 +10030,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 std::slice::from_ref(&land_preflight),
                 std::slice::from_ref(&queued_check),
@@ -9884,6 +10039,7 @@ mod tests {
                 &placed,
                 &BTreeMap::new(),
                 &state_preflight,
+                None,
             ),
             Vec::<String>::new()
         );
@@ -9899,7 +10055,7 @@ mod tests {
             Some("full-1"),
         );
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 std::slice::from_ref(&land_reused),
                 std::slice::from_ref(&queued_check),
@@ -9908,6 +10064,7 @@ mod tests {
                 &placed,
                 &BTreeMap::new(),
                 &state_preflight,
+                None,
             ),
             Vec::<String>::new()
         );
@@ -9915,7 +10072,7 @@ mod tests {
         // 3. Single land actively in `gating` without receipt reuse DOES block while stage is None.
         let land_gating = make_test_run("land-1", 1, "land", "running", "gating", "wt-1", None);
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 std::slice::from_ref(&land_gating),
                 std::slice::from_ref(&queued_check),
@@ -9924,6 +10081,7 @@ mod tests {
                 &placed,
                 &BTreeMap::new(),
                 &state_preflight,
+                None,
             ),
             vec!["local-image-prepare:land-1".to_owned()]
         );
@@ -9944,7 +10102,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 &batch_active,
                 std::slice::from_ref(&queued_check),
@@ -9953,6 +10111,7 @@ mod tests {
                 &placed,
                 &batch_followers,
                 &state_leader_dropped_prep,
+                None,
             ),
             vec!["local-image-prepare:land-1".to_owned()]
         );
@@ -9968,7 +10127,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 &batch_active,
                 std::slice::from_ref(&queued_check),
@@ -9977,6 +10136,7 @@ mod tests {
                 &placed,
                 &batch_followers,
                 &state_leader_dropped_entered,
+                None,
             ),
             Vec::<String>::new()
         );
@@ -9994,7 +10154,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 &batch_active,
                 std::slice::from_ref(&queued_check),
@@ -10003,6 +10163,7 @@ mod tests {
                 &placed,
                 &batch_followers,
                 &state_follower_bisect,
+                None,
             ),
             vec!["local-image-prepare:land-1".to_owned()]
         );
@@ -10060,6 +10221,7 @@ mod tests {
             command: vec!["true".to_owned()],
             environment: BTreeMap::new(),
             local_image: true,
+            max_runtime: Some(3600),
         };
         // A host-managed broker whose installed `agcoord-image` is missing or fails its probe
         // still advertises `userns` when the host's own bwrap passes, and must refuse anyway.
@@ -10163,6 +10325,7 @@ mod tests {
                     command: vec!["true".to_owned()],
                     environment: env_map.clone(),
                     local_image: true,
+                    max_runtime: Some(3600),
                 };
                 let (effective, decision) =
                     crate::claims::recommend(&connection, &req, &owner_stub.resource_bindings)
@@ -10728,6 +10891,11 @@ mod tests {
                 )
                 .unwrap();
         }
+        if crate::runtime_limit::column_present(connection, "main").unwrap() {
+            connection
+                .execute_batch("ALTER TABLE runs DROP COLUMN max_runtime;")
+                .unwrap();
+        }
         connection
             .execute_batch(
                 "DROP TABLE IF EXISTS claim_samples;
@@ -10876,6 +11044,7 @@ mod tests {
         run_race(ensure_gate_environment_schema);
         run_race(ensure_snapshot_indexes);
         run_race(ensure_promotion_schema);
+        run_race(crate::runtime_limit::ensure_schema);
 
         // Rewind again BEFORE testing nested-savepoint execution inside an already-open
         // `BEGIN IMMEDIATE` caller transaction so every helper performs real DDL/backfill

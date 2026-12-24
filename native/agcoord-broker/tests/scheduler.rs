@@ -8695,7 +8695,8 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
         "ALTER TABLE runs DROP COLUMN cancellation_reason;
          DROP INDEX runs_promoted;
          ALTER TABLE runs DROP COLUMN promoted_at;
-         ALTER TABLE runs DROP COLUMN promoted_seq;",
+         ALTER TABLE runs DROP COLUMN promoted_seq;
+         ALTER TABLE runs DROP COLUMN max_runtime;",
     )
     .unwrap();
     db.execute_batch("DROP TABLE claim_samples; DROP TABLE run_claims;")
@@ -8880,12 +8881,26 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
         json!({"changed": true, "from_protocol": 5, "to_protocol": 4})
     );
     let db = Connection::open(&database).unwrap();
-    let restored: (String, Option<String>, Option<String>, Option<i64>) = db
+    let restored: (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+    ) = db
         .query_row(
-            "SELECT status, cancellation_reason, promoted_at, promoted_seq
+            "SELECT status, cancellation_reason, promoted_at, promoted_seq, max_runtime
              FROM runs WHERE run_id = 'native-cancel'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .unwrap();
     assert_eq!(
@@ -8894,7 +8909,8 @@ fn migration_and_rollback_preserve_history_and_reject_stale_gates() {
             "cancelled".to_owned(),
             Some("rollback rehearsal".to_owned()),
             Some("2026-08-31T00:00:03Z".to_owned()),
-            Some(1)
+            Some(1),
+            Some(3600)
         )
     );
 }
@@ -22453,5 +22469,863 @@ fn land_batch_unbounded_config_scales_past_1024_and_roundtrips_max_batch_size() 
     fs::write(path("gate-release"), "release").unwrap();
     wait_status(&state, "land-1", "passed");
     wait_status(&state, "land-2", "passed");
+    assert!(broker.terminate().success());
+}
+
+/// One submission of the runtime-limit and worktree tests: its own worktree and branch, and
+/// optionally its own limit.
+struct LimitedJob<'a> {
+    run_id: &'a str,
+    kind: &'a str,
+    repository: &'a str,
+    worktree: &'a Path,
+    branch: &'a str,
+    command: Vec<String>,
+    resources: &'a [(&'a str, u64)],
+    max_runtime: Option<&'a str>,
+}
+
+fn submit_limited(state: &Path, job: &LimitedJob<'_>) -> Output {
+    if !job.worktree.join(".git").exists() {
+        fs::create_dir_all(job.worktree).unwrap();
+        for arguments in [
+            vec!["init", "-q", "-b", job.branch],
+            vec!["config", "user.name", "AGCoord test"],
+            vec!["config", "user.email", "test@example.invalid"],
+            vec!["commit", "-q", "--allow-empty", "-m", "initial"],
+        ] {
+            let git = Command::new("git")
+                .arg("-C")
+                .arg(job.worktree)
+                .args(arguments)
+                .status()
+                .unwrap();
+            assert!(git.success());
+        }
+    }
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(job.worktree)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap();
+    let mut command = Command::new(BROKER);
+    command
+        .args(["submit", "--state-dir", state_argument(state)])
+        .args(["--run-id", job.run_id, "--kind", job.kind])
+        .args(["--label", job.run_id, "--branch", job.branch])
+        .args([
+            "--repository-id",
+            job.repository,
+            "--repository",
+            job.repository,
+        ])
+        .args(["--worktree-id", &format!("worktree-{}", job.branch)])
+        .arg("--checkout")
+        .arg(job.worktree)
+        .args(["--head", head.trim(), "--resource", "jobs=1"])
+        .args(["--caller-pid", &std::process::id().to_string()]);
+    for (name, units) in job.resources {
+        command.arg("--resource").arg(format!("{name}={units}"));
+    }
+    if let Some(limit) = job.max_runtime {
+        command.args(["--max-runtime", limit]);
+    }
+    if job.kind == "land" {
+        let python = job.worktree.join("agcoord-test-land-python");
+        fs::write(
+            &python,
+            "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+        // Lands whose names end differently publish different pull requests.
+        let request = job.run_id.bytes().last().unwrap().to_string();
+        command
+            .args(["--publication-adapter", "github"])
+            .args(["--publication-request-json", &request, "--env"])
+            .arg(format!("_AGCOORD_LAND_PYTHON={}", python.display()));
+    }
+    command.arg("--").args(&job.command).output().unwrap()
+}
+
+#[track_caller]
+fn submit_limited_ok(state: &Path, job: &LimitedJob<'_>) {
+    let result = submit_limited(state, job);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+/// Let the broker make whole scheduling passes: a job submitted now starts and ends.
+fn let_the_broker_pass(state: &Path, scratch: &Path, run_id: &str) {
+    submit_limited_ok(
+        state,
+        &LimitedJob {
+            run_id,
+            kind: "check",
+            repository: "repo-pass",
+            worktree: scratch,
+            branch: "pass",
+            command: vec!["/bin/true".to_owned()],
+            resources: &[],
+            max_runtime: Some("2147483647"),
+        },
+    );
+    wait_status(state, run_id, "passed");
+}
+
+#[test]
+fn a_job_that_never_ends_is_stopped_at_its_limit_and_its_worktree_lands() {
+    let temporary = TestDirectory::new("runtime-limit");
+    let state = temporary.path().join("state");
+    let worktree = temporary.path().join("worktree");
+    let starts = temporary.path().join("starts");
+    let never = temporary.path().join("never-released");
+    let landed = temporary.path().join("landed");
+    let _releases = ReleaseFiles(vec![never.clone()]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    submit_limited_ok(
+        &state,
+        &LimitedJob {
+            run_id: "check-endless",
+            kind: "check",
+            repository: "repo-a",
+            worktree: &worktree,
+            branch: "ticket",
+            // It ignores the first, polite signal.
+            command: stubborn_attempt_command(&starts, &never, 0),
+            resources: &[("cpu", 1)],
+            max_runtime: Some("600"),
+        },
+    );
+    wait_for(|| attempts_started(&starts) == 1);
+    submit_limited_ok(
+        &state,
+        &LimitedJob {
+            run_id: "land-waiting",
+            kind: "land",
+            repository: "repo-a",
+            worktree: &worktree,
+            branch: "ticket",
+            command: touch_command(&landed),
+            resources: &[("cpu", 1)],
+            max_runtime: None,
+        },
+    );
+    let endless = status(&state, "check-endless");
+    assert_eq!(endless["max_runtime"], 600);
+    let worker = endless["worker_pid"].as_u64().unwrap();
+
+    // Short of its limit the job runs on, and the land of its worktree waits for it.
+    set_overflow_clock(&state, 600 - CLOCK_MARGIN);
+    let_the_broker_pass(&state, &temporary.path().join("pass"), "check-before");
+    assert_eq!(status(&state, "check-endless")["status"], "running");
+    assert_eq!(status(&state, "land-waiting")["status"], "queued");
+    assert!(!landed.exists());
+
+    set_overflow_clock(&state, 600);
+    let ended = wait_status(&state, "check-endless", "failed");
+    assert_eq!(ended["failure_reason"], "runtime-exceeded");
+    assert_eq!(ended["exit_status"], 124);
+    assert_eq!(ended["attempts"], 1);
+    assert!(process_state(worker).is_none_or(|state| state == "Z"));
+    let log = run_log(&state, "check-endless");
+    assert!(
+        log.contains(
+            "check-endless reached its maximum runtime of 600 seconds on this machine; \
+             stopping it (runtime-exceeded)"
+        ),
+        "{log}"
+    );
+
+    // The claim and the worktree are free, so the land starts and no other job must end first.
+    wait_status(&state, "land-waiting", "passed");
+    assert!(landed.exists());
+    assert_eq!(
+        snapshot(&state).unwrap()["allocations"],
+        json!({"cpu": 0, "jobs": 0})
+    );
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_submission_records_the_limit_it_names_or_the_default_of_its_kind() {
+    let temporary = TestDirectory::new("runtime-limit-default");
+    let state = temporary.path().join("state");
+    let worktree = temporary.path().join("worktree");
+    let limit = |run_id: &str, kind: &str, named: Option<&str>| {
+        submit_limited_ok(
+            &state,
+            &LimitedJob {
+                run_id,
+                kind,
+                repository: "repo-a",
+                worktree: &worktree,
+                branch: "ticket",
+                command: vec!["/bin/true".to_owned()],
+                resources: &[],
+                max_runtime: named,
+            },
+        );
+        wait_status(&state, run_id, "passed")["max_runtime"].clone()
+    };
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    assert_eq!(limit("check-built-in", "check", None), 3600);
+    assert_eq!(limit("full-built-in", "full", None), 10_800);
+    assert_eq!(limit("land-built-in", "land", None), 10_800);
+
+    // Each submission reads the host's configuration, and one key leaves the other alone.
+    write_broker_config(&state, json!({"max_runtime": {"run": 1800}}));
+    assert_eq!(limit("check-host", "check", None), 1800);
+    assert_eq!(limit("full-host", "full", None), 10_800);
+    write_broker_config(&state, json!({"max_runtime": {"run": 1800, "gate": 7200}}));
+    assert_eq!(limit("land-host", "land", None), 7200);
+    assert_eq!(limit("check-named", "check", Some("900")), 900);
+    assert_eq!(limit("land-named", "land", Some("9000")), 9000);
+
+    for named in ["0", "-1", "1.5", "1h", "2147483648", ""] {
+        let refused = submit_limited(
+            &state,
+            &LimitedJob {
+                run_id: "check-refused",
+                kind: "check",
+                repository: "repo-a",
+                worktree: &worktree,
+                branch: "ticket",
+                command: vec!["/bin/true".to_owned()],
+                resources: &[],
+                max_runtime: Some(named),
+            },
+        );
+        assert!(!refused.status.success(), "{named}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr)
+                .contains("--max-runtime must be whole seconds from 1 to 2147483647"),
+            "{named}"
+        );
+    }
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn invalid_default_limits_refuse_the_broker_configuration() {
+    for (name, section) in [
+        ("list", json!([3600])),
+        ("unknown", json!({"land": 3600})),
+        ("zero", json!({"run": 0})),
+        ("fraction", json!({"gate": 1.5})),
+        ("text", json!({"run": "1h"})),
+        ("too-long", json!({"gate": 2_147_483_648_u64})),
+    ] {
+        let temporary = TestDirectory::new(&format!("runtime-limit-config-{name}"));
+        let state = temporary.path().join("state");
+        write_broker_config(&state, json!({"max_runtime": section}));
+        let refused = output_within_hang_guard(Command::new(BROKER).args([
+            "serve",
+            "--state-dir",
+            state_argument(&state),
+            "--idle-timeout",
+            "1",
+            "--capacity",
+            "jobs=1",
+        ]));
+        assert!(!refused.status.success(), "{name}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains("broker-config-invalid"), "{name}: {stderr}");
+        assert!(stderr.contains("max_runtime"), "{name}: {stderr}");
+    }
+}
+
+#[test]
+fn a_callers_cancellation_wins_over_a_stop_at_the_limit() {
+    let temporary = TestDirectory::new("runtime-limit-cancel");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let _releases = ReleaseFiles(vec![release.clone()]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    submit_check(
+        &state,
+        &checkout,
+        "check-both",
+        "repo-a",
+        blocking_command(&entered, &release, None),
+        &[],
+    );
+    wait_for(|| entered.exists());
+    // The broker has just asked the job to stop at its limit and has not stopped it yet.
+    freeze_broker_outside_queue_writes(broker.pid(), &state);
+    Connection::open(state.join("queue.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE runs SET cancel_requested = 1, cancel_requested_at = '2026-08-31T00:00:00.000Z',
+             failure_reason = 'runtime-exceeded' WHERE run_id = 'check-both'",
+            [],
+        )
+        .unwrap();
+    json_output(&[
+        "cancel",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "check-both",
+    ]);
+    signal_process(broker.pid(), "-CONT");
+    let ended = wait_status(&state, "check-both", "cancelled");
+    assert_eq!(ended["exit_status"], 130);
+    assert!(ended["failure_reason"].is_null());
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_job_in_an_overflow_pool_follows_the_limit_of_the_pool() {
+    let temporary = TestDirectory::new("runtime-limit-overflow");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let _releases = ReleaseFiles(vec![release.clone()]);
+    let go = temporary.path().join("go");
+    fs::write(&go, "go").unwrap();
+    let executor =
+        write_reporting_executor(temporary.path(), &go, &temporary.path().join("attempts"));
+    write_broker_config(
+        &state,
+        json!({
+            "max_runtime": {"run": 600},
+            "overflow_pools": [{
+                "name": "elsewhere",
+                "capacities": {"jobs": 1, "cpu": 2},
+                "executor": [executor.to_str().unwrap()],
+                "wait_threshold": 0,
+                "max_runtime": 7200,
+            }],
+        }),
+    );
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4), ("cpu", 1)]);
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-placed",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: blocking_command(&entered, &release, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+    );
+    wait_for(|| entered.exists());
+    set_overflow_clock(&state, 7200 - CLOCK_MARGIN);
+    let_the_broker_pass(&state, &temporary.path().join("pass"), "check-pass");
+    let placed = status(&state, "check-placed");
+    assert_eq!(placed["status"], "running");
+    assert_eq!(placed["pool"], "elsewhere");
+    assert_eq!(placed["max_runtime"], 600);
+    set_overflow_clock(&state, 7200);
+    assert_eq!(
+        wait_status(&state, "check-placed", "failed")["failure_reason"],
+        "overflow-runtime-exceeded"
+    );
+    assert!(broker.terminate().success());
+}
+
+/// One leader of the batch tests, with the callbacks its worker makes.
+struct BatchLeader {
+    state: PathBuf,
+    arguments: Vec<String>,
+}
+
+impl BatchLeader {
+    fn new(state: &Path, run_id: &str) -> Self {
+        let row = status(state, run_id);
+        let pid = row["worker_pid"].as_u64().unwrap();
+        let arguments = [
+            "--state-dir",
+            state_argument(state),
+            "--run-id",
+            run_id,
+            "--worker-pid",
+            &pid.to_string(),
+            "--worker-start-token",
+            &process_start_token(pid),
+            "--checkout",
+            row["checkout"].as_str().unwrap(),
+            "--head",
+            row["head_sha"].as_str().unwrap(),
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        Self {
+            state: state.to_owned(),
+            arguments,
+        }
+    }
+
+    #[track_caller]
+    fn call(&self, operation: &str, options: &[&str]) {
+        // A callback that meets a busy queue is retried, as the worker does.
+        wait_for(|| {
+            let mut command = Command::new(BROKER);
+            command.arg(operation).args(&self.arguments).args(options);
+            let result = output_within_hang_guard(&mut command);
+            if result.status.success() {
+                return true;
+            }
+            let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+            let code = serde_json::from_slice::<Value>(&result.stderr)
+                .ok()
+                .and_then(|refusal| refusal["code"].as_str().map(str::to_owned));
+            assert_eq!(
+                code.as_deref(),
+                Some("broker-claim-sample-pending"),
+                "{operation}: {stderr}"
+            );
+            false
+        });
+    }
+
+    fn start_gate(&self, members: &[&str]) {
+        let members = json!(members);
+        let head = "1234567890abcdef1234567890abcdef12345678";
+        self.call(
+            "set-batch-slice",
+            &["--slice-head", head, "--members-json", &members.to_string()],
+        );
+        self.call(
+            "record-batch-step",
+            &[
+                "--step-json",
+                &json!({
+                    "member_run_ids": members,
+                    "gated_member_run_ids": members,
+                    "base_sha": "0000000000000000000000000000000000000000",
+                    "gating_head_sha": head,
+                    "outcome": "running",
+                })
+                .to_string(),
+            ],
+        );
+    }
+
+    /// Make the job look as if it had started `seconds` ago.
+    fn backdate(&self, run_id: &str, seconds: i64) {
+        let changed = Connection::open(self.state.join("queue.sqlite3"))
+            .and_then(|connection| {
+                connection.busy_timeout(HANG_GUARD)?;
+                connection.execute(
+                    "UPDATE runs SET started_at = strftime(
+                         '%Y-%m-%dT%H:%M:%fZ', started_at, ?1
+                     ) WHERE run_id = ?2",
+                    params![format!("-{seconds} seconds"), run_id],
+                )
+            })
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+}
+
+/// A running land with a second one queued behind it and claimed into its batch, each with
+/// its own limit.
+fn start_batch_leader(
+    temporary: &Path,
+    state: &Path,
+    limits: [&str; 2],
+    never: &Path,
+) -> BatchLeader {
+    let entered = temporary.join("leader-entered");
+    for (run_id, limit) in ["land-1", "land-2"].into_iter().zip(limits) {
+        submit_limited_ok(
+            state,
+            &LimitedJob {
+                run_id,
+                kind: "land",
+                repository: "repo-a",
+                worktree: &temporary.join(run_id),
+                branch: run_id,
+                command: blocking_command(&entered, never, None),
+                resources: &[],
+                max_runtime: Some(limit),
+            },
+        );
+        wait_for(|| entered.exists());
+    }
+    let leader = BatchLeader::new(state, "land-1");
+    leader.call("claim-batch", &["--members-json", r#"["land-2"]"#]);
+    leader
+}
+
+#[test]
+fn each_gate_of_a_land_batch_has_the_longest_limit_of_its_members() {
+    let temporary = TestDirectory::new("runtime-limit-batch");
+    let state = temporary.path().join("state");
+    let never = temporary.path().join("never-released");
+    let _releases = ReleaseFiles(vec![never.clone()]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4)]);
+    let leader = start_batch_leader(temporary.path(), &state, ["600", "1200"], &never);
+
+    // The leader has run for hours, but the gate it runs now has only just started.
+    leader.start_gate(&["land-1", "land-2"]);
+    leader.backdate("land-1", 36_000);
+    let pass = temporary.path().join("pass");
+    let_the_broker_pass(&state, &pass, "check-pass-1");
+    assert_eq!(status(&state, "land-1")["status"], "running");
+    // The leader's own limit is over; the member with the longer one still has time.
+    set_overflow_clock(&state, 1200 - CLOCK_MARGIN);
+    let_the_broker_pass(&state, &pass, "check-pass-2");
+    assert_eq!(status(&state, "land-1")["status"], "running");
+    assert_eq!(status(&state, "land-2")["status"], "running");
+
+    set_overflow_clock(&state, 1200);
+    let ended = wait_status(&state, "land-1", "failed");
+    assert_eq!(ended["failure_reason"], "runtime-exceeded");
+    assert_eq!(ended["exit_status"], 124);
+    // Nothing was published, so the other request keeps its place and gets its own gate.
+    let outcome = ended["batch"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|member| member["run_id"] == "land-2")
+        .unwrap()
+        .clone();
+    assert_eq!(outcome["status"], "requeued", "{outcome}");
+    assert!(broker.is_running());
+}
+
+#[test]
+fn a_publishing_land_is_never_stopped_but_a_later_batch_gate_is() {
+    let temporary = TestDirectory::new("runtime-limit-publishing");
+    let state = temporary.path().join("state");
+    let never = temporary.path().join("never-released");
+    let _releases = ReleaseFiles(vec![never.clone()]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 4)]);
+    let leader = start_batch_leader(temporary.path(), &state, ["600", "600"], &never);
+    leader.start_gate(&["land-1"]);
+    let row = status(&state, "land-1");
+    assert!(
+        advance_land_phase(&state, "land-1", &row, "gating")
+            .status
+            .success()
+    );
+    leader.call("clear-batch-slice", &[]);
+    wait_for(|| {
+        advance_land_phase(&state, "land-1", &row, "publishing")
+            .status
+            .success()
+    });
+
+    // Its limit is over, but its request is being published.
+    set_overflow_clock(&state, 600);
+    let_the_broker_pass(&state, &temporary.path().join("pass"), "check-pass");
+    let publishing = status(&state, "land-1");
+    assert_eq!(publishing["status"], "running");
+    assert_eq!(publishing["phase"], "publishing");
+    assert_eq!(publishing["cancel_requested"], false);
+
+    // It has landed and now runs the gate of the other member, which never ends.
+    set_overflow_clock(&state, 0);
+    leader.call(
+        "record-batch-step",
+        &[
+            "--step-json",
+            &json!({
+                "step": 1,
+                "gate_exit_status": 0,
+                "outcome": "published",
+                "published_sha": "2222222222222222222222222222222222222222",
+            })
+            .to_string(),
+        ],
+    );
+    leader.start_gate(&["land-2"]);
+    set_overflow_clock(&state, 600);
+    let published = wait_status(&state, "land-1", "passed");
+    assert_eq!(published["exit_status"], 0);
+    assert!(published["failure_reason"].is_null());
+    let gated = wait_status(&state, "land-2", "failed");
+    assert_eq!(gated["failure_reason"], "runtime-exceeded");
+    assert_eq!(gated["exit_status"], 124);
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_spool_without_limits_upgrades_and_gives_live_jobs_the_default() {
+    let temporary = TestDirectory::new("runtime-limit-upgrade");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let _releases = ReleaseFiles(vec![release.clone()]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    submit_check(
+        &state,
+        &checkout,
+        "check-ended",
+        "repo-a",
+        vec!["/bin/true".to_owned()],
+        &[],
+    );
+    wait_status(&state, "check-ended", "passed");
+    submit_check(
+        &state,
+        &checkout,
+        "check-running",
+        "repo-a",
+        blocking_command(&entered, &release, None),
+        &[],
+    );
+    wait_for(|| entered.exists());
+    submit_ok(
+        &state,
+        &Submission {
+            run_id: "full-queued",
+            kind: "full",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+    );
+    broker.kill();
+
+    // The spool as release 0.20.0 leaves it, first opened by several clients at once.
+    Connection::open(state.join("queue.sqlite3"))
+        .unwrap()
+        .execute_batch("ALTER TABLE runs DROP COLUMN max_runtime")
+        .unwrap();
+    let readers: Vec<_> = (0..6)
+        .map(|_| {
+            let state = state.clone();
+            thread::spawn(move || status(&state, "full-queued"))
+        })
+        .collect();
+    for reader in readers {
+        let row = reader.join().unwrap();
+        assert_eq!(row["status"], "queued");
+        assert!(row["max_runtime"].is_null());
+    }
+
+    write_broker_config(&state, json!({"max_runtime": {"run": 1800}}));
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    assert_eq!(status(&state, "check-running")["max_runtime"], 1800);
+    assert_eq!(status(&state, "full-queued")["max_runtime"], 10_800);
+    assert!(status(&state, "check-ended")["max_runtime"].is_null());
+    broker.kill();
+
+    // A second start changes nothing: the jobs keep the limits they were given.
+    write_broker_config(&state, json!({"max_runtime": {"run": 60, "gate": 60}}));
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    assert_eq!(status(&state, "check-running")["max_runtime"], 1800);
+    assert_eq!(status(&state, "full-queued")["max_runtime"], 10_800);
+    // An adopted job is stopped at its limit too.
+    set_overflow_clock(&state, 1800);
+    let ended = wait_status(&state, "check-running", "failed");
+    assert_eq!(ended["failure_reason"], "runtime-exceeded");
+    wait_status(&state, "full-queued", "passed");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_running_job_reports_how_long_it_has_written_no_output() {
+    let temporary = TestDirectory::new("output-age");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let entered = temporary.path().join("entered");
+    let release = temporary.path().join("release");
+    let _releases = ReleaseFiles(vec![release.clone()]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    let mut command = blocking_command(&entered, &release, None);
+    command[2] = format!("echo working; {}", command[2]);
+    submit_check(&state, &checkout, "check-quiet", "repo-a", command, &[]);
+    wait_for(|| entered.exists() && run_log(&state, "check-quiet").contains("working"));
+    submit_check(
+        &state,
+        &checkout,
+        "check-queued",
+        "repo-a",
+        vec!["/bin/true".to_owned()],
+        &[],
+    );
+    let ages = |run_id: &str| {
+        let shown = status(&state, run_id)["output_age_seconds"].clone();
+        let snapshot = snapshot(&state).unwrap();
+        let listed = ["active", "queued"]
+            .iter()
+            .flat_map(|section| snapshot[section].as_array().unwrap())
+            .find(|row| row["run_id"] == run_id)
+            .unwrap()["output_age_seconds"]
+            .clone();
+        [shown, listed]
+    };
+    for age in ages("check-quiet") {
+        assert!(age.as_i64().unwrap() < CLOCK_MARGIN, "{age}");
+    }
+    assert_eq!(ages("check-queued"), [Value::Null, Value::Null]);
+
+    set_overflow_clock(&state, 900);
+    for age in ages("check-quiet") {
+        assert!(
+            (900..900 + CLOCK_MARGIN).contains(&age.as_i64().unwrap()),
+            "{age}"
+        );
+    }
+
+    // Output from before this attempt started says nothing about it.
+    let log = fs::File::options()
+        .append(true)
+        .open(state.join("logs/check-quiet.log"))
+        .unwrap();
+    log.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(86_400))
+        .unwrap();
+    for age in ages("check-quiet") {
+        assert!(
+            (900..900 + CLOCK_MARGIN).contains(&age.as_i64().unwrap()),
+            "{age}"
+        );
+    }
+    fs::write(&release, "release").unwrap();
+    wait_status(&state, "check-quiet", "passed");
+    assert!(status(&state, "check-quiet")["output_age_seconds"].is_null());
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_land_passes_one_that_waits_only_for_its_own_worktree_and_that_one_goes_next() {
+    let temporary = TestDirectory::new("worktree-blocked-land");
+    let state = temporary.path().join("state");
+    let path = |name: &str| temporary.path().join(name);
+    let _releases = ReleaseFiles(
+        ["check-a", "land-a", "land-b", "land-c", "land-d"]
+            .map(|name| path(&format!("{name}-release")))
+            .to_vec(),
+    );
+    let mut broker = RunningBroker::start(&state, &[("jobs", 8)]);
+    let submit = |run_id: &str, kind: &str, worktree: &str| {
+        submit_limited_ok(
+            &state,
+            &LimitedJob {
+                run_id,
+                kind,
+                repository: "repo-a",
+                worktree: &path(worktree),
+                branch: worktree,
+                command: blocking_command(
+                    &path(&format!("{run_id}-entered")),
+                    &path(&format!("{run_id}-release")),
+                    None,
+                ),
+                resources: &[],
+                max_runtime: None,
+            },
+        );
+    };
+    let entered = |run_id: &str| path(&format!("{run_id}-entered")).exists();
+    let release = |run_id: &str| fs::write(path(&format!("{run_id}-release")), "go").unwrap();
+
+    // A check in worktree A holds up the land of worktree A and no other worktree.
+    submit("check-a", "check", "worktree-a");
+    wait_for(|| entered("check-a"));
+    submit("land-a", "land", "worktree-a");
+    submit("land-b", "land", "worktree-b");
+    wait_for(|| entered("land-b"));
+    let waiting = status(&state, "land-a");
+    assert_eq!(waiting["status"], "queued");
+    assert_eq!(waiting["position"], 1);
+
+    // Two lands of a repository still never overlap, and a later one waits its turn.
+    submit("land-c", "land", "worktree-c");
+    assert_eq!(
+        status(&state, "land-c")["blocked_by"],
+        json!([
+            "repository:repo-a:active:land-b",
+            "repository:repo-a:fifo:land-a"
+        ])
+    );
+
+    // Another land passes while the check still runs.
+    release("land-b");
+    wait_status(&state, "land-b", "passed");
+    wait_for(|| entered("land-c"));
+    assert_eq!(status(&state, "land-a")["position"], 1);
+    submit("land-d", "land", "worktree-d");
+
+    // Its worktree is free again, so the first land goes next, before the later one.
+    release("check-a");
+    wait_status(&state, "check-a", "passed");
+    let blocked = status(&state, "land-d")["blocked_by"].to_string();
+    assert!(blocked.contains("fifo:land-a"), "{blocked}");
+    release("land-c");
+    wait_for(|| entered("land-a"));
+    assert_eq!(status(&state, "land-d")["status"], "queued");
+    release("land-a");
+    wait_for(|| entered("land-d"));
+    release("land-d");
+    wait_status(&state, "land-d", "passed");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_land_does_not_pass_one_that_waits_for_more_than_its_worktree() {
+    let temporary = TestDirectory::new("worktree-and-claim-blocked-land");
+    let state = temporary.path().join("state");
+    let path = |name: &str| temporary.path().join(name);
+    let _releases = ReleaseFiles(
+        ["check-a", "check-other", "land-a", "land-b"]
+            .map(|name| path(&format!("{name}-release")))
+            .to_vec(),
+    );
+    let mut broker = RunningBroker::start(&state, &[("jobs", 8), ("cpu", 4)]);
+    let submit = |run_id: &str, kind: &str, repository: &str, worktree: &str, cpu: u64| {
+        submit_limited_ok(
+            &state,
+            &LimitedJob {
+                run_id,
+                kind,
+                repository,
+                worktree: &path(worktree),
+                branch: worktree,
+                command: blocking_command(
+                    &path(&format!("{run_id}-entered")),
+                    &path(&format!("{run_id}-release")),
+                    None,
+                ),
+                resources: &[("cpu", cpu)],
+                max_runtime: None,
+            },
+        );
+    };
+    let entered = |run_id: &str| path(&format!("{run_id}-entered")).exists();
+    submit("check-a", "check", "repo-a", "worktree-a", 1);
+    submit("check-other", "check", "repo-b", "worktree-other", 2);
+    wait_for(|| entered("check-a") && entered("check-other"));
+
+    // Without the check of its worktree, the first land still lacks a CPU that another
+    // repository's job holds.  It keeps the lane, although the second land would fit.
+    submit("land-a", "land", "repo-a", "worktree-a", 3);
+    submit("land-b", "land", "repo-a", "worktree-b", 1);
+    let_the_broker_pass(&state, &path("pass"), "check-pass");
+    assert!(!entered("land-b"));
+    let blocked = status(&state, "land-b")["blocked_by"].to_string();
+    assert!(blocked.contains("fifo:land-a"), "{blocked}");
+
+    // Once that CPU is free, only its worktree holds the first land up.
+    fs::write(path("check-other-release"), "go").unwrap();
+    wait_for(|| entered("land-b"));
+    assert_eq!(status(&state, "land-a")["status"], "queued");
+    assert!(!entered("land-a"));
+    fs::write(path("land-b-release"), "go").unwrap();
+    fs::write(path("check-a-release"), "go").unwrap();
+    wait_for(|| entered("land-a"));
+    fs::write(path("land-a-release"), "go").unwrap();
+    wait_status(&state, "land-a", "passed");
     assert!(broker.terminate().success());
 }

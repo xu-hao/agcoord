@@ -62,6 +62,11 @@ long landing never leaves the machine idle.
 
 Exact rules: [repository lanes and resources](coordinator.md#repository-lanes-and-resources).
 
+A land that waits only for a job in its own worktree lets later lands of other worktrees pass and
+goes next once that job ends. Every job on this machine also has a time limit, so a command that
+hangs is stopped and its worktree and claims are freed; see
+[maximum runtime on this machine](coordinator.md#maximum-runtime-on-this-machine).
+
 ## Resources: claims, capacities, and bindings
 
 A job *claims* resources with `--resource name=units`, and every job implicitly claims one

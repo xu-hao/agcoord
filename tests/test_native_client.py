@@ -140,6 +140,16 @@ def test_native_broker_configuration_is_strict_and_defaults_to_host_package():
         with pytest.raises(BrokerConfigError, match="preempt_after"):
             parse_broker_config(json.dumps({"preempt_after": invalid}))
 
+    assert parse_broker_config(json.dumps({})).max_runtime == {}
+    limits = {"run": 1, "gate": 2_147_483_647}
+    assert parse_broker_config(json.dumps({"max_runtime": limits})).max_runtime == limits
+    for invalid in (
+        3600, [1], {"land": 1}, {"run": 0}, {"run": -1}, {"gate": 1.5}, {"gate": "1h"},
+        {"run": True}, {"run": None}, {"gate": 2_147_483_648},
+    ):
+        with pytest.raises(BrokerConfigError, match="max_runtime"):
+            parse_broker_config(json.dumps({"max_runtime": invalid}))
+
     with pytest.raises(BrokerConfigError, match="gate_path"):
         parse_broker_config(json.dumps({"gate_path": "/bin"}))
 
