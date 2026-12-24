@@ -22326,9 +22326,11 @@ fn submit_limited(state: &Path, job: &LimitedJob<'_>) -> Output {
         )
         .unwrap();
         fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+        // Lands whose names end differently publish different pull requests.
+        let request = job.run_id.bytes().last().unwrap().to_string();
         command
             .args(["--publication-adapter", "github"])
-            .args(["--publication-request-json", "1", "--env"])
+            .args(["--publication-request-json", &request, "--env"])
             .arg(format!("_AGCOORD_LAND_PYTHON={}", python.display()));
     }
     command.arg("--").args(&job.command).output().unwrap()
@@ -22576,7 +22578,10 @@ fn a_job_in_an_overflow_pool_follows_the_limit_of_the_pool() {
     let entered = temporary.path().join("entered");
     let release = temporary.path().join("release");
     let _releases = ReleaseFiles(vec![release.clone()]);
-    let executor = write_overflow_executor(temporary.path());
+    let go = temporary.path().join("go");
+    fs::write(&go, "go").unwrap();
+    let executor =
+        write_reporting_executor(temporary.path(), &go, &temporary.path().join("attempts"));
     write_broker_config(
         &state,
         json!({
@@ -23026,7 +23031,10 @@ fn a_land_passes_one_that_waits_only_for_its_own_worktree_and_that_one_goes_next
     submit("land-c", "land", "worktree-c");
     assert_eq!(
         status(&state, "land-c")["blocked_by"],
-        json!(["gate-tree:active:land-b", "repository:repo-a:active:land-b"])
+        json!([
+            "repository:repo-a:active:land-b",
+            "repository:repo-a:fifo:land-a"
+        ])
     );
 
     // Another land passes while the check still runs.
