@@ -28,7 +28,13 @@ import time
 from typing import Any, Iterable, Mapping, Sequence
 from uuid import uuid4
 
-from .config import BrokerConfig, BrokerConfigError, load_broker_config
+from .config import (
+    LONGEST_RUNTIME,
+    BrokerConfig,
+    BrokerConfigError,
+    load_broker_config,
+    valid_max_runtime,
+)
 from .overflow_image import (
     REPOSITORY_CONFIG,
     ExecutorError,
@@ -430,6 +436,26 @@ def display_status(row: Mapping[str, Any]) -> str:
     if local_image_prepare_blocker(row) is not None:
         return "queued (image prepare)"
     return str(row["status"])
+
+
+#: How long a running job writes no output before the list and the TUI point it out.
+QUIET_AFTER_SECONDS = 600
+
+
+def quiet_notice(row: Mapping[str, Any]) -> str | None:
+    """``no output for <time>`` for a running job that has been silent for a long time.
+
+    A placed job whose command has not started yet is not silent, it is being prepared.
+    """
+    age = row.get("output_age_seconds")
+    if (
+        not isinstance(age, int)
+        or age < QUIET_AFTER_SECONDS
+        or display_status(row) != "running"
+    ):
+        return None
+    hours, minutes = divmod(age // 60, 60)
+    return "no output for " + (f"{hours}h {minutes:02d}m" if hours else f"{minutes}m")
 
 
 def format_batch_history(
@@ -1416,6 +1442,13 @@ def _validate_local_image_scratch(
     )
 
 
+def _validate_max_runtime(value: object) -> None:
+    if value is not None and not valid_max_runtime(value):
+        raise CoordinatorError(
+            f"max_runtime must be whole seconds from 1 to {LONGEST_RUNTIME}, not {value!r}"
+        )
+
+
 def _validate_command(command: Any) -> list[str]:
     if not isinstance(command, (list, tuple)) or not command:
         raise CoordinatorError("gate command must be a non-empty list")
@@ -1907,6 +1940,7 @@ class CoordinatorClient:
         gate_environment: Sequence[str] | None = None,
         local_image: bool = False,
         local_image_environment: Sequence[str] | None = None,
+        max_runtime: int | None = None,
     ) -> str:
         """Submit a check or a full gate and return its run ID.
 
@@ -1925,8 +1959,13 @@ class CoordinatorClient:
 
         ``local_image_environment`` names the only submitter variables a local-image check
         receives (``PATH``, ``HOME``, and ``AGCOORD_*`` still come from the image/sandbox).
+
+        ``max_runtime`` is how many whole seconds the job may run on this machine before the
+        broker stops it as ``runtime-exceeded``; ``None`` takes the host's default. A job
+        placed in an overflow pool follows the pool's own limit instead.
         """
         selected_command = _validate_command(command)
+        _validate_max_runtime(max_runtime)
         selected_gate_environment = validate_gate_environment(gate_environment)
         if selected_gate_environment is not None and kind != "full":
             raise CoordinatorError("only a full or land gate takes a gate environment")
@@ -2000,6 +2039,7 @@ class CoordinatorClient:
             gate_environment=selected_gate_environment,
             local_image=local_image,
             local_image_environment=selected_local_image_environment,
+            max_runtime=max_runtime,
         )
 
     def _prepare_submission(
@@ -2065,6 +2105,7 @@ class CoordinatorClient:
         gate_environment: tuple[str, ...] | None = None,
         local_image: bool = False,
         local_image_environment: tuple[str, ...] | None = None,
+        max_runtime: int | None = None,
     ) -> str:
         if local_image and not owner.get("local_image", False):
             raise CoordinatorError(
@@ -2138,6 +2179,7 @@ class CoordinatorClient:
             environment=environment,
             command=command,
             local_image=local_image,
+            max_runtime=max_runtime,
         )
         result = self._native_invoke("submit", arguments)
         if not isinstance(result, dict) or result != {"run_id": run_id}:
@@ -2161,6 +2203,7 @@ class CoordinatorClient:
         publication: tuple[str, object] | None = None,
         gate_run_id: str | None = None,
         local_image: bool = False,
+        max_runtime: int | None = None,
     ) -> list[str]:
         arguments = [
             "--run-id",
@@ -2186,6 +2229,8 @@ class CoordinatorClient:
         ]
         if local_image:
             arguments.append("--local-image")
+        if max_runtime is not None:
+            arguments.extend(("--max-runtime", str(max_runtime)))
         if head_sha is not None:
             arguments.extend(("--head", head_sha))
         if gate_run_id is not None:
@@ -2331,8 +2376,10 @@ class CoordinatorClient:
         learned_claims: bool = True,
         gate_environment: Sequence[str] | None = None,
         local_image: bool = False,
+        max_runtime: int | None = None,
     ) -> str:
         selected_command = _validate_command(command)
+        _validate_max_runtime(max_runtime)
         selected_gate_environment = validate_gate_environment(gate_environment)
         if adapter != "github":
             raise CoordinatorError(f"unknown publication adapter {adapter!r}")
@@ -2407,6 +2454,7 @@ class CoordinatorClient:
             learned_claims=learned_claims,
             gate_environment=selected_gate_environment,
             local_image=local_image,
+            max_runtime=max_runtime,
         )
 
     def _native_submit_land(
@@ -2430,6 +2478,7 @@ class CoordinatorClient:
         learned_claims: bool = True,
         gate_environment: tuple[str, ...] | None = None,
         local_image: bool = False,
+        max_runtime: int | None = None,
     ) -> str:
         if local_image and not owner.get("local_image", False):
             raise CoordinatorError(
@@ -2530,6 +2579,7 @@ class CoordinatorClient:
             publication=(adapter, request),
             command=command,
             local_image=local_image,
+            max_runtime=max_runtime,
         )
         if adapter == "github":
             from .github import SubmissionRefusal, verify_submission_head

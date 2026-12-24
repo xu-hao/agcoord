@@ -235,6 +235,25 @@ def test_run_takes_run_defaults_and_never_the_gate_section(submissions, tmp_path
     assert entry["require_capabilities"] == ["kvm"]
 
 
+def test_each_section_limits_the_runtime_of_its_own_jobs(submissions, capsys, tmp_path):
+    checkout = _repository(
+        tmp_path / "checkout",
+        {"agcoord.toml": "[run]\nmax_runtime = 900\n[gate]\nmax_runtime = 7200\n"},
+    )
+    undeclared = _repository(tmp_path / "undeclared", {"agcoord.toml": POLICY})
+
+    for verb, limit in (("run", 900), ("full", 7200), ("land", 7200)):
+        assert _submit(submissions, verb, checkout, "--", "true")["max_runtime"] == limit
+        replaced = _submit(submissions, verb, checkout, "--max-runtime", "60", "--", "true")
+        assert replaced["max_runtime"] == 60
+        assert _submit(submissions, verb, undeclared, "--", "true")["max_runtime"] is None
+
+    printed = _repo_config(capsys, checkout)
+    assert printed["run"]["max_runtime"] == 900
+    assert printed["gate"]["max_runtime"] == 7200
+    assert _repo_config(capsys, undeclared)["gate"]["max_runtime"] is None
+
+
 def test_run_never_takes_the_gate_command(submissions, capsys, tmp_path):
     checkout = _repository(tmp_path / "checkout", {"agcoord.toml": POLICY})
 
@@ -619,6 +638,11 @@ def test_outside_git_the_checkout_itself_holds_the_policy(
             "[gate]\nenvironment = ['_AGCOORD_LAND_AVOID']\n",
             "'_AGCOORD_LAND_AVOID' is set by AGCoord",
         ),
+        ("[run]\nmax_runtime = 0\n", "[run] max_runtime must be whole seconds"),
+        ("[run]\nmax_runtime = '1h'\n", "[run] max_runtime must be whole seconds"),
+        ("[gate]\nmax_runtime = 1.5\n", "[gate] max_runtime must be whole seconds"),
+        ("[gate]\nmax_runtime = true\n", "[gate] max_runtime must be whole seconds"),
+        ("[gate]\nmax_runtime = 2147483648\n", "from 1 to 2147483647"),
         ("[run]\ndocs_command = ['true']\n", "[run] has unknown keys: docs_command"),
         ("[run]\nno_overflow = 1\n", "[run] no_overflow must be a boolean"),
         (

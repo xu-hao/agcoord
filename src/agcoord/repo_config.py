@@ -21,6 +21,7 @@ import subprocess
 import tomllib
 from typing import Any, Mapping
 
+from .config import LONGEST_RUNTIME, valid_max_runtime
 from .queue import (
     CoordinatorError,
     TmpfsClaimError,
@@ -48,6 +49,7 @@ _GATE_KEYS = frozenset(
         "docs_command",
         "environment",
         "local_image",
+        "max_runtime",
         "no_overflow",
         "require_capabilities",
         "resources",
@@ -57,6 +59,7 @@ _RUN_KEYS = frozenset(
     {
         "environment",
         "local_image",
+        "max_runtime",
         "no_overflow",
         "require_capabilities",
         "allow_undeclared_resources",
@@ -88,6 +91,8 @@ class GateConfig:
     #: The only submitter variables a gate receives, sorted; ``None`` when undeclared.
     environment: tuple[str, ...] | None = None
     local_image: bool | None = None
+    #: How long a job may run on this machine, in seconds; ``None`` keeps the host's default.
+    max_runtime: int | None = None
     no_overflow: bool | None = None
     require_capabilities: tuple[str, ...] = ()
     resources: Mapping[str, ResourceRule] = field(default_factory=dict)
@@ -100,6 +105,8 @@ class RunConfig:
     #: The only submitter variables an image check receives, sorted; ``None`` when undeclared.
     environment: tuple[str, ...] | None = None
     local_image: bool | None = None
+    #: How long a job may run on this machine, in seconds; ``None`` keeps the host's default.
+    max_runtime: int | None = None
     no_overflow: bool | None = None
     require_capabilities: tuple[str, ...] = ()
     allow_undeclared_resources: bool = True
@@ -325,6 +332,7 @@ def _parse(root: Path, path: Path, document: object, *, prefix: str) -> RepoConf
     run_config = RunConfig(
         environment=_gate_environment(path, run, dotted("run")),
         local_image=_boolean(path, run, "local_image", f"[{dotted('run')}]"),
+        max_runtime=_max_runtime(path, run, dotted("run")),
         no_overflow=_boolean(path, run, "no_overflow", f"[{dotted('run')}]"),
         require_capabilities=_capabilities(path, run, dotted("run")),
         allow_undeclared_resources=True if allow_undeclared is None else allow_undeclared,
@@ -347,6 +355,7 @@ def _parse(root: Path, path: Path, document: object, *, prefix: str) -> RepoConf
             docs_command=_command(path, gate, "docs_command", dotted("gate")),
             environment=_gate_environment(path, gate, dotted("gate")),
             local_image=_boolean(path, gate, "local_image", f"[{dotted('gate')}]"),
+            max_runtime=_max_runtime(path, gate, dotted("gate")),
             no_overflow=_boolean(path, gate, "no_overflow", f"[{dotted('gate')}]"),
             require_capabilities=_capabilities(path, gate, dotted("gate")),
             resources=_resources(path, gate, dotted("gate"), scalars=True),
@@ -361,6 +370,15 @@ def _boolean(path: Path, table: Mapping[str, Any], key: str, where: str) -> bool
     value = table[key]
     if not isinstance(value, bool):
         raise _invalid(path, f"{where} {key} must be a boolean")
+    return value
+
+
+def _max_runtime(path: Path, table: Mapping[str, Any], section: str) -> int | None:
+    value = table.get("max_runtime")
+    if value is not None and not valid_max_runtime(value):
+        raise _invalid(
+            path, f"[{section}] max_runtime must be whole seconds from 1 to {LONGEST_RUNTIME}"
+        )
     return value
 
 
