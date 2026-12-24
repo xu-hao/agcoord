@@ -5,6 +5,26 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: `agc overflow-gcp-batch` sizes a job's machine from a Compute Engine machine family and
+  tries machine types in order. `--machine-family FAMILY` (for example `c3d-highcpu`, or the
+  series `c3d`) gives each job the family's smallest predefined machine type that holds its CPU
+  and memory claims, from the exact shapes Compute Engine lists for the `e2`, `n2`, `n2d`,
+  `n4`, `c2d`, `c3`, `c3d`, `c4`, `c4d`, `t2d`, and `t2a` series. `--machine-type` and
+  `--machine-family` are repeatable and tried in the order given, and `--fallback-auto` ends
+  the list with Batch's own choice. The job's image is pushed once; a machine type that Batch
+  refuses, that is out of stock (`ZONE_RESOURCE_POOL_EXHAUSTED`), whose family CPU quota is
+  exhausted (`CPUS_PER_VM_FAMILY`, `C3_CPUS`, and the like), whose job fails before it starts,
+  or that starts no machine within `--fallback-wait` seconds (default 180) gives way to the
+  next. The Batch job is deleted first, and only once Batch confirms that it has not started,
+  so the command never runs twice. An unset or single `--machine-type` behaves as before; a
+  repeated `--machine-type`, of which only the last one used to count, is now such a list. An
+  unknown family, a malformed machine type, and a job that no listed family holds are refused
+  before anything is built. A pool that names a family needs that family's regional CPU quota
+  as well as `CPUS_ALL_REGIONS`. See
+  [GCP Batch machine types and fallback](docs/coordinator.md#gcp-batch-machine-types-and-fallback).
+  #664 — Support machine-family sizing and ordered machine-type fallback in
+  `overflow-gcp-batch`.
+
 ## 0.19.0 — 2026-12-23
 
 - **Upgrade:** crossing from 0.18.x to 0.19.0 crosses a release line, so upgrade the Python
