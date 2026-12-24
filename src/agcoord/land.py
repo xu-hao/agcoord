@@ -1672,9 +1672,9 @@ class _BatchRunner:
                     self.leader_run_id, worker_pid=self.worker_pid
                 )
             if reslice_members is not None:
-                if self.leader_cancelled or not reslice_members:
-                    return False
-                return self.bisect_and_land(target_branch, reslice_members)
+                if not self.leader_cancelled and reslice_members:
+                    self.bisect_and_land(target_branch, reslice_members)
+                return False
         else:
             reused_source = self._try_reuse_singleton(t0_sha, merged)
             if reused_source is not None:
