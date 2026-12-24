@@ -89,6 +89,8 @@ ROW_KEYS = {
     "cancel_requested",
     "cancellation_reason",
     "promoted_at",
+    "max_runtime",
+    "output_age_seconds",
     "log_bytes",
     "position",
 }
@@ -4410,4 +4412,65 @@ def test_promoted_run_is_visible_and_dispatches_ahead_of_older_queued_runs(tmp_p
         assert "queued (promoted)" not in agc("list").stdout
     finally:
         release.touch()
+        running.stop()
+
+
+def test_a_hung_check_ends_at_the_repository_limit_and_a_silent_one_is_pointed_out(
+    tmp_path: Path,
+):
+    state_dir = tmp_path / "state"
+    running = RunningCoordinator(state_dir, capacities={"jobs": 1})
+    running.start()
+    checkout = _repository(tmp_path / "repository")
+    (checkout / "agcoord.toml").write_text("[run]\nmax_runtime = 1\n", encoding="utf-8")
+    entered = tmp_path / "entered"
+    release = tmp_path / "release"
+
+    def agc(*arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "agcoord", "--state-dir", str(state_dir), *arguments],
+            check=False, capture_output=True, text=True, env=caller_environment(),
+        )
+
+    def run(label: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+        return agc("run", "--label", label, "--checkout", str(checkout), *arguments)
+
+    try:
+        # The repository's limit applies without an option, and ends a job that never would.
+        hung = run(
+            "hung check", "--",
+            *_blocking_command(tmp_path / "hung-entered", tmp_path / "never", "hung"),
+        )
+        assert hung.returncode == 124, hung.stderr
+        listed = json.loads(agc("list", "--json").stdout)
+        assert listed["allocations"] == {"jobs": 0}
+        (ended,) = listed["recent"]
+        assert ended["status"] == "failed"
+        assert ended["failure_reason"] == "runtime-exceeded"
+        assert ended["max_runtime"] == 1
+        assert "runtime-exceeded" in agc("show", ended["run_id"]).stdout
+
+        # An option replaces it, and a refused value submits nothing.
+        accepted = run(
+            "silent check", "--max-runtime", "86400", "--detach", "--",
+            *_blocking_command(entered, release, "silent"),
+        )
+        assert accepted.returncode == 0, accepted.stderr
+        wait_for(entered.exists, "the silent check did not start")
+        refused = run("refused check", "--max-runtime", "0", "--", "true")
+        assert refused.returncode == 2
+        assert "whole seconds from 1 to 2147483647" in refused.stderr
+        assert "no output for" not in agc("list").stdout
+
+        (state_dir / "test-clock-offset").write_text("7500", encoding="utf-8")
+        (active,) = json.loads(agc("list", "--json").stdout)["active"]
+        assert active["max_runtime"] == 86400
+        assert active["output_age_seconds"] >= 7500
+        assert "running (no output for 2h " in agc("list").stdout
+        shown = agc("show", active["run_id"]).stdout
+        assert "running · no output for 2h " in shown
+        assert "Max runtime: 86400 s\n" in shown
+    finally:
+        release.touch()
+        (tmp_path / "never").touch()
         running.stop()
