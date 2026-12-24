@@ -41,6 +41,8 @@ from agcoord.overflow_gcp import (
     CloudJobOutput,
     ExecutorLostContact,
     Gcloud,
+    LIVE_LOG_MAX_PAGES,
+    LIVE_LOG_READ_SECONDS,
     LogRelay,
     Registry,
     LOST_CONTACT_CHECKS,
@@ -268,6 +270,7 @@ class RunJob(CloudJobOutput):
                 ("%2Fstdout", "%2Fstderr", "/stdout", "/stderr")
             ),
             log_token=self.log_token,
+            request_timeout=LIVE_LOG_READ_SECONDS,
         )
 
     def state(self, *, timeout: float | None = None) -> str:
@@ -482,14 +485,19 @@ def main(arguments: Sequence[str] | None = None) -> int:
 
         state = follow_job(
             state=job.state,
-            relay=job.relay_output,
+            relay=lambda: job.relay_output(max_pages=LIVE_LOG_MAX_PAGES),
             finished=FINISHED,
             poll_interval=options.poll_interval,
             sleep=stops.sleep,
             say=_say,
             has_pending=job.has_pending_output,
+            has_more=job.has_more_output,
             flush=job.flush_output,
             on_state=note_state,
+            drain_relay=lambda req_timeout, deadline: job.relay_output(
+                timeout=req_timeout, deadline=deadline
+            ),
+            read_command=job.output_read_command,
         )
         if state == "SUCCEEDED":
             status = 0

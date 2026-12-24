@@ -1051,12 +1051,21 @@ turn a successful command into a failed job. The final step emits a
 structured Cloud Logging result labelled with the placement token. The executor
 selects that result by the provider job UID and label. Carried command output stays
 sequence-framed and cannot accidentally become this structured result. No job-output
-text is parsed as a measurement. Every Batch log request has a finite timeout. After
-provider completion, logs and memory telemetry share a five-second budget including
-requests, with no sleep after the final lookup. Before collection the executor reports
+text is parsed as a measurement. When a measured job ends `FAILED`, the executor first
+extracts any structured `agcoord_preparation` record already relayed from `batch_task_logs`
+(avoiding a redundant preparation query), and otherwise queries by indexed `job_uid`,
+`batch_task_logs`, and `agcoord-preparation` label with bounded retries (up to three
+30-second requests) before concluding that preparation evidence is missing. Every Batch
+log request has a finite timeout. After provider completion, the executor first drains the
+job's remaining output to completion under its own three-minute budget (30-second
+per-request timeout and bounded retries, advancing page by page when behind), and only
+afterwards collects optional memory telemetry under a separate five-second budget (using
+any structured `agcoord_memory` record already seen during output drain first), with no
+sleep after the final lookup of either phase. A slow or timed-out memory reading therefore
+never skips or truncates command output. Before collection the executor reports
 `command-finished` with the exit status through the existing descendant-checked stage
 API. Only a running measured attempt can report it before its runtime expires; any
-second completion verdict is refused, including after a duplicate running report. The broker then gives collection its own 30-second
+second completion verdict is refused, including after a duplicate running report. The broker then gives collection its own four-minute
 grace. If collection hangs, it drains the executor and preserves the known command
 verdict. Collection errors, including writing the optional result file, also preserve
 that verdict. Measured Batch output is flushed only after final collection, so late
@@ -1514,10 +1523,17 @@ container wrapper merges standard error into standard output at capture and tags
 or chunk with a per-run token and monotonic sequence number (splitting long lines under 16 KiB).
 Reads stay anchored at the job's creation timestamp while advancing a `receiveTimestamp` lookback
 window and deduplicating by `insertId`, so buffered lines or entries indexed out of
-emission-timestamp order are still collected; `LogRelay` strips the sequence tags, holds
-out-of-order chunks until earlier sequences arrive, drains several polls after the job reaches a
-terminal state before deleting it, and flushes any remaining lines in sequence order on finish
-(reporting on standard error if a sequence gap remained). `agc overflow-ssh` also merges standard
+emission-timestamp order are still collected; each read fetches bounded pages (`--limit=500`)
+and advances its timestamp cursor page by page if live polling falls behind, keeping pages
+already received across transient errors without dropping or duplicating lines. Transient
+live log-read failures are reported in the job's log (at least once) rather than dropped
+silently. `LogRelay` strips the sequence tags, holds out-of-order chunks until earlier
+sequences arrive, drains finished output under a dedicated three-minute budget with
+30-second per-request timeouts and bounded retries before deleting the job, and flushes any
+remaining lines in sequence order on finish (reporting on standard error if a sequence gap
+remained). When output still cannot be read after retries, the executor reports the failure
+and prints the exact `gcloud logging read` command so `agc log` tells the operator how to
+fetch the job's logs later. `agc overflow-ssh` also merges standard
 error into standard output inside the container before streaming. The executor
 exits with the command's status. Operational failures or stops before the Batch job enters
 `RUNNING` (such as registry login, image push, `gcloud` submission, stops while `QUEUED` or

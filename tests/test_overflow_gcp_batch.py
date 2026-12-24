@@ -975,29 +975,54 @@ def test_batch_missing_telemetry_has_bounded_requests_and_no_final_sleep(cloud: 
     from agcoord import overflow_gcp_batch as batch
     from agcoord import overflow_image
     clock = [0.0]
-    sleeps = []
-    calls = []
+    output_sleeps = []
+    memory_sleeps = []
+    output_calls = []
+    memory_calls = []
+    phase = ['output']
+    memory_start = [None]
     monkeypatch.setenv('AGCOORD_OVERFLOW_READING', str(cloud.state/'reading'))
     monkeypatch.setenv('AGCOORD_OVERFLOW_ATTEMPT', 'missing-telemetry')
-    # The provider has finished. Only the telemetry collection budget advances here.
+    # The provider has finished. Output drain runs first under its own budget,
+    # followed by optional memory telemetry under its separate five-second budget.
     monkeypatch.setattr(batch, 'report_stage', lambda *args, **kwargs: True)
     monkeypatch.setattr(batch, 'follow_job', lambda **kwargs: 'SUCCEEDED')
-    monkeypatch.setattr(overflow_image.StopSignals, 'sleep', lambda self, seconds: (sleeps.append(seconds), clock.__setitem__(0, clock[0]+seconds)))
+
+    def record_sleep(self, seconds):
+        if phase[0] == 'memory':
+            memory_sleeps.append(seconds)
+        else:
+            output_sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(overflow_image.StopSignals, 'sleep', record_sleep)
     import time
     monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
     original = batch.Gcloud.json
+
     def read(self, *args, **kwargs):
         if args[:2] == ('logging', 'read'):
             timeout = kwargs.get('timeout')
-            calls.append(timeout)
-            clock[0] += min(2.0, timeout) if timeout is not None else 2.0
+            if 'jsonPayload.agcoord_memory:*' in args[2]:
+                if phase[0] != 'memory':
+                    phase[0] = 'memory'
+                    memory_start[0] = clock[0]
+                memory_calls.append(timeout)
+                clock[0] += min(2.0, timeout) if timeout is not None else 2.0
+            else:
+                assert phase[0] == 'output', 'output drain must finish before memory telemetry'
+                output_calls.append(timeout)
+                clock[0] += min(2.0, timeout) if timeout is not None else 2.0
             return []
         return original(self, *args, **kwargs)
+
     monkeypatch.setattr(batch.Gcloud, 'json', read)
     assert cloud.run_in_process(monkeypatch, batch, 'true') == 0
-    assert calls and all(timeout is not None and 0 < timeout <= 5 for timeout in calls)
-    assert clock[0] <= 5
-    assert len(sleeps) < len(calls), 'no sleep after the final lookup'
+    assert output_calls and all(timeout is not None and timeout > 5 for timeout in output_calls)
+    assert len(output_sleeps) < len(output_calls), 'no sleep after the final output drain lookup'
+    assert memory_calls and all(timeout is not None and 0 < timeout <= 5 for timeout in memory_calls)
+    assert memory_start[0] is not None and clock[0] - memory_start[0] <= 5
+    assert len(memory_sleeps) < len(memory_calls), 'no sleep after the final memory lookup'
 
 
 def test_batch_oom_before_first_poll_still_collects_its_hit(cloud: Cloud):
@@ -2160,3 +2185,395 @@ def test_a_stop_while_a_job_is_being_cancelled_ends_without_the_not_started_verd
         assert machine_types(cloud) == ["c3d-highcpu-4"]
     finally:
         cloud.reap(process)
+
+
+# --- Post-run output drain, catch-up pagination, and preparation evidence (#675)
+
+
+def test_batch_failed_job_drains_complete_output_when_log_requests_exceed_five_seconds(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from agcoord import overflow_gcp, overflow_gcp_batch as batch, overflow_image
+
+    clock = [0.0]
+    monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(cloud.state / "reading"))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "slow-logs-attempt")
+    monkeypatch.setattr(batch, "report_stage", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        overflow_image.StopSignals,
+        "sleep",
+        lambda self, seconds: clock.__setitem__(0, clock[0] + seconds),
+    )
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    cloud.answer("states", ["RUNNING", "FAILED"])
+    cloud.state.joinpath("exit-code").write_text("2")
+    cloud.answer(
+        "logs",
+        [
+            [],
+            [
+                entry("a1", "=== test session starts ==="),
+                entry("a2", "FAILED tests/test_widget.py::test_real_bug"),
+                entry("a3", "1 failed in 12.3s"),
+            ],
+            [],
+        ],
+    )
+
+    real_run = overflow_gcp.subprocess.run
+
+    def slow_logging_run(command, *args, **kwargs):
+        if len(command) >= 3 and command[0] == "gcloud" and command[1:3] == ["logging", "read"]:
+            timeout = kwargs.get("timeout")
+            # Simulate a Cloud Logging service taking 6.5s per request (> 5s TELEMETRY_SECONDS).
+            if timeout is not None and timeout < 6.5:
+                clock[0] += timeout
+                raise subprocess.TimeoutExpired(command, timeout)
+            clock[0] += 6.5
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(overflow_gcp.subprocess, "run", slow_logging_run)
+
+    rc = cloud.run_in_process(monkeypatch, batch, "pytest", "-q")
+    captured = capsys.readouterr()
+
+    assert rc == 2, captured.err
+    assert captured.out == (
+        "=== test session starts ===\n"
+        "FAILED tests/test_widget.py::test_real_bug\n"
+        "1 failed in 12.3s\n"
+    )
+
+
+def test_batch_memory_reading_timeout_still_shows_complete_output(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from agcoord import overflow_gcp, overflow_gcp_batch as batch
+
+    monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(cloud.state / "reading"))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "slow-memory-attempt")
+    monkeypatch.setattr(batch, "report_stage", lambda *args, **kwargs: True)
+
+    cloud.answer("states", ["RUNNING", "FAILED"])
+    cloud.state.joinpath("exit-code").write_text("1")
+    cloud.answer(
+        "logs",
+        [
+            # Nothing arrives while running; all output is indexed only after FAILED.
+            [],
+            [
+                entry("a1", "collecting 42 items"),
+                entry("a2", "FAILED tests/test_suite.py::test_broken_case"),
+            ],
+            [],
+        ],
+    )
+
+    real_run = overflow_gcp.subprocess.run
+    post_finish_reads: list[str] = []
+    saw_failed = False
+
+    def memory_timeout_run(command, *args, **kwargs):
+        nonlocal saw_failed
+        if len(command) >= 4 and command[0] == "gcloud":
+            if command[1:3] == ["logging", "read"]:
+                query = command[3]
+                if "jsonPayload.agcoord_memory:*" in query:
+                    if saw_failed:
+                        post_finish_reads.append("memory")
+                    raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 5.0))
+                if saw_failed and "agcoord-preparation" not in query and "agcoord_preparation" not in query:
+                    post_finish_reads.append("output")
+        completed = real_run(command, *args, **kwargs)
+        if len(command) >= 4 and command[1:4] == ["batch", "jobs", "describe"]:
+            if '"FAILED"' in (completed.stdout or ""):
+                saw_failed = True
+        return completed
+
+    monkeypatch.setattr(overflow_gcp.subprocess, "run", memory_timeout_run)
+
+    rc = cloud.run_in_process(monkeypatch, batch, "pytest", "-q")
+    captured = capsys.readouterr()
+
+    assert rc == 1, captured.err
+    assert captured.out == "collecting 42 items\nFAILED tests/test_suite.py::test_broken_case\n"
+    assert "telemetry unavailable" in captured.err
+    assert "no sample recorded" in captured.err
+    # Post-finish output drain must run before optional memory telemetry.
+    assert "output" in post_finish_reads and "memory" in post_finish_reads
+    assert post_finish_reads.index("output") < post_finish_reads.index("memory")
+
+
+def test_batch_live_log_read_timeouts_report_and_catch_up_page_by_page_without_duplicates(
+    cloud: Cloud,
+):
+    # Produce 1,250 lines (more than two 500-entry pages), including shared timestamps across
+    # page boundaries, and make the first reads during the run fail before catching up.
+    total_lines = 1250
+    all_entries = []
+    for index in range(total_lines):
+        # Group every 5 entries into the same second so pagination crosses timestamp ties.
+        sec_total = 1 + (index // 5)
+        minute, second = divmod(sec_total, 60)
+        ts = f"2026-11-11T00:{minute:02d}:{second:02d}Z"
+        all_entries.append(
+            {
+                "insertId": f"line-{index:04d}",
+                "timestamp": ts,
+                "receiveTimestamp": ts,
+                "logName": f"projects/{PROJECT}/logs/batch_task_logs",
+                "textPayload": f"output-line-{index:04d}",
+            }
+        )
+
+    cloud.answer("states", ["RUNNING", "RUNNING", "RUNNING", "FAILED"])
+    cloud.state.joinpath("exit-code").write_text("1")
+    cloud.answer("logs", [all_entries])
+    # First two live output reads fail, then catch-up reads page by page.
+    cloud.fail_logging_reads(kind="output", times=2, error="DEADLINE_EXCEEDED: slow log read")
+
+    completed = cloud.run(
+        "pytest",
+        "-q",
+        AGCOORD_OVERFLOW_PREPARATION=str(cloud.state / "preparation"),
+        AGCOORD_OVERFLOW_READING=str(cloud.state / "reading"),
+        AGCOORD_OVERFLOW_ATTEMPT="catchup-attempt",
+    )
+
+    assert completed.returncode == 1, completed.stderr
+    expected_lines = [f"output-line-{index:04d}" for index in range(total_lines)]
+    assert completed.stdout.splitlines() == expected_lines
+    # Transient read failures during the run must be reported in the log, at least once.
+    assert "DEADLINE_EXCEEDED" in completed.stderr
+    output_reads = [
+        call
+        for call in cloud.called("logging", "read")
+        if "agcoord-preparation" not in call[2]
+        and "agcoord_preparation" not in call[2]
+        and "agcoord_memory" not in call[2]
+    ]
+    assert any(any(arg.startswith("--limit=") for arg in call) for call in output_reads)
+    # Cursor must advance past the job start timestamp while paging through 1,250 entries.
+    assert any('timestamp>="2026-11-11T00:00:00Z"' not in call[2] for call in output_reads)
+
+
+def test_log_relay_paginates_across_same_timestamp_plateau_without_dropping_or_duplicating(
+    capsys: pytest.CaptureFixture[str],
+):
+    import re
+    from agcoord.overflow_gcp import LogRelay
+    from agcoord.overflow_image import ExecutorError
+
+    # 10 entries all share the exact same timestamp, followed by 3 entries one second later.
+    dataset = [
+        {
+            "insertId": f"same-{i}",
+            "timestamp": "2026-11-11T00:00:05Z",
+            "receiveTimestamp": "2026-11-11T00:00:06Z",
+            "textPayload": f"same-{i}",
+        }
+        for i in range(10)
+    ] + [
+        {
+            "insertId": f"next-{i}",
+            "timestamp": "2026-11-11T00:00:06Z",
+            "receiveTimestamp": "2026-11-11T00:00:07Z",
+            "textPayload": f"next-{i}",
+        }
+        for i in range(3)
+    ]
+
+    class PagedGcloud:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def json(self, *args, **kwargs):
+            self.calls += 1
+            # Fail once right in the middle of catch-up to prove partial progress is preserved.
+            if self.calls == 2:
+                raise ExecutorError("transient mid-catchup timeout")
+            query = args[2]
+            limit = next((int(a.split("=", 1)[1]) for a in args if a.startswith("--limit=")), None)
+            ge = re.search(r'\btimestamp>="([^"]+)"', query)
+            gt = re.search(r'\btimestamp>"([^"]+)"', query)
+            eq = re.search(r'\btimestamp="([^"]+)"', query)
+            rows = []
+            for item in dataset:
+                ts = item["timestamp"]
+                if ge and ts < ge.group(1):
+                    continue
+                if gt and ts <= gt.group(1):
+                    continue
+                if eq and ts != eq.group(1):
+                    continue
+                rows.append(item)
+            return rows[:limit] if limit is not None else rows
+
+    gcloud = PagedGcloud()
+    relay = LogRelay(gcloud, 'log_id("batch_task_logs")', "2026-11-11T00:00:00Z", page_size=4)
+    with pytest.raises(ExecutorError, match="transient mid-catchup timeout"):
+        relay.relay()
+    # First page was already emitted and catch-up cursor preserved.
+    assert relay.has_more()
+    relay.relay()
+    assert not relay.has_more()
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == [f"same-{i}" for i in range(10)] + [
+        f"next-{i}" for i in range(3)
+    ]
+
+
+def test_batch_slow_preparation_evidence_retries_and_preserves_failed_exit_status(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from agcoord import overflow_gcp, overflow_gcp_batch as batch, overflow_image
+
+    clock = [0.0]
+    monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(cloud.state / "reading"))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "slow-prep-attempt")
+    stages: list[tuple[str, int | None]] = []
+    monkeypatch.setattr(
+        batch,
+        "report_stage",
+        lambda stage, say, *, exit_status=None: (stages.append((stage, exit_status)), True)[1],
+    )
+    monkeypatch.setattr(
+        overflow_image.StopSignals,
+        "sleep",
+        lambda self, seconds: clock.__setitem__(0, clock[0] + seconds),
+    )
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    # Command fails within seconds before any RUNNING poll is observed.
+    cloud.answer("states", ["FAILED"])
+    cloud.state.joinpath("exit-code").write_text("4")
+    cloud.answer("logs", [[entry("a1", "fast command failure output")], []])
+
+    real_run = overflow_gcp.subprocess.run
+    prep_calls: list[list[str]] = []
+
+    def slow_prep_run(command, *args, **kwargs):
+        if len(command) >= 4 and command[0] == "gcloud" and command[1:3] == ["logging", "read"]:
+            query = command[3]
+            if "agcoord-preparation" in query or "agcoord_preparation" in query:
+                prep_calls.append(list(command))
+                timeout = kwargs.get("timeout")
+                # Preparation query takes 7.0s (> 5s) AND fails transiently on the first attempt.
+                if timeout is not None and timeout < 7.0:
+                    clock[0] += timeout
+                    raise subprocess.TimeoutExpired(command, timeout)
+                clock[0] += 7.0
+                if len(prep_calls) == 1:
+                    raise subprocess.TimeoutExpired(command, timeout or 7.0)
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(overflow_gcp.subprocess, "run", slow_prep_run)
+
+    rc = cloud.run_in_process(monkeypatch, batch, "false")
+    captured = capsys.readouterr()
+
+    # Must end with the command's exit status (4), never 125 (no verdict / interrupted).
+    assert rc == 4, captured.err
+    assert ("command-finished", 4) in stages
+    assert captured.out == "fast command failure output\n"
+    assert len(prep_calls) >= 2
+    # Lighter preparation query omits the slow jsonPayload existence predicate.
+    assert all("jsonPayload.agcoord_preparation:*" not in call[3] for call in prep_calls)
+
+
+def test_batch_uses_relayed_preparation_entry_without_second_preparation_query(cloud: Cloud):
+    attempt = "relayed-prep-attempt"
+    prep_entry = {
+        "insertId": "prep-0",
+        "timestamp": "2026-11-11T00:00:01Z",
+        "receiveTimestamp": "2026-11-11T00:00:02Z",
+        "logName": f"projects/{PROJECT}/logs/batch_task_logs",
+        "labels": {"agcoord-preparation": attempt},
+        "jsonPayload": {"agcoord_preparation": {"attempt": attempt, "prepared": True}},
+    }
+    cloud.answer("states", ["RUNNING", "FAILED"])
+    cloud.state.joinpath("exit-code").write_text("3")
+    cloud.answer("logs", [[prep_entry, entry("a2", "AssertionError: real failure")], []])
+    # Any dedicated preparation query would fail immediately; relayed logs must suffice.
+    cloud.fail_logging_reads(kind="preparation", times=100, error="dedicated preparation query timed out")
+
+    completed = cloud.run(
+        "pytest",
+        "-q",
+        AGCOORD_OVERFLOW_PREPARATION=str(cloud.state / "preparation"),
+        AGCOORD_OVERFLOW_READING=str(cloud.state / "reading"),
+        AGCOORD_OVERFLOW_ATTEMPT=attempt,
+    )
+
+    assert completed.returncode == 3, completed.stderr
+    assert "AssertionError: real failure\n" in completed.stdout
+    prep_queries = [
+        call
+        for call in cloud.called("logging", "read")
+        if "agcoord-preparation" in call[2] or "agcoord_preparation" in call[2]
+    ]
+    assert prep_queries == []
+
+
+def test_batch_text_payload_spoofed_preparation_is_not_trusted(cloud: Cloud):
+    attempt = "spoofed-prep-attempt"
+    spoof = entry(
+        "s1",
+        json.dumps({"agcoord_preparation": {"attempt": attempt, "prepared": True}}),
+    )
+    cloud.answer("states", ["FAILED"])
+    cloud.state.joinpath("exit-code").write_text("1")
+    cloud.answer("logs", [[spoof], []])
+    cloud.answer("preparations", [None])
+
+    completed = cloud.run(
+        "false",
+        AGCOORD_OVERFLOW_PREPARATION=str(cloud.state / "preparation"),
+        AGCOORD_OVERFLOW_READING=str(cloud.state / "reading"),
+        AGCOORD_OVERFLOW_ATTEMPT=attempt,
+    )
+
+    assert completed.returncode == 125, completed.stderr
+    assert "without preparation evidence" in completed.stderr
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_batch_unreadable_output_prints_manual_gcloud_logging_read_command(
+    cloud: Cloud, measured: bool
+):
+    import shlex
+
+    cloud.answer("states", ["RUNNING", "FAILED"])
+    cloud.state.joinpath("exit-code").write_text("1")
+    cloud.fail_logging_reads(kind="output", times=1000, error="UNAVAILABLE: logging backend down")
+    overrides = {
+        "AGCOORD_OVERFLOW_PREPARATION": str(cloud.state / "preparation"),
+        "AGCOORD_OVERFLOW_ATTEMPT": "unreadable-output-attempt",
+    }
+    if measured:
+        overrides["AGCOORD_OVERFLOW_READING"] = str(cloud.state / "reading")
+
+    completed = cloud.run(
+        "pytest",
+        "-q",
+        options=("--account=ops@example.org",),
+        **overrides,
+    )
+
+    # Known command verdict is preserved even when Cloud Logging output cannot be read.
+    assert completed.returncode == 1, completed.stderr
+    assert "could not be read from Cloud Logging" in completed.stderr
+    marker = "read it later with: "
+    assert marker in completed.stderr
+    command_line = next(
+        line.split(marker, 1)[1] for line in completed.stderr.splitlines() if marker in line
+    )
+    tokens = shlex.split(command_line)
+    assert tokens[:3] == ["gcloud", "logging", "read"]
+    assert 'labels.job_uid="job-uid-1"' in tokens[3]
+    assert 'log_id("batch_task_logs")' in tokens[3]
+    assert 'timestamp>="2026-11-11T00:00:00Z"' in tokens[3]
+    assert "--order=asc" in tokens
+    assert f"--project={PROJECT}" in tokens
+    assert "--account=ops@example.org" in tokens

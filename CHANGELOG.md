@@ -5,6 +5,24 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: `agc overflow-gcp-batch` (and the shared Cloud Logging relay used by `agc overflow-gcp-run`)
+  now drains a finished job's complete output under its own three-minute budget (30-second
+  per-request timeouts and bounded retries) before collecting optional memory telemetry under a
+  separate five-second budget, so a slow or timed-out memory reading never skips or truncates
+  command output. `LogRelay` now fetches bounded pages (`--limit=500`) and advances its timestamp
+  cursor page by page when live reads fall behind (keeping received pages across transient errors
+  without dropping or duplicating lines), surfaces transient live log-read failures in the job log
+  at least once, and prints the exact manual `gcloud logging read` command when output still cannot
+  be read after retries. On measured Batch jobs, structured `agcoord_preparation` records are
+  extracted directly from already-relayed `batch_task_logs` entries first (avoiding a slow second
+  query), and fallback preparation lookups use a lighter indexed-label filter with bounded retries
+  (30-second requests) before concluding no command verdict. The broker's post-`command-finished`
+  collection grace is raised from 30 seconds to four minutes to accommodate multi-minute log drains.
+  See [GCP Batch executor](docs/coordinator.md#gcp-batch-executor) and
+  [overflow claims](docs/coordinator.md#overflow-claims).
+  #675 — Read the whole output of a finished Google Batch check, so that a real test failure does
+  not look like a broken machine.
+
 ## 0.20.0 — 2026-12-24
 
 - **Upgrade:** crossing from 0.19.x to 0.20.0 crosses a release line, so upgrade the Python

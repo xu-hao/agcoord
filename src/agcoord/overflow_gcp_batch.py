@@ -45,11 +45,15 @@ from agcoord.overflow_gcp import (
     CloudJobOutput,
     ExecutorLostContact,
     Gcloud,
-    LOG_DRAIN_READS,
+    LIVE_LOG_MAX_PAGES,
+    LIVE_LOG_READ_SECONDS,
+    LOG_DRAIN_REQUEST_SECONDS,
+    LOG_DRAIN_SECONDS,
     LOST_CONTACT_CHECKS,
     LogRelay,
     Registry,
     StageReports,
+    drain_job_output,
     follow_job,
     provider_run_limit,
     publish_job_image,
@@ -100,7 +104,14 @@ from agcoord.overflow_local_images import LocalImages, add_build_cache_option
 BATCH_RESERVED = 50000
 #: The reserved code for a task that ran past ``maxRunDuration``.
 BATCH_RUNTIME_EXCEEDED = 50005
+#: Budget for optional post-finish memory telemetry (always collected after output drain).
 TELEMETRY_SECONDS = 5.0
+#: Per-request timeout for reading Batch preparation evidence from Cloud Logging.
+PREPARATION_REQUEST_SECONDS = 30.0
+#: Bounded retry count when reading Batch preparation evidence after a failed job.
+PREPARATION_ATTEMPTS = 3
+#: Timeout for describing a Batch task's status events and exit codes.
+TASK_DESCRIBE_SECONDS = 30.0
 FINISHED = {"SUCCEEDED", "FAILED", "CANCELLED", "DELETION_IN_PROGRESS"}
 #: The states in which a job waits for its machine.  Fallback gives up a job only from
 #: these: a state Batch does not name confirms nothing.
@@ -321,6 +332,39 @@ class BatchJob(CloudJobOutput):
         #: The job's status at the last check of its state, and what its status events said.
         self.status: dict[str, object] = {}
         self.events: list[str] = []
+        self._observed_preparations: list[object] = []
+        self._observed_memories: list[object] = []
+
+    def _observe_entry(self, entry: dict[str, object]) -> None:
+        """Capture structured preparation and memory entries already relayed from Cloud Logging."""
+        attempt = os.environ.get("AGCOORD_OVERFLOW_ATTEMPT")
+        if not attempt:
+            return
+        labels = entry.get("labels")
+        payload = entry.get("jsonPayload")
+        if not isinstance(labels, dict) or not isinstance(payload, dict):
+            return
+        if labels.get("agcoord-preparation") == attempt and "agcoord_preparation" in payload:
+            self._observed_preparations.append(payload["agcoord_preparation"])
+        if labels.get("agcoord-reading") == attempt and "agcoord_memory" in payload:
+            self._observed_memories.append(payload["agcoord_memory"])
+
+    def observed_preparation(self) -> bool | None:
+        """Return preparation evidence already seen in relayed logs, or ``None`` if unseen."""
+        if not self._observed_preparations:
+            return None
+        if len(self._observed_preparations) != 1:
+            raise ExecutorError("ambiguous Batch preparation evidence")
+        return overflow_memory.preparation(self._observed_preparations[0])
+
+    def observed_memory_reading(self, limit: int) -> bool:
+        """Write a memory reading already seen in relayed logs, returning whether one was seen."""
+        if not self._observed_memories:
+            return False
+        if len(self._observed_memories) != 1:
+            raise ExecutorError("duplicate Batch memory results")
+        overflow_memory.write(self._observed_memories[0], limit)
+        return True
 
     def submit(self, config: dict[str, object]) -> None:
         try:
@@ -345,7 +389,8 @@ class BatchJob(CloudJobOutput):
             f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs")',
             str(job.get("createTime") or ""),
             log_token=self.log_token,
-            request_timeout=TELEMETRY_SECONDS,
+            request_timeout=LIVE_LOG_READ_SECONDS,
+            on_entry=self._observe_entry,
         )
 
     def state(self, *, timeout: float | None = None) -> str:
@@ -370,7 +415,11 @@ class BatchJob(CloudJobOutput):
         that concludes something from what the status leaves out.
         """
         task = self.gcloud.json(
-            "batch", "tasks", "describe", f"{self.path}/taskGroups/group0/tasks/0", timeout=TELEMETRY_SECONDS
+            "batch",
+            "tasks",
+            "describe",
+            f"{self.path}/taskGroups/group0/tasks/0",
+            timeout=TASK_DESCRIBE_SECONDS,
         )
         if complete and not (isinstance(task, dict) and isinstance(task.get("status"), dict)):
             raise ExecutorError("Batch returned a task without its status")
@@ -454,35 +503,69 @@ class BatchJob(CloudJobOutput):
             raise ExecutorLostContact("the Batch job failed although its command succeeded")
         return code
 
-    def preparation(self, *, timeout: float = TELEMETRY_SECONDS) -> bool | None:
-        attempt = os.environ['AGCOORD_OVERFLOW_ATTEMPT']
-        entries = self.gcloud.json('logging', 'read',
-            f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs") AND labels."agcoord-preparation"="{attempt}" AND jsonPayload.agcoord_preparation:*',
-            '--order=asc', timeout=timeout)
+    def preparation(self, *, timeout: float = PREPARATION_REQUEST_SECONDS) -> bool | None:
+        observed = self.observed_preparation()
+        if observed is not None:
+            return observed
+        attempt = os.environ["AGCOORD_OVERFLOW_ATTEMPT"]
+        # Omit slow jsonPayload existence predicates; filter on indexed labels and validate in Python.
+        query = (
+            f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs") '
+            f'AND labels."agcoord-preparation"="{attempt}"'
+        )
+        if self.output is not None:
+            query += f' AND timestamp>="{self.output.since}"'
+        entries = self.gcloud.json(
+            "logging",
+            "read",
+            query,
+            "--order=asc",
+            "--limit=10",
+            timeout=timeout,
+        )
         if entries is None:
             return None
         if not isinstance(entries, list):
-            raise ExecutorError('invalid Batch preparation results')
-        records = [e['jsonPayload']['agcoord_preparation'] for e in entries
-                   if isinstance(e, dict) and e.get('labels', {}).get('agcoord-preparation') == attempt
-                   and isinstance(e.get('jsonPayload'), dict) and 'agcoord_preparation' in e['jsonPayload']]
+            raise ExecutorError("invalid Batch preparation results")
+        records = [
+            e["jsonPayload"]["agcoord_preparation"]
+            for e in entries
+            if isinstance(e, dict)
+            and isinstance(e.get("labels"), dict)
+            and e["labels"].get("agcoord-preparation") == attempt
+            and isinstance(e.get("jsonPayload"), dict)
+            and "agcoord_preparation" in e["jsonPayload"]
+        ]
         if not records:
             return None
         if len(records) != 1:
-            raise ExecutorError('ambiguous Batch preparation evidence')
+            raise ExecutorError("ambiguous Batch preparation evidence")
         return overflow_memory.preparation(records[0])
 
     def memory_reading(self, limit: int, *, timeout: float = TELEMETRY_SECONDS) -> bool:
+        if self.observed_memory_reading(limit):
+            return True
         attempt = os.environ["AGCOORD_OVERFLOW_ATTEMPT"]
-        entries = self.gcloud.json("logging", "read",
-            f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs") AND labels."agcoord-reading"="{attempt}" AND jsonPayload.agcoord_memory:*', "--order=asc", timeout=timeout)
+        entries = self.gcloud.json(
+            "logging",
+            "read",
+            f'labels.job_uid="{self.uid}" AND log_id("batch_task_logs") AND labels."agcoord-reading"="{attempt}" AND jsonPayload.agcoord_memory:*',
+            "--order=asc",
+            timeout=timeout,
+        )
         if entries is None:
             return False
         if not isinstance(entries, list):
             raise ExecutorError("invalid Batch memory results")
-        readings = [e["jsonPayload"]["agcoord_memory"] for e in entries
-                    if isinstance(e, dict) and e.get("labels", {}).get("agcoord-reading") == attempt
-                    and isinstance(e.get("jsonPayload"), dict) and "agcoord_memory" in e["jsonPayload"]]
+        readings = [
+            e["jsonPayload"]["agcoord_memory"]
+            for e in entries
+            if isinstance(e, dict)
+            and isinstance(e.get("labels"), dict)
+            and e["labels"].get("agcoord-reading") == attempt
+            and isinstance(e.get("jsonPayload"), dict)
+            and "agcoord_memory" in e["jsonPayload"]
+        ]
         if not readings:
             return False
         if len(readings) != 1:
@@ -772,30 +855,84 @@ def main(arguments: Sequence[str] | None = None) -> int:
         command_status = None
         completion_accepted = False
         refused = False
-        telemetry_deadline = None
         preparation_ready = None if measured else True
+        relayed_on_poll = False
+        live_relay_failing = False
+
+        def relay_live(*, timeout: float | None = None, max_pages: int | None = LIVE_LOG_MAX_PAGES) -> int:
+            nonlocal live_relay_failing
+            try:
+                count = job.relay_output(timeout=timeout, max_pages=max_pages)
+            except ExecutorError as error:
+                if not live_relay_failing:
+                    _say(
+                        f"temporarily unable to read job output from Cloud Logging ({error}); "
+                        "will retry and catch up"
+                    )
+                    live_relay_failing = True
+                return 0
+            if live_relay_failing:
+                _say("resumed reading job output from Cloud Logging")
+                live_relay_failing = False
+            return count
+
+        def resolve_preparation() -> bool | None:
+            if preparation_ready is not None:
+                return preparation_ready
+            last_error: Exception | None = None
+            try:
+                observed_prep = job.observed_preparation()
+            except (ExecutorError, OSError, ValueError) as error:
+                _say(f"preparation evidence unavailable: {error}")
+                return None
+            if observed_prep is not None:
+                return observed_prep
+            for attempt_index in range(PREPARATION_ATTEMPTS):
+                try:
+                    # First try a fast output page read; the preparation step runs first and
+                    # its structured record is often already present in batch_task_logs.
+                    try:
+                        job.relay_output(timeout=PREPARATION_REQUEST_SECONDS, max_pages=1)
+                    except ExecutorError:
+                        pass
+                    observed_prep = job.observed_preparation()
+                    if observed_prep is not None:
+                        return observed_prep
+                    result = job.preparation(timeout=PREPARATION_REQUEST_SECONDS)
+                    if result is not None:
+                        return result
+                except (ExecutorError, OSError, ValueError) as error:
+                    last_error = error
+                    if attempt_index + 1 < PREPARATION_ATTEMPTS:
+                        _say(f"preparation evidence read failed ({error}); retrying")
+                if attempt_index + 1 < PREPARATION_ATTEMPTS:
+                    stops.sleep(min(options.poll_interval, 1.0))
+            if last_error is not None:
+                _say(f"preparation evidence unavailable: {last_error}")
+            return None
 
         def note_state(observed: str) -> None:
-            nonlocal started, command_status, completion_accepted, refused, telemetry_deadline, preparation_ready
+            nonlocal started, command_status, completion_accepted, refused, preparation_ready, relayed_on_poll
             stages.submitted()
             if observed == "SCHEDULED":
                 stages.once("scheduled")
             if measured and observed == "RUNNING" and preparation_ready is None:
                 try:
-                    preparation_ready = job.preparation()
+                    preparation_ready = job.observed_preparation()
+                    if preparation_ready is None:
+                        relay_live(timeout=LIVE_LOG_READ_SECONDS)
+                        relayed_on_poll = True
+                        preparation_ready = job.observed_preparation()
+                    if preparation_ready is None:
+                        preparation_ready = job.preparation(timeout=LIVE_LOG_READ_SECONDS)
                 except (ExecutorError, OSError, ValueError):
                     pass
             if observed in {"RUNNING", "SUCCEEDED"} and (not measured or preparation_ready is True):
                 started = True
                 stages.running()
             if declared and observed in {"SUCCEEDED", "FAILED"} and command_status is None:
-                telemetry_deadline = time.monotonic() + TELEMETRY_SECONDS
                 if measured:
-                    try:
-                        prepared = True if observed == "SUCCEEDED" else (preparation_ready if preparation_ready is not None else job.preparation(timeout=TELEMETRY_SECONDS))
-                    except (ExecutorError, OSError, ValueError) as error:
-                        _say(f"preparation evidence unavailable: {error}")
-                        prepared = None
+                    prepared = True if observed == "SUCCEEDED" else resolve_preparation()
                     if prepared is False:
                         overflow_memory.unavailable("Batch VM could not prepare memory measurement")
                         refused = True
@@ -944,7 +1081,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
 
         def watch(observed: str) -> None:
             """Give up a machine type that cannot be had while another is left to try."""
-            nonlocal ran
+            nonlocal ran, relayed_on_poll
+            relayed_on_poll = False
             if observed in {"RUNNING", "SUCCEEDED"}:
                 ran = True
             reason = None
@@ -963,23 +1101,37 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 observed = give_up(reason, observed)
             note_state(observed)
 
+        def poll_relay() -> int:
+            nonlocal relayed_on_poll
+            if relayed_on_poll:
+                relayed_on_poll = False
+                return 0
+            return relay_live()
+
         while True:
             try:
                 state = follow_job(
                     state=job.state,
-                    relay=job.relay_output,
+                    relay=poll_relay,
                     finished=FINISHED,
                     poll_interval=options.poll_interval,
                     sleep=stops.sleep,
                     say=_say,
                     has_pending=job.has_pending_output,
+                    has_more=job.has_more_output,
                     flush=job.flush_output,
                     on_state=watch,
                     drain_finished=not declared,
+                    drain_relay=lambda req_timeout, deadline: job.relay_output(
+                        timeout=req_timeout, deadline=deadline
+                    ),
+                    read_command=job.output_read_command,
                 )
             except NextMachine:
                 trying = submit_from(trying + 1)
                 preparation_ready = None if measured else True
+                live_relay_failing = False
+                relayed_on_poll = False
                 continue
             break
         if declared and command_status is None:
@@ -994,40 +1146,44 @@ def main(arguments: Sequence[str] | None = None) -> int:
             raise ExecutorError(f"the Batch job ended as {state} without a verdict")
         if declared and not refused and (completion_accepted or getattr(job, "runtime_exceeded", False)):
             # The broker already knows the command verdict (or Batch stopped the job at
-            # its runtime limit). Logs and optional memory telemetry share five seconds,
-            # including requests, and cannot consume the job's runtime.
-            deadline = telemetry_deadline
+            # its runtime limit). Drain the full command output first under its own
+            # multi-minute budget; optional memory telemetry runs afterwards under its
+            # separate five-second budget so a slow memory query never skips output.
+            drain_job_output(
+                relay=lambda req_timeout, deadline: job.relay_output(
+                    timeout=req_timeout, deadline=deadline
+                ),
+                poll_interval=options.poll_interval,
+                sleep=stops.sleep,
+                say=_say,
+                has_pending=job.has_pending_output,
+                has_more=job.has_more_output,
+                flush=job.flush_output,
+                read_command=job.output_read_command,
+                budget=LOG_DRAIN_SECONDS,
+                request_timeout=LOG_DRAIN_REQUEST_SECONDS,
+            )
             collect_memory = measured and not getattr(job, "runtime_exceeded", False)
-            sampled = not collect_memory
-            for read_attempt in range(LOST_CONTACT_CHECKS):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                printed = 0
-                try:
-                    if not sampled:
+            if collect_memory:
+                memory_deadline = time.monotonic() + TELEMETRY_SECONDS
+                sampled = False
+                for read_attempt in range(LOST_CONTACT_CHECKS):
+                    remaining = memory_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
                         sampled = job.memory_reading(placed.limits.memory, timeout=remaining)
-                    remaining = deadline - time.monotonic()
-                    if remaining > 0 and job.output is not None:
-                        printed = job.output.relay(timeout=remaining)
-                except (ExecutorError, OSError, ValueError) as error:
-                    _say(f"telemetry unavailable: {error}")
-                    break
-                if (
-                    sampled
-                    and read_attempt >= LOG_DRAIN_READS
-                    and printed == 0
-                    and not job.has_pending_output()
-                ) or read_attempt == LOST_CONTACT_CHECKS - 1:
-                    break
-                pause = min(options.poll_interval, 1.0)
-                if deadline - time.monotonic() <= pause:
-                    break
-                stops.sleep(pause)
-            if not sampled:
-                _say("Batch ended without its final parent memory reading; no sample recorded")
-            if job.flush_output():
-                _say("remote output had missing sequence numbers; remaining lines were written in sequence order")
+                    except (ExecutorError, OSError, ValueError) as error:
+                        _say(f"telemetry unavailable: {error}")
+                        break
+                    if sampled or read_attempt == LOST_CONTACT_CHECKS - 1:
+                        break
+                    pause = min(options.poll_interval, 1.0)
+                    if memory_deadline - time.monotonic() <= pause:
+                        break
+                    stops.sleep(pause)
+                if not sampled:
+                    _say("Batch ended without its final parent memory reading; no sample recorded")
         elif declared and not refused:
             _say("broker did not accept the command verdict; optional telemetry skipped")
             if job.flush_output():
@@ -1050,6 +1206,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 else None
             ),
         )
+        if job is not None and job.flush_output():
+            _say("remote output had missing sequence numbers; remaining lines were written in sequence order")
         if images is not None:
             images.tidy_detached()
         if confirmed_not_started:
@@ -1066,6 +1224,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     except ExecutorLostContact as error:
         if declared:
             overflow_memory.record_preparation(True)
+        if job is not None and job.flush_output():
+            _say("remote output had missing sequence numbers; remaining lines were written in sequence order")
         _say(str(error))
         run_detached(list(reversed(cleanup)))
         if images is not None:

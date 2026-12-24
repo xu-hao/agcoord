@@ -38,6 +38,9 @@ pub const BWRAP_CAPABILITY: &str = "bwrap";
 pub const BUDGET_RESOURCE: &str = "cpu";
 pub const RUNTIME_EXCEEDED: &str = "overflow-runtime-exceeded";
 pub const COLLECTION_EXCEEDED: &str = "overflow-collection-exceeded";
+/// Post-command grace (milliseconds) for draining remote logs and optional telemetry after
+/// `command-finished` is recorded: covers a three-minute log drain plus optional telemetry.
+pub const COLLECTION_GRACE_MS: i64 = 240_000;
 pub const RUNTIME_EXCEEDED_EXIT: i64 = 124;
 /// The stop reason of a placed run whose command was not reported running within the pool's
 /// start wait.  An executor that then confirms nothing started requeues the run (with a
@@ -2913,13 +2916,13 @@ pub fn bound_exceeded(
     now: &str,
 ) -> Result<Option<&'static str>> {
     crate::overflow_memory::clear_finished_land_collector(connection, run_id)?;
-    // Once the provider has returned a command verdict, optional collection gets
-    // its own short bound. A missing sample cannot erase the known verdict.
+    // Once the provider has returned a command verdict, post-finish output drain and
+    // optional telemetry get their own grace bound. A missing sample cannot erase the verdict.
     let collection: Option<i64> = connection.query_row(
         "SELECT CAST(round((julianday(?2)-julianday(finished_at))*86400000.0) AS INTEGER) FROM overflow_memory_attempts WHERE run_id=?1 AND finished_at IS NOT NULL",
         params![run_id, now], |r| r.get(0)).optional().map_err(map_database_error)?;
     if let Some(elapsed) = collection {
-        return Ok((elapsed >= 30_000).then_some(COLLECTION_EXCEEDED));
+        return Ok((elapsed >= COLLECTION_GRACE_MS).then_some(COLLECTION_EXCEEDED));
     }
     // Whole milliseconds, so a bound is reached exactly at its second.
     let placement: Option<(i64, Option<i64>)> = connection

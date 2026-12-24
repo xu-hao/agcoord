@@ -9,6 +9,7 @@ projects that belong to different Google accounts run side by side.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -19,6 +20,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Callable, Collection, Iterator, Sequence
 
 from agcoord.overflow_image import (
@@ -38,6 +40,9 @@ JOB_PACKAGE = "run"
 _RFC3339 = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$"
 )
+_RFC3339_NS = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$"
+)
 
 
 def _parse_rfc3339(raw: str) -> datetime | None:
@@ -50,6 +55,20 @@ def _parse_rfc3339(raw: str) -> datetime | None:
         return datetime.fromisoformat(f"{whole}{zone}").astimezone(timezone.utc)
     except ValueError:
         return None
+
+
+def _parse_rfc3339_key(raw: str) -> tuple[int, int] | None:
+    """Parse an RFC 3339 timestamp to UTC ``(epoch_seconds, nanoseconds)``."""
+    match = _RFC3339_NS.fullmatch(raw.strip())
+    if match is None:
+        return None
+    whole, fraction, zone = match.groups()
+    try:
+        moment = datetime.fromisoformat(f"{whole}{zone}").astimezone(timezone.utc)
+    except ValueError:
+        return None
+    nanos = int((fraction or "").ljust(9, "0")[:9])
+    return (int(moment.timestamp()), nanos)
 
 
 def _format_rfc3339(moment: datetime) -> str:
@@ -171,6 +190,18 @@ class Gcloud:
 
 #: Lookback applied to ``receiveTimestamp`` so shards indexed moments apart are not missed.
 RECEIVE_LOOKBACK_SECONDS = 30
+#: Entries fetched per ``gcloud logging read`` page so lagging reads catch up page by page.
+LOG_PAGE_SIZE = 500
+#: Maximum catch-up pages read in one live poll so state checks stay responsive.
+LIVE_LOG_MAX_PAGES = 4
+#: Per-request timeout for live Cloud Logging reads while a job is running.
+LIVE_LOG_READ_SECONDS = 15.0
+#: Total post-finish budget for draining a completed job's output from Cloud Logging.
+LOG_DRAIN_SECONDS = 180.0
+#: Per-request timeout for each Cloud Logging page read after a job finishes.
+LOG_DRAIN_REQUEST_SECONDS = 30.0
+#: Consecutive failed Cloud Logging reads during post-finish drain before giving up.
+LOG_DRAIN_MAX_FAILURES = 4
 
 
 def new_log_token() -> str:
@@ -178,15 +209,29 @@ def new_log_token() -> str:
     return secrets.token_hex(6)
 
 
+@dataclass
+class _LogPassState:
+    """In-progress multi-page cursor for one Cloud Logging catch-up pass."""
+
+    cursor_op: str
+    cursor_ts: str
+    receive_since: str | None
+    max_received: datetime | None
+
+
 class LogRelay:
     """Print the Cloud Logging entries of one job in emission order.
 
-    Cloud Logging is read by polling.  ``timestamp>=`` stays anchored at the job's start
-    so buffered lines or entries indexed out of emission-timestamp order are never skipped,
-    while ``receiveTimestamp>=`` moves forward with a lookback window and ``insertId``
-    deduplication processes each entry once.  When ``log_token`` is provided, sequence-tagged
-    lines are reassembled by contiguous sequence number so out-of-order upload chunks wait
-    for earlier chunks rather than being written prematurely to standard output.
+    Cloud Logging is read by polling in bounded pages (``--limit``).  ``timestamp>=``
+    stays anchored at the job's start across passes so buffered lines or entries indexed
+    out of emission-timestamp order are never skipped, while ``receiveTimestamp>=`` moves
+    forward with a lookback window once a pass completes and ``insertId`` deduplication
+    processes each entry once.  When a pass spans multiple pages, the timestamp cursor
+    advances page by page while keeping the pass's ``receiveTimestamp`` floor fixed, so
+    a mid-catch-up timeout keeps already-relayed pages and resumes cleanly on the next
+    read.  When ``log_token`` is provided, sequence-tagged lines are reassembled by
+    contiguous sequence number so out-of-order upload chunks wait for earlier chunks
+    rather than being written prematurely to standard output.
     """
 
     def __init__(
@@ -198,14 +243,19 @@ class LogRelay:
         *,
         log_token: str | None = None,
         request_timeout: float | None = None,
+        page_size: int = LOG_PAGE_SIZE,
+        on_entry: Callable[[dict[str, object]], None] | None = None,
     ) -> None:
         self.gcloud = gcloud
         self.request_timeout = request_timeout
         self.log_filter = log_filter
         self.is_output = is_output
+        self.page_size = page_size
+        self._on_entry = on_entry
         self._since = since or "1970-01-01T00:00:00Z"
         self._latest_received: datetime | None = None
         self._seen: set[str] = set()
+        self._catchup: _LogPassState | None = None
         self._tag_pattern = (
             re.compile(rf"^{re.escape(log_token)}:(\d+):([cp]):(.*)$")
             if log_token is not None
@@ -213,6 +263,20 @@ class LogRelay:
         )
         self._next_seq = 0
         self._pending: dict[int, str] = {}
+
+    @property
+    def since(self) -> str:
+        """Return the anchored RFC 3339 lower bound for this job's log entries."""
+        return self._since
+
+    def has_more(self) -> bool:
+        """Return whether a multi-page catch-up pass still has pages remaining."""
+        return self._catchup is not None
+
+    def read_command(self) -> list[str]:
+        """Return the manual ``gcloud logging read`` command that fetches this job's output."""
+        query = f'{self.log_filter} AND timestamp>="{self._since}"'
+        return self.gcloud.command("logging", "read", query, "--order=asc")
 
     def _emit_ready(self) -> None:
         wrote = False
@@ -238,40 +302,34 @@ class LogRelay:
         sys.stdout.flush()
         return had_gap
 
-    def relay(self, *, timeout: float | None = None) -> int:
-        """Read newly arrived entries, print ready output in sequence, and return item count.
-
-        The job's own output goes to standard output unchanged.  Anything else the
-        platform logged about the job goes to standard error, so it reaches the job's log
-        without being mistaken for the command's output.
-        """
-        query = f'{self.log_filter} AND timestamp>="{self._since}"'
-        if self._latest_received is not None:
-            lookback = self._latest_received - timedelta(seconds=RECEIVE_LOOKBACK_SECONDS)
-            query += f' AND receiveTimestamp>="{_format_rfc3339(lookback)}"'
-        entries = self.gcloud.json(
-            "logging",
-            "read",
-            query,
-            "--order=asc",
-            **({"timeout": timeout or self.request_timeout} if timeout or self.request_timeout else {}),
-        )
+    def _process_entries(
+        self,
+        entries: Sequence[dict[str, object]],
+        state: _LogPassState,
+    ) -> tuple[int, tuple[int, int] | None, str | None]:
         received = 0
         wrote_stdout = False
         wrote_stderr = False
-        for entry in entries if isinstance(entries, list) else []:
-            if not isinstance(entry, dict):
-                continue
+        max_ts_key: tuple[int, int] | None = None
+        max_ts_raw: str | None = None
+        for entry in entries:
+            raw_ts = str(entry.get("timestamp") or "").strip()
+            ts_key = _parse_rfc3339_key(raw_ts) if raw_ts else None
+            if ts_key is not None and (max_ts_key is None or ts_key > max_ts_key):
+                max_ts_key = ts_key
+                max_ts_raw = raw_ts
             received_at = _parse_rfc3339(str(entry.get("receiveTimestamp") or ""))
             if received_at is not None and (
-                self._latest_received is None or received_at > self._latest_received
+                state.max_received is None or received_at > state.max_received
             ):
-                self._latest_received = received_at
+                state.max_received = received_at
             identity = str(entry.get("insertId") or "")
             if identity:
                 if identity in self._seen:
                     continue
                 self._seen.add(identity)
+            if self._on_entry is not None:
+                self._on_entry(entry)
             if isinstance(entry.get("textPayload"), str):
                 text = entry["textPayload"]
             elif entry.get("jsonPayload") is not None:
@@ -303,7 +361,104 @@ class LogRelay:
         if wrote_stderr:
             sys.stderr.flush()
         self._emit_ready()
-        return received
+        return received, max_ts_key, max_ts_raw
+
+    def relay(
+        self,
+        *,
+        timeout: float | None = None,
+        deadline: float | None = None,
+        max_pages: int | None = None,
+    ) -> int:
+        """Read newly arrived entries page by page, print ready output, and return item count.
+
+        The job's own output goes to standard output unchanged.  Anything else the
+        platform logged about the job goes to standard error, so it reaches the job's log
+        without being mistaken for the command's output.
+        """
+        pages = 0
+        total_received = 0
+        while max_pages is None or pages < max_pages:
+            effective_timeout = timeout if timeout is not None else self.request_timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                effective_timeout = (
+                    remaining if effective_timeout is None else min(effective_timeout, remaining)
+                )
+
+            state = self._catchup
+            if state is None:
+                receive_since = (
+                    _format_rfc3339(self._latest_received - timedelta(seconds=RECEIVE_LOOKBACK_SECONDS))
+                    if self._latest_received is not None
+                    else None
+                )
+                state = _LogPassState(
+                    cursor_op=">=",
+                    cursor_ts=self._since,
+                    receive_since=receive_since,
+                    max_received=self._latest_received,
+                )
+
+            query = f'{self.log_filter} AND timestamp{state.cursor_op}"{state.cursor_ts}"'
+            if state.receive_since is not None:
+                query += f' AND receiveTimestamp>="{state.receive_since}"'
+            arguments = ["logging", "read", query, "--order=asc"]
+            if state.cursor_op != "=" and self.page_size > 0:
+                arguments.append(f"--limit={self.page_size}")
+            entries = self.gcloud.json(
+                *arguments,
+                **({"timeout": effective_timeout} if effective_timeout is not None else {}),
+            )
+            pages += 1
+            raw_entries = [
+                entry
+                for entry in (entries if isinstance(entries, list) else [])
+                if isinstance(entry, dict)
+            ]
+            received, max_ts_key, max_ts_raw = self._process_entries(raw_entries, state)
+            total_received += received
+
+            if state.cursor_op == "=":
+                # Every entry at cursor_ts was fetched; advance strictly past that timestamp.
+                self._catchup = _LogPassState(
+                    cursor_op=">",
+                    cursor_ts=state.cursor_ts,
+                    receive_since=state.receive_since,
+                    max_received=state.max_received,
+                )
+                continue
+
+            if self.page_size > 0 and len(raw_entries) >= self.page_size:
+                cursor_key = _parse_rfc3339_key(state.cursor_ts)
+                if max_ts_key is None or max_ts_raw is None:
+                    self._latest_received = state.max_received
+                    self._catchup = None
+                    break
+                if cursor_key is None or max_ts_key > cursor_key:
+                    self._catchup = _LogPassState(
+                        cursor_op=">=",
+                        cursor_ts=max_ts_raw,
+                        receive_since=state.receive_since,
+                        max_received=state.max_received,
+                    )
+                    continue
+                if state.cursor_op == ">=":
+                    # A full page shared one timestamp; drain that exact timestamp without a limit.
+                    self._catchup = _LogPassState(
+                        cursor_op="=",
+                        cursor_ts=state.cursor_ts,
+                        receive_since=state.receive_since,
+                        max_received=state.max_received,
+                    )
+                    continue
+
+            self._latest_received = state.max_received
+            self._catchup = None
+            break
+        return total_received
 
 
 class CloudJobOutput:
@@ -313,17 +468,33 @@ class CloudJobOutput:
         self.log_token = new_log_token()
         self.output: LogRelay | None = None
 
-    def relay_output(self) -> int:
+    def relay_output(
+        self,
+        *,
+        timeout: float | None = None,
+        deadline: float | None = None,
+        max_pages: int | None = None,
+    ) -> int:
         """Relay newly arrived Cloud Logging entries; return how many arrived."""
-        return self.output.relay() if self.output is not None else 0
+        if self.output is None:
+            return 0
+        return self.output.relay(timeout=timeout, deadline=deadline, max_pages=max_pages)
 
     def has_pending_output(self) -> bool:
         """Say whether any sequence-tagged chunks are waiting for an earlier sequence."""
         return self.output.has_pending() if self.output is not None else False
 
+    def has_more_output(self) -> bool:
+        """Say whether a multi-page catch-up pass still has pages remaining."""
+        return self.output.has_more() if self.output is not None else False
+
     def flush_output(self) -> bool:
         """Flush any remaining buffered chunks in sequence order."""
         return self.output.flush() if self.output is not None else False
+
+    def output_read_command(self) -> list[str] | None:
+        """Return the manual ``gcloud logging read`` command for this job's output."""
+        return self.output.read_command() if self.output is not None else None
 
 
 #: Consecutive failed checks of a job's state after which contact counts as lost.
@@ -410,6 +581,102 @@ class StageReports:
             )
 
 
+def drain_job_output(
+    *,
+    relay: Callable[[float, float], int],
+    poll_interval: float,
+    sleep: Callable[[float], None],
+    say: Callable[[str], None],
+    has_pending: Callable[[], bool] = lambda: False,
+    has_more: Callable[[], bool] = lambda: False,
+    flush: Callable[[], bool] = lambda: False,
+    read_command: Callable[[], Sequence[str] | None] = lambda: None,
+    budget: float = LOG_DRAIN_SECONDS,
+    request_timeout: float = LOG_DRAIN_REQUEST_SECONDS,
+    max_failures: int = LOG_DRAIN_MAX_FAILURES,
+) -> bool:
+    """Drain a finished job's remaining Cloud Logging output within its own budget.
+
+    Retries transient read errors up to ``max_failures`` consecutive attempts inside
+    ``budget`` seconds.  Always flushes buffered sequence-tagged lines before returning.
+    When output still cannot be read to completion, logs the reason and the exact
+    ``gcloud logging read`` command so the caller can fetch it later.
+    """
+    deadline = time.monotonic() + budget
+    quiet_reads = 0
+    consecutive_failures = 0
+    reported_retry = False
+    last_error: str | None = None
+    completed = False
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if last_error is None:
+                    last_error = f"drain time limit of {budget:g}s reached"
+                break
+            per_request = min(request_timeout, remaining)
+            try:
+                printed = relay(per_request, deadline)
+            except ExecutorError as error:
+                consecutive_failures += 1
+                last_error = str(error)
+                if consecutive_failures >= max_failures:
+                    break
+                if not reported_retry:
+                    say(
+                        f"failed to read finished job output from Cloud Logging ({error}); retrying"
+                    )
+                    reported_retry = True
+                backoff = min(
+                    min(max(poll_interval, 0.01), 1.0) * (2 ** (consecutive_failures - 1)),
+                    5.0,
+                )
+                if deadline - time.monotonic() <= backoff:
+                    break
+                sleep(backoff)
+                continue
+
+            consecutive_failures = 0
+            last_error = None
+            if has_more():
+                quiet_reads = 0
+                if deadline - time.monotonic() <= 0:
+                    last_error = f"drain time limit of {budget:g}s reached"
+                    break
+                continue
+            if printed > 0:
+                quiet_reads = 0
+            else:
+                quiet_reads += 1
+            if (quiet_reads >= LOG_DRAIN_READS and not has_pending()) or (
+                quiet_reads >= MAX_LOG_DRAIN_READS
+            ):
+                completed = True
+                break
+            pause = min(poll_interval, 1.0)
+            if deadline - time.monotonic() <= pause:
+                last_error = f"drain time limit of {budget:g}s reached"
+                break
+            sleep(pause)
+    finally:
+        if flush():
+            say(
+                "remote output had missing sequence numbers; remaining lines were written in sequence order"
+            )
+    if not completed:
+        command = read_command()
+        detail = f" ({last_error})" if last_error else ""
+        if command:
+            say(
+                f"some of the job's output could not be read from Cloud Logging{detail}; "
+                f"read it later with: {shlex.join(command)}"
+            )
+        else:
+            say(f"some of the job's output could not be read from Cloud Logging{detail}")
+    return completed
+
+
 def follow_job(
     *,
     state: Callable[[], str],
@@ -419,9 +686,15 @@ def follow_job(
     sleep: Callable[[float], None],
     say: Callable[[str], None],
     has_pending: Callable[[], bool] = lambda: False,
+    has_more: Callable[[], bool] = lambda: False,
     flush: Callable[[], bool] = lambda: False,
     on_state: Callable[[str], None] = lambda _state: None,
     drain_finished: bool = True,
+    drain_relay: Callable[[float, float], int] | None = None,
+    read_command: Callable[[], Sequence[str] | None] = lambda: None,
+    drain_budget: float = LOG_DRAIN_SECONDS,
+    drain_request_timeout: float = LOG_DRAIN_REQUEST_SECONDS,
+    drain_max_failures: int = LOG_DRAIN_MAX_FAILURES,
 ) -> str:
     """Relay a running job's output until the job ends, and return its final state.
 
@@ -435,6 +708,7 @@ def follow_job(
     """
     current = ""
     failures = 0
+    relay_failing = False
     try:
         while current not in finished:
             sleep(poll_interval)
@@ -456,20 +730,40 @@ def follow_job(
                 break
             try:
                 relay()
-            except ExecutorError:
-                pass
-        for drain_index in range(MAX_LOG_DRAIN_READS if drain_finished else 0):
-            sleep(poll_interval)
-            try:
-                printed = relay()
-            except ExecutorError:
-                say("some of the job's output could not be read from Cloud Logging")
-                break
-            if drain_index + 1 >= LOG_DRAIN_READS and printed == 0 and not has_pending():
-                break
+            except ExecutorError as error:
+                if not relay_failing:
+                    say(
+                        f"temporarily unable to read job output from Cloud Logging ({error}); "
+                        "will retry and catch up"
+                    )
+                    relay_failing = True
+            else:
+                if relay_failing:
+                    say("resumed reading job output from Cloud Logging")
+                    relay_failing = False
+        if drain_finished:
+            drain_job_output(
+                relay=(
+                    drain_relay
+                    if drain_relay is not None
+                    else (lambda _timeout, _deadline: relay())
+                ),
+                poll_interval=poll_interval,
+                sleep=sleep,
+                say=say,
+                has_pending=has_pending,
+                has_more=has_more,
+                flush=flush,
+                read_command=read_command,
+                budget=drain_budget,
+                request_timeout=drain_request_timeout,
+                max_failures=drain_max_failures,
+            )
     finally:
         if drain_finished and flush():
-            say("remote output had missing sequence numbers; remaining lines were written in sequence order")
+            say(
+                "remote output had missing sequence numbers; remaining lines were written in sequence order"
+            )
     return current
 
 
