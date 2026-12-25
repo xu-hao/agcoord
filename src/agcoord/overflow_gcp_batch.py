@@ -120,6 +120,10 @@ FINISHED = {"SUCCEEDED", "FAILED", "CANCELLED", "DELETION_IN_PROGRESS"}
 WAITING = frozenset({"QUEUED", "SCHEDULED"})
 #: The task states that say the task was executed.
 EXECUTED = frozenset({"RUNNING", "SUCCEEDED", "FAILED"})
+#: The task states that do not mean a VM was assigned or the task ran.
+UNEXECUTED_TASK_STATES = frozenset({"PENDING", "UNEXECUTED"})
+#: Final job states that are consistent with a job ending before its task was created.
+UNCREATED_TASK_JOB_STATES = frozenset({"CANCELLED", "FAILED"})
 #: Seconds a machine type that is not the last one to try may take to start a machine,
 #: counted from its job's submission.  A judgement, not a measurement: it is meant to be
 #: longer than a machine usually takes to start, so that machines about to start are kept.
@@ -136,9 +140,18 @@ _QUOTA = re.compile(r"\bQuota:? '?([A-Z][A-Z0-9_]*)'?")
 #: ``C3_CPUS``.  ``CPUS``, ``CPUS_ALL_REGIONS``, and ``IN_USE_ADDRESSES`` are no family's own.
 _FAMILY_QUOTA = re.compile(r"CPUS_PER_VM_FAMILY|[A-Z][0-9]+[A-Z]?_CPUS")
 #: A run duration of no time at all, as Batch writes it.
-_NO_DURATION = re.compile(r"0*(\.0*)?s")
+_NO_DURATION = re.compile(r"0+(?:\.0+)?s")
 #: The state a status event names when the job or its task started.
 _RUNNING = re.compile(r"\bRUNNING\b")
+#: The state a status event names while the job is queued before scheduling.
+_QUEUED = re.compile(r"\bQUEUED\b")
+#: States in a job status event that show the job left ``QUEUED`` or had a task assigned.
+_LEFT_QUEUED = re.compile(r"\b(?:SCHEDULED|RUNNING|SUCCEEDED|ASSIGNED)\b")
+#: What ``gcloud batch tasks describe`` says when Batch never created the task.
+_TASK_NOT_FOUND = re.compile(
+    r"\bNOT_FOUND\b|Could not fetch resource:.*\bnot found\b|\bResource\b.*\bwas not found\b",
+    re.IGNORECASE,
+)
 #: What a refused submission says when the machine type, not the job, is what was refused.
 _MACHINE_REFUSED = re.compile(
     r"machine[ _]?type|quota(?! project)|RESOURCE_EXHAUSTED|ZONE_RESOURCE_POOL_EXHAUSTED"
@@ -147,6 +160,28 @@ _MACHINE_REFUSED = re.compile(
 )
 #: What a refused submission says when it is the caller that was refused, whatever the machine.
 _CALLER_REFUSED = re.compile(r"PERMISSION_DENIED|UNAUTHENTICATED")
+
+
+def _parse_task_count(value: object) -> int | None:
+    """Return a non-negative task count from Batch JSON, or ``None`` if unreadable."""
+    if value is None or value == "":
+        return 0
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return None
+
+
+def _is_task_not_found(error: ExecutorError) -> bool:
+    """Say whether ``gcloud batch tasks describe`` failed because the task does not exist."""
+    message = str(error)
+    return (
+        _CALLER_REFUSED.search(message) is None
+        and _TASK_NOT_FOUND.search(message) is not None
+    )
 
 
 @dataclass(frozen=True)
@@ -441,35 +476,103 @@ class BatchJob(CloudJobOutput):
             and isinstance(event["taskExecution"].get("exitCode"), int)
         ]
 
+    def _uncreated_task_blocker(self, job_state: str) -> str | None:
+        """Return why ``self.status`` fails to prove the job never left ``QUEUED``, or ``None``.
+
+        A "not found" response from ``gcloud batch tasks describe`` proves the task never
+        started only when the job's own status independently proves it stayed in ``QUEUED``
+        until it ended.  Missing or unreadable ``statusEvents``, a ``SCHEDULED``/``RUNNING``/
+        ``SUCCEEDED``/``ASSIGNED`` event, allocated instances, or unexpected task-group
+        counts all refuse the fallback so a command can never run twice.
+        """
+        if job_state not in UNCREATED_TASK_JOB_STATES:
+            return f"the job state is {job_state}"
+        raw_events = self.status.get("statusEvents")
+        if not isinstance(raw_events, list) or not raw_events:
+            return "the job status has no statusEvents"
+        saw_queued = False
+        for event in raw_events:
+            if not isinstance(event, dict):
+                return "the job status has an unreadable statusEvent"
+            description = event.get("description")
+            if not isinstance(description, str) or not description.strip():
+                return "the job status has an unreadable statusEvent"
+            if event.get("taskExecution") is not None:
+                return "a status event of the job has a task execution"
+            task_state = event.get("taskState")
+            if task_state not in {None, "", "STATE_UNSPECIFIED", *UNEXECUTED_TASK_STATES}:
+                return f"a status event of the job names task state {task_state}"
+            left = _LEFT_QUEUED.search(description)
+            if left is not None:
+                return f"a status event of the job names {left.group(0)}"
+            if _QUEUED.search(description):
+                saw_queued = True
+        if not saw_queued:
+            return "the job status history does not show it stayed in QUEUED"
+        groups = self.status.get("taskGroups")
+        if groups is not None:
+            if not isinstance(groups, dict):
+                return "the job status has unreadable taskGroups"
+            for group in groups.values():
+                if not isinstance(group, dict):
+                    return "the job status has an unreadable taskGroup"
+                if group.get("instances"):
+                    return "the job status lists allocated instances"
+                counts = group.get("counts")
+                if counts is not None:
+                    if not isinstance(counts, dict):
+                        return "the job status has unreadable task counts"
+                    for task_state, count in counts.items():
+                        parsed = _parse_task_count(count)
+                        if parsed is None:
+                            return f"the job has an unreadable count for task state {task_state}"
+                        if parsed > 0 and task_state not in UNEXECUTED_TASK_STATES:
+                            return f"the job counts a task as {task_state}"
+        return None
+
     def start_evidence(self) -> str | None:
         """Return what shows that the job's task ever started, or ``None`` when nothing does.
 
         The job and its task are read afresh and their whole history counts, not only the
         state they are in: time the job spent running, a status event of either that names
         ``RUNNING``, a task that is or was running or finished, and any execution of the
-        task, with an exit code or without.  A task that Batch never created has no history.
-        A read that fails, or that returns no status, raises, because it shows nothing
-        either way.
+        task, with an exit code or without.  A "not found" task counts as never created
+        only when the job's own status proves it never left ``QUEUED`` (a final cancelled
+        or failed state with readable ``statusEvents`` showing ``QUEUED`` and no
+        ``SCHEDULED``/``RUNNING``/``SUCCEEDED``/``ASSIGNED`` event, no non-zero
+        ``runDuration``, no allocated instances, and no unexpected task-group counts).
+        Any other read failure, or a read that returns no status, raises, because it shows
+        nothing either way.
         """
-        self.state()
+        job_state = self.state()
         if not self.status:
             raise ExecutorError("Batch returned a job without its status")
-        duration = str(self.status.get("runDuration") or "")
-        if duration and not _NO_DURATION.fullmatch(duration):
-            return f"the job ran for {duration}"
+        if job_state in {"RUNNING", "SUCCEEDED"}:
+            return f"the job is {job_state}"
+        raw_duration = self.status.get("runDuration")
+        if raw_duration is not None and raw_duration != "":
+            duration = str(raw_duration)
+            if not isinstance(raw_duration, str) or not _NO_DURATION.fullmatch(duration):
+                return f"the job ran for {duration}"
         if any(_RUNNING.search(description) for description in self.events):
             return "a status event of the job names RUNNING"
         groups = self.status.get("taskGroups")
         for group in (groups.values() if isinstance(groups, dict) else ()):
             counts = group.get("counts") if isinstance(group, dict) else None
             for state, count in (counts.items() if isinstance(counts, dict) else ()):
-                if state in EXECUTED and str(count) not in {"", "0"}:
+                if state in EXECUTED and _parse_task_count(count) != 0:
                     return f"the job counts a task as {state}"
         try:
             status, events = self._task_events(complete=True)
         except ExecutorError as error:
-            if "NOT_FOUND" in str(error):
-                return None
+            if _is_task_not_found(error):
+                blocker = self._uncreated_task_blocker(job_state)
+                if blocker is None:
+                    return None
+                raise ExecutorError(
+                    f"task was not found and the job status does not prove it never left "
+                    f"QUEUED ({blocker}): {error}"
+                ) from error
             raise
         if status.get("state") in EXECUTED:
             return f"the task is {status['state']}"

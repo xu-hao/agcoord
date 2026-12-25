@@ -5,6 +5,21 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: `agc overflow-gcp-batch` machine fallback now treats a "not found" answer from
+  `gcloud batch tasks describe` (including `Could not fetch resource: Resource "..." was not
+  found.` as well as `NOT_FOUND`) as proof that the task never started when the cancelled (or
+  failed) job's own status independently proves it never left `QUEUED` (a final `CANCELLED` or
+  `FAILED` state, readable `statusEvents` showing `QUEUED` with no `SCHEDULED`, `RUNNING`,
+  `SUCCEEDED`, or `ASSIGNED` event, no non-zero `runDuration`, no allocated instances, and no
+  unexpected or executed task-group counts), so the next machine type is submitted instead of
+  stopping with exit status `125`. Any other task-read failure (permission denied, timeouts,
+  invalid JSON, transient errors), or a "not found" task whose job status does not prove it
+  never left `QUEUED`, still ends the attempt without a verdict (exit status `125`) and submits
+  nothing so the command can never run twice. See
+  [GCP Batch machine types and fallback](docs/coordinator.md#gcp-batch-machine-types-and-fallback).
+  #687 — GCP Batch machine fallback stops with exit 125 when the cancelled job's task was never
+  created.
+
 - Fixed: `agc overflow-gcp-batch` (and the shared Cloud Logging relay used by `agc overflow-gcp-run`)
   now drains a finished job's complete output under its own three-minute budget (30-second
   per-request timeouts and bounded retries) before collecting optional memory telemetry under a

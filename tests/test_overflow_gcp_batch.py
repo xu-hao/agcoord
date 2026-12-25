@@ -1751,6 +1751,268 @@ def test_a_cancelled_job_whose_history_cannot_be_read_is_never_replaced(cloud: C
     assert len(cloud.called("batch", "tasks", "describe")) == 3
 
 
+#: What ``gcloud batch tasks describe`` prints when Batch never created the job's task.
+TASK_NOT_FOUND_GCLOUD = (
+    'ERROR: (gcloud.batch.tasks.describe) Could not fetch resource: '
+    'Resource "{task}" was not found.'
+)
+TASK_NOT_FOUND_CODE = 'ERROR: (gcloud.batch.tasks.describe) NOT_FOUND: Task "{task}" does not exist.'
+#: Status events of a job that stayed in QUEUED until it was cancelled.
+QUEUED_AND_CANCELLED_EVENTS = [
+    "Job state is set from STATE_UNSPECIFIED to QUEUED for job j-1.",
+    "Job state is set from QUEUED to CANCELLATION_IN_PROGRESS for job j-1.",
+    "Job state is set from CANCELLATION_IN_PROGRESS to CANCELLED for job j-1.",
+]
+
+
+@pytest.mark.parametrize(
+    ("task_error", "extra_events", "job_status", "extra_options"),
+    [
+        pytest.param(
+            TASK_NOT_FOUND_GCLOUD,
+            [],
+            {},
+            ("--fallback-wait=0.2",),
+            id="gcloud-resource-not-found-fallback-wait",
+        ),
+        pytest.param(
+            TASK_NOT_FOUND_GCLOUD,
+            [STOCKOUT],
+            {"runDuration": "0s", "taskGroups": {"group0": {"counts": {"UNEXECUTED": "1"}}}},
+            (),
+            id="gcloud-resource-not-found-zero-duration-unexecuted",
+        ),
+        pytest.param(
+            TASK_NOT_FOUND_CODE,
+            [STOCKOUT],
+            {"runDuration": "0.000s", "taskGroups": {"group0": {"counts": {"PENDING": "1", "RUNNING": "0"}}}},
+            (),
+            id="grpc-not-found-queued-only",
+        ),
+    ],
+)
+def test_a_cancelled_queued_job_whose_task_was_never_created_falls_back(
+    cloud: Cloud,
+    task_error: str,
+    extra_events: list[str],
+    job_status: dict[str, object],
+    extra_options: tuple[str, ...],
+):
+    cloud.answer_for_job(
+        0,
+        states=["QUEUED"],
+        events=[[*QUEUED_AND_CANCELLED_EVENTS, *extra_events]],
+        status=job_status or None,
+        task_errors=[task_error],
+    )
+    cloud.answer_for_job(
+        1,
+        states=["QUEUED", "SCHEDULED", "RUNNING", "SUCCEEDED"],
+        logs=[[entry("a1", "3 passed")], []],
+    )
+
+    completed = cloud.run(
+        "python", "-m", "pytest", "-q", options=(*TWO_MACHINES, *extra_options)
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "3 passed\n"
+    assert machine_types(cloud) == ["c3d-highcpu-4", "e2-standard-4"]
+    first, second = cloud.job_names()
+    assert f"falling back from c3d-highcpu-4" in completed.stderr
+    assert f"Batch job {first} never started" in completed.stderr
+    assert len(cloud.called("batch", "tasks", "describe")) == 1
+    history = first_call(
+        cloud, "batch", "tasks", "describe", f"{job_path_of(first)}/taskGroups/group0/tasks/0"
+    )
+    deleted = first_call(cloud, "batch", "jobs", "delete", job_path_of(first))
+    resubmitted = first_call(cloud, "batch", "jobs", "submit", second)
+    assert history < deleted < resubmitted
+    cloud.wait_for_cleanup(cloud.job_image())
+    assert cloud.jobs() == set()
+
+
+@pytest.mark.parametrize(
+    ("task_error", "task_raw_stdout"),
+    [
+        pytest.param(
+            "ERROR: (gcloud.batch.tasks.describe) PERMISSION_DENIED: Permission 'batch.tasks.get' denied",
+            None,
+            id="permission-denied",
+        ),
+        pytest.param(
+            "ERROR: (gcloud.batch.tasks.describe) PERMISSION_DENIED: Caller identity was not found",
+            None,
+            id="permission-denied-mentioning-not-found",
+        ),
+        pytest.param(
+            "ERROR: (gcloud.batch.tasks.describe) UNAUTHENTICATED: Request had invalid authentication credentials.",
+            None,
+            id="unauthenticated",
+        ),
+        pytest.param(
+            "ERROR: (gcloud.batch.tasks.describe) INTERNAL: Internal error encountered.",
+            None,
+            id="transient-500-internal",
+        ),
+        pytest.param(
+            "ERROR: (gcloud.batch.tasks.describe) UNAVAILABLE: Service temporarily unavailable.",
+            None,
+            id="transient-unavailable",
+        ),
+        pytest.param(
+            None,
+            "not-valid-json{",
+            id="invalid-json",
+        ),
+    ],
+)
+def test_a_cancelled_queued_job_with_non_not_found_task_read_failure_is_never_replaced(
+    cloud: Cloud,
+    task_error: str | None,
+    task_raw_stdout: str | None,
+):
+    cloud.answer_for_job(
+        0,
+        states=["QUEUED"],
+        events=[[*QUEUED_AND_CANCELLED_EVENTS, STOCKOUT]],
+        task_errors=[task_error] if task_error is not None else (),
+        task_raw_stdout=[task_raw_stdout] if task_raw_stdout is not None else (),
+    )
+
+    completed = cloud.run("true", options=TWO_MACHINES)
+
+    assert completed.returncode == 125, completed.stderr
+    assert "cannot confirm that the cancelled job on c3d-highcpu-4 never started" in completed.stderr
+    assert "falling back from" not in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    assert len(cloud.called("batch", "tasks", "describe")) == 3
+
+
+def test_a_cancelled_queued_job_whose_task_read_times_out_is_never_replaced(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from agcoord import overflow_gcp, overflow_gcp_batch as batch
+
+    monkeypatch.setattr(batch, "report_stage", lambda *args, **kwargs: True)
+    cloud.answer_for_job(
+        0,
+        states=["QUEUED"],
+        events=[[*QUEUED_AND_CANCELLED_EVENTS, STOCKOUT]],
+    )
+    real_run = overflow_gcp.subprocess.run
+
+    def timeout_task_describe(command, *args, **kwargs):
+        if len(command) >= 4 and command[0] == "gcloud" and command[1:4] == ["batch", "tasks", "describe"]:
+            raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 30.0))
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(overflow_gcp.subprocess, "run", timeout_task_describe)
+
+    rc = cloud.run_in_process(monkeypatch, batch, "true", options=TWO_MACHINES)
+    captured = capsys.readouterr()
+
+    assert rc == 125, captured.err
+    assert "cannot confirm that the cancelled job on c3d-highcpu-4 never started" in captured.err
+    assert "falling back from" not in captured.err
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+
+
+#: Job statuses that do NOT prove a cancelled job with a "not found" task never left QUEUED.
+UNPROVEN_QUEUED_HISTORIES: dict[str, dict[str, object]] = {
+    "scheduled event": {
+        "events": [
+            [
+                "Job state is set from STATE_UNSPECIFIED to QUEUED for job j-1.",
+                "Job state is set from QUEUED to SCHEDULED for job j-1.",
+                "Job state is set from SCHEDULED to CANCELLATION_IN_PROGRESS for job j-1.",
+                "Job state is set from CANCELLATION_IN_PROGRESS to CANCELLED for job j-1.",
+            ]
+        ]
+    },
+    "running event": {
+        "events": [
+            [
+                "Job state is set from STATE_UNSPECIFIED to QUEUED for job j-1.",
+                "Job state is set from QUEUED to SCHEDULED for job j-1.",
+                "Job state is set from SCHEDULED to RUNNING for job j-1.",
+                "Job state is set from RUNNING to CANCELLED for job j-1.",
+            ]
+        ]
+    },
+    "succeeded event": {
+        "events": [
+            [
+                "Job state is set from STATE_UNSPECIFIED to QUEUED for job j-1.",
+                "Job state is set from QUEUED to SUCCEEDED for job j-1.",
+            ]
+        ]
+    },
+    "non-zero runDuration": {
+        "events": [QUEUED_AND_CANCELLED_EVENTS],
+        "status": {"runDuration": "0.500s"},
+    },
+    "missing statusEvents": {},
+    "empty statusEvents": {
+        "status": {"statusEvents": []},
+    },
+    "unreadable statusEvents entry": {
+        "status": {"statusEvents": [{"type": "STATUS_CHANGED"}]},
+    },
+    "non-list statusEvents": {
+        "status": {"statusEvents": "invalid"},
+    },
+    "statusEvents without QUEUED": {
+        "events": [["Job cancelled."]],
+    },
+    "running task count": {
+        "events": [QUEUED_AND_CANCELLED_EVENTS],
+        "status": {"taskGroups": {"group0": {"counts": {"RUNNING": "1"}}}},
+    },
+    "succeeded task count": {
+        "events": [QUEUED_AND_CANCELLED_EVENTS],
+        "status": {"taskGroups": {"group0": {"counts": {"SUCCEEDED": "1"}}}},
+    },
+    "failed task count": {
+        "events": [QUEUED_AND_CANCELLED_EVENTS],
+        "status": {"taskGroups": {"group0": {"counts": {"FAILED": "1"}}}},
+    },
+    "assigned task count": {
+        "events": [QUEUED_AND_CANCELLED_EVENTS],
+        "status": {"taskGroups": {"group0": {"counts": {"ASSIGNED": "1"}}}},
+    },
+    "unexpected task count": {
+        "events": [QUEUED_AND_CANCELLED_EVENTS],
+        "status": {"taskGroups": {"group0": {"counts": {"STATE_UNSPECIFIED": "1"}}}},
+    },
+    "allocated instances": {
+        "events": [QUEUED_AND_CANCELLED_EVENTS],
+        "status": {"taskGroups": {"group0": {"instances": [{"machineType": "c3d-highcpu-4"}]}}},
+    },
+    "non-final job state on reread": {
+        "events": [QUEUED_AND_CANCELLED_EVENTS],
+        "cancelled": ["CANCELLATION_IN_PROGRESS", "CANCELLED", "QUEUED"],
+    },
+}
+
+
+@pytest.mark.parametrize("task_error", [TASK_NOT_FOUND_GCLOUD, TASK_NOT_FOUND_CODE], ids=["gcloud-404", "grpc-not-found"])
+@pytest.mark.parametrize("history", sorted(UNPROVEN_QUEUED_HISTORIES))
+def test_a_not_found_task_without_queued_only_job_history_is_never_replaced(
+    cloud: Cloud, history: str, task_error: str
+):
+    answers = dict(UNPROVEN_QUEUED_HISTORIES[history])
+    cloud.answer_for_job(0, states=["QUEUED"], task_errors=[task_error], **answers)
+
+    completed = cloud.run("true", options=(*TWO_MACHINES, "--fallback-wait=0.05"))
+
+    assert completed.returncode == 125, completed.stderr
+    assert "falling back from" not in completed.stderr
+    assert machine_types(cloud) == ["c3d-highcpu-4"]
+    cloud.wait_for_cleanup(cloud.job_image())
+    assert cloud.jobs() == set()
+
+
 def test_a_job_seen_running_while_it_is_being_cancelled_is_never_replaced(cloud: Cloud):
     # The job starts before the cancellation reaches it, and Batch shows it running once
     # before it shows it cancelled.  Its history, once cancelled, has no trace of that.
