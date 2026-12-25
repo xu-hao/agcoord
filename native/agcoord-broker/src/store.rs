@@ -30,8 +30,11 @@ const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const LAND_GATE_REUSE_MAX_AGE: Duration = Duration::from_secs(3600);
 pub const DEFAULT_GATE_PATH: &str = "/usr/bin:/bin";
 const DEFAULT_LAND_MAX_BATCH_SIZE: u64 = 8;
-const MAX_LAND_MAX_BATCH_SIZE: u64 = 1024;
-const LAND_BATCH_HISTORY_WINDOW: usize = 16;
+/// Largest power of two representable as a positive SQLite `INTEGER` (`i64`).
+const MAX_SAFE_LAND_BATCH_POWER_OF_TWO: u64 = 1_u64 << 62;
+const LAND_BATCH_HISTORY_WINDOW: usize = 4096;
+/// Most gate-bearing outcomes one estimate reads while counting a clean streak past the window.
+const LAND_BATCH_MAX_STREAK_SCAN: u64 = 1 << 24;
 const LAND_BATCH_COLD_START_MIN_RUNS: usize = 4;
 const BATCH_LOG_UNAVAILABLE: &str = "broker-batch-log-unavailable";
 const STOP_GRACE: Duration = Duration::from_secs(600);
@@ -1208,16 +1211,8 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
             "land_gate_reuse_max_age must be a finite number of seconds from 0 to 2147483.647",
         ));
     }
-    if let Some(value) = object.get("land_max_batch_size")
-        && value
-            .as_u64()
-            .filter(|limit| (1..=MAX_LAND_MAX_BATCH_SIZE).contains(limit))
-            .is_none()
-    {
-        return Err(AppError::new(
-            "broker-config-invalid",
-            "land_max_batch_size must be an integer from 1 to 1024",
-        ));
+    if let Some(value) = object.get("land_max_batch_size") {
+        parse_land_max_batch_size(value)?;
     }
     if let Some(value) = object.get("stop_grace")
         && value
@@ -1424,12 +1419,25 @@ pub fn largest_power_of_two_le(value: u64) -> u64 {
     }
 }
 
-pub fn configured_land_max_batch_size(paths: &Paths) -> Result<u64> {
+fn parse_land_max_batch_size(value: &Value) -> Result<Option<u64>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let limit = value.as_i64().filter(|limit| *limit >= 1).ok_or_else(|| {
+        AppError::new(
+            "broker-config-invalid",
+            "land_max_batch_size must be a positive signed 64-bit integer or null",
+        )
+    })?;
+    Ok(Some(limit as u64))
+}
+
+pub fn configured_land_max_batch_size(paths: &Paths) -> Result<Option<u64>> {
     let path = paths.state_dir.join("config.json");
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(DEFAULT_LAND_MAX_BATCH_SIZE);
+            return Ok(Some(DEFAULT_LAND_MAX_BATCH_SIZE));
         }
         Err(error) => {
             return Err(AppError::new(
@@ -1445,28 +1453,87 @@ pub fn configured_land_max_batch_size(paths: &Paths) -> Result<u64> {
         )
     })?;
     let Some(value) = document.get("land_max_batch_size") else {
-        return Ok(DEFAULT_LAND_MAX_BATCH_SIZE);
+        return Ok(Some(DEFAULT_LAND_MAX_BATCH_SIZE));
     };
-    value
-        .as_u64()
-        .filter(|limit| (1..=MAX_LAND_MAX_BATCH_SIZE).contains(limit))
-        .ok_or_else(|| {
-            AppError::new(
-                "broker-config-invalid",
-                "land_max_batch_size must be an integer from 1 to 1024",
-            )
-        })
+    parse_land_max_batch_size(value)
 }
 
+/// Exact deductive binary-splitting golden-ratio doubling curve (Sobel-Groll / Hwang / Ungar).
+///
+/// Doubling from `B/2` to `B = 2^k` reduces expected gate runs per PR iff
+/// `(1 - p)^(B/2) > 1 / phi` (`phi = (1 + sqrt(5)) / 2`), i.e., `p < 1 - phi^(-2/B)`
+/// (equivalently `(B/2) * (-ln(1 - p)) < ln(phi)`).
+pub fn adaptive_batch_size_for_failure_rate(p_hat: f64) -> u64 {
+    if !p_hat.is_finite() || p_hat >= 1.0 {
+        return 1;
+    }
+    if p_hat <= 0.0 {
+        return MAX_SAFE_LAND_BATCH_POWER_OF_TWO;
+    }
+    let phi = (1.0_f64 + 5.0_f64.sqrt()) * 0.5;
+    let ln_phi = phi.ln();
+    let neg_ln_one_minus_p = -(-p_hat).ln_1p();
+    let mut batch = 1_u64;
+    while batch < MAX_SAFE_LAND_BATCH_POWER_OF_TWO {
+        if (batch as f64) * neg_ln_one_minus_p < ln_phi {
+            batch <<= 1;
+        } else {
+            break;
+        }
+    }
+    batch
+}
+
+/// Leading clean gate-bearing outcomes needed before the estimator can reach `ceiling`, with
+/// margin: a clean streak `s` earns `B` once `1 / (s + 2) < 1 - phi^(-2/B)`, i.e. near
+/// `s = B / (2 ln phi) ~= 1.04 B`.
+fn land_batch_streak_scan_limit(ceiling: u64) -> u64 {
+    ceiling
+        .saturating_add(ceiling / 8)
+        .saturating_add(16)
+        .min(LAND_BATCH_MAX_STREAK_SCAN)
+}
+
+/// Multi-horizon suffix-max failure-rate estimate over gate-bearing outcomes, newest first.
+///
+/// `streak` is the count of leading passes and `failure_ages` the 1-indexed ages of the
+/// failures within the lookback window, ascending:
+/// `p_hat = max(1 / (max(4, s) + 2), max_j (j + 1) / (max(4, d_j) + 2))`.
+fn land_batch_failure_estimate(streak: u64, failure_ages: &[u64]) -> f64 {
+    let floor = LAND_BATCH_COLD_START_MIN_RUNS as u64;
+    let mut p_hat = 1.0 / (streak.max(floor) as f64 + 2.0);
+    for (index, age) in failure_ages.iter().enumerate() {
+        let suffix = (index as f64 + 2.0) / ((*age).max(floor) as f64 + 2.0);
+        p_hat = p_hat.max(suffix);
+    }
+    p_hat
+}
+
+/// The adaptive power-of-two batch ceiling for one repository's next land batch.
+///
+/// `demand` is how many lands the caller could batch at most (the leader plus its candidates);
+/// it only bounds how far a clean streak is counted beyond the lookback window, so it never
+/// lowers the result below what that many lands could use.
 pub fn compute_adaptive_land_batch_size(
     paths: &Paths,
     connection: &Connection,
     repository_id: &str,
+    demand: Option<u64>,
 ) -> Result<u64> {
-    let cap_b = largest_power_of_two_le(configured_land_max_batch_size(paths)?);
-    if cap_b <= 1 {
+    let cap_b = configured_land_max_batch_size(paths)?.map(largest_power_of_two_le);
+    if cap_b == Some(1) {
         return Ok(1);
     }
+    let ceiling = cap_b
+        .unwrap_or(MAX_SAFE_LAND_BATCH_POWER_OF_TWO)
+        .min(demand.map_or(MAX_SAFE_LAND_BATCH_POWER_OF_TWO, largest_power_of_two_le));
+    let window = LAND_BATCH_HISTORY_WINDOW as u64;
+    // A window of clean outcomes already earns 2048; count further only when more could be used.
+    let scan_limit = if ceiling > 2048 {
+        window.max(land_batch_streak_scan_limit(ceiling))
+    } else {
+        window
+    };
     // Count only genuine gate outcomes so pre-gate merge/preflight refusals,
     // post-gate publication failures, and infrastructure/host failures do not
     // distort the group-testing failure rate or displace real gate runs.
@@ -1491,30 +1558,39 @@ pub fn compute_adaptive_land_batch_size(
              LIMIT ?2",
         )
         .map_err(map_database_error)?;
-    let statuses: Vec<String> = statement
-        .query_map(
-            params![repository_id, LAND_BATCH_HISTORY_WINDOW as i64],
-            |row| row.get(0),
-        )
-        .map_err(map_database_error)?
-        .collect::<std::result::Result<Vec<_>, _>>()
+    let scan_limit_i64 = i64::try_from(scan_limit).unwrap_or(i64::MAX);
+    let mut rows = statement
+        .query(params![repository_id, scan_limit_i64])
         .map_err(map_database_error)?;
-    let raw_b = if statuses.len() < LAND_BATCH_COLD_START_MIN_RUNS {
+    let mut total = 0_u64;
+    let mut streak = 0_u64;
+    let mut failure_ages = Vec::new();
+    while let Some(row) = rows.next().map_err(map_database_error)? {
+        let status: String = row.get(0).map_err(map_database_error)?;
+        let passed = status == "passed";
+        if total >= window && (!passed || !failure_ages.is_empty()) {
+            // Beyond the window only the leading clean streak matters, and it has ended.
+            break;
+        }
+        total += 1;
+        if passed {
+            if failure_ages.is_empty() {
+                streak += 1;
+            }
+        } else {
+            failure_ages.push(total);
+        }
+    }
+    let raw_b = if total < LAND_BATCH_COLD_START_MIN_RUNS as u64 {
         4
     } else {
-        let failed = statuses.iter().filter(|s| s.as_str() == "failed").count();
-        let p_hat = failed as f64 / statuses.len() as f64;
-        if p_hat < 0.11 {
-            cap_b.max(8)
-        } else if p_hat < 0.21 {
-            4
-        } else if p_hat < 0.38 {
-            2
-        } else {
-            1
-        }
+        adaptive_batch_size_for_failure_rate(land_batch_failure_estimate(streak, &failure_ages))
     };
-    Ok(raw_b.min(cap_b).max(1))
+    let bounded = match cap_b {
+        Some(cap) => raw_b.min(cap),
+        None => raw_b,
+    };
+    Ok(bounded.max(1))
 }
 
 pub fn now(connection: &Connection) -> Result<String> {
@@ -7323,8 +7399,6 @@ pub fn select_land_batch_candidates(
     leader: &RunRecord,
     target_runtime: &crate::overflow::Runtime,
 ) -> Result<(u64, Vec<Value>, bool)> {
-    let max_batch_size =
-        compute_adaptive_land_batch_size(paths, connection, &leader.repository_id)?;
     let live = load_live_runs(connection)?;
     let local_images: BTreeSet<String> = crate::local_image::load_many(
         connection,
@@ -7382,6 +7456,9 @@ pub fn select_land_batch_candidates(
             selected.push(member_descriptor(candidate, false)?);
         }
     }
+    let demand = u64::try_from(selected.len()).map_or(u64::MAX, |count| count.saturating_add(1));
+    let max_batch_size =
+        compute_adaptive_land_batch_size(paths, connection, &leader.repository_id, Some(demand))?;
     Ok((max_batch_size, selected, screened))
 }
 
@@ -7962,13 +8039,18 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
             "batch target branch must be non-empty without NUL",
         ));
     }
-    let adaptive_max = compute_adaptive_land_batch_size(paths, &connection, &leader.repository_id)?;
+    let demand = u64::try_from(request.member_run_ids.len())
+        .map_or(u64::MAX, |count| count.saturating_add(1));
+    let adaptive_max =
+        compute_adaptive_land_batch_size(paths, &connection, &leader.repository_id, Some(demand))?;
     let effective_max_batch_size = match request.max_batch_size {
         Some(explicit) => {
-            if !(1..=MAX_LAND_MAX_BATCH_SIZE).contains(&explicit) || !explicit.is_power_of_two() {
+            if !(1..=MAX_SAFE_LAND_BATCH_POWER_OF_TWO).contains(&explicit)
+                || !explicit.is_power_of_two()
+            {
                 return Err(AppError::new(
                     "broker-submission-invalid",
-                    "batch max_batch_size must be a power of two from 1 to 1024",
+                    "batch max_batch_size must be a positive power of two fitting in a signed 64-bit integer",
                 ));
             }
             explicit.min(adaptive_max)
@@ -8032,7 +8114,8 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
     let mut members = vec![member_descriptor(&leader, true)?];
     let mut eligible_candidates = Vec::new();
     let leader_checkout_str = leader.checkout.to_string_lossy().into_owned();
-    let max_followers = effective_max_batch_size.saturating_sub(1) as usize;
+    let max_followers =
+        usize::try_from(effective_max_batch_size.saturating_sub(1)).unwrap_or(usize::MAX);
 
     for member_id in &request.member_run_ids {
         let Some(candidate) = context
@@ -8084,6 +8167,13 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
                 ],
             )
             .map_err(map_database_error)?;
+        let effective_max_batch_size_i64 =
+            i64::try_from(effective_max_batch_size).map_err(|_| {
+                AppError::new(
+                    "broker-row-invalid",
+                    "batch max_batch_size exceeds signed 64-bit integer range",
+                )
+            })?;
         connection
             .execute(
                 "INSERT INTO land_batches (leader_run_id, target_branch, max_batch_size, created_at)
@@ -8091,7 +8181,7 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
                 params![
                     leader.run_id,
                     request.target_branch,
-                    effective_max_batch_size as i64,
+                    effective_max_batch_size_i64,
                     started_at,
                 ],
             )
@@ -9707,20 +9797,45 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn adaptive_land_batch_size_excludes_pre_gate_publication_and_infra_failures() {
+    fn adaptive_test_store(label: &str, config: Option<&str>) -> (PathBuf, Paths, Connection) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let state_dir = std::env::temp_dir().join(format!(
-            "agcoord-store-adaptive-batch-{}-{nonce}",
+            "agcoord-store-{label}-{}-{nonce}",
             std::process::id()
         ));
         fs::create_dir_all(&state_dir).unwrap();
+        if let Some(config) = config {
+            fs::write(state_dir.join("config.json"), config).unwrap();
+        }
         let paths = Paths::new(&state_dir);
         let connection =
             initialize_native(&paths, &BTreeMap::from([("jobs".to_owned(), 4)])).unwrap();
+        (state_dir, paths, connection)
+    }
+
+    /// Record gate-bearing outcomes oldest first: `true` passed, `false` failed its gate.
+    fn seed_gate_outcomes(connection: &Connection, repo: &str, outcomes: &[bool]) {
+        let start: i64 = connection
+            .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
+            .unwrap();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for (index, passed) in outcomes.iter().enumerate() {
+            let run_id = format!("{repo}-{}", start + index as i64);
+            if *passed {
+                insert_land_outcome(connection, repo, &run_id, "passed", None);
+            } else {
+                insert_land_outcome(connection, repo, &run_id, "failed", Some("gate-failed"));
+            }
+        }
+        connection.execute_batch("COMMIT").unwrap();
+    }
+
+    #[test]
+    fn adaptive_land_batch_size_excludes_pre_gate_publication_and_infra_failures() {
+        let (state_dir, paths, connection) = adaptive_test_store("adaptive-batch", None);
 
         // 1. Cold-start (< 4 gate outcomes) stays at B = 4 even with many pre-gate/infra failures.
         let repo_cold = "repo-cold-start";
@@ -9736,22 +9851,14 @@ mod tests {
             );
         }
         assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_cold).unwrap(),
+            compute_adaptive_land_batch_size(&paths, &connection, repo_cold, None).unwrap(),
             4
         );
 
         // 2. Non-gate failures (pre-gate refusals, publish-failed, infra failures) neither count
-        // as gate failures nor displace older passed runs out of the 16-run sliding window.
+        // as gate failures nor break the clean streak.
         let repo_clean = "repo-non-gate-excluded";
-        for idx in 0..4 {
-            insert_land_outcome(
-                &connection,
-                repo_clean,
-                &format!("clean-p{idx}"),
-                "passed",
-                None,
-            );
-        }
+        seed_gate_outcomes(&connection, repo_clean, &[true; 4]);
         let non_gate_failures = [
             ("failed", Some("merge-error")),
             ("failed", Some("merge-error")),
@@ -9778,49 +9885,263 @@ mod tests {
                 *reason,
             );
         }
-        // All 4 real gate runs passed (p_hat = 0.0 < 0.11) => B = 8.
+        // A clean streak of 4 -> p_hat = 1/6 => B = 4 (continuous with cold start).
         assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
+            compute_adaptive_land_batch_size(&paths, &connection, repo_clean, None).unwrap(),
+            4
+        );
+        seed_gate_outcomes(&connection, repo_clean, &[true; 3]);
+        // A clean streak of 7 -> p_hat = 1/9 < 0.113348 => B = 8.
+        assert_eq!(
+            compute_adaptive_land_batch_size(&paths, &connection, repo_clean, None).unwrap(),
             8
         );
 
-        // 3. Real gate failures (gate-failed, memory-oom, overflow-runtime-exceeded) still step down B.
-        insert_land_outcome(
-            &connection,
-            repo_clean,
-            "clean-gf-1",
-            "failed",
-            Some("gate-failed"),
-        );
-        // 1 / 5 = 0.20 (< 0.21) => B = 4
+        // 3. Every genuine gate failure reason counts: one failure after a clean streak => B = 2.
+        for reason in [
+            "gate-failed",
+            "memory-oom",
+            "runtime-exceeded",
+            "overflow-runtime-exceeded",
+        ] {
+            let repo = format!("repo-gate-reason-{reason}");
+            seed_gate_outcomes(&connection, &repo, &[true; 7]);
+            insert_land_outcome(
+                &connection,
+                &repo,
+                &format!("{repo}-f"),
+                "failed",
+                Some(reason),
+            );
+            assert_eq!(
+                compute_adaptive_land_batch_size(&paths, &connection, &repo, None).unwrap(),
+                2,
+                "{reason} must count as a gate failure"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn adaptive_batch_size_matches_exact_golden_ratio_doubling_curve() {
+        let phi = (1.0_f64 + 5.0_f64.sqrt()) * 0.5;
+        let ln_phi = phi.ln();
+        // Exact thresholds: p < 1 - phi^(-2/B) for B = 2, 4, ..., 2^40.
+        for exponent in 1_u32..=40 {
+            let batch = 1_u64 << exponent;
+            let threshold = -(-2.0 * ln_phi / (batch as f64)).exp_m1();
+            assert_eq!(
+                adaptive_batch_size_for_failure_rate(threshold * (1.0 - 1e-12)),
+                batch,
+                "just below threshold for B={batch}"
+            );
+            assert_eq!(
+                adaptive_batch_size_for_failure_rate(threshold * (1.0 + 1e-12)),
+                batch / 2,
+                "just above threshold for B={batch}"
+            );
+        }
+        // Published table sanity checks.
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.381965), 2);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.381967), 1);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.213848), 4);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.213850), 2);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.113348), 8);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.113349), 4);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.058378), 16);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.058379), 8);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.029627), 32);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.029629), 16);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.014925), 64);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.014926), 32);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.007490), 128);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.007491), 64);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.000939), 1024);
+        assert_eq!(adaptive_batch_size_for_failure_rate(0.000940), 512);
+        // Safe boundaries with zero overflow.
         assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
-            4
+            adaptive_batch_size_for_failure_rate(0.0),
+            MAX_SAFE_LAND_BATCH_POWER_OF_TWO
         );
-        insert_land_outcome(
-            &connection,
-            repo_clean,
-            "clean-oom-1",
-            "failed",
-            Some("memory-oom"),
-        );
-        // 2 / 6 = 0.333 (< 0.38) => B = 2
         assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
-            2
+            adaptive_batch_size_for_failure_rate(1e-300),
+            MAX_SAFE_LAND_BATCH_POWER_OF_TWO
         );
-        insert_land_outcome(
-            &connection,
-            repo_clean,
-            "clean-rt-1",
-            "failed",
-            Some("overflow-runtime-exceeded"),
-        );
-        // 3 / 7 = 0.429 (>= 0.38) => B = 1
+        assert_eq!(adaptive_batch_size_for_failure_rate(1.0), 1);
+        assert_eq!(adaptive_batch_size_for_failure_rate(f64::NAN), 1);
+        assert_eq!(adaptive_batch_size_for_failure_rate(f64::INFINITY), 1);
         assert_eq!(
-            compute_adaptive_land_batch_size(&paths, &connection, repo_clean).unwrap(),
+            adaptive_batch_size_for_failure_rate(-0.1),
+            MAX_SAFE_LAND_BATCH_POWER_OF_TWO
+        );
+    }
+
+    #[test]
+    fn adaptive_land_batch_size_follows_multi_horizon_suffix_max_estimator() {
+        let (state_dir, paths, connection) =
+            adaptive_test_store("adaptive-curve", Some(r#"{"land_max_batch_size":null}"#));
+        let estimate = |repo: &str, demand: Option<u64>| {
+            compute_adaptive_land_batch_size(&paths, &connection, repo, demand).unwrap()
+        };
+
+        // Clean streaks follow 1 / (s + 2) and keep growing past the lookback window.
+        for (streak, expected) in [
+            (0_usize, 4_u64),
+            (3, 4),
+            (4, 4),
+            (7, 8),
+            (16, 16),
+            (32, 32),
+            (66, 64),
+            (132, 128),
+            (2127, 2048),
+            (4096, 2048),
+            (4256, 4096),
+            (8512, 8192),
+        ] {
+            let repo = format!("clean-{streak}");
+            seed_gate_outcomes(&connection, &repo, &vec![true; streak]);
+            assert_eq!(estimate(&repo, None), expected, "clean streak {streak}");
+        }
+
+        // The demand bounds only how far a clean streak is counted past the window.
+        assert_eq!(estimate("clean-8512", Some(2)), 2048);
+        assert_eq!(estimate("clean-8512", Some(5000)), 4096);
+
+        // Failure onset after a long clean history reacts at once.
+        let mut onset = vec![true; 4096];
+        onset.push(false);
+        seed_gate_outcomes(&connection, "onset-one", &onset);
+        assert_eq!(estimate("onset-one", None), 2);
+        onset.extend([true, false]);
+        seed_gate_outcomes(&connection, "onset-two", &onset);
+        assert_eq!(estimate("onset-two", None), 1);
+
+        // A single flake recovers by doubling as its clean streak grows.
+        for (streak, expected) in [(0, 2), (8, 4), (16, 8), (32, 16), (66, 32), (132, 64)] {
+            let repo = format!("flake-{streak}");
+            let mut outcomes = vec![true; 200];
+            outcomes.push(false);
+            outcomes.extend(vec![true; streak]);
+            seed_gate_outcomes(&connection, &repo, &outcomes);
+            assert_eq!(estimate(&repo, None), expected, "flake then {streak} clean");
+        }
+
+        // A failure counts while it is within the last 4096 gate outcomes, and not after.
+        let mut inside = vec![true; 100];
+        inside.push(false);
+        inside.extend(vec![true; 4095]);
+        seed_gate_outcomes(&connection, "lookback-4096", &inside);
+        assert_eq!(estimate("lookback-4096", None), 1024);
+        let mut outside = vec![true; 100];
+        outside.push(false);
+        outside.extend(vec![true; 4096]);
+        seed_gate_outcomes(&connection, "lookback-4097", &outside);
+        assert_eq!(estimate("lookback-4097", None), 2048);
+
+        // A burst of failures collapses to B = 1 and recovers monotonically.
+        let mut burst = vec![false; 6];
+        assert_eq!(
+            {
+                seed_gate_outcomes(&connection, "burst-0", &burst);
+                estimate("burst-0", None)
+            },
             1
         );
+        for (added, expected) in [(12, 2), (15, 4), (29, 8), (58, 16)] {
+            burst.extend(vec![true; added]);
+            let repo = format!("burst-{}", burst.len());
+            seed_gate_outcomes(&connection, &repo, &burst);
+            assert_eq!(
+                estimate(&repo, None),
+                expected,
+                "burst then {} clean",
+                burst.len() - 6
+            );
+        }
+
+        // A configured ceiling clamps the estimate.
+        fs::write(
+            state_dir.join("config.json"),
+            r#"{"land_max_batch_size":3000}"#,
+        )
+        .unwrap();
+        assert_eq!(estimate("clean-8512", None), 2048);
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn configured_land_max_batch_size_supports_default_positive_integers_and_null_unbounded() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state_dir = std::env::temp_dir().join(format!(
+            "agcoord-store-max-batch-config-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&state_dir).unwrap();
+        let paths = Paths::new(&state_dir);
+
+        // Missing config.json defaults to 8.
+        assert_eq!(configured_land_max_batch_size(&paths).unwrap(), Some(8));
+        database_timeout(&paths).unwrap();
+
+        // Omitted key defaults to 8.
+        fs::write(state_dir.join("config.json"), "{}").unwrap();
+        assert_eq!(configured_land_max_batch_size(&paths).unwrap(), Some(8));
+        database_timeout(&paths).unwrap();
+
+        // Explicit null selects unbounded ceiling.
+        fs::write(
+            state_dir.join("config.json"),
+            r#"{"land_max_batch_size":null}"#,
+        )
+        .unwrap();
+        assert_eq!(configured_land_max_batch_size(&paths).unwrap(), None);
+        database_timeout(&paths).unwrap();
+
+        // Positive signed 64-bit integers (including > 1024 and i64::MAX) are accepted.
+        for limit in [1_u64, 8, 1024, 2048, 3000, i64::MAX as u64] {
+            fs::write(
+                state_dir.join("config.json"),
+                format!(r#"{{"land_max_batch_size":{limit}}}"#),
+            )
+            .unwrap();
+            assert_eq!(configured_land_max_batch_size(&paths).unwrap(), Some(limit));
+            database_timeout(&paths).unwrap();
+        }
+        assert_eq!(
+            largest_power_of_two_le(i64::MAX as u64),
+            MAX_SAFE_LAND_BATCH_POWER_OF_TWO
+        );
+
+        // Invalid values are refused by both config validators.
+        for invalid in [
+            r#"{"land_max_batch_size":0}"#,
+            r#"{"land_max_batch_size":-1}"#,
+            r#"{"land_max_batch_size":2.5}"#,
+            r#"{"land_max_batch_size":"8"}"#,
+            r#"{"land_max_batch_size":"unlimited"}"#,
+            r#"{"land_max_batch_size":true}"#,
+            r#"{"land_max_batch_size":false}"#,
+            r#"{"land_max_batch_size":9223372036854775808}"#,
+            r#"{"land_max_batch_size":[]}"#,
+        ] {
+            fs::write(state_dir.join("config.json"), invalid).unwrap();
+            assert_eq!(
+                configured_land_max_batch_size(&paths).unwrap_err().code,
+                "broker-config-invalid",
+                "configured_land_max_batch_size should reject {invalid}"
+            );
+            assert_eq!(
+                database_timeout(&paths).unwrap_err().code,
+                "broker-config-invalid",
+                "database_timeout should reject {invalid}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&state_dir);
     }

@@ -153,10 +153,16 @@ def test_native_broker_configuration_is_strict_and_defaults_to_host_package():
     with pytest.raises(BrokerConfigError, match="gate_path"):
         parse_broker_config(json.dumps({"gate_path": "/bin"}))
 
-    assert parse_broker_config(json.dumps({})).land_max_batch_size is None
+    assert parse_broker_config(json.dumps({})).land_max_batch_size == 8
+    assert parse_broker_config(json.dumps({"land_max_batch_size": None})).land_max_batch_size is None
     assert parse_broker_config(json.dumps({"land_max_batch_size": 1})).land_max_batch_size == 1
     assert parse_broker_config(json.dumps({"land_max_batch_size": 8})).land_max_batch_size == 8
-    for invalid in (0, -2, 1025, 2.5, "8", True):
+    assert parse_broker_config(json.dumps({"land_max_batch_size": 2048})).land_max_batch_size == 2048
+    assert (
+        parse_broker_config(json.dumps({"land_max_batch_size": (1 << 63) - 1})).land_max_batch_size
+        == (1 << 63) - 1
+    )
+    for invalid in (0, -2, 1 << 63, 2.5, "8", "unlimited", True, False):
         with pytest.raises(BrokerConfigError, match="land_max_batch_size"):
             parse_broker_config(json.dumps({"land_max_batch_size": invalid}))
 

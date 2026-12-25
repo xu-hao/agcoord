@@ -254,9 +254,12 @@ cannot set this key.
 
 `land_gate_reuse_max_age` is a finite number of seconds from `0` to `2147483.647`, defaults to
 `3600`, and bounds how long a passed `full` receipt may stand in for a land gate; `0` refuses
-every reuse on that host even when a caller asks for one. `land_max_batch_size` is an integer from
-`1` to `1024`, defaults to `8`, and bounds the adaptive power-of-two batch size ceiling (`1`
-disables batch claiming so queued lands execute one at a time). `stop_grace` is a finite number of
+every reuse on that host even when a caller asks for one. `land_max_batch_size` is either a
+positive signed 64-bit integer (`>= 1`) or `null`, defaults to `8` when omitted, and bounds the
+adaptive power-of-two batch size ceiling: `1` disables batch claiming so queued lands execute one
+at a time, any larger integer clamps the ceiling to the largest power of two `<= land_max_batch_size`,
+and `null` removes the configured ceiling so batch size is bounded only by the adaptive failure-rate
+curve and ready queue length. `stop_grace` is a finite number of
 seconds from `0` to `2147483.647`, defaults to `600`, and bounds how long a gracefully stopping
 broker lets running jobs finish before it interrupts them; `0` interrupts them at once.
 `preempt_after` is a finite number of seconds from `0` to `2147483.647` and is how long the
@@ -1017,6 +1020,9 @@ state poll, up to 12 reports, so a lost report does not turn a wait for a machin
 failure. A `running` report that fails or is refused is retried: the Batch and Cloud Run executors
 send it again at each later state poll, and after 12 failed reports they end the job without a
 verdict (exit status 125, `failure_reason=overflow-executor-failed`) and delete the remote job.
+A job that finishes before any of those reports is accepted ends the same way, however few
+failed, after its output is drained: the broker takes no `command-finished` verdict for a job
+it has not recorded as running.
 The SSH executor sends it up to three times, a second apart, before it starts the container, and
 if none is accepted it exits 123 without starting anything, so the job is requeued. An executor
 that never reports `running`, such as one written before this callback existed, is bounded by the
@@ -1141,13 +1147,25 @@ turn a successful command into a failed job. The final step emits a
 structured Cloud Logging result labelled with the placement token. The executor
 selects that result by the provider job UID and label. Carried command output stays
 sequence-framed and cannot accidentally become this structured result. No job-output
-text is parsed as a measurement. Every Batch log request has a finite timeout. After
-provider completion, logs and memory telemetry share a five-second budget including
-requests, with no sleep after the final lookup. Before collection the executor reports
+text is parsed as a measurement. When a measured job ends `FAILED`, the executor first
+extracts any structured `agcoord_preparation` record already relayed from `batch_task_logs`
+(avoiding a redundant preparation query), and otherwise queries by indexed `job_uid`,
+`batch_task_logs`, and `agcoord-preparation` label with bounded retries (up to three
+30-second requests) before concluding that preparation evidence is missing. Every Batch
+log request has a finite timeout. After provider completion, the executor first drains the
+job's remaining output to completion under its own three-minute budget (30-second
+per-request timeout and bounded retries, advancing page by page when behind), and only
+afterwards collects optional memory telemetry under a separate five-second budget (using
+any structured `agcoord_memory` record already seen during output drain first), with no
+sleep after the final lookup of either phase. A slow or timed-out memory reading therefore
+never skips or truncates command output. Before collection the executor reports
 `command-finished` with the exit status through the existing descendant-checked stage
-API. Only a running measured attempt can report it before its runtime expires; any
-second completion verdict is refused, including after a duplicate running report. The broker then gives collection its own 30-second
-grace. If collection hangs, it drains the executor and preserves the known command
+API. Any placed attempt that was reported running can report it, measured or not (the Batch
+and Cloud Run executors report it for every job they finish with a verdict), before its runtime
+expires; the broker keeps the verdict with the live placement, and any
+second completion verdict is refused, including after a duplicate running report. The broker then gives collection, including the post-finish output drain, its own four-minute
+grace in place of the pool's runtime bound. If the report fails, the executor still drains the
+job's output but skips optional memory telemetry. If collection hangs, it drains the executor and preserves the known command
 verdict. Collection errors, including writing the optional result file, also preserve
 that verdict. Measured Batch output is flushed only after final collection, so late
 earlier sequence numbers remain in order. Explicit cancellation still cancels; a gate verdict never grants land
@@ -1614,10 +1632,23 @@ container wrapper merges standard error into standard output at capture and tags
 or chunk with a per-run token and monotonic sequence number (splitting long lines under 16 KiB).
 Reads stay anchored at the job's creation timestamp while advancing a `receiveTimestamp` lookback
 window and deduplicating by `insertId`, so buffered lines or entries indexed out of
-emission-timestamp order are still collected; `LogRelay` strips the sequence tags, holds
-out-of-order chunks until earlier sequences arrive, drains several polls after the job reaches a
-terminal state before deleting it, and flushes any remaining lines in sequence order on finish
-(reporting on standard error if a sequence gap remained). `agc overflow-ssh` also merges standard
+emission-timestamp order are still collected; each read fetches bounded pages (`--limit=500`)
+and advances its timestamp cursor page by page if live polling falls behind, keeping pages
+already received across transient errors without dropping or duplicating lines. Transient
+live log-read failures are reported in the job's log (at least once) rather than dropped
+silently. `LogRelay` strips the sequence tags, holds out-of-order chunks until earlier
+sequences arrive, drains finished output under a dedicated three-minute budget with
+30-second per-request timeouts and bounded retries before deleting the job, and flushes any
+remaining lines in sequence order on finish (reporting on standard error if a sequence gap
+remained). When output still cannot be read after retries, the executor reports the failure
+and prints the exact `gcloud logging read` command so `agc log` tells the operator how to
+fetch the job's logs later. Once Batch has finished a job with a command verdict, measured or
+not, the executor reports `command-finished` with that exit status before it drains the
+remaining output, so the broker gives the drain its four-minute collection grace instead of
+stopping it at the pool's runtime bound (see [overflow claims](#overflow-claims)); the output is
+drained even when that report fails, and a job that ends without a verdict is drained before
+the executor exits without one. That includes a finished job whose `running` report the broker
+never accepted, which ends without a verdict. `agc overflow-ssh` also merges standard
 error into standard output inside the container before streaming. The executor
 exits with the command's status. Operational failures or stops before the Batch job enters
 `RUNNING` (such as registry login, image push, `gcloud` submission, stops while `QUEUED` or
@@ -1831,7 +1862,13 @@ give it the count to use, for example `pytest -n 2` rather than `pytest -n auto`
 
 Output is relayed from Cloud Logging: the command's standard output and standard error as the
 job's output, and what Cloud Run itself reports about the job on standard error. A line the
-command printed as JSON is relayed as JSON. The executor exits with the command's status. Pre-start failures or stops before the Cloud Run
+command printed as JSON is relayed as JSON. Reads page, catch up, report transient failures, and
+print a recovery `gcloud logging read` command exactly as for Batch, and once the execution
+finished with a command verdict the executor reports `command-finished` before draining the
+remaining output, so the drain runs under the broker's four-minute collection grace rather than
+the pool's runtime bound. A finished execution is drained too when it ends without a verdict, as
+one does when the broker never accepted that it was running. The executor exits with the command's
+status. Pre-start failures or stops before the Cloud Run
 execution enters `RUNNING` (such as registry login, image push, job creation, `maxRetries`
 refusal, or `PENDING` failure/cancellation/stop) exit 123 so the job is requeued and counts
 toward the pool's pre-start circuit breaker. Once the execution has started, when Cloud Run ends
@@ -3221,21 +3258,56 @@ waits for publishing and records its authoritative result.
 When an admitted `land` row starts while other queued `land` rows target the same repository,
 target branch, normalized gate command, compatible resource envelope, and
 [identical gate environment](#one-gate-environment-per-batch), the coordinator bounds the
-batch to an adaptive power-of-two size $B = 2^k$ (clamped by `land_max_batch_size`, default `8`)
-from the sliding window of the last 16 gate-bearing `land` outcomes on that `repository_id`
-(`status = 'passed'`, plus `status = 'failed'` rows whose `failure_reason` is a genuine gate or
-claim-limit failure: `gate-failed`, `memory-oom`, `runtime-exceeded`, or `overflow-runtime-exceeded`; pre-gate
-merge/preflight refusals such as `merge-error`, `stale-main`, `head-changed`, `pr-not-ready`,
-`avoided-commit`, and `host-preflight-failed`, post-gate `publish-failed` errors, and infrastructure/host failures such as
-`resource-enforcement-failed`, `gate-tree-setup-failed`, `gate-tree-checkout-missing`,
-`batch-leader-failed`, or `interrupted` rows are excluded so they neither inflate $\hat{p}$ nor
-displace real gate runs):
-cold-start (`< 4` runs) uses $B = 4$; failure rate $\hat{p} < 0.11 \rightarrow B = 8$ (or the
-configured power-of-two ceiling); $0.11 \le \hat{p} < 0.21 \rightarrow B = 4$;
-$0.21 \le \hat{p} < 0.38 \rightarrow B = 2$; and $\hat{p} \ge 0.38 \rightarrow B = 1$ (falling back
-to sequential single-PR runs above Ungar's ~38.2% group-testing crossover until pass rate recovers).
-When $Q$ ready compatible `land` requests are available, the leader claims the largest power of two
-$\le \min(Q, B)$ (leaving trailing requests queued for the next batch):
+batch to an adaptive power-of-two size $B = 2^k$ (clamped by `land_max_batch_size`, default `8`,
+or bounded only by the queue when `land_max_batch_size` is `null`). $B$ follows the
+repository's recent gate-bearing `land` outcomes on that `repository_id`, newest first in
+submission (`sequence`) order: `status = 'passed'` rows, plus `status = 'failed'` rows whose
+`failure_reason` is a genuine gate or claim-limit failure (`gate-failed`, `memory-oom`,
+`runtime-exceeded`, or `overflow-runtime-exceeded`). Pre-gate merge/preflight refusals such as
+`merge-error`, `stale-main`, `head-changed`, `pr-not-ready`, `avoided-commit`, and
+`host-preflight-failed`, post-gate `publish-failed` errors, and infrastructure/host failures
+such as `resource-enforcement-failed`, `gate-tree-setup-failed`, `gate-tree-checkout-missing`,
+`batch-leader-failed`, or `interrupted` rows are left out, so they neither count as failures nor break a clean streak.
+
+With fewer than 4 gate-bearing outcomes, cold start uses $B = 4$ (clamped by
+`land_max_batch_size`). From 4 outcomes on, the coordinator estimates the failure rate over
+every horizon at once and keeps the largest estimate. Let $s$ be the current clean streak (passes
+since the most recent gate failure) and $d_1 < d_2 < \dots \le 4096$ the ages of the gate failures
+among the last 4096 outcomes, counting the newest outcome as age `1`:
+
+```text
+p_hat = max( 1 / (max(4, s) + 2),  max over j of (j + 1) / (max(4, d_j) + 2) )
+```
+
+$B$ is then the largest power of two on the exact deductive binary-splitting golden-ratio doubling
+curve (Sobel-Groll / Hwang / Ungar): doubling from $B/2$ to $B$ reduces expected gate runs per PR
+iff $(1 - \hat{p})^{B/2} > 1 / \phi$ ($\phi = (1 + \sqrt{5}) / 2$), equivalently
+$\hat{p} < 1 - \phi^{-2/B}$, and $B = 1$ for $\hat{p} \ge 1 - 1/\phi \approx 0.381966$:
+
+| Batch $B$ | Exact doubling threshold $1 - \phi^{-2/B}$ | Clean streak $s$ that reaches $B$ |
+| --- | --- | --- |
+| `2` | `0.381966` | — (cold start begins at `4`) |
+| `4` | `0.213849` | `4` (`1/6 = 0.1667`, continuous with cold start) |
+| `8` | `0.113348` | `7` (`1/9 = 0.1111`) |
+| `16` | `0.058378` | `16` (`1/18 = 0.0556`) |
+| `32` | `0.029628` | `32` (`1/34 = 0.0294`) |
+| `64` | `0.014925` | `66` (`1/68 = 0.0147`) |
+| `128` | `0.007491` | `132` (`1/134 = 0.0075`) |
+| `256` | `0.003752` | `265` |
+| `512` | `0.001878` | `531` |
+| `1024` | `0.000939` | `1063` |
+| `2048` | `0.000470` | `2127` |
+| `4096` | `0.000235` | `4256` |
+
+The suffix terms make the estimate react to a failure at once, however long the clean history
+before it: the first gate failure gives $\hat{p} = 2/6$ and $B = 2$, and a second failure within
+four outcomes gives $3/6$ and $B = 1$. After an isolated failure the clean streak doubles $B$ back
+(`8` clean outcomes earn `4`, `16` earn `8`, `32` earn `16`, `66` earn `32`, `132` earn `64`), and a
+failure stops counting once it is older than 4096 outcomes. A clean streak has no upper bound: when
+all of the last 4096 outcomes passed and more than 2048 lands could share the batch, the
+coordinator keeps counting the streak past 4096, only as far as that batch could use. When $Q$
+ready compatible `land` requests are available, the leader claims the
+largest power of two $\le \min(Q, B)$ (leaving trailing requests queued for the next batch):
 
 1. **Pre-claim screening and pre-gate assembly (`T_i = merge(T_{i-1}, P_i)`):**
    Starting from the fetched target `T_0`, the leader checks its own readiness, live

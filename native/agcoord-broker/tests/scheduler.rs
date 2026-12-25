@@ -3164,6 +3164,11 @@ fn native_owner_refuses_invalid_sections_in_the_shared_broker_config() {
         r#"{"cgroup_io":{"paths":["relative"]}}"#,
         r#"{"preempt_after":-1}"#,
         r#"{"preempt_after":"120"}"#,
+        r#"{"land_max_batch_size":0}"#,
+        r#"{"land_max_batch_size":-1}"#,
+        r#"{"land_max_batch_size":"unlimited"}"#,
+        r#"{"land_max_batch_size":true}"#,
+        r#"{"land_max_batch_size":9223372036854775808}"#,
         r#"{"gate_path":"/bin"}"#,
     ]
     .into_iter()
@@ -20007,6 +20012,12 @@ if sys.argv[0] == '-c':
 }
 
 fn finished_command_case(mode: &str) {
+    finished_command_case_for(mode, "overflow-gcp-batch");
+}
+
+/// `executor_name` selects whether the broker asks the executor for its memory
+/// declaration: `overflow-gcp-batch` declares and measures, `overflow-gcp-run` never does.
+fn finished_command_case_for(mode: &str, executor_name: &str) {
     let mut fixture = LearnedClaimsFixture::new();
     let executor = fixture._directory.path().join("agc");
     let reported = fixture._directory.path().join("command-result");
@@ -20041,7 +20052,7 @@ while [ ! -e '{release}' ]; do {alive} || exit 125; sleep 0.02; done
         &mut fixture,
         json!([{
             "name":"collecting", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
-            "executor":[executor,"overflow-gcp-batch"],"wait_threshold":0,"max_runtime":600
+            "executor":[executor,executor_name],"wait_threshold":0,"max_runtime":600
         }]),
         GIB,
     );
@@ -20088,6 +20099,21 @@ fn overflow_memory_finished_command_survives_collector_error() {
 #[test]
 fn overflow_memory_duplicate_running_cannot_replace_completion() {
     finished_command_case("duplicate");
+}
+// An executor that measures nothing (Cloud Run, or a Batch pool without the memory
+// declaration) still drains the job's output after the provider finished it, so its
+// `command-finished` report gives it the same collection grace and keeps its verdict.
+#[test]
+fn overflow_unmeasured_finished_command_survives_output_drain_past_runtime_bound() {
+    finished_command_case_for("expiry", "overflow-gcp-run");
+}
+#[test]
+fn overflow_unmeasured_finished_command_survives_collector_error() {
+    finished_command_case_for("error", "overflow-gcp-run");
+}
+#[test]
+fn overflow_unmeasured_duplicate_running_cannot_replace_completion() {
+    finished_command_case_for("duplicate", "overflow-gcp-run");
 }
 
 fn console_package_upgrade(safe: bool) {
@@ -22338,6 +22364,215 @@ fn a_promoted_land_is_offered_first_to_a_batch_leader() {
     for run_id in ["land-1", "land-2", "land-3", "land-4"] {
         wait_status(&state, run_id, "passed");
     }
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn land_batch_unbounded_config_scales_past_1024_and_roundtrips_max_batch_size() {
+    let temporary = TestDirectory::new("unbounded-land-batch");
+    let state = temporary.path().join("state");
+    let path = |name: &str| temporary.path().join(name);
+    let _releases = ReleaseFiles(vec![path("hold-release"), path("gate-release")]);
+    write_broker_config(&state, json!({"land_max_batch_size": null}));
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+
+    // Run one real passing land on repo-batch, then clone its completed row 2126 times
+    // (2127 clean gate outcomes total) so Laplace p_hat = 1/2129 < 1 - phi^(-2/2048)
+    // yields adaptive B* = 2048 (above the former 1024 hard cap) while keeping every
+    // terminal row schema-valid for snapshot serialization.
+    fs::create_dir(path("seed-template")).unwrap();
+    submit_batch_land(
+        &state,
+        "seed-template",
+        &path("seed-template"),
+        "feat/seed-template",
+        "1000",
+        &touch_command(&path("seed-ran")),
+    );
+    wait_status(&state, "seed-template", "passed");
+    {
+        let writer = lock_queue_writes(&state);
+        let columns = writer
+            .prepare(
+                "SELECT name FROM pragma_table_info('runs')
+                 WHERE name NOT IN ('sequence', 'run_id') ORDER BY cid",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join(", ");
+        writer
+            .execute(
+                &format!(
+                    "WITH RECURSIVE copy(number) AS (
+                         SELECT 1 UNION ALL SELECT number + 1 FROM copy WHERE number < ?1
+                     )
+                     INSERT INTO runs (run_id, {columns})
+                     SELECT 'seed-' || number, {columns} FROM runs, copy
+                     WHERE run_id = 'seed-template'"
+                ),
+                params![2126_i64],
+            )
+            .unwrap();
+        copy_claim_decisions(&writer, "seed-", 2126, "seed-template");
+        writer
+            .execute(
+                "WITH RECURSIVE copy(number) AS (
+                     SELECT 1 UNION ALL SELECT number + 1 FROM copy WHERE number < ?1
+                 )
+                 INSERT INTO run_placement_scopes
+                     (run_id, allowed_runtimes_json, required_capabilities_json)
+                 SELECT 'seed-' || number, allowed_runtimes_json, required_capabilities_json
+                 FROM run_placement_scopes, copy
+                 WHERE run_id = 'seed-template'",
+                params![2126_i64],
+            )
+            .unwrap();
+        writer.execute_batch("COMMIT").unwrap();
+    }
+
+    fs::create_dir(path("hold")).unwrap();
+    submit_check(
+        &state,
+        &path("hold"),
+        "hold-slot",
+        "repo-hold",
+        blocking_command(&path("hold-entered"), &path("hold-release"), None),
+        &[],
+    );
+    wait_for(|| path("hold-entered").exists());
+
+    let gate = blocking_command(&path("gate-entered"), &path("gate-release"), None);
+    for (request, run_id) in [(1, "land-1"), (2, "land-2")] {
+        fs::create_dir(path(run_id)).unwrap();
+        submit_batch_land(
+            &state,
+            run_id,
+            &path(run_id),
+            &format!("feat/{run_id}"),
+            &request.to_string(),
+            &gate,
+        );
+    }
+
+    fs::write(path("hold-release"), "release").unwrap();
+    wait_for(|| path("gate-entered").exists());
+
+    // Broker offered --batch-max-size 2048 to the leader.
+    let recorded = fs::read_to_string(path("land-1").join("agcoord-test-land-python.argv"))
+        .expect("leader should record invoked argv");
+    let arguments: Vec<&str> = recorded.lines().collect();
+    let max_idx = arguments
+        .iter()
+        .position(|argument| *argument == "--batch-max-size")
+        .expect("leader should receive --batch-max-size");
+    assert_eq!(arguments[max_idx + 1], "2048");
+
+    let leader = status(&state, "land-1");
+    let pid = leader["worker_pid"].as_u64().unwrap().to_string();
+    let db = rusqlite::Connection::open(state.join("queue.sqlite3")).unwrap();
+    let token: String = db
+        .query_row(
+            "SELECT worker_start_token FROM runs WHERE run_id = 'land-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(db);
+    let checkout_str = leader["checkout"].as_str().unwrap().to_owned();
+    let head_str = leader["head_sha"].as_str().unwrap().to_owned();
+    let identity = [
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-1",
+        "--worker-pid",
+        &pid,
+        "--worker-start-token",
+        &token,
+        "--checkout",
+        &checkout_str,
+        "--head",
+        &head_str,
+    ];
+
+    // Malformed / non-power-of-two / > i64::MAX explicit --max-batch-size values are refused.
+    for invalid in ["3", "1500", "9223372036854775808"] {
+        let refused = Command::new(BROKER)
+            .arg("claim-batch")
+            .args(identity)
+            .args([
+                "--target-branch",
+                "main",
+                "--max-batch-size",
+                invalid,
+                "--members-json",
+                r#"["land-2"]"#,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !refused.status.success(),
+            "should refuse --max-batch-size {invalid}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
+            "broker-submission-invalid"
+        );
+    }
+
+    // Valid power-of-two > 1024 (2048) claims the batch and round-trips through status & snapshot.
+    let claim = Command::new(BROKER)
+        .arg("claim-batch")
+        .args(identity)
+        .args([
+            "--target-branch",
+            "main",
+            "--max-batch-size",
+            "2048",
+            "--members-json",
+            r#"["land-2"]"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        claim.status.success(),
+        "{}",
+        String::from_utf8_lossy(&claim.stderr)
+    );
+    assert_eq!(status(&state, "land-1")["batch"]["max_batch_size"], 2048);
+    assert_eq!(status(&state, "land-2")["batch"]["max_batch_size"], 2048);
+    let snap = snapshot(&state).unwrap();
+    let active_by_id: std::collections::BTreeMap<&str, &Value> = snap["active"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["run_id"].as_str().unwrap(), row))
+        .collect();
+    assert_eq!(active_by_id["land-1"]["batch"]["max_batch_size"], 2048);
+    assert_eq!(active_by_id["land-2"]["batch"]["max_batch_size"], 2048);
+
+    assert!(
+        Command::new(BROKER)
+            .arg("batch-finish")
+            .args(identity)
+            .args([
+                "--member-run-id",
+                "land-2",
+                "--exit-status",
+                "0",
+                "--gate-exit-status",
+                "0",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(path("gate-release"), "release").unwrap();
+    wait_status(&state, "land-1", "passed");
+    wait_status(&state, "land-2", "passed");
     assert!(broker.terminate().success());
 }
 
