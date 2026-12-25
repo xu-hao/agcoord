@@ -171,7 +171,9 @@ gate obtains a fresh broker measurement before publication; released 0.17.1 clie
 can finish this checkpoint without handling a new pending refusal. A limit hit refuses
 publication and returns it for the capped retry. Once any member of a land batch gains
 publication authority, no member of that batch restarts, including after that member
-has finished. A pre-start overflow refusal restores the local learned claim before
+has finished. The one exception is a batch whose leader the host preflight hook rejected:
+followers that the batch never judged are queued again, even after an earlier member
+published (see [host-side land preflight hook](coordinator.md#host-side-land-preflight-hook)). A pre-start overflow refusal restores the local learned claim before
 checking whether the row can return to its original queue position. A row already
 retried at the ceiling stays at the ceiling. If no allowed
 runtime can hold the ceiling, the row fails with
