@@ -276,3 +276,18 @@ def test_the_toolchain_of_a_repository_that_is_gone_is_current_no_longer(
     passes(cloud.run("true"))
 
     assert cloud.local_images() == toolchain(FIRST_TOOLCHAIN)
+
+
+def test_an_executor_that_cannot_open_the_images_lock_stops_before_it_builds(each_cloud: Cloud):
+    cloud = each_cloud
+    # A directory in the lock file's place cannot be opened for writing, not even by root.
+    lock = cloud.broker_state / "overflow-images" / "images.lock"
+    lock.mkdir(parents=True)
+
+    completed = cloud.run("true")
+
+    # Not started, so the job keeps its place in the queue.
+    assert completed.returncode == 123, completed.stderr
+    assert f"cannot hold {lock}" in completed.stderr
+    assert [call["argv"] for call in cloud.docker() if call["argv"][0] in ("build", "push")] == []
+    assert cloud.jobs() == set()
