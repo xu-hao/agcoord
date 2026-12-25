@@ -5,6 +5,24 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: a promoted run (`agc promote <run-id>`, whether `land`, `full`, or `check`) now waives
+  `preempt_after` once its non-capacity blockers clear and may immediately preempt running local
+  `check` jobs behind it in queue order—including older unpromoted checks submitted before it and
+  checks promoted after it—without reserving or holding back capacity, so a promoted wide `land`
+  no longer waits for hours behind back-to-back older checks. Victim selection now orders eligible
+  checks by lowest priority tier first (unpromoted checks before later-promoted checks, and
+  later-promoted before earlier-promoted) and within a tier by youngest running attempt first
+  (`started_at` descending, then submission `sequence` descending) to minimize wasted work in
+  flight, sparing unnecessary victims in reverse order so the stopped set stays minimal. Stopped
+  checks return to the queue at their original sequence; unpromoted queues behave unchanged, and
+  `land`, `full`, `merge`, overflow-placed jobs, `--no-preempt` checks, checks already preempted
+  twice, and earlier-promoted checks are still never stopped. See
+  [first-fit admission and preemption](docs/coordinator.md#first-fit-admission-and-preemption),
+  [promoting a queued run](docs/coordinator.md#promoting-a-queued-run), and
+  [the starvation gap](docs/coordinator.md#the-starvation-gap).
+  #692 — A promoted land still waits for hours behind older checks, because it may not stop them
+  and nothing is held for it.
+
 - Fixed: `agc list`, `agc --json list`, and `agc tui` no longer fail with `returned oversized
   output` when many runs are queued. The client now reads the snapshot through a broker subprocess
   with no size limit, so every row and field is returned, and it no longer computes an oversized

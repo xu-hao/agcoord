@@ -263,9 +263,10 @@ curve and ready queue length. `stop_grace` is a finite number of
 seconds from `0` to `2147483.647`, defaults to `600`, and bounds how long a gracefully stopping
 broker lets running jobs finish before it interrupts them; `0` interrupts them at once.
 `preempt_after` is a finite number of seconds from `0` to `2147483.647` and is how long the
-oldest queued job that lacks only local capacity waits, counted from when it last entered the
-queue, before it may [preempt later checks](#first-fit-admission-and-preemption); it defaults
-to `300` seconds, independent of any overflow pool's `wait_threshold`. A `land` does not wait for it.
+first queued job in queue order that lacks only local capacity waits, counted from when it last
+entered the queue, before it may [preempt lower-priority checks](#first-fit-admission-and-preemption);
+it defaults to `300` seconds, independent of any overflow pool's `wait_threshold`. A `land` and
+any [promoted](#promoting-a-queued-run) run do not wait for it.
 `max_runtime` holds the host's default [time limits](#maximum-runtime-on-this-machine) for jobs
 that run on this machine. An
 absent file uses `/usr/libexec/agcoord/agcoord-broker`, requires its release trust policy, and
@@ -467,22 +468,29 @@ again. It does not bound the wait; see [the starvation gap](#the-starvation-gap)
 - **When.** The starving job may preempt once it has been queued for `preempt_after` seconds,
   fractions included, counted from when it last entered the queue: its submission, or the moment a preemption
   returned it to the queue. A check that was just requeued therefore waits the whole
-  `preempt_after` again before it may stop other checks in its turn. A `land` does not wait: it
-  holds up every later landing in its repository, which costs far more than restarting checks,
-  so it may preempt as soon as it is the starving job.
+  `preempt_after` again before it may stop other checks in its turn. A `land` and any
+  [promoted](#promoting-a-queued-run) run (`land`, `full`, or `check`) do not wait: a `land` holds
+  up every later landing in its repository and a promoted run was placed ahead by an operator,
+  so either may preempt immediately (0 seconds wait) as soon as it is the starving job and its
+  non-capacity blockers have cleared.
 - **Overflow first.** In every pass the broker first admits everything that fits here, then
   places jobs in [overflow pools](#overflow-pools), and only then preempts. A starving job that
   a pool can take now is placed there instead, even if `preempt_after` has elapsed, while the
   default `preempt_after` (`300` seconds) stays independent of overflow `wait_threshold`.
-- **Victims.** Victims are running `check` jobs on this machine that were submitted after the
-  starving job. They are taken latest submission first (among equal submissions, latest start
-  first) until their claims cover every shortage; a victim whose claim is not needed after all
-  is then spared, earliest submission first, so the set is minimal. The work that is restarted
-  thus belongs to the jobs that arrived last. When no set of victims would let the starving job
-  fit, nothing is preempted and it keeps waiting. A `land`, a `full`, and a retained `merge` are never victims, because they hold
-  barriers or produce reusable receipts. Neither is a job placed in an overflow pool, a check
-  submitted with `--no-preempt`, or a check that was already preempted twice, which bounds how
-  often one job is restarted.
+- **Victims.** Victims are running `check` jobs on this machine that stand strictly behind the
+  starving job in queue order: for an unpromoted starving job, unpromoted checks submitted after
+  it; for a promoted starving job, every unpromoted check (including checks submitted before it)
+  and any check promoted after it, never a check promoted ahead of it. Eligible victims are
+  ordered lowest priority tier first—unpromoted checks before later-promoted checks, and
+  later-promoted checks before earlier-promoted checks—and within the same tier youngest running
+  attempt first (`started_at` descending, then submission `sequence` descending) so the least work
+  in flight is restarted. They are taken in that order until their claims cover every shortage; a
+  victim whose claim is not needed after all is then spared in reverse order (highest priority and
+  earliest started first), so the stopped set is minimal. When no set of victims would let the
+  starving job fit, nothing is preempted and it keeps waiting. A `land`, a `full`, and a retained
+  `merge` are never victims, because they hold barriers or produce reusable receipts. Neither is a
+  job placed in an overflow pool, a check submitted with `--no-preempt`, or a check that was
+  already preempted twice, which bounds how often one job is restarted.
 - **Stopping and requeueing.** A victim is stopped exactly like a cancelled job: its process
   group or cgroup is signalled, it keeps its claim until every descendant is gone, and its
   scratch and enforcement state are reclaimed. While it is being stopped the row stays
@@ -513,13 +521,13 @@ again. It does not bound the wait; see [the starvation gap](#the-starvation-gap)
   Like a cancelled job whose cleanup fails, the row releases its claim at that transition,
   although the host may still hold what was not reclaimed; the receipt says what that is.
 - **What waits while victims stop.** From the moment a preemption is requested until its
-  victims are gone, a job submitted after the starving job is not admitted here if admitting it
-  would leave the starving job unable to fit once the victims are gone: for some resource both
-  claim, the units held now, the stopping victims included, plus both claims exceed the
-  capacity. Such a job reports `preemption:<starving_run_id>` in `blocked_by`, so the capacity
-  being released reaches the starving job. A later job that claims nothing the starving job
-  claims, or that fits beside it, and every older job is admitted as usual, and a waiting job
-  may still be placed in an overflow pool.
+  victims are gone, a job queued behind the starving job in queue order is not admitted here if
+  admitting it would leave the starving job unable to fit once the victims are gone: for some
+  resource both claim, the units held now, the stopping victims included, plus both claims exceed
+  the capacity. Such a job reports `preemption:<starving_run_id>` in `blocked_by`, so the capacity
+  being released reaches the starving job. A lower-priority job that claims nothing the starving
+  job claims, or that fits beside it, and every job ahead of the starving job in queue order is
+  admitted as usual, and a waiting job may still be placed in an overflow pool.
 - **A victim that does not stop.** If a victim is still present five seconds after the owning
   broker first delivered its stop (its first signal, or the kill of its cgroup), the broker
   abandons that preemption. The five seconds run from that delivery, not from the request, so a
@@ -560,17 +568,29 @@ Promoting a run that is already promoted succeeds, changes nothing, and reports 
 `promoted_at`. A promotion cannot be withdrawn, and it lasts while the run lives: a promoted run
 that returns to the queue, for example a preempted check, stands ahead again.
 
-Promotion changes only the order in which waiting runs are considered, everywhere that order
-counts: starting here, placement in an [overflow pool](#overflow-pools), a repository's lane, the
-candidates of a [land batch](#batching-and-bisecting-queued-lands), and which starving job may
-preempt. It overrides no rule and disturbs no running job:
+Promotion puts the run ahead in queue order everywhere that order counts: starting here,
+placement in an [overflow pool](#overflow-pools), a repository's lane, the candidates of a
+[land batch](#batching-and-bisecting-queued-lands), and
+[preemption](#first-fit-admission-and-preemption):
 
 - A promoted run still waits for its repository lane, its worktree, a running land's barrier, its
-  branch's gate tree, and capacity, and reports them in `blocked_by`. Once they clear, it goes
-  before the queued runs behind it, and an older queued land in the same lane waits for it.
-- Capacity is not reserved for it. While it does not fit, other runs that fit still start.
-- It never causes a check submitted before it to be preempted, and a running check that was
-  promoted ahead of the starving job is not stopped for that job.
+  branch's gate tree, and capacity, and reports them in `blocked_by`. Once its non-capacity
+  blockers clear, it goes before the queued runs behind it, and an older queued land in the same
+  lane waits for it.
+- Capacity is never reserved or held back for it (pure preemption only). While it does not fit,
+  other runs that fit still start, except under the temporary preemption hold while its chosen
+  victims are stopping.
+- Once its non-capacity blockers have cleared and it lacks only local capacity, a promoted run
+  (`land`, `full`, or `check`) waives `preempt_after` and may immediately preempt running local
+  `check` jobs behind it in queue order—including older unpromoted checks submitted before it and
+  checks promoted after it—preferring unpromoted checks before later-promoted checks and, within
+  a tier, the youngest running attempt first (`started_at` descending, then submission `sequence`
+  descending). Stopped checks return to the queue at their original sequence and run again.
+- It never displaces a `land`, a `full`, a retained `merge`, a job placed in an overflow pool, a
+  check submitted with `--no-preempt`, a check already preempted twice, or a running check
+  promoted ahead of it. If running unstoppable work prevents it from fitting, nothing is
+  preempted and the promoted run keeps waiting under
+  [the starvation gap](#the-starvation-gap).
 
 Only a `queued` run can be promoted. A running or finished run is refused as
 `broker-run-not-queued`, and an unknown ID as `broker-run-unknown`; the command then exits `2`
@@ -611,15 +631,17 @@ A job that hangs in a worktree frees it at its
 
 #### The starvation gap
 
-Preemption never stops a `land`, a `full`, a `merge`, a check submitted with `--no-preempt`, or
-a check that was already preempted twice, and admission holds nothing back for a waiting job.
-A job whose shortage can be covered only by such work may therefore wait indefinitely, for as
-long as such work keeps starting. For example, on a host with four CPUs, a check that claims all
-four waits for as long as two-CPU `full` jobs from other repositories keep overlapping one
-another, because one of them always holds two CPUs and none of them is ever stopped. AGCoord
-accepts this gap rather than idling capacity for a job that cannot start yet; such a job starts
-once that work stops arriving, or earlier in an [overflow pool](#overflow-pools) when its
-submitter allowed overflow.
+Preemption never stops a `land`, a `full`, a `merge`, a job placed in an overflow pool, a check
+submitted with `--no-preempt`, a check that was already preempted twice, or a running check ahead
+of the starving job in queue order (an earlier-promoted check, or an older check ahead of an
+unpromoted starving job), and admission holds nothing back for a waiting job—even a
+[promoted](#promoting-a-queued-run) one. A job whose shortage can be covered only by such
+unstoppable work may therefore wait indefinitely, for as long as such work keeps starting. For
+example, on a host with four CPUs, a check—or a promoted land—that claims all four waits for as
+long as two-CPU `full` jobs from other repositories keep overlapping one another, because one of
+them always holds two CPUs and none of them is ever stopped. AGCoord accepts this gap rather than
+idling capacity for a job that cannot start yet; such a job starts once that work stops arriving,
+or earlier in an [overflow pool](#overflow-pools) when its submitter allowed overflow.
 
 ### Resource bindings and enforcement
 

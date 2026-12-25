@@ -1064,14 +1064,14 @@ impl Broker {
 
     /// Decide whether the first starving row may preempt now, and which checks stop for it.
     ///
-    /// Only the first queued row that fits this machine when idle and lacks nothing but
-    /// local capacity is considered.  A land may preempt at once, because it holds up every
-    /// later landing in its repository; any other row must first have waited
-    /// `preempt_after` since it last entered the queue, so a check that was just requeued
-    /// does not stop another one in its turn.  Victims are running local checks submitted
-    /// after that row whose environment is still retained, so that they can be requeued.  A
-    /// promotion reorders only waiting work: a promoted row never stops a check submitted
-    /// before it, and a check that was promoted ahead of the starving row is not stopped for it.
+    /// Only the first queued row in queue order that fits this machine when idle and lacks
+    /// nothing but local capacity is considered.  A land or any promoted row may preempt at
+    /// once; any other row must first have waited `preempt_after` since it last entered the
+    /// queue, so a check that was just requeued does not stop another one in its turn.
+    /// Victims are running local checks strictly behind the starving row in `queue_order()`
+    /// whose environment is still retained, so that they can be requeued.  A promoted row may
+    /// therefore preempt older unpromoted checks and later-promoted checks, never an
+    /// earlier-promoted check, while unpromoted queues keep submission order.
     fn preemption_plan(
         &self,
         connection: &Connection,
@@ -1090,7 +1090,7 @@ impl Broker {
         ) else {
             return Ok(None);
         };
-        if starving.kind != "land" {
+        if starving.kind != "land" && starving.promoted_seq.is_none() {
             let waited = overflow::waited(connection, state.preemption.queued_since(starving))?;
             let threshold = self.preempt_after.as_secs_f64();
             if waited < threshold {
@@ -1103,7 +1103,6 @@ impl Broker {
             .iter()
             .filter(|run| {
                 run.kind == "check"
-                    && run.sequence > starving.sequence
                     && run.queue_order() > starving.queue_order()
                     && !run.cancel_requested
                     && run.worker_pid.is_some()

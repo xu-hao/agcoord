@@ -29,11 +29,14 @@ with no capacity reserved for a waiting row, operator promotion ahead of that or
 bypassing a lane or an active land barrier, and the preemption of later checks for such a row.
 It proves that a row on this machine is stopped as `runtime-exceeded` at its maximum runtime and
 frees its lane and claims, and that a land passes one that waits only for its own worktree.
-The oldest row that lacks only local capacity stops the latest-submitted checks that minimally
-cover its shortage once it has been queued for `preempt_after` since it last entered the queue,
-or at once when it is a land, and they are requeued at their original sequence. Lands, fulls,
-merges, opted-out checks, and checks already preempted twice are never stopped, so a row whose
-shortage only they hold keeps waiting with nothing reserved for it; a repository-blocked or
+The first row in queue order that lacks only local capacity stops the local checks behind it in
+queue order that minimally cover its shortage (lowest priority tier first—unpromoted before
+later-promoted—and youngest running attempt first within a tier, sparing unnecessary victims in
+reverse) once it has been queued for `preempt_after` since it last entered the queue, or at once
+when it is a land or promoted, and they are requeued at their original sequence. Lands, fulls,
+merges, overflow-placed jobs, opted-out checks, checks already preempted twice, and checks ahead
+of the starving row in queue order are never stopped, so a row whose shortage only they hold keeps
+waiting with nothing reserved for it; a repository-blocked or
 overflow-only row preempts nothing; an overflow pool with room is used first; while victims
 stop, a later row waits exactly when admitting it would leave the starving row unable to fit,
 whatever its kind; a caller's cancellation wins; a victim that passes before any stop reaches

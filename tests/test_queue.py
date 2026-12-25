@@ -4366,7 +4366,15 @@ def test_promoted_run_is_visible_and_dispatches_ahead_of_older_queued_runs(tmp_p
         return value["code"], value["message"]
 
     try:
-        active = _submit(client, _blocking_command(entered, release, "blocker"), checkout)
+        # Keep the slot holder non-preemptible while inspecting queued promotion state.
+        active = client.submit(
+            _blocking_command(entered, release, "blocker"),
+            checkout=str(checkout),
+            label="blocker",
+            caller_pid=os.getpid(),
+            environment=caller_environment(),
+            preempt=False,
+        )
         wait_for(entered.exists, "the blocker did not start")
         first, second, third = (
             _submit(client, _python(record, order, name), checkout) for name in "abc"
