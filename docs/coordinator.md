@@ -231,7 +231,7 @@ its ordinary admitted profile.
 The client and broker share `config.json` in the state directory.
 It holds at most `capacities`, `capabilities`, `bindings`, `cgroup_root`, `cgroup_io`,
 `database_timeout`, `land_gate_reuse_max_age`, `land_max_batch_size`, `stop_grace`,
-`preempt_after`, `native_broker`, and `overflow_pools`; invalid JSON, a top-level
+`preempt_after`, `max_runtime`, `native_broker`, and `overflow_pools`; invalid JSON, a top-level
 value that is not an object,
 an unknown key, a section that is not an object, or an empty `cgroup_root` is refused when the
 client or broker loads its configuration. When present, `cgroup_io` contains exactly one
@@ -262,7 +262,9 @@ broker lets running jobs finish before it interrupts them; `0` interrupts them a
 `preempt_after` is a finite number of seconds from `0` to `2147483.647` and is how long the
 oldest queued job that lacks only local capacity waits, counted from when it last entered the
 queue, before it may [preempt later checks](#first-fit-admission-and-preemption); it defaults
-to `300` seconds, independent of any overflow pool's `wait_threshold`. A `land` does not wait for it. An
+to `300` seconds, independent of any overflow pool's `wait_threshold`. A `land` does not wait for it.
+`max_runtime` holds the host's default [time limits](#maximum-runtime-on-this-machine) for jobs
+that run on this machine. An
 absent file uses `/usr/libexec/agcoord/agcoord-broker`, requires its release trust policy, and
 defaults capacity to `jobs=2`.
 
@@ -352,6 +354,63 @@ fit is rejected rather than left queued forever, unless it allowed overflow and 
 [overflow pool](#overflow-pools) offers it. Scheduling does not infer resource use from
 labels or commands.
 
+### Maximum runtime on this machine
+
+Every `check`, `full`, and `land` that runs on this machine has a time limit, so a command that
+hangs cannot hold its worktree, its repository's lands, and its claims for good. The broker
+enforces it; the submitting client need not be running. The limit is, in this order:
+
+1. `--max-runtime SECONDS` on `agc run`, `agc full`, or `agc land` (`max_runtime=` on
+   `CoordinatorClient.submit` and `submit_land`);
+2. `max_runtime` in `[run]` or `[gate]` of the
+   [repository's configuration](#repository-gate-and-resource-defaults);
+3. `max_runtime` in the host's `config.json`, an object with the optional keys `run` (checks)
+   and `gate` (full gates and lands);
+4. `3600` seconds (one hour) for a check and `10800` seconds (three hours) for a full gate or a
+   land.
+
+Each value is a whole number of seconds from `1` to `2147483647`; there is no way to switch the
+limit off. For example, a host that gives checks 30 minutes and gates four hours has:
+
+```json
+{"max_runtime": {"run": 1800, "gate": 14400}}
+```
+
+The limit is settled when the job is submitted and stored with the row (`max_runtime`). A
+changed `config.json` therefore applies to later submissions, without a broker restart. A broker
+that starts on a spool of an earlier release gives each live row without a limit the host's
+default for its kind. Clients and brokers older than this key refuse a `config.json` that has it,
+so add it only after every one of them is upgraded.
+
+The time counts from the job's start (`started_at`), not from its submission, and starts again
+when a preempted check runs again. Preparing a [local image](#running-local-jobs-in-an-unpacked-image-agc-run-local-image)
+counts, because it happens after the start.
+When the limit is reached, the broker writes a line to the job's log and stops the job as it
+stops a cancelled one: the whole process group receives SIGTERM, and SIGKILL two seconds later if
+anything is left; a job in a cgroup is killed there. Once every process is gone the broker
+releases all claims, and the row ends `failed` with exit status `124` and
+`failure_reason=runtime-exceeded`. Jobs that waited for its worktree or its claims start on the
+next pass. A stopped job is not run again. An `agc cancel` that arrives while it stops wins, and
+the row ends `cancelled`.
+
+Three cases differ:
+
+- **Publishing.** A land in its `publishing` phase is never stopped for its limit, as it is never
+  cancelled: its gate has passed, and its forge request is allowed to finish. A retained `merge`
+  only publishes and has no limit.
+- **Land batches.** A [batch leader](#batching-and-bisecting-queued-lands) runs one gate after
+  another for its members, so the time starts again with each gate, and the longest limit among
+  the active members applies. When one gate reaches it, the batch ends: a member already published
+  stays published, and if nothing was published the other members return to the queue at their
+  original place and get gates of their own.
+- **Overflow pools.** A job placed in an [overflow pool](#overflow-pools) follows the pool's own
+  `max_runtime`, counted from its remote start, and ends with
+  `failure_reason=overflow-runtime-exceeded`. The limit described here applies again if the job
+  returns to the queue and starts on this machine.
+
+`stop_grace` is a different bound: it is how long a broker that was told to stop lets running
+jobs finish. A job that reaches its limit during that time is still stopped for it.
+
 ### First-fit admission and preemption
 
 Admission is first fit. On each pass the scheduler walks the queue in submission order, across
@@ -360,7 +419,8 @@ all repositories and row kinds, after any runs an operator
 repository lane and worktree allow it, this machine offers the runtime and capabilities it
 needs, and each resource it claims fits beside the claims that are already running. A blocked
 job—waiting for a land, for its worktree, or for capacity—never holds back a later job that
-fits; only lands keep submission order among themselves and behind earlier same-worktree work.
+fits; only lands keep submission order among themselves and behind earlier same-worktree work,
+except that a land [passes one that waits only for its own worktree](#lands-and-busy-worktrees).
 No capacity is reserved for a waiting job. Thus an eight-CPU host can overlap requests for six
 and two CPUs, or four requests for two CPUs, without a preselected “two jobs at four CPUs each”
 partition, and a job that is short of one resource leaves the others in use by later jobs.
@@ -523,6 +583,28 @@ in the selection and modal detail. Rows accepted by an earlier release have no p
 
 Promotion is for operators. An agent should not promote its own run unless it was asked to: if
 every submitter does it, the queue is first in, first out again.
+
+#### Lands and busy worktrees
+
+A land shares its worktree with no other job, so a check or a full gate that runs in worktree A
+holds up a land of worktree A. It never blocks a land of worktree B directly: jobs of other
+worktrees do not count against a land, apart from exact-head gates of the same branch.
+
+The lands of one repository start in queue order, and a land that waits for its own worktree does
+not hold up the others. A later land passes it when all of these hold:
+
+- the two lands have different worktrees and different branches;
+- running checks or full gates in the earlier land's worktree, together with the capacity they
+  hold, are the only thing the earlier land waits for.
+
+The earlier land keeps its place. As soon as its worktree is free it is again the next land of
+the repository, ahead of every land behind it, and it starts when the land that passed it ends.
+A land that waits for anything else, such as capacity held by other jobs, a capability, or an
+earlier job queued for its worktree, still holds up the lands behind it, as `repository:*:fifo:*` in their
+`blocked_by`. Two lands of one repository never run at the same time.
+
+A job that hangs in a worktree frees it at its
+[maximum runtime](#maximum-runtime-on-this-machine).
 
 #### The starvation gap
 
@@ -733,8 +815,16 @@ on that signal at once, even during a wait of their own (between checks of a Goo
 or between the SSH executor's `running` reports) and even when it arrives just as the wait
 begins.
 
-Executors separate pre-start failures from post-start losses:
+Executors separate build-context failures, pre-start failures, and post-start losses:
 
+- **Exit status `122` (`EXIT_BUILD_CONTEXT_FAILED`):** writing the working tree's build context
+  failed before the remote command started—for example, a file in the working tree could not be
+  read, or a tracked file was missing for a run bound to an exact head. The job ends `interrupted`
+  at once with exit status `125` and `failure_reason=overflow-build-context-failed`, without
+  counting a pre-start failure against the pool or excluding the job from it; for a `land`
+  nothing is published and no gate verdict is claimed, while innocent batch followers return to
+  `queued`. A command that already reported `running` and then exited `122` keeps its own `failed`
+  verdict and exit status `122`.
 - **Exit status `123` (`EXIT_NOT_STARTED`):** nothing started remotely—for example, image build or
   push failed, registry or cloud authentication failed, job submission failed, the remote job
   ended before ever entering a running state, or the pool's `max_start_wait` stopped the executor
@@ -1202,7 +1292,17 @@ The built-in executors run a job from an image made of that toolchain plus the j
 one copied layer at `/workspace`, which is also the working directory. Nothing is compiled when
 the image is built. The source is the working tree's tracked files and untracked files not
 ignored by Git. Ignored untracked files are excluded, so keep local `.env` and credential
-files untracked and ignored; a tracked secret is still shipped. A job that needs excluded
+files untracked and ignored; a tracked secret is still shipped. An untracked file that
+disappears between listing and reading (such as a temporary `.merge_file_XXXXXX` written and
+deleted by Git during a concurrent merge-driver operation in the worktree) is omitted and the
+job runs with every other file. A tracked file that disappears between listing and reading is
+treated like one deleted before the listing: omitted for an ordinary working-tree `check`, while
+for a run bound to an exact head (`full`, `land`, or a `check` submitted with `head_sha`, where
+the broker passes `AGCOORD_OVERFLOW_HEAD`) the executor reports in one sentence which tracked
+file is missing and exits `122` (`EXIT_BUILD_CONTEXT_FAILED`). Any other error while reading or
+writing the build context (such as an unreadable file or non-regular special file) likewise exits
+`122` with a single-line diagnostic rather than a traceback, ending the row `interrupted` with
+exit status `125` and `failure_reason=overflow-build-context-failed`. A job that needs excluded
 files cannot overflow. A `full` or `land` runs from a clean exact head, so its image holds
 exactly that commit. Submodule contents are not included.
 
@@ -2509,7 +2609,7 @@ overflow_stages · attempts · preempted_by
 gate_run_id · publication · failure_reason · phase · gate_exit_status
 caller_pid · command · created_at · started_at · finished_at
 exit_status · worker_pid · cancel_requested · cancellation_reason
-promoted_at · log_bytes · position
+promoted_at · max_runtime · output_age_seconds · log_bytes · position
 ```
 
 `kind` is exactly `check`, `full`, `merge`, or `land`; `merge` remains representable for
@@ -2553,7 +2653,12 @@ the same object `agc --json show` reports, or null for a job that never used a p
 [preemption](#first-fit-admission-and-preemption) requeues the row, and one more after
 each. `preempted_by` is the run ID of the job that most recently preempted the row, including
 one whose stop is still in progress, or null. `promoted_at` is when an operator
-[promoted](#promoting-a-queued-run) the row, or null. Repository and
+[promoted](#promoting-a-queued-run) the row, or null. `max_runtime` is the job's
+[time limit on this machine](#maximum-runtime-on-this-machine) in seconds; it is null for a
+`merge` and for a row that finished under an earlier release. `output_age_seconds` is how many
+whole seconds a running job has written nothing to its log, counted from its attempt's start if
+it has written nothing since then, and null for a job that is not running. A member of a land
+batch reports the log of its leader, which runs the gate. Repository and
 worktree IDs are stable opaque identities, while their resolved values remain available for
 operators. `label` is a required, non-empty human-readable string supplied explicitly via `--label`
 on `agc run`, `agc full`, and `agc land` (and as the required keyword-only `label` argument on
@@ -2599,10 +2704,12 @@ The only top-level tables are `gate` and `run`, and every key is optional.
 | --- | --- |
 | `[gate] command` | The gate for `agc full` and `agc land` when the command line gives none. A list is used as written. A string is split with Python's `shlex.split`; no shell interprets it, so pipes, `&&`, variables, and globs need an explicit `["bash", "-ec", "..."]`. It must name an executable. |
 | `[gate] docs_command` | The repository's documentation-only gate, in the same two forms. `agc` validates it and prints it from `agc repo-config` for people and tools that choose it; no `agc` submission selects it. |
+| `[gate] host_preflight_command` | Optional host-side pre-publish check for `agc land`, in the same two forms as `[gate] command`. Runs on the host gate checkout (with `.git` and host credentials) before `--reuse-full` substitution or the isolated `--local-image` / overflow / native gate command. Ignored by `agc full` and `agc run`. See [host-side land preflight hook](#host-side-land-preflight-hook). |
 | `[gate] environment` | The [declared gate environment](#declared-gate-environment): a list of variable names, the only ones a `full` or `land` gate on this machine receives from the submitter. Absent, a native gate receives the submitter's whole environment, whereas a local-image gate receives no submitter variables (`PATH`, `HOME`, and `AGCOORD_*` never enter a local image even when listed). |
 | `[run] environment` | Variable names a local-image check (`agc run` with `local_image = true` or `--local-image`) receives from the submitter. `PATH` and `HOME` always come from the image even if listed, and a submitter's `AGCOORD_*` never enters the image. Ignored for native `agc run`. |
 | `local_image` (`[gate]`, `[run]`) | `true` runs local jobs in the repository's unpacked `.agcoord/overflow.json` image unless `--no-local-image` is passed on the command line. `false` or absent keeps local runs native unless `--local-image` is passed. Independent of `no_overflow`. |
 | `no_overflow` (`[gate]`, `[run]`) | `true` submits as if `--no-overflow` were passed whenever neither `--overflow` nor `--no-overflow` is on the command line. `false` or absent keeps the ordinary [overflow default](#repository-opt-in-and-the-job-image). |
+| `max_runtime` (`[gate]`, `[run]`) | The [time limit](#maximum-runtime-on-this-machine) of a job that runs on this machine, as a whole number of seconds: `[run]` for `agc run`, `[gate]` for `agc full` and `agc land`. It replaces the host's default, and `--max-runtime` replaces it. Absent keeps the host's default. |
 | `require_capabilities` (`[gate]`, `[run]`) | Capabilities added to those from `--require-capability`. The command line cannot remove one. |
 | `[run] allow_undeclared_resources` | Defaults to `true`. `false` makes `agc run` refuse a claim on a name that `[run.resources]` does not declare. A rule there may then require only declared names. |
 | `[gate.resources]` | One entry per resource name: a scalar default or a rule table. |
@@ -2830,6 +2937,11 @@ and reports the final attempt. Pass `--no-preempt` to `agc run`, or `preempt=Fal
 `CoordinatorClient.submit`, for a check that must not be restarted, such as one that is not safe
 to run twice; it is then never stopped for another job. A `full` and a `land` are never
 preempted, so they take no such option.
+
+A check that is still running after one hour, and a full gate or a land after three, is stopped
+and ends `failed` with `failure_reason=runtime-exceeded`. Pass `--max-runtime SECONDS` for a job
+that needs longer or should be stopped sooner, or set the limit for the repository or the host;
+see [maximum runtime on this machine](#maximum-runtime-on-this-machine).
 
 The coordinator snapshots the submitting client's execution environment for its worker, but
 does not expose it through rows, CLI output, or the TUI, and clears it when the job starts or
@@ -3112,9 +3224,9 @@ target branch, normalized gate command, compatible resource envelope, and
 batch to an adaptive power-of-two size $B = 2^k$ (clamped by `land_max_batch_size`, default `8`)
 from the sliding window of the last 16 gate-bearing `land` outcomes on that `repository_id`
 (`status = 'passed'`, plus `status = 'failed'` rows whose `failure_reason` is a genuine gate or
-claim-limit failure: `gate-failed`, `memory-oom`, or `overflow-runtime-exceeded`; pre-gate
-merge/preflight refusals such as `merge-error`, `stale-main`, `head-changed`, `pr-not-ready`, and
-`avoided-commit`, post-gate `publish-failed` errors, and infrastructure/host failures such as
+claim-limit failure: `gate-failed`, `memory-oom`, `runtime-exceeded`, or `overflow-runtime-exceeded`; pre-gate
+merge/preflight refusals such as `merge-error`, `stale-main`, `head-changed`, `pr-not-ready`,
+`avoided-commit`, and `host-preflight-failed`, post-gate `publish-failed` errors, and infrastructure/host failures such as
 `resource-enforcement-failed`, `gate-tree-setup-failed`, `gate-tree-checkout-missing`,
 `batch-leader-failed`, or `interrupted` rows are excluded so they neither inflate $\hat{p}$ nor
 displace real gate runs):
@@ -3287,8 +3399,75 @@ A populated `batch` object records `leader_run_id`, `role`, `target_branch`, `ma
 `gate_exit_status`, `outcome`, `split`, `published_sha`, `started_at`, `finished_at`) across clean
 multi-PR gates, causal failure-attribution culprit evictions (`attributed-gate-failed`), recursive
 and deductive binary-split bisections (`bisected`, `deduced-bisected`, `deduced-gate-failed`),
+host-preflight failures (`host-preflight-failed`),
 merge-conflict drops, `--reuse-full` substitutions, stale-target or changed-head handbacks,
 publication failures, and cancellations.
+
+### Host-side land preflight hook
+
+When a repository runs land gates inside an isolated `--local-image` container or an overflow
+pool, the gate container intentionally receives neither `.git` nor host forge credentials. A
+repository that still needs mechanical host-side checks before publication—such as inspecting
+pull-request metadata on the forge, running `git diff --check`, or validating Git index and
+ignore invariants on the merged tip—can declare `[gate] host_preflight_command` in
+`agcoord.toml` (or `[tool.agcoord.gate]` in `pyproject.toml`), using the same string/argv form
+and repository trust model as `[gate] command` (or pass `host_preflight_command=` to
+`CoordinatorClient.submit_land`):
+
+```toml
+[gate]
+command = ["pytest", "-q"]
+host_preflight_command = ["python3", "scripts/check_land_hygiene.py"]
+local_image = true
+```
+
+Repositories that do not declare `host_preflight_command` see zero behavior change. The hook
+applies only to `agc land` (including when the command line supplies an explicit gate command);
+`agc run` and `agc full` ignore it. Submitting a `host_preflight_command` against an older
+broker that does not advertise support is refused before queueing as
+`broker-host-preflight-unsupported`.
+
+During `agc land`:
+
+- **Fail-fast host execution before the gate.** After Git/forge preflight prepares the exact
+  merged tip in the coordinator-owned gate tree, the land worker executes
+  `host_preflight_command` directly on the host gate checkout (`.git` intact) **before**
+  checking `--reuse-full` or starting the isolated `--local-image`, overflow, or native gate
+  command. The hook inherits the land worker's host environment and credentials, receives
+  `AGCOORD_RUN_ID`, `AGCOORD_RUN_KIND` (`land`), and `AGCOORD_STATE_DIR`, and omits
+  `AGCOORD_LAND_GATE_ENVIRONMENT` and `AGCOORD_OVERFLOW_*`. The hook must treat the gate tree
+  as read-only—never modifying tracked files or leaving untracked outputs behind (write any
+  temporary files under `$TMPDIR`). The isolated `--local-image` or
+  overflow gate container still receives neither `.git` nor host credentials.
+- **Always executed on `--reuse-full`.** Even when a passing `full` receipt covers the exact
+  head, `host_preflight_command` runs on the host checkout before publication so pull-request
+  metadata changes made between `agc full` and `agc land` cannot bypass verification.
+- **Verdict and isolation from infrastructure/claim accounting.** A non-zero exit stops the
+  slice before running the gate command or publishing, logs the hook's output and exit status,
+  and ends the failed PR with `status = "failed"`, `failure_reason = "host-preflight-failed"`,
+  and the hook's exit status. Because the isolated container or overflow executor was never
+  invoked, a hook exit status (including `123` or `125`) never triggers `local-image-unavailable`
+  or overflow pool circuit-breaking/requeueing, never records a misleading sample in learned
+  memory claims, and is excluded from the adaptive land-batch failure window alongside other
+  pre-gate refusals.
+- **Cross-worktree batching, `batch_slice`, bisection, and attribution.** Queued lands batch
+  across worktrees whenever their normalized `host_preflight_command` matches (leading `./`
+  stripped, or both absent); mismatched requests stay queued with `not_batched` set to
+  `host preflight command differs`. Before invoking the hook on any batch slice, the leader
+  publishes `batch_slice` (`gating_head_sha` and `members`), so the hook can inspect the active
+  slice via `agc show --json "$AGCOORD_RUN_ID"` and prove admission with `agc verify-admission`.
+  For multi-PR slices (`k >= 2`), the leader provides a dedicated `AGCOORD_BATCH_ATTRIBUTION_FILE`
+  (separate from and cleaned up before the subsequent gate command's file). If the hook fails
+  and writes a valid `agcoord-failure-attribution-v1` receipt that uniquely blames a strict
+  subset of PRs, those culprits are evicted immediately as `host-preflight-failed` (recording
+  `attributed-gate-failed` in batch history) and the unaffected PRs continue without paying
+  container gate time for the bad PR. Without attribution, the batch bisects normally into
+  smaller slices without deductive tree skipping so each slice's live metadata and checkout are
+  checked directly.
+  A leader rejected by the hook keeps `host-preflight-failed` and the hook's exit status even
+  if a later follower-only slice gets no verdict from the gate (`122`, `123`, or `125`).
+  Followers still unjudged when that leader exits are queued again; they never inherit its
+  verdict.
 
 ### Reusing a full receipt as the land gate
 
@@ -3332,7 +3511,9 @@ Land coordinator: gate reused from full-abc123def456; that receipt already gated
 On a miss nothing changes and the gate runs. Without the flag the coordinator is never asked.
 
 What reuse preserves, because each happens at land time regardless of where the verdict came
-from: preflight validates the target inside the barrier; publication is one atomic
+from: preflight validates the target inside the barrier; any declared
+[`[gate] host_preflight_command`](#host-side-land-preflight-hook) still runs on the host
+checkout before publication; publication is one atomic
 compare-and-swap on both refs; the barrier still serializes landings in the repository; and the
 avoided-commit check still re-reads the target. **A moved target cannot reuse a green result**,
 and not by policy: synchronizing an advanced target creates a merge commit, which changes the
@@ -3400,6 +3581,16 @@ and the job that last preempted it, and chronological
 `list --json` and `show --json` (or `agc --json show`) retain the complete binding, capability,
 receipt, and batch fields as JSON so automation can distinguish scheduling, actual application,
 and measurement.
+
+A running job that has written no output for ten minutes or longer is pointed out: `agc list`
+shows its status as `running (no output for 12m)`, in red on a color terminal, `agc show` adds
+`no output for 12m` to its `Status` line, and `agc tui` marks its state `running !`. From one hour
+on the time reads `2h 05m`. The mark is a hint and stops nothing: a command that prints only when
+it ends looks the same as one that hangs, and only the
+[maximum runtime](#maximum-runtime-on-this-machine) ends a job. A placed job whose command has not
+started is shown as `preparing` instead. `output_age_seconds` in the JSON output has the exact
+time for every running job.
+
 Optional `--repository`, `--agent`, `--kind`, `--pool`, and `--limit` filter flags query the broker for
 matching runs across the durable spool rather than limiting matches to the global default window.
 `--pool local` selects runs without an overflow placement, including queued runs.
@@ -3567,6 +3758,10 @@ detail, and `May run on:` in the modal detail and in `agc show`. The value is on
 | any of the above with `--require-capability userns` (or `bwrap`) | the same line ending ` · needs: userns` (or `bwrap`) |
 
 The line states the submitter's restriction only; the jobs table carries no marker for it.
+
+A running job that has written [no output for ten minutes](#observation-and-cancellation) shows
+its state as `running !` in red, and the selection and modal detail say for how long. Both also
+show the [time limit](#maximum-runtime-on-this-machine) of a job on this machine.
 
 The expected key map is:
 

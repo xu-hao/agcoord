@@ -35,6 +35,23 @@ Choose capacities your broker offers; defaults describe a request, not new host 
 Start with `no_overflow = true` while the checks depend on local tools. Later,
 [prepare the repository for overflow](overflow.md) before allowing remote execution.
 
+A job on this machine is stopped when it runs too long: after one hour for `agc run` and three
+hours for `agc full` and `agc land`, unless the host sets other defaults. Set limits that suit
+the repository's commands, with room for a busy machine:
+
+```toml
+[gate]
+max_runtime = 5400
+
+[run]
+max_runtime = 1200
+```
+
+The values are whole seconds. A job that reaches its limit ends `failed` with
+`failure_reason=runtime-exceeded`, and `--max-runtime SECONDS` replaces the limit for one
+submission. See
+[maximum runtime on this machine](coordinator.md#maximum-runtime-on-this-machine).
+
 Once the gate works, list the variables it needs so that its verdict no longer depends on
 the rest of the submitting shell:
 
@@ -58,6 +75,7 @@ overflow pools):
 ```toml
 [gate]
 command = ["pytest", "-q"]
+host_preflight_command = ["python3", "scripts/check_land_hygiene.py"]
 local_image = true
 environment = ["CI"]
 
@@ -89,7 +107,18 @@ and overflow pools start with empty writable `/cache/NAME` directories; if it de
 `"read_only_rootfs": true`, local-image runs mount `/` read-only (`EROFS` on image paths while
 keeping `/workspace`, `/tmp`, `/var/tmp`, `/cache/NAME`, and `$HOME` writable). Two queued local-image
 lands batch whenever their declared `[gate] environment` values match (excluding `PATH` and
-`HOME`), even from different worktrees and shells. Pass `--no-local-image` to run a single
+`HOME`), even from different worktrees and shells.
+
+Optional `[gate] host_preflight_command` declares a fast host-side check (such as pull-request
+metadata verification or `git diff --check`) that `agc land` runs on the host gate checkout—with
+`.git`, normal host credentials, `AGCOORD_RUN_ID`, `AGCOORD_RUN_KIND`, `AGCOORD_STATE_DIR`, and
+`AGCOORD_BATCH_ATTRIBUTION_FILE` (for multi-PR batches)—**before** entering the isolated
+`--local-image` or overflow gate container and before `--reuse-full` publication. The hook must
+not modify tracked or working files in the gate tree (use `$TMPDIR` for temporary files). The isolated
+gate container itself still receives neither `.git` nor host credentials, and cross-worktree
+land batching continues to work whenever queued requests declare the same
+`host_preflight_command`. See [host-side land preflight hook](coordinator.md#host-side-land-preflight-hook).
+Pass `--no-local-image` to run a single
 `agc run`, `agc full`, or `agc land` natively (for example, a check that talks to a host daemon),
 or `--local-image` to opt one submission in.
 

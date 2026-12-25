@@ -28,12 +28,25 @@ from .merge import (
     execute as publish,
     prepare,
 )
-from .overflow_image import EXIT_NO_VERDICT, EXIT_NOT_STARTED
+from .overflow_image import (
+    EXIT_BUILD_CONTEXT_FAILED,
+    EXIT_NO_VERDICT,
+    EXIT_NOT_STARTED,
+    OVERFLOW_HEAD_ENV,
+)
+
+_EXECUTOR_NON_VERDICT_EXITS = {
+    EXIT_BUILD_CONTEXT_FAILED,
+    EXIT_NOT_STARTED,
+    EXIT_NO_VERDICT,
+}
 
 
 PhaseChanged = Callable[[str, int | None], None]
 HeadChanged = Callable[[str, str], None]
 ReuseGate = Callable[[], str | None]
+HostPreflightFailed = Callable[[int], None]
+HOST_PREFLIGHT_FAILED = "host-preflight-failed"
 
 
 def _command(value: Sequence[str]) -> list[str]:
@@ -126,6 +139,59 @@ def _run_gate(
     return _shell_status(completed.returncode)
 
 
+def _run_host_preflight(
+    command: list[str],
+    *,
+    checkout: Path,
+    environment: dict[str, str],
+    out: TextIO,
+) -> int:
+    previous_term = signal.getsignal(signal.SIGTERM)
+    previous_int = signal.getsignal(signal.SIGINT)
+    try:
+        out.flush()
+        try:
+            out.fileno()
+            use_pipe = False
+        except (AttributeError, OSError):
+            use_pipe = True
+        signal.signal(signal.SIGTERM, lambda _sig, _frame: None)
+        signal.signal(signal.SIGINT, lambda _sig, _frame: None)
+        if use_pipe:
+            completed = subprocess.run(
+                command,
+                cwd=checkout,
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+            out.write(completed.stdout)
+            out.flush()
+        else:
+            completed = subprocess.run(
+                command,
+                cwd=checkout,
+                env=environment,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+    except OSError as exc:
+        print(
+            f"Land coordinator: could not execute host preflight: {exc}",
+            file=out,
+            flush=True,
+        )
+        return 127
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGINT, previous_int)
+    return _shell_status(completed.returncode)
+
+
 def execute(
     request: int,
     gate_command: Sequence[str],
@@ -144,11 +210,24 @@ def execute(
     wait: Wait | None = None,
     avoid_commits: Mapping[str, str] | None = None,
     reuse_gate: ReuseGate | None = None,
+    host_preflight_command: Sequence[str] | None = None,
+    host_preflight_environment: Mapping[str, str] | None = None,
+    host_preflight_failed: HostPreflightFailed | None = None,
 ) -> int:
     """Preflight, gate, and publish without releasing the caller's reservation."""
     selected = Path(checkout).expanduser().resolve()
     command = _command(gate_command)
     selected_environment = _environment(environment)
+    preflight_command = (
+        _command(host_preflight_command)
+        if host_preflight_command is not None
+        else None
+    )
+    selected_preflight_environment = (
+        _environment(host_preflight_environment)
+        if host_preflight_environment is not None
+        else dict(selected_environment)
+    )
     changed = phase_changed or (lambda _phase, _gate_status: None)
     retargeted = head_changed or (lambda _old_head, _new_head: None)
 
@@ -191,6 +270,34 @@ def execute(
     if status != 0:
         return status
 
+    if preflight_command is not None:
+        print(
+            f"Land coordinator: host preflight started for {effective_head}",
+            file=out,
+            flush=True,
+        )
+        preflight_status = _run_host_preflight(
+            preflight_command,
+            checkout=selected,
+            environment=selected_preflight_environment,
+            out=out,
+        )
+        if preflight_status != 0:
+            print(
+                f"Land coordinator: host preflight failed with exit status "
+                f"{preflight_status}; publication was not attempted",
+                file=err,
+                flush=True,
+            )
+            if host_preflight_failed is not None:
+                host_preflight_failed(preflight_status)
+            return preflight_status
+        print(
+            f"Land coordinator: host preflight passed for {effective_head}",
+            file=out,
+            flush=True,
+        )
+
     # The coordinator, not this worker, decides whether an existing receipt covers the
     # exact head preflight reached. A moved target already changed that head, so a
     # synchronized source can never match one.
@@ -205,19 +312,22 @@ def execute(
     else:
         changed("gating", None)
         print(f"Land coordinator: gate started for {effective_head}", file=out, flush=True)
+        gate_env = dict(selected_environment)
+        if OVERFLOW_HEAD_ENV in gate_env:
+            gate_env[OVERFLOW_HEAD_ENV] = effective_head
         gate_status = _run_gate(
             command,
             checkout=selected,
-            environment=selected_environment,
+            environment=gate_env,
             out=out,
         )
         if gate_status != 0:
             try:
                 changed("gating", gate_status)
             except Exception:
-                if gate_status not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+                if gate_status not in _EXECUTOR_NON_VERDICT_EXITS:
                     raise
-            if gate_status not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+            if gate_status not in _EXECUTOR_NON_VERDICT_EXITS:
                 print(
                     f"Land coordinator: gate failed with exit status {gate_status}; "
                     "publication was not attempted",
@@ -661,6 +771,8 @@ class _BatchRunner:
         out: TextIO,
         err: TextIO,
         local_image: bool = False,
+        host_preflight_command: list[str] | None = None,
+        host_preflight_environment: dict[str, str] | None = None,
     ) -> None:
         self.client = client
         self.leader_run_id = leader_run_id
@@ -673,9 +785,15 @@ class _BatchRunner:
         self.out = out
         self.err = err
         self.local_image = local_image
+        self.host_preflight_command = host_preflight_command
+        self.host_preflight_environment = (
+            dict(host_preflight_environment)
+            if host_preflight_environment is not None
+            else dict(environment)
+        )
         self.leader_cancelled = False
         self.batch_aborted = False
-        self.leader_outcome: tuple[int, int | None] | None = None
+        self.leader_outcome: tuple[int, int | None, str | None] | None = None
 
     def _slice_local_image_entered(self, members: list[_BatchMember]) -> bool:
         """Whether the broker recorded ``stage == "enter"`` for every member of this slice."""
@@ -759,6 +877,9 @@ class _BatchRunner:
         gate_exit_status: int | None,
     ) -> None:
         if member.is_leader:
+            if failure_reason == HOST_PREFLIGHT_FAILED:
+                self.leader_outcome = (exit_status, None, HOST_PREFLIGHT_FAILED)
+                return
             if (
                 member.phase == "gating"
                 and member.gate_exit_status is None
@@ -766,9 +887,9 @@ class _BatchRunner:
             ):
                 resolved_gate = gate_exit_status if gate_exit_status is not None else 0
                 self._advance_phase(member, "gating", resolved_gate)
-                self.leader_outcome = (exit_status, resolved_gate)
+                self.leader_outcome = (exit_status, resolved_gate, failure_reason)
                 return
-            self.leader_outcome = (exit_status, gate_exit_status)
+            self.leader_outcome = (exit_status, gate_exit_status, failure_reason)
             return
         from .queue import CoordinatorError
 
@@ -951,6 +1072,7 @@ class _BatchRunner:
         *,
         step: int,
         dropped: list[dict[str, str]],
+        gate_reused_from: str | None = None,
     ) -> bool:
         slice_members = [member for member, _tree in merged]
         remaining_after_cancel = self._poll_cancellations(slice_members)
@@ -959,6 +1081,7 @@ class _BatchRunner:
                 self.leader_run_id,
                 worker_pid=self.worker_pid,
                 step=step,
+                gate_reused_from=gate_reused_from,
                 gate_exit_status=0,
                 outcome="cancelled",
             )
@@ -977,6 +1100,7 @@ class _BatchRunner:
                 self.leader_run_id,
                 worker_pid=self.worker_pid,
                 step=step,
+                gate_reused_from=gate_reused_from,
                 gate_exit_status=0,
                 dropped=updated_dropped,
                 outcome="cancelled",
@@ -998,6 +1122,7 @@ class _BatchRunner:
                 self.leader_run_id,
                 worker_pid=self.worker_pid,
                 step=step,
+                gate_reused_from=gate_reused_from,
                 gate_exit_status=0,
                 outcome="merge-error",
             )
@@ -1016,6 +1141,7 @@ class _BatchRunner:
                 self.leader_run_id,
                 worker_pid=self.worker_pid,
                 step=step,
+                gate_reused_from=gate_reused_from,
                 gate_exit_status=0,
                 outcome="stale-main",
             )
@@ -1049,6 +1175,7 @@ class _BatchRunner:
                 self.leader_run_id,
                 worker_pid=self.worker_pid,
                 step=step,
+                gate_reused_from=gate_reused_from,
                 gate_exit_status=0,
                 dropped=[*dropped, *post_gate_dropped],
                 outcome=step_outcome,
@@ -1102,6 +1229,7 @@ class _BatchRunner:
                 self.leader_run_id,
                 worker_pid=self.worker_pid,
                 step=step,
+                gate_reused_from=gate_reused_from,
                 gate_exit_status=0,
                 outcome="publish-failed",
             )
@@ -1113,6 +1241,7 @@ class _BatchRunner:
             self.leader_run_id,
             worker_pid=self.worker_pid,
             step=step,
+            gate_reused_from=gate_reused_from,
             gate_exit_status=0,
             outcome="published",
             published_sha=parent_sha,
@@ -1126,6 +1255,182 @@ class _BatchRunner:
         for member in slice_members:
             self._finalize_member(member, 0, None, 0)
         return not dropped
+
+    def _handle_mid_slice_cancellation(
+        self,
+        *,
+        step: int,
+        slice_members: list[_BatchMember],
+        dropped: list[dict[str, str]],
+    ) -> list[_BatchMember] | None:
+        """Poll cancellations mid-slice; return remaining members to re-slice, or None."""
+        remaining = self._poll_cancellations(slice_members)
+        if self.leader_cancelled:
+            self.client.record_batch_step(
+                self.leader_run_id,
+                worker_pid=self.worker_pid,
+                step=step,
+                outcome="cancelled",
+            )
+            return []
+        if len(remaining) == len(slice_members):
+            return None
+        remaining_ids = {member.run_id for member in remaining}
+        updated_dropped = [
+            *dropped,
+            *(
+                {"run_id": member.run_id, "reason": "cancelled"}
+                for member in slice_members
+                if member.run_id not in remaining_ids
+            ),
+        ]
+        self.client.record_batch_step(
+            self.leader_run_id,
+            worker_pid=self.worker_pid,
+            step=step,
+            dropped=updated_dropped,
+            outcome="cancelled",
+        )
+        return remaining
+
+    def _try_reuse_singleton(
+        self, t0_sha: str, merged: list[tuple[_BatchMember, str]]
+    ) -> str | None:
+        if not (
+            len(merged) == 1
+            and merged[0][0].reuse_full
+            and _is_git_ancestor(self.checkout, t0_sha, merged[0][0].expected_head_sha)
+        ):
+            return None
+        singleton = merged[0][0]
+        reuse_image_id: str | None = None
+        if self.local_image:
+            reuse_image_id = _resolve_local_image_id(self.checkout, err=self.err)
+            if reuse_image_id is None:
+                return None
+        if singleton.is_leader:
+            return self.client.reuse_gate(
+                self.leader_run_id,
+                worker_pid=self.worker_pid,
+                image_id=reuse_image_id,
+            )
+        return self.client.reuse_batch_member_gate(
+            self.leader_run_id,
+            member_run_id=singleton.run_id,
+            worker_pid=self.worker_pid,
+            image_id=reuse_image_id,
+        )
+
+    def _run_slice_host_preflight(
+        self,
+        merged: list[tuple[_BatchMember, str]],
+        combined_tip: str,
+    ) -> tuple[int, list[tuple[str, tuple[str, ...]]] | None]:
+        assert self.host_preflight_command is not None
+        pr_list = ", ".join(f"#{member.pull_request}" for member, _tree in merged)
+        print(
+            f"Land coordinator: host preflight started for {len(merged)} PR(s) ({pr_list}) "
+            f"at {combined_tip}",
+            file=self.out,
+            flush=True,
+        )
+        base_env = {
+            k: v
+            for k, v in self.host_preflight_environment.items()
+            if k != BATCH_ATTRIBUTION_FILE_ENV and not k.startswith("AGCOORD_OVERFLOW_")
+        }
+        attr_tmpdir = (
+            tempfile.TemporaryDirectory(prefix="agcoord-host-preflight-attr-")
+            if len(merged) >= 2
+            else None
+        )
+        parsed_attribution: list[tuple[str, tuple[str, ...]]] | None = None
+        try:
+            preflight_env = dict(base_env)
+            attr_path: Path | None = None
+            if attr_tmpdir is not None:
+                attr_path = Path(attr_tmpdir.name) / "attribution.json"
+                fd = os.open(
+                    attr_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+                os.close(fd)
+                preflight_env[BATCH_ATTRIBUTION_FILE_ENV] = str(attr_path)
+            preflight_status = _run_host_preflight(
+                self.host_preflight_command,
+                checkout=self.checkout,
+                environment=preflight_env,
+                out=self.out,
+            )
+            if preflight_status != 0 and attr_path is not None:
+                parsed_attribution = _load_failure_attribution(
+                    attr_path,
+                    checkout=self.checkout,
+                    err=self.err,
+                )
+            elif preflight_status == 0:
+                print(
+                    f"Land coordinator: host preflight passed for {len(merged)} PR(s) "
+                    f"({pr_list}) at {combined_tip}",
+                    file=self.out,
+                    flush=True,
+                )
+            return preflight_status, parsed_attribution
+        finally:
+            if attr_tmpdir is not None:
+                attr_tmpdir.cleanup()
+
+    def _run_slice_gate(
+        self, merged: list[tuple[_BatchMember, str]], combined_tip: str
+    ) -> tuple[int, list[tuple[str, tuple[str, ...]]] | None]:
+        parsed_attribution: list[tuple[str, tuple[str, ...]]] | None = None
+        base_gate_env = {
+            k: v
+            for k, v in self.environment.items()
+            if k != BATCH_ATTRIBUTION_FILE_ENV
+        }
+        attr_tmpdir = (
+            tempfile.TemporaryDirectory(prefix="agcoord-batch-attr-")
+            if len(merged) >= 2
+            else None
+        )
+        try:
+            gate_env = dict(base_gate_env)
+            if OVERFLOW_HEAD_ENV in gate_env:
+                gate_env[OVERFLOW_HEAD_ENV] = combined_tip
+            attr_path: Path | None = None
+            if attr_tmpdir is not None:
+                attr_path = Path(attr_tmpdir.name) / "attribution.json"
+                fd = os.open(
+                    attr_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+                os.close(fd)
+            gate_command = self.gate_command
+            if self.local_image:
+                gate_command, gate_env = _local_image_gate(
+                    gate_command, gate_env, attr_path
+                )
+            elif attr_path is not None:
+                gate_env[BATCH_ATTRIBUTION_FILE_ENV] = str(attr_path)
+            gate_status = _run_gate(
+                gate_command,
+                checkout=self.checkout,
+                environment=gate_env,
+                out=self.out,
+            )
+            if gate_status != 0 and attr_path is not None:
+                parsed_attribution = _load_failure_attribution(
+                    attr_path,
+                    checkout=self.checkout,
+                    err=self.err,
+                )
+            return gate_status, parsed_attribution
+        finally:
+            if attr_tmpdir is not None:
+                attr_tmpdir.cleanup()
 
     def bisect_and_land(
         self,
@@ -1305,63 +1610,14 @@ class _BatchRunner:
 
         gated_ids = [member.run_id for member, _tree in merged]
         reused_source: str | None = None
-        if len(merged) == 1 and merged[0][0].reuse_full and _is_git_ancestor(
-            self.checkout, t0_sha, merged[0][0].expected_head_sha
-        ):
-            singleton = merged[0][0]
-            reuse_image_id: str | None = None
-            can_check_reuse = True
-            if self.local_image:
-                reuse_image_id = _resolve_local_image_id(self.checkout, err=self.err)
-                can_check_reuse = reuse_image_id is not None
-            if can_check_reuse:
-                if singleton.is_leader:
-                    reused_source = self.client.reuse_gate(
-                        self.leader_run_id,
-                        worker_pid=self.worker_pid,
-                        image_id=reuse_image_id,
-                    )
-                else:
-                    reused_source = self.client.reuse_batch_member_gate(
-                        self.leader_run_id,
-                        member_run_id=singleton.run_id,
-                        worker_pid=self.worker_pid,
-                        image_id=reuse_image_id,
-                    )
+        parsed_attribution: list[tuple[str, tuple[str, ...]]] | None = None
+        failed_in_host_preflight = False
 
-        if reused_source is not None:
-            parsed_attribution = None
-            singleton = merged[0][0]
-            singleton.phase = "gating"
-            singleton.gate_exit_status = 0
-            print(
-                f"Land coordinator: gate reused from {reused_source} for PR #{singleton.pull_request}",
-                file=self.out,
-                flush=True,
-            )
-            step = self.client.record_batch_step(
-                self.leader_run_id,
-                worker_pid=self.worker_pid,
-                member_run_ids=attempted_ids,
-                gated_member_run_ids=gated_ids,
-                dropped=dropped,
-                base_sha=t0_sha,
-                gating_head_sha=combined_tip,
-                gate_reused_from=reused_source,
-                gate_exit_status=0,
-                outcome="running",
-            )
-            gate_status = 0
-        else:
-            for member, _tree in merged:
-                self._advance_phase(member, "gating", None)
+        if self.host_preflight_command is not None:
+            from .queue import CoordinatorError
+
+            slice_members = [member for member, _tree in merged]
             pr_list = ", ".join(f"#{member.pull_request}" for member, _tree in merged)
-            print(
-                f"Land coordinator: batch gate started for {len(merged)} PR(s) ({pr_list}) "
-                f"at {combined_tip}",
-                file=self.out,
-                flush=True,
-            )
             step = self.client.record_batch_step(
                 self.leader_run_id,
                 worker_pid=self.worker_pid,
@@ -1373,63 +1629,147 @@ class _BatchRunner:
                 outcome="running",
             )
             self.client.set_batch_slice(
-                self.leader_run_id, gating_head_sha=combined_tip,
+                self.leader_run_id,
+                gating_head_sha=combined_tip,
                 member_run_ids=gated_ids,
                 worker_pid=self.worker_pid,
             )
-            parsed_attribution: list[tuple[str, tuple[str, ...]]] | None = None
-            base_gate_env = {
-                k: v
-                for k, v in self.environment.items()
-                if k != BATCH_ATTRIBUTION_FILE_ENV
-            }
-            attr_tmpdir = (
-                tempfile.TemporaryDirectory(prefix="agcoord-batch-attr-")
-                if len(merged) >= 2
-                else None
-            )
+            reslice_members: list[_BatchMember] | None = None
+            gate_status = 0
             try:
-                gate_env = dict(base_gate_env)
-                attr_path: Path | None = None
-                if attr_tmpdir is not None:
-                    attr_path = Path(attr_tmpdir.name) / "attribution.json"
-                    fd = os.open(
-                        attr_path,
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                        0o600,
-                    )
-                    os.close(fd)
-                gate_command = self.gate_command
-                if self.local_image:
-                    gate_command, gate_env = _local_image_gate(gate_command, gate_env, attr_path)
-                elif attr_path is not None:
-                    gate_env[BATCH_ATTRIBUTION_FILE_ENV] = str(attr_path)
-                gate_status = _run_gate(
-                    gate_command,
-                    checkout=self.checkout,
-                    environment=gate_env,
-                    out=self.out,
+                preflight_status, parsed_attribution = self._run_slice_host_preflight(
+                    merged, combined_tip
                 )
-                if gate_status != 0 and attr_path is not None:
-                    parsed_attribution = _load_failure_attribution(
-                        attr_path,
-                        checkout=self.checkout,
-                        err=self.err,
+                if preflight_status != 0:
+                    gate_status = preflight_status
+                    failed_in_host_preflight = True
+                else:
+                    reslice_members = self._handle_mid_slice_cancellation(
+                        step=step,
+                        slice_members=slice_members,
+                        dropped=dropped,
                     )
+                    if reslice_members is None:
+                        try:
+                            reused_source = self._try_reuse_singleton(t0_sha, merged)
+                            if reused_source is not None:
+                                singleton = merged[0][0]
+                                singleton.phase = "gating"
+                                singleton.gate_exit_status = 0
+                                print(
+                                    f"Land coordinator: gate reused from {reused_source} for PR #{singleton.pull_request}",
+                                    file=self.out,
+                                    flush=True,
+                                )
+                                gate_status = 0
+                            else:
+                                for member, _tree in merged:
+                                    self._advance_phase(member, "gating", None)
+                        except CoordinatorError as exc:
+                            if exc.code != "broker-land-cancelled":
+                                raise
+                            reslice_members = self._handle_mid_slice_cancellation(
+                                step=step,
+                                slice_members=slice_members,
+                                dropped=dropped,
+                            )
+                            if reslice_members is None:
+                                raise
+                        if reslice_members is None and reused_source is None:
+                            print(
+                                f"Land coordinator: batch gate started for {len(merged)} PR(s) ({pr_list}) "
+                                f"at {combined_tip}",
+                                file=self.out,
+                                flush=True,
+                            )
+                            gate_status, parsed_attribution = self._run_slice_gate(
+                                merged, combined_tip
+                            )
             finally:
-                if attr_tmpdir is not None:
-                    attr_tmpdir.cleanup()
-                self.client.clear_batch_slice(self.leader_run_id, worker_pid=self.worker_pid)
+                self.client.clear_batch_slice(
+                    self.leader_run_id, worker_pid=self.worker_pid
+                )
+            if reslice_members is not None:
+                if not self.leader_cancelled and reslice_members:
+                    self.bisect_and_land(target_branch, reslice_members)
+                return False
+        else:
+            reused_source = self._try_reuse_singleton(t0_sha, merged)
+            if reused_source is not None:
+                singleton = merged[0][0]
+                singleton.phase = "gating"
+                singleton.gate_exit_status = 0
+                print(
+                    f"Land coordinator: gate reused from {reused_source} for PR #{singleton.pull_request}",
+                    file=self.out,
+                    flush=True,
+                )
+                step = self.client.record_batch_step(
+                    self.leader_run_id,
+                    worker_pid=self.worker_pid,
+                    member_run_ids=attempted_ids,
+                    gated_member_run_ids=gated_ids,
+                    dropped=dropped,
+                    base_sha=t0_sha,
+                    gating_head_sha=combined_tip,
+                    gate_reused_from=reused_source,
+                    gate_exit_status=0,
+                    outcome="running",
+                )
+                gate_status = 0
+            else:
+                for member, _tree in merged:
+                    self._advance_phase(member, "gating", None)
+                pr_list = ", ".join(f"#{member.pull_request}" for member, _tree in merged)
+                print(
+                    f"Land coordinator: batch gate started for {len(merged)} PR(s) ({pr_list}) "
+                    f"at {combined_tip}",
+                    file=self.out,
+                    flush=True,
+                )
+                step = self.client.record_batch_step(
+                    self.leader_run_id,
+                    worker_pid=self.worker_pid,
+                    member_run_ids=attempted_ids,
+                    gated_member_run_ids=gated_ids,
+                    dropped=dropped,
+                    base_sha=t0_sha,
+                    gating_head_sha=combined_tip,
+                    outcome="running",
+                )
+                self.client.set_batch_slice(
+                    self.leader_run_id,
+                    gating_head_sha=combined_tip,
+                    member_run_ids=gated_ids,
+                    worker_pid=self.worker_pid,
+                )
+                try:
+                    gate_status, parsed_attribution = self._run_slice_gate(
+                        merged, combined_tip
+                    )
+                finally:
+                    self.client.clear_batch_slice(
+                        self.leader_run_id, worker_pid=self.worker_pid
+                    )
 
         if gate_status == 0:
             return self._publish_slice(
-                target_branch, t0_sha, merged, step=step, dropped=dropped
+                target_branch,
+                t0_sha,
+                merged,
+                step=step,
+                dropped=dropped,
+                gate_reused_from=reused_source,
             )
 
-        if gate_status in {EXIT_NOT_STARTED, EXIT_NO_VERDICT} and not (
-            self.local_image
-            and gate_status == EXIT_NO_VERDICT
-            and self._slice_local_image_entered([member for member, _tree in merged])
+        if (
+            not failed_in_host_preflight
+            and gate_status in _EXECUTOR_NON_VERDICT_EXITS
+            and not (
+                self.local_image
+                and gate_status == EXIT_NO_VERDICT
+                and self._slice_local_image_entered([member for member, _tree in merged])
+            )
         ):
             if (
                 self.local_image
@@ -1471,7 +1811,14 @@ class _BatchRunner:
                 )
             except Exception:
                 pass
-            self.leader_outcome = (gate_status, gate_status)
+            # A leader the host preflight already rejected keeps that verdict when a
+            # follower-only slice ends without one. The broker queues the followers again.
+            if not (
+                self.leader_outcome is not None
+                and self.leader_outcome[2] == HOST_PREFLIGHT_FAILED
+                and all(not member.is_leader for member, _tree in merged)
+            ):
+                self.leader_outcome = (gate_status, gate_status, None)
             self.batch_aborted = True
             return False
 
@@ -1507,6 +1854,24 @@ class _BatchRunner:
                     outcome="cancelled",
                 )
                 self._finalize_member(singleton, 130, "cancelled", None)
+                return False
+            if failed_in_host_preflight:
+                print(
+                    f"Land coordinator: host preflight failed for PR #{singleton.pull_request} "
+                    f"with exit status {gate_status}; publication was not attempted",
+                    file=self.err,
+                    flush=True,
+                )
+                self.client.record_batch_step(
+                    self.leader_run_id,
+                    worker_pid=self.worker_pid,
+                    step=step,
+                    gate_exit_status=gate_status,
+                    outcome=HOST_PREFLIGHT_FAILED,
+                )
+                self._finalize_member(
+                    singleton, gate_status, HOST_PREFLIGHT_FAILED, None
+                )
                 return False
             self._advance_phase(singleton, "gating", gate_status)
             print(
@@ -1561,16 +1926,28 @@ class _BatchRunner:
                     ],
                 )
                 for culprit, units in evicted:
-                    self._advance_phase(culprit, "gating", gate_status)
-                    print(
-                        f"Land coordinator: attributed gate failure (exit {gate_status}) to "
-                        f"PR #{culprit.pull_request} via {', '.join(units)}; evicting without solo gate",
-                        file=self.err,
-                        flush=True,
-                    )
-                    self._finalize_member(
-                        culprit, gate_status, "gate-failed", gate_status
-                    )
+                    if failed_in_host_preflight:
+                        print(
+                            f"Land coordinator: attributed host preflight failure "
+                            f"(exit {gate_status}) to PR #{culprit.pull_request} via "
+                            f"{', '.join(units)}; evicting without solo gate",
+                            file=self.err,
+                            flush=True,
+                        )
+                        self._finalize_member(
+                            culprit, gate_status, HOST_PREFLIGHT_FAILED, None
+                        )
+                    else:
+                        self._advance_phase(culprit, "gating", gate_status)
+                        print(
+                            f"Land coordinator: attributed gate failure (exit {gate_status}) to "
+                            f"PR #{culprit.pull_request} via {', '.join(units)}; evicting without solo gate",
+                            file=self.err,
+                            flush=True,
+                        )
+                        self._finalize_member(
+                            culprit, gate_status, "gate-failed", gate_status
+                        )
                 if remaining_slice:
                     self.bisect_and_land(target_branch, remaining_slice)
                 return False
@@ -1586,8 +1963,11 @@ class _BatchRunner:
             outcome="bisected",
             split=(len(left), len(right)),
         )
+        failure_kind = (
+            "batch host preflight" if failed_in_host_preflight else "batch gate"
+        )
         print(
-            f"Land coordinator: batch gate failed (exit {gate_status}); bisecting "
+            f"Land coordinator: {failure_kind} failed (exit {gate_status}); bisecting "
             f"{len(clean_slice)} PR(s) into {len(left)} + {len(right)}",
             file=self.out,
             flush=True,
@@ -1595,7 +1975,11 @@ class _BatchRunner:
         left_clean = self.bisect_and_land(target_branch, left)
         if self.leader_cancelled or self.batch_aborted:
             return False
-        next_bad_tree = combined_tree if (left_clean and deductive_allowed) else None
+        next_bad_tree = (
+            combined_tree
+            if (left_clean and deductive_allowed and not failed_in_host_preflight)
+            else None
+        )
         self.bisect_and_land(
             target_branch,
             right,
@@ -1668,7 +2052,9 @@ def _execute_batch_if_applicable(
     target_sync: bool,
     avoid_commits: dict[str, str],
     gate_environment: dict[str, str],
-) -> int | None:
+    host_preflight_command: list[str] | None,
+    host_preflight_environment: dict[str, str],
+) -> tuple[int, str | None] | None:
     if not args.batch_candidates_json:
         return None
     raw_candidates = json.loads(args.batch_candidates_json)
@@ -1872,14 +2258,18 @@ def _execute_batch_if_applicable(
         out=sys.stdout,
         err=sys.stderr,
         local_image=bool(getattr(args, "local_image", False)),
+        host_preflight_command=host_preflight_command,
+        host_preflight_environment=host_preflight_environment,
     )
     runner.bisect_and_land(target_branch, batch_members)
     if runner.leader_cancelled:
-        return 130
+        return 130, None
     if runner.leader_outcome is None:
-        return EXIT_MERGE_ERROR
-    leader_exit, _ = runner.leader_outcome
-    return leader_exit
+        return EXIT_MERGE_ERROR, None
+    leader_exit, _gate_exit, leader_failure_reason = runner.leader_outcome
+    return leader_exit, (
+        leader_failure_reason if leader_failure_reason == HOST_PREFLIGHT_FAILED else None
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1896,6 +2286,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-deductive-bisect", action="store_true")
     parser.add_argument("--local-image", action="store_true")
     parser.add_argument("--avoid", action="append", default=[])
+    parser.add_argument("--host-preflight-command-json", default=None)
     parser.add_argument("--batch-max-size", type=int, default=None)
     parser.add_argument("--batch-candidates-json", default=None)
     parser.add_argument("gate_command", nargs=argparse.REMAINDER)
@@ -1950,10 +2341,32 @@ def main(argv: list[str] | None = None) -> int:
         LAND_TARGET_SYNC_ENV,
     )
 
+    host_preflight_command: list[str] | None = None
+    if args.host_preflight_command_json is not None:
+        try:
+            decoded_preflight = json.loads(args.host_preflight_command_json)
+            if not isinstance(decoded_preflight, list):
+                raise ValueError("host preflight command must be a JSON list")
+            host_preflight_command = _command(decoded_preflight)
+        except (json.JSONDecodeError, ValueError) as exc:
+            print(
+                f"Land coordinator: REFUSED (merge-error) — invalid host preflight command: {exc}",
+                file=sys.stderr,
+            )
+            return EXIT_MERGE_ERROR
+
     # For a declared gate the broker hands over the gate's complete environment. This
     # worker and the Git and forge commands it runs keep the submitter's own.
     declared_gate = os.environ.pop(LAND_GATE_ENVIRONMENT_ENV, None)
     try:
+        host_environment = _environment(
+            {
+                key: value
+                for key, value in os.environ.items()
+                if key != BATCH_ATTRIBUTION_FILE_ENV
+                and not key.startswith("AGCOORD_OVERFLOW_")
+            }
+        )
         gate_environment = _environment(
             os.environ if declared_gate is None else json.loads(declared_gate)
         )
@@ -2039,19 +2452,32 @@ def main(argv: list[str] | None = None) -> int:
             target_sync=(target_sync == "1"),
             avoid_commits=avoid_commits,
             gate_environment=gate_environment,
+            host_preflight_command=host_preflight_command,
+            host_preflight_environment=host_environment,
         )
         if batch_result is not None:
-            if batch_result != 130:
+            batch_exit, batch_failure_reason = batch_result
+            if batch_exit != 130:
                 try:
                     client.report_land_result(
                         args.run_id,
-                        exit_status=batch_result,
+                        exit_status=batch_exit,
                         worker_pid=os.getpid(),
+                        failure_reason=batch_failure_reason,
                     )
                 except CoordinatorError:
-                    if batch_result not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+                    if (
+                        batch_failure_reason is not None
+                        or batch_exit not in _EXECUTOR_NON_VERDICT_EXITS
+                    ):
                         raise
-            return batch_result
+            return batch_exit
+
+        single_failure_reason: str | None = None
+
+        def on_host_preflight_failed(_status: int) -> None:
+            nonlocal single_failure_reason
+            single_failure_reason = HOST_PREFLIGHT_FAILED
 
         result = execute(
             request,
@@ -2069,15 +2495,22 @@ def main(argv: list[str] | None = None) -> int:
             synchronize_target=(target_sync == "1" and not args.no_target_sync),
             avoid_commits=avoid_commits,
             reuse_gate=reuse_gate if args.reuse_full else None,
+            host_preflight_command=host_preflight_command,
+            host_preflight_environment=host_environment,
+            host_preflight_failed=on_host_preflight_failed,
         )
         try:
             client.report_land_result(
                 args.run_id,
                 exit_status=result,
                 worker_pid=os.getpid(),
+                failure_reason=single_failure_reason,
             )
         except CoordinatorError:
-            if result not in {EXIT_NOT_STARTED, EXIT_NO_VERDICT}:
+            if (
+                single_failure_reason is not None
+                or result not in _EXECUTOR_NON_VERDICT_EXITS
+            ):
                 raise
         return result
     except CoordinatorError as exc:

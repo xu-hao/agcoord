@@ -39,6 +39,7 @@ from .queue import (
     broker_config,
     cancel_interrupted,
     display_status,
+    quiet_notice,
     follow,
     follow_log,
     format_batch_history,
@@ -117,6 +118,8 @@ _CLI_STATUS_COLORS = {
     "cancelled": "\033[35m",
     "interrupted": "\033[1;35m",
 }
+#: A running job that has been silent for a long time stands out from the other running ones.
+_QUIET_COLOR = "\033[1;31m"
 _RESET = "\033[0m"
 
 
@@ -125,7 +128,9 @@ def _table(rows: list[dict], *, color: bool = False) -> str:
         return "(nothing)"
     display = [
         {
-            "status": display_status(row) + (" (promoted)" if _waits_promoted(row) else ""),
+            "status": display_status(row)
+            + (" (promoted)" if _waits_promoted(row) else "")
+            + (f" ({quiet})" if (quiet := quiet_notice(row)) else ""),
             "kind": row["kind"],
             "run": row["run_id"],
             "repository": row["repository"],
@@ -159,7 +164,8 @@ def _table(rows: list[dict], *, color: bool = False) -> str:
             text = str(row[name]).ljust(width)
             state = row["status"].split(" ", 1)[0]
             if color and name == "status" and state in _CLI_STATUS_COLORS:
-                text = f"{_CLI_STATUS_COLORS[state]}{text}{_RESET}"
+                style = _QUIET_COLOR if " (no output " in text else _CLI_STATUS_COLORS[state]
+                text = f"{style}{text}{_RESET}"
             row_cells.append(text)
         lines.append("  ".join(row_cells))
     return "\n".join(lines)
@@ -183,6 +189,8 @@ def _format_run_show(row: dict) -> str:
     else:
         pool = "—"
     status_line = display_status(row)
+    if quiet := quiet_notice(row):
+        status_line += f" · {quiet}"
     preempted_by = row.get("preempted_by")
     if row.get("cancel_requested"):
         # A running check that a preemption is stopping is requeued, not cancelled.
@@ -238,6 +246,8 @@ def _format_run_show(row: dict) -> str:
         lines.append(f"Not batched: {row['not_batched']}")
     if row.get("position") is not None:
         lines.append(f"Position: {row['position']}")
+    if row.get("max_runtime") is not None and not pool_val:
+        lines.append(f"Max runtime: {row['max_runtime']} s")
     if row.get("promoted_at") is not None:
         lines.append(f"Promoted: {row['promoted_at']}")
     lines.append(
@@ -554,6 +564,18 @@ def build_parser() -> argparse.ArgumentParser:
             help="run this job natively on this machine, overriding agcoord.toml",
         )
 
+    def max_runtime_option(command: argparse.ArgumentParser) -> None:
+        command.add_argument(
+            "--max-runtime",
+            type=int,
+            default=None,
+            metavar="SECONDS",
+            help=(
+                "stop this job as failed (runtime-exceeded) once it has run this long on this "
+                "machine; replaces the max_runtime of agcoord.toml and of the host"
+            ),
+        )
+
     _label_help = (
         "short plain-English summary for humans in agc list and agc tui "
         "(lead with what is checked or landed; omit commit SHAs, branch names, and paths)"
@@ -582,6 +604,7 @@ def build_parser() -> argparse.ArgumentParser:
             help=_resource_help,
         )
         overflow_options(command)
+        max_runtime_option(command)
         command.add_argument("--detach", action="store_true", help=_detach_help)
         command.add_argument(
             "--no-learned-claims", dest="learned_claims", action="store_false",
@@ -631,6 +654,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=_resource_help,
     )
     overflow_options(land)
+    max_runtime_option(land)
     land.add_argument("--detach", action="store_true", help=_detach_help)
     land.add_argument(
         "--no-learned-claims", dest="learned_claims", action="store_false",
@@ -1438,6 +1462,7 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
     overflow = args.overflow
     if overflow is None and section.no_overflow:
         overflow = False
+    max_runtime = args.max_runtime if args.max_runtime is not None else section.max_runtime
     local_image = args.local_image
     if local_image is None:
         local_image = bool(section.local_image)
@@ -1470,7 +1495,9 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 require_capabilities=selected_capabilities,
                 runtimes=selected_runtimes,
                 gate_environment=repository_config.gate.environment,
+                host_preflight_command=repository_config.gate.host_preflight_command,
                 local_image=local_image,
+                max_runtime=max_runtime,
             )
         else:
             extra_env: dict[str, object] = {}
@@ -1492,6 +1519,7 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 runtimes=selected_runtimes,
                 preempt=getattr(args, "preempt", True),
                 local_image=local_image,
+                max_runtime=max_runtime,
                 **extra_env,
             )
     except TmpfsClaimError as exc:

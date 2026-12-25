@@ -844,6 +844,56 @@ def test_no_preempt_is_a_check_option_that_reaches_the_client(fake_client, tmp_p
         assert refused.value.code == 2
 
 
+def test_max_runtime_reaches_the_client_for_every_kind_of_job(fake_client, tmp_path: Path):
+    for verb, submissions in (("run", "submitted"), ("full", "submitted"), ("land", "landed")):
+        target = ("7",) if verb == "land" else ()
+        common = (verb, *target, "--label", "limited", "--checkout", str(tmp_path))
+        cli.run(_args(*common, "--", "true"), out=StringIO())
+        assert fake_client[submissions][-1][-1]["max_runtime"] is None
+        cli.run(_args(*common, "--max-runtime", "900", "--", "true"), out=StringIO())
+        assert fake_client[submissions][-1][-1]["max_runtime"] == 900
+
+
+QUIET_CASES = [
+    # (fields of a running row, the notice, or None)
+    ({"output_age_seconds": 599}, None),
+    ({"output_age_seconds": 600}, "no output for 10m"),
+    ({"output_age_seconds": 3599}, "no output for 59m"),
+    ({"output_age_seconds": 29_100}, "no output for 8h 05m"),
+    # A broker of an earlier release reports no age.
+    ({}, None),
+    ({"output_age_seconds": None}, None),
+]
+
+
+@pytest.mark.parametrize(("fields", "notice"), QUIET_CASES)
+def test_list_and_show_point_out_a_running_job_without_output(fake_client, fields, notice):
+    row = {**_row("check-active", "running", "check", "unit tests"), **fields}
+
+    table = cli._table([row], color=True)
+    shown = cli._format_run_show(row)
+
+    if notice is None:
+        assert "no output" not in table + shown
+        assert cli._QUIET_COLOR not in table
+    else:
+        assert f"{cli._QUIET_COLOR}running ({notice})" in table
+        assert f"running · {notice}\n" in shown
+
+
+@pytest.mark.parametrize(
+    ("pool", "expected"), [(None, True), ("builder", False)]
+)
+def test_show_gives_the_time_limit_of_a_job_on_this_machine(pool, expected):
+    row = {
+        **_row("check-active", "running", "check", "unit tests"),
+        "pool": pool,
+        "max_runtime": 3600,
+    }
+
+    assert ("Max runtime: 3600 s\n" in cli._format_run_show(row)) is expected
+
+
 PLACEMENT_CASES = [
     # (submitted with, allowed_runtimes, required_capabilities, rendered value)
     ("overflow allowed", None, [], "any runtime that fits"),

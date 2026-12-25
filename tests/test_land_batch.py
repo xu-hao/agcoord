@@ -354,6 +354,11 @@ def _env_with_gh(bin_dir: Path, extra: dict[str, str] | None = None) -> dict[str
 
 
 def _submit_hold(client, tmp_path: Path, checkout: Path, suffix: str) -> tuple[str, Path]:
+    """Keep every later land queued until the release file exists.
+
+    The check claims the whole ``jobs`` capacity: a check that only runs in one land's worktree
+    would let the lands of other worktrees pass that land.
+    """
     entered = tmp_path / f"hold-entered-{suffix}"
     release = tmp_path / f"hold-release-{suffix}"
     hold_id = client.submit(
@@ -371,7 +376,8 @@ while not Path(sys.argv[2]).exists():
         kind="check",
         checkout=str(checkout),
         label=f"hold {suffix}",
-        resources={"jobs": 1},
+        resources={"jobs": client.snapshot()["capacities"]["jobs"]},
+        preempt=False,
         caller_pid=os.getpid(),
         environment=caller_environment(),
     )

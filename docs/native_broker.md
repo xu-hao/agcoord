@@ -327,7 +327,7 @@ callback boundary.
 ### Implemented scheduler and state boundary
 
 The native executable implements the protocol-5 owner lock, SQLite spool initialization,
-submission validation, first-fit admission in submission order, operator promotion of queued rows, preemption of
+submission validation, first-fit admission in submission order, operator promotion of queued rows, maximum runtimes, preemption of
 checks, repository barriers, generic capacity accounting, cancellation, land-phase authority,
 land gate-reuse
 authority, history reads,

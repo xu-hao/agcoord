@@ -28,7 +28,13 @@ import time
 from typing import Any, Iterable, Mapping, Sequence
 from uuid import uuid4
 
-from .config import BrokerConfig, BrokerConfigError, load_broker_config
+from .config import (
+    LONGEST_RUNTIME,
+    BrokerConfig,
+    BrokerConfigError,
+    load_broker_config,
+    valid_max_runtime,
+)
 from .overflow_image import (
     REPOSITORY_CONFIG,
     ExecutorError,
@@ -87,6 +93,7 @@ BWRAP_CAPABILITY = "bwrap"
 LAND_AVOID_ENV = "_AGCOORD_LAND_AVOID"
 LAND_REUSE_ENV = "_AGCOORD_LAND_REUSE_FULL"
 LAND_DEDUCTIVE_BISECT_ENV = "_AGCOORD_LAND_DEDUCTIVE_BISECT"
+LAND_HOST_PREFLIGHT_COMMAND_ENV = "_AGCOORD_LAND_HOST_PREFLIGHT_COMMAND"
 BATCH_ATTRIBUTION_FILE_ENV = "AGCOORD_BATCH_ATTRIBUTION_FILE"
 #: The names a repository declares as its gate environment, sent with the submission.
 GATE_ENVIRONMENT_ENV = "_AGCOORD_GATE_ENVIRONMENT"
@@ -432,6 +439,26 @@ def display_status(row: Mapping[str, Any]) -> str:
     return str(row["status"])
 
 
+#: How long a running job writes no output before the list and the TUI point it out.
+QUIET_AFTER_SECONDS = 600
+
+
+def quiet_notice(row: Mapping[str, Any]) -> str | None:
+    """``no output for <time>`` for a running job that has been silent for a long time.
+
+    A placed job whose command has not started yet is not silent, it is being prepared.
+    """
+    age = row.get("output_age_seconds")
+    if (
+        not isinstance(age, int)
+        or age < QUIET_AFTER_SECONDS
+        or display_status(row) != "running"
+    ):
+        return None
+    hours, minutes = divmod(age // 60, 60)
+    return "no output for " + (f"{hours}h {minutes:02d}m" if hours else f"{minutes}m")
+
+
 def format_batch_history(
     batch: Mapping[str, Any],
     *,
@@ -520,6 +547,8 @@ def format_batch_history(
         exit_code = step.get("gate_exit_status")
         if reused:
             gate_text = f"reused {reused}"
+        elif outcome == "host-preflight-failed" and exit_code is not None:
+            gate_text = f"host preflight exit {exit_code}"
         elif exit_code is not None:
             gate_text = f"gate exit {exit_code}"
         elif outcome in {"deduced-gate-failed", "deduced-bisected"}:
@@ -551,6 +580,8 @@ def format_batch_history(
             )
         elif outcome == "gate-failed" and exit_code is not None:
             outcome_text = f"gate failed (exit {exit_code})"
+        elif outcome == "host-preflight-failed" and exit_code is not None:
+            outcome_text = f"host preflight failed (exit {exit_code})"
         elif outcome == "deduced-gate-failed":
             outcome_text = "deduced gate-failed"
         elif outcome == "attributed-gate-failed":
@@ -1416,6 +1447,13 @@ def _validate_local_image_scratch(
     )
 
 
+def _validate_max_runtime(value: object) -> None:
+    if value is not None and not valid_max_runtime(value):
+        raise CoordinatorError(
+            f"max_runtime must be whole seconds from 1 to {LONGEST_RUNTIME}, not {value!r}"
+        )
+
+
 def _validate_command(command: Any) -> list[str]:
     if not isinstance(command, (list, tuple)) or not command:
         raise CoordinatorError("gate command must be a non-empty list")
@@ -1604,6 +1642,7 @@ class CoordinatorClient:
                 )
             ),
             "local_image_capabilities": list(owner.get("local_image_capabilities", ())),
+            "host_preflight": bool(owner.get("host_preflight", False)),
             "overflow_pools": owner.get("overflow_pools", []),
             "resource_bindings": owner["resource_bindings"],
             "resource_capabilities": owner["resource_capabilities"],
@@ -1907,6 +1946,7 @@ class CoordinatorClient:
         gate_environment: Sequence[str] | None = None,
         local_image: bool = False,
         local_image_environment: Sequence[str] | None = None,
+        max_runtime: int | None = None,
     ) -> str:
         """Submit a check or a full gate and return its run ID.
 
@@ -1925,8 +1965,13 @@ class CoordinatorClient:
 
         ``local_image_environment`` names the only submitter variables a local-image check
         receives (``PATH``, ``HOME``, and ``AGCOORD_*`` still come from the image/sandbox).
+
+        ``max_runtime`` is how many whole seconds the job may run on this machine before the
+        broker stops it as ``runtime-exceeded``; ``None`` takes the host's default. A job
+        placed in an overflow pool follows the pool's own limit instead.
         """
         selected_command = _validate_command(command)
+        _validate_max_runtime(max_runtime)
         selected_gate_environment = validate_gate_environment(gate_environment)
         if selected_gate_environment is not None and kind != "full":
             raise CoordinatorError("only a full or land gate takes a gate environment")
@@ -2000,6 +2045,7 @@ class CoordinatorClient:
             gate_environment=selected_gate_environment,
             local_image=local_image,
             local_image_environment=selected_local_image_environment,
+            max_runtime=max_runtime,
         )
 
     def _prepare_submission(
@@ -2065,6 +2111,7 @@ class CoordinatorClient:
         gate_environment: tuple[str, ...] | None = None,
         local_image: bool = False,
         local_image_environment: tuple[str, ...] | None = None,
+        max_runtime: int | None = None,
     ) -> str:
         if local_image and not owner.get("local_image", False):
             raise CoordinatorError(
@@ -2138,6 +2185,7 @@ class CoordinatorClient:
             environment=environment,
             command=command,
             local_image=local_image,
+            max_runtime=max_runtime,
         )
         result = self._native_invoke("submit", arguments)
         if not isinstance(result, dict) or result != {"run_id": run_id}:
@@ -2161,6 +2209,7 @@ class CoordinatorClient:
         publication: tuple[str, object] | None = None,
         gate_run_id: str | None = None,
         local_image: bool = False,
+        max_runtime: int | None = None,
     ) -> list[str]:
         arguments = [
             "--run-id",
@@ -2186,6 +2235,8 @@ class CoordinatorClient:
         ]
         if local_image:
             arguments.append("--local-image")
+        if max_runtime is not None:
+            arguments.extend(("--max-runtime", str(max_runtime)))
         if head_sha is not None:
             arguments.extend(("--head", head_sha))
         if gate_run_id is not None:
@@ -2330,9 +2381,17 @@ class CoordinatorClient:
         runtimes: Sequence[str] | None = None,
         learned_claims: bool = True,
         gate_environment: Sequence[str] | None = None,
+        host_preflight_command: Sequence[str] | None = None,
         local_image: bool = False,
+        max_runtime: int | None = None,
     ) -> str:
         selected_command = _validate_command(command)
+        selected_host_preflight = (
+            _validate_command(host_preflight_command)
+            if host_preflight_command is not None
+            else None
+        )
+        _validate_max_runtime(max_runtime)
         selected_gate_environment = validate_gate_environment(gate_environment)
         if adapter != "github":
             raise CoordinatorError(f"unknown publication adapter {adapter!r}")
@@ -2406,7 +2465,9 @@ class CoordinatorClient:
             runtimes=selected_runtimes,
             learned_claims=learned_claims,
             gate_environment=selected_gate_environment,
+            host_preflight_command=selected_host_preflight,
             local_image=local_image,
+            max_runtime=max_runtime,
         )
 
     def _native_submit_land(
@@ -2429,8 +2490,16 @@ class CoordinatorClient:
         runtimes: Sequence[str] = (),
         learned_claims: bool = True,
         gate_environment: tuple[str, ...] | None = None,
+        host_preflight_command: Sequence[str] | None = None,
         local_image: bool = False,
+        max_runtime: int | None = None,
     ) -> str:
+        if host_preflight_command is not None and not owner.get("host_preflight", False):
+            raise CoordinatorError(
+                "the running broker does not support host_preflight_command; "
+                "upgrade the broker first",
+                code="broker-host-preflight-unsupported",
+            )
         if local_image and not owner.get("local_image", False):
             raise CoordinatorError(
                 "the running broker does not support --local-image; upgrade the broker first",
@@ -2485,6 +2554,14 @@ class CoordinatorClient:
             )
         if not deductive_bisect:
             selected_environment[LAND_DEDUCTIVE_BISECT_ENV] = "0"
+        if LAND_HOST_PREFLIGHT_COMMAND_ENV in selected_environment:
+            raise CoordinatorError(
+                f"gate environment uses the reserved {LAND_HOST_PREFLIGHT_COMMAND_ENV} name"
+            )
+        if host_preflight_command is not None:
+            selected_environment[LAND_HOST_PREFLIGHT_COMMAND_ENV] = json.dumps(
+                list(host_preflight_command)
+            )
         if "_AGCOORD_LAND_PYTHON" in selected_environment:
             raise CoordinatorError(
                 "gate environment uses the reserved _AGCOORD_LAND_PYTHON name"
@@ -2530,6 +2607,7 @@ class CoordinatorClient:
             publication=(adapter, request),
             command=command,
             local_image=local_image,
+            max_runtime=max_runtime,
         )
         if adapter == "github":
             from .github import SubmissionRefusal, verify_submission_head
@@ -3505,25 +3583,26 @@ class CoordinatorClient:
         *,
         exit_status: int,
         worker_pid: int,
+        failure_reason: str | None = None,
     ) -> None:
         self._assert_admitted_callback(run_id)
         self._ensure_broker(admitted_callback=True)
         token = _process_start_token(worker_pid)
         if token is None:
             raise CoordinatorError("cannot identify admitted land worker process")
-        result = self._native_callback_invoke(
-            "report",
-            (
-                "--run-id",
-                run_id,
-                "--worker-pid",
-                str(worker_pid),
-                "--worker-start-token",
-                token,
-                "--exit-status",
-                str(exit_status),
-            ),
-        )
+        arguments: list[str] = [
+            "--run-id",
+            run_id,
+            "--worker-pid",
+            str(worker_pid),
+            "--worker-start-token",
+            token,
+            "--exit-status",
+            str(exit_status),
+        ]
+        if failure_reason is not None:
+            arguments.extend(("--failure-reason", failure_reason))
+        result = self._native_callback_invoke("report", arguments)
         if result != {"reported": True}:
             raise CoordinatorError("native broker returned an invalid land result receipt")
         return

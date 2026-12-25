@@ -20,6 +20,7 @@ POLICY = """\
 [gate]
 command = "python -m pytest -q -k 'not slow'"
 docs_command = ["make", "docs"]
+host_preflight_command = ["python3", "scripts/check_land.py"]
 no_overflow = true
 require_capabilities = ["userns"]
 
@@ -235,6 +236,25 @@ def test_run_takes_run_defaults_and_never_the_gate_section(submissions, tmp_path
     assert entry["require_capabilities"] == ["kvm"]
 
 
+def test_each_section_limits_the_runtime_of_its_own_jobs(submissions, capsys, tmp_path):
+    checkout = _repository(
+        tmp_path / "checkout",
+        {"agcoord.toml": "[run]\nmax_runtime = 900\n[gate]\nmax_runtime = 7200\n"},
+    )
+    undeclared = _repository(tmp_path / "undeclared", {"agcoord.toml": POLICY})
+
+    for verb, limit in (("run", 900), ("full", 7200), ("land", 7200)):
+        assert _submit(submissions, verb, checkout, "--", "true")["max_runtime"] == limit
+        replaced = _submit(submissions, verb, checkout, "--max-runtime", "60", "--", "true")
+        assert replaced["max_runtime"] == 60
+        assert _submit(submissions, verb, undeclared, "--", "true")["max_runtime"] is None
+
+    printed = _repo_config(capsys, checkout)
+    assert printed["run"]["max_runtime"] == 900
+    assert printed["gate"]["max_runtime"] == 7200
+    assert _repo_config(capsys, undeclared)["gate"]["max_runtime"] is None
+
+
 def test_run_never_takes_the_gate_command(submissions, capsys, tmp_path):
     checkout = _repository(tmp_path / "checkout", {"agcoord.toml": POLICY})
 
@@ -439,6 +459,10 @@ def test_repo_config_json_prints_the_normalized_policy_offline(capsys, tmp_path)
         "not slow",
     ]
     assert printed["gate"]["docs_command"] == ["make", "docs"]
+    assert printed["gate"]["host_preflight_command"] == [
+        "python3",
+        "scripts/check_land.py",
+    ]
     assert printed["gate"]["no_overflow"] is True
     assert printed["gate"]["require_capabilities"] == ["userns"]
     assert printed["gate"]["resources"]["memory"] == {
@@ -604,6 +628,42 @@ def test_outside_git_the_checkout_itself_holds_the_policy(
         ('[gate]\ncommand = ["x\\u0000"]\n', "[gate] command must be a non-empty"),
         ("[gate]\ncommand = \"say 'open\"\n", "[gate] command cannot be split"),
         ("[gate]\ndocs_command = []\n", "[gate] docs_command must be a non-empty"),
+        (
+            "[gate]\nhost_preflight_command = ''\n",
+            "[gate] host_preflight_command must be a non-empty",
+        ),
+        (
+            "[gate]\nhost_preflight_command = []\n",
+            "[gate] host_preflight_command must be a non-empty",
+        ),
+        (
+            "[gate]\nhost_preflight_command = ['', 'x']\n",
+            "[gate] host_preflight_command must be a non-empty",
+        ),
+        (
+            "[gate]\nhost_preflight_command = ['x', 1]\n",
+            "[gate] host_preflight_command must be a non-empty",
+        ),
+        (
+            "[gate]\nhost_preflight_command = 3\n",
+            "[gate] host_preflight_command must be a non-empty",
+        ),
+        (
+            '[gate]\nhost_preflight_command = ["x\\u0000"]\n',
+            "[gate] host_preflight_command must be a non-empty",
+        ),
+        (
+            "[gate]\nhost_preflight_command = \"say 'open\"\n",
+            "[gate] host_preflight_command cannot be split",
+        ),
+        (
+            "[gate]\nenvironment = ['_AGCOORD_LAND_HOST_PREFLIGHT_COMMAND']\n",
+            "'_AGCOORD_LAND_HOST_PREFLIGHT_COMMAND' is set by AGCoord",
+        ),
+        (
+            "[run]\nhost_preflight_command = ['true']\n",
+            "[run] has unknown keys: host_preflight_command",
+        ),
         ("[gate]\nno_overflow = 'yes'\n", "[gate] no_overflow must be a boolean"),
         ("[gate]\nenvironment = 'PATH'\n", "[gate] environment must be a list"),
         ("[gate]\nenvironment = ['PATH', 1]\n", "[gate] environment: 1 is not a valid"),
@@ -619,6 +679,11 @@ def test_outside_git_the_checkout_itself_holds_the_policy(
             "[gate]\nenvironment = ['_AGCOORD_LAND_AVOID']\n",
             "'_AGCOORD_LAND_AVOID' is set by AGCoord",
         ),
+        ("[run]\nmax_runtime = 0\n", "[run] max_runtime must be whole seconds"),
+        ("[run]\nmax_runtime = '1h'\n", "[run] max_runtime must be whole seconds"),
+        ("[gate]\nmax_runtime = 1.5\n", "[gate] max_runtime must be whole seconds"),
+        ("[gate]\nmax_runtime = true\n", "[gate] max_runtime must be whole seconds"),
+        ("[gate]\nmax_runtime = 2147483648\n", "from 1 to 2147483647"),
         ("[run]\ndocs_command = ['true']\n", "[run] has unknown keys: docs_command"),
         ("[run]\nno_overflow = 1\n", "[run] no_overflow must be a boolean"),
         (

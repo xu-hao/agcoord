@@ -27,6 +27,8 @@ declared — and that a worker under a declared scratch policy still verifies it
 It also proves first-fit admission in submission order across repositories and row kinds,
 with no capacity reserved for a waiting row, operator promotion ahead of that order without
 bypassing a lane or an active land barrier, and the preemption of later checks for such a row.
+It proves that a row on this machine is stopped as `runtime-exceeded` at its maximum runtime and
+frees its lane and claims, and that a land passes one that waits only for its own worktree.
 The oldest row that lacks only local capacity stops the latest-submitted checks that minimally
 cover its shortage once it has been queued for `preempt_after` since it last entered the queue,
 or at once when it is a land, and they are requeued at their original sequence. Lands, fulls,

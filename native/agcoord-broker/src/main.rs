@@ -14,6 +14,7 @@ mod preempt;
 mod project_quota;
 mod recovery;
 mod resources;
+mod runtime_limit;
 mod socket;
 mod store;
 mod worker;
@@ -727,6 +728,7 @@ fn parse_submit(arguments: &[String]) -> Result<(Paths, SubmitRequest)> {
     let mut caller_pid = None;
     let mut environment = BTreeMap::new();
     let mut local_image = false;
+    let mut max_runtime = None;
     let mut index = 0;
     while index < options.len() {
         let option = options[index].clone();
@@ -752,6 +754,7 @@ fn parse_submit(arguments: &[String]) -> Result<(Paths, SubmitRequest)> {
             | "--publication-adapter"
             | "--publication-request-json"
             | "--caller-pid"
+            | "--max-runtime"
             | "--env" => option_value(options, &mut index, &option)?,
             option => return Err(AppError::usage(format!("unknown option: {option}"))),
         };
@@ -785,6 +788,20 @@ fn parse_submit(arguments: &[String]) -> Result<(Paths, SubmitRequest)> {
                         })?,
                 );
             }
+            "--max-runtime" => {
+                max_runtime = Some(
+                    value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|seconds| runtime_limit::valid(*seconds))
+                        .ok_or_else(|| {
+                            AppError::usage(format!(
+                                "--max-runtime must be whole seconds from 1 to {}",
+                                runtime_limit::LONGEST
+                            ))
+                        })?,
+                );
+            }
             "--resource" => insert_mapping(&mut resources, &value, "resource")?,
             "--env" => {
                 let (name, selected) = value
@@ -802,11 +819,14 @@ fn parse_submit(arguments: &[String]) -> Result<(Paths, SubmitRequest)> {
         index += 1;
     }
     let state_dir = state_dir.ok_or_else(|| AppError::usage("--state-dir is required"))?;
+    let paths = Paths::new(&state_dir).configured()?;
+    let kind = kind.ok_or_else(|| AppError::usage("--kind is required"))?;
+    let max_runtime = runtime_limit::resolve(&paths, &kind, max_runtime)?;
     Ok((
-        Paths::new(&state_dir).configured()?,
+        paths,
         SubmitRequest {
             run_id: run_id.ok_or_else(|| AppError::usage("--run-id is required"))?,
-            kind: kind.ok_or_else(|| AppError::usage("--kind is required"))?,
+            kind,
             label: label.ok_or_else(|| AppError::usage("--label is required"))?,
             agent,
             repository_id: repository_id
@@ -824,6 +844,7 @@ fn parse_submit(arguments: &[String]) -> Result<(Paths, SubmitRequest)> {
             command,
             environment,
             local_image,
+            max_runtime,
         },
     ))
 }
@@ -1351,6 +1372,7 @@ fn parse_land_result(arguments: &[String]) -> Result<(Paths, LandResultRequest)>
     let mut worker_pid = None;
     let mut worker_start_token = None;
     let mut exit_status = None;
+    let mut failure_reason = None;
     let mut index = 0;
     while index < arguments.len() {
         let option = arguments[index].clone();
@@ -1359,7 +1381,8 @@ fn parse_land_result(arguments: &[String]) -> Result<(Paths, LandResultRequest)>
             | "--run-id"
             | "--worker-pid"
             | "--worker-start-token"
-            | "--exit-status" => option_value(arguments, &mut index, &option)?,
+            | "--exit-status"
+            | "--failure-reason" => option_value(arguments, &mut index, &option)?,
             option => return Err(AppError::usage(format!("unknown option: {option}"))),
         };
         match option.as_str() {
@@ -1384,6 +1407,7 @@ fn parse_land_result(arguments: &[String]) -> Result<(Paths, LandResultRequest)>
                         .map_err(|_| AppError::usage("--exit-status must be an integer"))?,
                 );
             }
+            "--failure-reason" => failure_reason = Some(value),
             _ => unreachable!(),
         }
         index += 1;
@@ -1398,6 +1422,7 @@ fn parse_land_result(arguments: &[String]) -> Result<(Paths, LandResultRequest)>
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| AppError::usage("--worker-start-token is required"))?,
             exit_status: exit_status.ok_or_else(|| AppError::usage("--exit-status is required"))?,
+            failure_reason,
         },
     ))
 }

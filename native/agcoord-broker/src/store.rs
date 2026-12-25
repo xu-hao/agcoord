@@ -178,7 +178,8 @@ CREATE TABLE runs (
     cancel_requested_at TEXT,
     cancellation_reason TEXT,
     promoted_at TEXT,
-    promoted_seq INTEGER
+    promoted_seq INTEGER,
+    max_runtime INTEGER
 );
 CREATE INDEX runs_status_sequence ON runs(status, sequence);
 CREATE INDEX runs_repository_sequence ON runs(repository_id, sequence);
@@ -360,6 +361,8 @@ pub struct OwnerInfo {
     pub overflow_pools: Vec<Pool>,
     /// Whether the owner schedules by promotion; one that predates it publishes nothing.
     pub queue_promotion: bool,
+    /// Whether the owner supports `[gate] host_preflight_command` on land runs.
+    pub host_preflight: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -382,6 +385,8 @@ pub struct SubmitRequest {
     pub command: Vec<String>,
     pub environment: BTreeMap<String, String>,
     pub local_image: bool,
+    /// How long the job may run on this machine, in seconds; `None` only for a merge.
+    pub max_runtime: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -422,6 +427,7 @@ pub struct LandResultRequest {
     pub worker_pid: u32,
     pub worker_start_token: String,
     pub exit_status: i64,
+    pub failure_reason: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -830,6 +836,9 @@ pub struct RunRecord {
     pub promoted_at: Option<String>,
     /// The rank among promoted rows, in the order they were promoted.
     pub promoted_seq: Option<i64>,
+    /// How long the job may run on this machine, in seconds.  A merge has no limit, nor does
+    /// a finished row that an earlier release wrote.
+    pub max_runtime: Option<u64>,
 }
 
 impl RunRecord {
@@ -1064,6 +1073,7 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
         "land_max_batch_size",
         "stop_grace",
         "preempt_after",
+        "max_runtime",
         "native_broker",
         "overflow_pools",
     ];
@@ -1231,6 +1241,7 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
             "preempt_after must be a finite number of seconds from 0 to 2147483.647",
         ));
     }
+    crate::runtime_limit::parse_defaults(object.get(crate::runtime_limit::COLUMN))?;
     crate::overflow::parse_capabilities_field(object.get("capabilities"), "broker configuration")?;
     let Some(value) = object.get("database_timeout") else {
         return Ok(DATABASE_TIMEOUT);
@@ -1471,6 +1482,7 @@ pub fn compute_adaptive_land_batch_size(
                        AND failure_reason IN (
                            'gate-failed',
                            'memory-oom',
+                           'runtime-exceeded',
                            'overflow-runtime-exceeded'
                        )
                    )
@@ -2178,6 +2190,11 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
     crate::overflow::record_missing_placement_scopes(&connection)?;
     ensure_snapshot_indexes(&connection)?;
     ensure_promotion_schema(&connection)?;
+    crate::runtime_limit::ensure_schema(&connection)?;
+    crate::runtime_limit::adopt_unlimited(
+        &connection,
+        crate::runtime_limit::configured_defaults(paths)?,
+    )?;
     connection
         .pragma_update(None, "journal_mode", "WAL")
         .map_err(map_database_error)?;
@@ -2241,6 +2258,7 @@ pub fn open_protocol5(paths: &Paths) -> Result<Connection> {
     crate::claims::ensure_schema(&connection)?;
     crate::overflow::ensure_stage_columns(&connection)?;
     ensure_promotion_schema(&connection)?;
+    crate::runtime_limit::ensure_schema(&connection)?;
     maintenance_record(&connection)?;
     Ok(connection)
 }
@@ -2360,6 +2378,9 @@ fn owner_info_with_phase(paths: &Paths, include_starting: bool) -> Result<OwnerI
     let queue_promotion = fields
         .get("queue_promotion")
         .is_some_and(|value| *value == "1");
+    let host_preflight = fields
+        .get("host_preflight")
+        .is_some_and(|value| *value == "1");
     let identity = |key: &str| -> Result<String> {
         fields
             .get(key)
@@ -2387,6 +2408,7 @@ fn owner_info_with_phase(paths: &Paths, include_starting: bool) -> Result<OwnerI
         local_image_capabilities,
         overflow_pools,
         queue_promotion,
+        host_preflight,
     };
     if owner.phase == "starting" && !include_starting {
         return Err(AppError::new(
@@ -2431,6 +2453,7 @@ pub fn inspect(paths: &Paths, include_starting: bool) -> Result<Value> {
             "local_image": owner.local_image,
             "local_image_enter": owner.local_image_enter,
             "local_image_capabilities": owner.local_image_capabilities,
+            "host_preflight": owner.host_preflight,
             "overflow_pools": owner.overflow_pools.iter().map(Pool::to_value).collect::<Vec<_>>(),
         })
     });
@@ -2688,6 +2711,12 @@ fn run_from_row(row: &Row<'_>) -> Result<RunRecord> {
         promoted_seq: match row.get("promoted_seq") {
             Err(rusqlite::Error::InvalidColumnName(_)) => None,
             result => result.map_err(map_database_error)?,
+        },
+        max_runtime: match row.get::<_, Option<i64>>(crate::runtime_limit::COLUMN) {
+            Err(rusqlite::Error::InvalidColumnName(_)) => None,
+            result => result
+                .map_err(map_database_error)?
+                .and_then(|seconds| u64::try_from(seconds).ok()),
         },
     })
 }
@@ -3154,6 +3183,10 @@ fn reported_blockers(
 /// queued behind the row it serves also waits if admitting it would leave that row unable
 /// to fit once the victims are gone, so the capacity they release reaches that row instead
 /// of a later one.
+///
+/// Barriers of one repository start in queue order, with one exception: a barrier does not
+/// wait for an earlier one that waits only for running jobs of its own worktree.  The earlier
+/// one keeps its place, so it goes next once those jobs end.
 #[allow(clippy::too_many_arguments)]
 pub fn local_blockers(
     run: &RunRecord,
@@ -3166,23 +3199,77 @@ pub fn local_blockers(
     local_images: &LocalImageState,
     hold: Option<&crate::preempt::Hold>,
 ) -> Vec<String> {
-    let mut reasons = row_blockers(
-        run,
-        active,
-        queued,
-        local_runtime,
-        used,
-        placed,
-        batch_followers,
-        local_images,
-    );
-    if run.status == "queued"
-        && let Some(hold) = hold
-        && hold.holds(run, used, &local_runtime.capacities)
-    {
-        reasons.push(format!("preemption:{}", hold.run_id));
+    if run.status != "queued" {
+        return Vec::new();
     }
-    reasons
+    let same_active: Vec<_> = active
+        .iter()
+        .filter(|candidate| candidate.repository_id == run.repository_id)
+        .collect();
+    let mut earlier: Vec<_> = queued
+        .iter()
+        .filter(|candidate| {
+            candidate.repository_id == run.repository_id
+                && candidate.queue_order() < run.queue_order()
+        })
+        .collect();
+    let blockers = |run: &RunRecord,
+                    same_active: &[&RunRecord],
+                    earlier: &[&RunRecord],
+                    used: &BTreeMap<String, u64>| {
+        row_blockers(
+            run,
+            same_active,
+            earlier,
+            local_runtime,
+            used,
+            placed,
+            batch_followers,
+            local_images,
+            hold,
+        )
+    };
+    if run.barrier {
+        // Whether `barrier` could start now if the running jobs of its worktree were gone.
+        // `ahead` holds the rows before it, without the barriers already passed.
+        let waits_only_for_its_worktree = |barrier: &RunRecord, ahead: &[&RunRecord]| {
+            let (own, others): (Vec<&RunRecord>, Vec<&RunRecord>) = same_active
+                .iter()
+                .partition(|candidate| candidate.worktree_id == barrier.worktree_id);
+            if own.is_empty() || own.iter().any(|candidate| candidate.barrier) {
+                return false;
+            }
+            let mut left = used.clone();
+            for candidate in own {
+                if placed.contains_key(&candidate.run_id) {
+                    continue;
+                }
+                for (name, units) in &candidate.resources {
+                    if let Some(held) = left.get_mut(name) {
+                        *held = held.saturating_sub(*units);
+                    }
+                }
+            }
+            blockers(barrier, &others, ahead, &left).is_empty()
+        };
+        // Passing one barrier never frees this row from another that does hold the lane, so
+        // the first one that is not passed ends the search.
+        let mut ahead = Vec::with_capacity(earlier.len());
+        let mut passing = true;
+        for candidate in earlier {
+            if passing && candidate.barrier {
+                passing = candidate.worktree_id != run.worktree_id
+                    && candidate.branch != run.branch
+                    && waits_only_for_its_worktree(candidate, &ahead);
+                if passing {
+                    continue;
+                }
+            }
+            ahead.push(candidate);
+        }
+        earlier = ahead;
+    }
+    blockers(run, &same_active, &earlier, used)
 }
 
 /// The first queued row that fits this machine when idle and lacks only local capacity:
@@ -3221,7 +3308,7 @@ pub fn starving_row<'a>(
         .filter(|candidate| {
             // A row that also waits on its repository, barrier, worktree, or local-image
             // preparation could not start even with the capacity, so it preempts nothing.
-            let reasons = row_blockers(
+            let reasons = local_blockers(
                 candidate,
                 active,
                 queued,
@@ -3230,39 +3317,28 @@ pub fn starving_row<'a>(
                 placed,
                 batch_followers,
                 local_images,
+                None,
             );
             !reasons.is_empty() && reasons.iter().all(|reason| reason.starts_with("resource:"))
         })
         .min_by_key(|candidate| candidate.queue_order())
 }
 
-/// The repository, local-image preparation, runtime, capability, and local-resource
-/// blockers of one queued row.
+/// The repository, local-image preparation, runtime, capability, local-resource, and
+/// preemption blockers of one queued row, given its repository's running rows and the queued
+/// rows of that repository it stands behind.
 #[allow(clippy::too_many_arguments)]
 fn row_blockers(
     run: &RunRecord,
-    active: &[RunRecord],
-    queued: &[RunRecord],
+    same_active: &[&RunRecord],
+    earlier: &[&RunRecord],
     local_runtime: &crate::overflow::Runtime,
     used: &BTreeMap<String, u64>,
     placed: &BTreeMap<String, String>,
     batch_followers: &BTreeMap<String, String>,
     local_images: &LocalImageState,
+    hold: Option<&crate::preempt::Hold>,
 ) -> Vec<String> {
-    if run.status != "queued" {
-        return Vec::new();
-    }
-    let same_active: Vec<_> = active
-        .iter()
-        .filter(|candidate| candidate.repository_id == run.repository_id)
-        .collect();
-    let earlier: Vec<_> = queued
-        .iter()
-        .filter(|candidate| {
-            candidate.repository_id == run.repository_id
-                && candidate.queue_order() < run.queue_order()
-        })
-        .collect();
     let mut reasons = Vec::new();
     // Exact-head gates for a branch share a coordinator-owned checkout.  Reserve it
     // from admission through completion, including while the launcher prepares it.
@@ -3352,6 +3428,11 @@ fn row_blockers(
             reasons.push(format!("resource:{name}"));
         }
     }
+    if let Some(hold) = hold
+        && hold.holds(run, used, capacities)
+    {
+        reasons.push(format!("preemption:{}", hold.run_id));
+    }
     reasons
 }
 
@@ -3417,6 +3498,8 @@ pub fn public_run(
         "log_bytes": log_bytes(paths, &run.run_id),
         "position": position,
     });
+    result["max_runtime"] = json!(run.max_runtime);
+    result["output_age_seconds"] = Value::Null;
     result["claim_identity"] = claims["identity"].clone();
     result["submitted_resources"] = claims["submitted"].clone();
     result["learned_resources"] = claims["learned"].clone();
@@ -3733,6 +3816,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
     )?
     .with_capabilities(local_image_capabilities.clone());
     let mut batch_cache: BTreeMap<i64, (String, Value)> = BTreeMap::new();
+    let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
     let mut active_public = Vec::with_capacity(active.len());
     for run in &active {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
@@ -3751,9 +3835,15 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
         row["memory_learning"] =
             crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
+        row["output_age_seconds"] = json!(output_age(
+            &connection,
+            paths,
+            run,
+            &batch_followers,
+            &overflow_clock
+        )?);
         active_public.push(row);
     }
-    let overflow_clock = crate::overflow::clock(&connection, &paths.state_dir)?;
     let mut queued_public = Vec::with_capacity(queued.len());
     for (index, run) in queued.iter().enumerate() {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
@@ -3958,6 +4048,13 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
     result["not_batched"] = batch_wait::reason(connection, &run)?;
     result["batch_slice"] = batch_slice(connection, &run.run_id)?;
     result["overflow_stages"] = crate::overflow::stages_of(connection, &run)?;
+    result["output_age_seconds"] = json!(output_age(
+        connection,
+        paths,
+        &run,
+        &batch_followers,
+        &overflow_clock
+    )?);
     Ok(result)
 }
 
@@ -4010,6 +4107,42 @@ fn log_bytes(paths: &Paths, run_id: &str) -> u64 {
     fs::metadata(paths.logs.join(format!("{run_id}.log")))
         .map(|metadata| metadata.len())
         .unwrap_or(0)
+}
+
+/// How many whole seconds a running job has written no output, or `None` for any other row.
+///
+/// The log's modification time says when output last arrived.  An attempt that has written
+/// nothing yet counts from its start, because the log may hold an earlier attempt's output.
+/// The leader of a land batch runs the gate for every follower, so a follower reports the
+/// leader's log.
+fn output_age(
+    connection: &Connection,
+    paths: &Paths,
+    run: &RunRecord,
+    batch_followers: &BTreeMap<String, String>,
+    at: &str,
+) -> Result<Option<u64>> {
+    if run.status != "running" {
+        return Ok(None);
+    }
+    let writer = batch_followers.get(&run.run_id).unwrap_or(&run.run_id);
+    let written = fs::metadata(paths.logs.join(format!("{writer}.log")))
+        .ok()
+        .filter(|metadata| metadata.len() > 0)
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_secs_f64());
+    // 2440587.5 is the Julian day of the Unix epoch.
+    let age: Option<i64> = connection
+        .query_row(
+            "SELECT CAST((julianday(?1) - MAX(
+                 julianday(?2), COALESCE(?3 / 86400.0 + 2440587.5, 0)
+             )) * 86400.0 AS INTEGER)",
+            params![at, run.started_at, written],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    Ok(age.map(|age| age.max(0) as u64))
 }
 
 /// What a blocking `wait` waits for, from the run's last `status` object its caller saw.
@@ -4928,6 +5061,12 @@ fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<(
             "publication metadata does not match the run kind",
         ));
     }
+    if request.max_runtime.is_some() == (request.kind == "merge") {
+        return Err(AppError::new(
+            "broker-submission-invalid",
+            "a check, a full gate, and a land have a maximum runtime, and a merge has none",
+        ));
+    }
     if request.kind != "merge" && request.gate_run_id.is_some() {
         return Err(AppError::new(
             "broker-submission-invalid",
@@ -4982,6 +5121,15 @@ fn validate_submit_shape(request: &SubmitRequest, owner: &OwnerInfo) -> Result<(
                 "land avoided commits must be full lowercase hexadecimal SHAs",
             ));
         }
+    }
+    if let Some(raw_preflight) = request.environment.get(LAND_HOST_PREFLIGHT_COMMAND_ENV) {
+        if request.kind != "land" {
+            return Err(AppError::new(
+                "broker-submission-invalid",
+                "host preflight command is only supported for land submissions",
+            ));
+        }
+        parse_host_preflight_command(raw_preflight, "broker-submission-invalid")?;
     }
     if request.local_image {
         if !matches!(request.kind.as_str(), "check" | "full" | "land") {
@@ -5271,10 +5419,10 @@ fn insert_request(
                 worktree_id, checkout, branch, head_sha, barrier, resources_json,
                 resource_contract_json, resource_receipt_json, resource_state_json,
                 gate_run_id, publication_adapter, publication_request, caller_pid,
-                command_json, environment_json, created_at
+                command_json, environment_json, created_at, max_runtime
              ) VALUES (
                 ?1, 'queued', ?2, 'queued', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, '{}', ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                ?11, ?12, ?13, ?14, '{}', ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
              )",
             params![
                 request.run_id,
@@ -5301,6 +5449,7 @@ fn insert_request(
                 serde_json::to_string(&request.command).unwrap(),
                 serde_json::to_string(&request.environment).unwrap(),
                 timestamp,
+                request.max_runtime.map(|seconds| seconds as i64),
             ],
         )
         .map_err(map_database_error)?;
@@ -5639,20 +5788,22 @@ pub fn cancel(
     if run.status == "queued" {
         cancel_queued_run(&connection, run_id, &timestamp)?;
     } else {
-        // A preemption or pre-start overflow timeout may already be stopping this row.
+        // A preemption, a runtime limit, or a pre-start overflow timeout may already be
+        // stopping this row.
         // Its caller's cancellation wins: the row ends cancelled instead of returning to
         // the queue.
         connection
             .execute(
                 "UPDATE runs SET cancel_requested = 1, cancel_requested_at = ?1,
-                     failure_reason = CASE WHEN failure_reason IN (?2, ?3, ?4) THEN NULL
+                     failure_reason = CASE WHEN failure_reason IN (?2, ?3, ?4, ?5) THEN NULL
                                            ELSE failure_reason END
-                 WHERE run_id = ?5",
+                 WHERE run_id = ?6",
                 params![
                     timestamp,
                     crate::preempt::PREEMPTED,
                     crate::overflow::RUNTIME_EXCEEDED,
                     crate::overflow::START_WAIT_EXCEEDED,
+                    crate::runtime_limit::RUNTIME_EXCEEDED,
                     run_id,
                 ],
             )
@@ -5792,6 +5943,7 @@ pub fn clear(paths: &Paths) -> Result<Value> {
     crate::preempt::forget_cleared(&connection)?;
     crate::overflow::forget_cleared(&connection)?;
     crate::local_image::forget_cleared(&connection)?;
+    forget_cleared_land_host_preflight(&connection)?;
     set_metadata(&connection, "last_activity", &now(&connection)?)?;
     connection
         .execute_batch("COMMIT")
@@ -6028,6 +6180,14 @@ pub fn report_land_result(paths: &Paths, request: &LandResultRequest) -> Result<
             "land result must be an exit status from 0 to 255",
         ));
     }
+    if let Some(reason) = request.failure_reason.as_deref()
+        && (reason != HOST_PREFLIGHT_FAILED || request.exit_status == 0)
+    {
+        return Err(AppError::new(
+            "broker-land-result-invalid",
+            "land result failure_reason may only be host-preflight-failed on a non-zero exit",
+        ));
+    }
     let _owner = owner_info(paths)?;
     let connection = open_protocol5(paths)?;
     connection
@@ -6038,7 +6198,9 @@ pub fn report_land_result(paths: &Paths, request: &LandResultRequest) -> Result<
         admitted_worker_presents(&run, request.worker_pid, &request.worker_start_token);
     let phase_valid = (run.phase == "gating" && run.gate_exit_status.is_some())
         || (run.phase == "publishing" && run.gate_exit_status == Some(0))
-        || run.phase == "preflight";
+        || run.phase == "preflight"
+        || (run.phase == "gating"
+            && request.failure_reason.as_deref() == Some(HOST_PREFLIGHT_FAILED));
     if run.kind != "land"
         || run.status != "running"
         || !identity_matches
@@ -6052,8 +6214,11 @@ pub fn report_land_result(paths: &Paths, request: &LandResultRequest) -> Result<
     }
     connection
         .execute(
-            "UPDATE runs SET reported_exit_status = ?1 WHERE run_id = ?2",
-            params![request.exit_status, request.run_id],
+            "UPDATE runs
+             SET reported_exit_status = ?1,
+                 failure_reason = COALESCE(failure_reason, ?2)
+             WHERE run_id = ?3",
+            params![request.exit_status, request.failure_reason, request.run_id],
         )
         .map_err(map_database_error)?;
     connection
@@ -6488,9 +6653,15 @@ pub fn active_batch_owners(connection: &Connection) -> Result<BTreeMap<String, S
     Ok(selected)
 }
 
+pub const HOST_PREFLIGHT_FAILED: &str = "host-preflight-failed";
+pub const LAND_HOST_PREFLIGHT_COMMAND_ENV: &str = "_AGCOORD_LAND_HOST_PREFLIGHT_COMMAND";
+
 pub fn publication_failure_reason(run: &RunRecord, exit_status: i64) -> Option<&'static str> {
     if run.failure_reason.as_deref() == Some("learned-limit-hit") {
         return Some("memory-oom");
+    }
+    if run.kind == "land" && run.failure_reason.as_deref() == Some(HOST_PREFLIGHT_FAILED) {
+        return Some(HOST_PREFLIGHT_FAILED);
     }
     if !matches!(run.kind.as_str(), "merge" | "land") {
         return None;
@@ -6515,12 +6686,27 @@ fn publication_exit_reason(exit_status: i64) -> &'static str {
     }
 }
 
+fn parse_host_preflight_command(raw: &str, code: &'static str) -> Result<Vec<String>> {
+    let invalid = || {
+        AppError::new(
+            code,
+            "land host preflight command must be a non-empty JSON list of NUL-free strings naming an executable",
+        )
+    };
+    let command: Vec<String> = serde_json::from_str(raw).map_err(|_| invalid())?;
+    if command.is_empty() || command[0].is_empty() || command.iter().any(|arg| arg.contains('\0')) {
+        return Err(invalid());
+    }
+    Ok(command)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedLandOptions {
     pub target_sync: bool,
     pub reuse_full: bool,
     pub deductive_bisect: bool,
     pub avoid: Vec<String>,
+    pub host_preflight_command: Option<Vec<String>>,
 }
 
 pub fn parse_land_options(environment: &BTreeMap<String, String>) -> Result<ParsedLandOptions> {
@@ -6575,11 +6761,16 @@ pub fn parse_land_options(environment: &BTreeMap<String, String>) -> Result<Pars
             avoid.push(sha.to_owned());
         }
     }
+    let host_preflight_command = match environment.get(LAND_HOST_PREFLIGHT_COMMAND_ENV) {
+        Some(raw) => Some(parse_host_preflight_command(raw, "broker-row-invalid")?),
+        None => None,
+    };
     Ok(ParsedLandOptions {
         target_sync,
         reuse_full,
         deductive_bisect,
         avoid,
+        host_preflight_command,
     })
 }
 
@@ -6839,6 +7030,96 @@ fn recorded_gate_environment(connection: &Connection, run_id: &str) -> Result<Op
         .map_err(map_database_error)
 }
 
+fn land_host_preflight_schema_present(connection: &Connection) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'land_host_preflight_commands'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)
+}
+
+fn ensure_land_host_preflight_schema(connection: &Connection) -> Result<()> {
+    if land_host_preflight_schema_present(connection)? {
+        return Ok(());
+    }
+    with_immediate_transaction(connection, "land_host_preflight_upgrade", |connection| {
+        if !land_host_preflight_schema_present(connection)? {
+            connection
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS land_host_preflight_commands (
+                        run_id TEXT PRIMARY KEY,
+                        command_json TEXT NOT NULL
+                    )",
+                )
+                .map_err(map_database_error)?;
+        }
+        Ok(())
+    })
+}
+
+/// Record a starting land's normalized host preflight command before its row drops
+/// `environment_json`, so `claim_batch` enforces exact compatibility even after launch.
+pub fn record_land_host_preflight_command(
+    connection: &Connection,
+    run_id: &str,
+    command: &[String],
+) -> Result<()> {
+    ensure_land_host_preflight_schema(connection)?;
+    let encoded = serde_json::to_string(&normalize_gate_command(command)).map_err(|error| {
+        AppError::new(
+            "broker-row-invalid",
+            format!("cannot encode land host preflight command: {error}"),
+        )
+    })?;
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO land_host_preflight_commands (run_id, command_json)
+             VALUES (?1, ?2)",
+            params![run_id, encoded],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
+fn recorded_land_host_preflight_command(
+    connection: &Connection,
+    run_id: &str,
+) -> Result<Option<Vec<String>>> {
+    if !land_host_preflight_schema_present(connection)? {
+        return Ok(None);
+    }
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT command_json FROM land_host_preflight_commands WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_database_error)?;
+    raw.as_deref()
+        .map(|value| parse_host_preflight_command(value, "broker-row-invalid"))
+        .transpose()
+}
+
+fn forget_cleared_land_host_preflight(connection: &Connection) -> Result<()> {
+    if !land_host_preflight_schema_present(connection)? {
+        return Ok(());
+    }
+    connection
+        .execute(
+            "DELETE FROM land_host_preflight_commands
+             WHERE run_id NOT IN (SELECT run_id FROM runs)",
+            [],
+        )
+        .map_err(map_database_error)?;
+    Ok(())
+}
+
 pub fn normalize_gate_command(command: &[String]) -> Vec<String> {
     command
         .iter()
@@ -6883,6 +7164,7 @@ struct BatchSelectionContext<'a> {
     leader: &'a RunRecord,
     /// `None` when the leader's digest is unknown, which makes no candidate eligible.
     leader_gate_environment: Option<String>,
+    leader_host_preflight: Option<Vec<String>>,
     mode: GateEnvironmentMode<'a>,
     local_images: BTreeSet<String>,
     leader_requires_bwrap: bool,
@@ -6898,12 +7180,14 @@ impl<'a> BatchSelectionContext<'a> {
         live: &'a [RunRecord],
         target_runtime: &'a crate::overflow::Runtime,
         leader_gate_environment: Option<String>,
+        leader_host_preflight: Option<Vec<String>>,
         mode: GateEnvironmentMode<'a>,
         local_images: BTreeSet<String>,
     ) -> Self {
         Self {
             leader,
             leader_gate_environment,
+            leader_host_preflight,
             mode,
             local_images,
             leader_requires_bwrap: run_requires_bwrap(&leader.environment),
@@ -6957,6 +7241,16 @@ impl<'a> BatchSelectionContext<'a> {
         }
         if normalize_gate_command(&candidate.command) != self.leader_command {
             return Some("gate command differs".to_owned());
+        }
+        let Ok(candidate_options) = parse_land_options(&candidate.environment) else {
+            return Some(batch_wait::READINESS.to_owned());
+        };
+        let candidate_host_preflight = candidate_options
+            .host_preflight_command
+            .as_deref()
+            .map(normalize_gate_command);
+        if candidate_host_preflight != self.leader_host_preflight {
+            return Some("host preflight command differs".to_owned());
         }
         if !resource_envelope_compatible(candidate, self.leader)
             || (on_overflow_pool && !overflow_candidate(&candidate.kind, &candidate.environment))
@@ -7048,11 +7342,16 @@ pub fn select_land_batch_candidates(
         GateEnvironmentMode::NativeLocal(paths.gate_path.as_str())
     };
     let leader_key = gate_environment_key(&leader.environment, mode)?;
+    let leader_host_preflight = parse_land_options(&leader.environment)?
+        .host_preflight_command
+        .as_deref()
+        .map(normalize_gate_command);
     let context = BatchSelectionContext::from_live(
         leader,
         &live,
         target_runtime,
         Some(gate_environment_digest(&leader_key)),
+        leader_host_preflight,
         mode,
         local_images,
     );
@@ -7216,6 +7515,7 @@ fn batch_step_outcome_valid(value: &str) -> bool {
             | "bisected"
             | "deduced-bisected"
             | "gate-failed"
+            | "host-preflight-failed"
             | "deduced-gate-failed"
             | "attributed-gate-failed"
             | "publish-failed"
@@ -7701,6 +8001,7 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
         &live,
         &target_runtime,
         recorded_gate_environment(&connection, &leader.run_id)?,
+        recorded_land_host_preflight_command(&connection, &leader.run_id)?,
         mode,
         local_images,
     );
@@ -8471,7 +8772,8 @@ pub fn reconcile_batch_on_leader_exit(
                      WHERE batch_id = ?3 AND member_run_id = ?4",
                     params![
                         leader_status,
-                        leader_failure_reason,
+                        // A leader that already published passes, whatever ended its batch.
+                        leader_failure_reason.filter(|_| leader_status != "passed"),
                         batch_id,
                         leader.run_id
                     ],
@@ -8528,6 +8830,9 @@ pub fn reconcile_batch_on_leader_exit(
     let leader_requeue = (leader.cancel_requested
         || matches!(leader_status, "cancelled" | "interrupted" | "requeued"))
         && !crate::claims::publication_authority(connection, leader)?;
+    // The hook's rejection is the leader's own. A follower still active behind it was never
+    // judged, even when an earlier member of the batch already published.
+    let leader_rejected = leader_failure_reason == Some(HOST_PREFLIGHT_FAILED);
     for (member_id, orig_checkout, orig_env) in entries {
         if member_id == leader.run_id {
             continue;
@@ -8556,7 +8861,9 @@ pub fn reconcile_batch_on_leader_exit(
             }
             continue;
         }
-        if leader_requeue && !member.cancel_requested {
+        if (leader_requeue || (leader_rejected && member.phase != "publishing"))
+            && !member.cancel_requested
+        {
             connection
                 .execute(
                     "UPDATE runs
@@ -8592,7 +8899,11 @@ pub fn reconcile_batch_on_leader_exit(
                 (
                     "failed",
                     leader_exit_status,
-                    Some(leader_failure_reason.unwrap_or("batch-leader-failed")),
+                    Some(
+                        leader_failure_reason
+                            .filter(|_| !leader_rejected)
+                            .unwrap_or("batch-leader-failed"),
+                    ),
                 )
             };
             match copy_leader_log_to_member(paths, &leader.run_id, &member) {
@@ -9164,7 +9475,11 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
     if backup_has_promotion {
         ensure_promotion_schema(&connection)?;
     }
-    let columns = |reason: bool, promotion: bool| {
+    let backup_has_limit = crate::runtime_limit::column_present(&connection, "rollback_backup")?;
+    if backup_has_limit {
+        crate::runtime_limit::ensure_schema(&connection)?;
+    }
+    let columns = |reason: bool, promotion: bool, limit: bool| {
         let mut names = REQUIRED_RUN_COLUMNS.to_vec();
         if reason {
             names.push("cancellation_reason");
@@ -9172,13 +9487,17 @@ pub fn rollback(state_dir: &Path) -> Result<Value> {
         if promotion {
             names.extend(PROMOTION_COLUMNS.map(|(name, _)| name));
         }
+        if limit {
+            names.push(crate::runtime_limit::COLUMN);
+        }
         names.join(", ")
     };
     let native_columns = columns(
         cancellation_reason_column_present(&connection, "main")?,
         promotion_columns_present(&connection, "main")?,
+        crate::runtime_limit::column_present(&connection, "main")?,
     );
-    let backup_columns = columns(backup_has_reason, backup_has_promotion);
+    let backup_columns = columns(backup_has_reason, backup_has_promotion, backup_has_limit);
     connection
         .execute_batch(&format!(
             "CREATE TEMP TABLE native_terminal_runs AS
@@ -9553,6 +9872,7 @@ mod tests {
             cancellation_reason: None,
             promoted_at: None,
             promoted_seq: None,
+            max_runtime: None,
         }
     }
 
@@ -9583,7 +9903,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 std::slice::from_ref(&land_preflight),
                 std::slice::from_ref(&queued_check),
@@ -9592,6 +9912,7 @@ mod tests {
                 &placed,
                 &BTreeMap::new(),
                 &state_preflight,
+                None,
             ),
             Vec::<String>::new()
         );
@@ -9607,7 +9928,7 @@ mod tests {
             Some("full-1"),
         );
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 std::slice::from_ref(&land_reused),
                 std::slice::from_ref(&queued_check),
@@ -9616,6 +9937,7 @@ mod tests {
                 &placed,
                 &BTreeMap::new(),
                 &state_preflight,
+                None,
             ),
             Vec::<String>::new()
         );
@@ -9623,7 +9945,7 @@ mod tests {
         // 3. Single land actively in `gating` without receipt reuse DOES block while stage is None.
         let land_gating = make_test_run("land-1", 1, "land", "running", "gating", "wt-1", None);
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 std::slice::from_ref(&land_gating),
                 std::slice::from_ref(&queued_check),
@@ -9632,6 +9954,7 @@ mod tests {
                 &placed,
                 &BTreeMap::new(),
                 &state_preflight,
+                None,
             ),
             vec!["local-image-prepare:land-1".to_owned()]
         );
@@ -9652,7 +9975,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 &batch_active,
                 std::slice::from_ref(&queued_check),
@@ -9661,6 +9984,7 @@ mod tests {
                 &placed,
                 &batch_followers,
                 &state_leader_dropped_prep,
+                None,
             ),
             vec!["local-image-prepare:land-1".to_owned()]
         );
@@ -9676,7 +10000,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 &batch_active,
                 std::slice::from_ref(&queued_check),
@@ -9685,6 +10009,7 @@ mod tests {
                 &placed,
                 &batch_followers,
                 &state_leader_dropped_entered,
+                None,
             ),
             Vec::<String>::new()
         );
@@ -9702,7 +10027,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            row_blockers(
+            local_blockers(
                 &queued_check,
                 &batch_active,
                 std::slice::from_ref(&queued_check),
@@ -9711,6 +10036,7 @@ mod tests {
                 &placed,
                 &batch_followers,
                 &state_follower_bisect,
+                None,
             ),
             vec!["local-image-prepare:land-1".to_owned()]
         );
@@ -9748,6 +10074,7 @@ mod tests {
             local_image_capabilities: BTreeSet::new(),
             overflow_pools: Vec::new(),
             queue_promotion: true,
+            host_preflight: true,
         };
         let request = SubmitRequest {
             run_id: "img-refused".to_owned(),
@@ -9768,6 +10095,7 @@ mod tests {
             command: vec!["true".to_owned()],
             environment: BTreeMap::new(),
             local_image: true,
+            max_runtime: Some(3600),
         };
         // A host-managed broker whose installed `agcoord-image` is missing or fails its probe
         // still advertises `userns` when the host's own bwrap passes, and must refuse anyway.
@@ -9844,6 +10172,7 @@ mod tests {
             ),
             overflow_pools: Vec::new(),
             queue_promotion: true,
+            host_preflight: true,
         };
         let insert_via_submit =
             |run_id: &str,
@@ -9871,6 +10200,7 @@ mod tests {
                     command: vec!["true".to_owned()],
                     environment: env_map.clone(),
                     local_image: true,
+                    max_runtime: Some(3600),
                 };
                 let (effective, decision) =
                     crate::claims::recommend(&connection, &req, &owner_stub.resource_bindings)
@@ -10103,6 +10433,205 @@ mod tests {
         assert_eq!(hit_plain["run_id"], json!("full-plain"));
 
         let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn land_host_preflight_validation_batch_compatibility_and_recording() {
+        let temp = TempDirGuard::new("agcoord-store-host-preflight");
+        let state_dir = temp.path().join("state");
+        let checkout = temp.path().join("checkout");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&checkout).unwrap();
+        let python = std::env::current_exe().unwrap();
+        let paths = Paths::new(&state_dir);
+        let connection =
+            initialize_native(&paths, &BTreeMap::from([("jobs".to_owned(), 4)])).unwrap();
+        ensure_land_batch_schema(&connection).unwrap();
+        ensure_gate_environment_schema(&connection).unwrap();
+        {
+            let tx = connection.unchecked_transaction().unwrap();
+            batch_wait::ensure_schema(&tx, paths.gate_path.as_str()).unwrap();
+            tx.commit().unwrap();
+        }
+        let owner = OwnerInfo {
+            pid: 1,
+            implementation: "rust-native".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            build: "test".to_owned(),
+            phase: "serving".to_owned(),
+            capacities: BTreeMap::from([("jobs".to_owned(), 4)]),
+            resource_bindings: BTreeMap::new(),
+            resource_capabilities: json!({}),
+            local_runtime: crate::overflow::Runtime::local(
+                BTreeMap::from([("jobs".to_owned(), 4)]),
+                BTreeSet::new(),
+            ),
+            local_image: true,
+            local_image_enter: true,
+            local_image_capabilities: BTreeSet::new(),
+            overflow_pools: Vec::new(),
+            queue_promotion: true,
+            host_preflight: true,
+        };
+        let make_req =
+            |run_id: &str, kind: &str, branch: &str, pr: Option<u64>, preflight: Option<&str>| {
+                let mut env = BTreeMap::from([(GATE_ENVIRONMENT_ENV.to_owned(), "[]".to_owned())]);
+                if kind == "land" {
+                    env.insert(
+                        "_AGCOORD_LAND_PYTHON".to_owned(),
+                        python.to_string_lossy().into_owned(),
+                    );
+                }
+                if let Some(raw) = preflight {
+                    env.insert(LAND_HOST_PREFLIGHT_COMMAND_ENV.to_owned(), raw.to_owned());
+                }
+                SubmitRequest {
+                    run_id: run_id.to_owned(),
+                    kind: kind.to_owned(),
+                    label: run_id.to_owned(),
+                    agent: "agent".to_owned(),
+                    repository_id: "repo-preflight".to_owned(),
+                    repository: "repo-preflight".to_owned(),
+                    worktree_id: format!("wt-{run_id}"),
+                    checkout: checkout.clone(),
+                    branch: branch.to_owned(),
+                    head_sha: Some("a".repeat(40)),
+                    resources: BTreeMap::from([("jobs".to_owned(), 1)]),
+                    gate_run_id: None,
+                    publication_adapter: pr.map(|_| "github".to_owned()),
+                    publication_request: pr.map(|n| json!(n)),
+                    caller_pid: 1,
+                    command: vec!["true".to_owned()],
+                    environment: env,
+                    local_image: false,
+                    max_runtime: Some(3600),
+                }
+            };
+
+        // Non-land or malformed host_preflight_command is refused at submit validation.
+        let err = validate_submit(
+            &make_req("full-1", "full", "main", None, Some("[\"true\"]")),
+            &owner,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "broker-submission-invalid");
+        for bad in ["[]", "[\"\"]", "[\"ok\\u0000\"]", "not-json"] {
+            let err = validate_submit(
+                &make_req("land-bad", "land", "feat/bad", Some(1), Some(bad)),
+                &owner,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "broker-submission-invalid", "{bad}");
+        }
+        assert!(
+            validate_submit(
+                &make_req(
+                    "land-ok",
+                    "land",
+                    "feat/ok",
+                    Some(1),
+                    Some("[\"./scripts/check.py\"]"),
+                ),
+                &owner,
+            )
+            .is_ok()
+        );
+
+        // Batch compatibility: normalized `./` matches; different command or None is rejected.
+        let insert_land =
+            |run_id: &str, status: &str, branch: &str, pr: u64, preflight: Option<&str>| {
+                let req = make_req(run_id, "land", branch, Some(pr), preflight);
+                let (effective, decision) =
+                    crate::claims::recommend(&connection, &req, &owner.resource_bindings).unwrap();
+                insert_request(&connection, &effective, &owner, None).unwrap();
+                crate::claims::insert(&connection, &req.run_id, &decision).unwrap();
+                connection
+                    .execute(
+                        "UPDATE runs SET status = ?2, phase = 'preflight' WHERE run_id = ?1",
+                        params![run_id, status],
+                    )
+                    .unwrap();
+                load_run(&connection, run_id).unwrap()
+            };
+
+        let leader = insert_land(
+            "land-lead",
+            "running",
+            "feat/lead",
+            1,
+            Some("[\"./scripts/check.py\"]"),
+        );
+        let _matching = insert_land(
+            "land-match",
+            "queued",
+            "feat/match",
+            2,
+            Some("[\"scripts/check.py\"]"),
+        );
+        let _diff = insert_land(
+            "land-diff",
+            "queued",
+            "feat/diff",
+            3,
+            Some("[\"scripts/other.py\"]"),
+        );
+        let _none = insert_land("land-none", "queued", "feat/none", 4, None);
+
+        let (_, selected, _) =
+            select_land_batch_candidates(&paths, &connection, &leader, &owner.local_runtime)
+                .unwrap();
+        let selected_ids: Vec<&str> = selected
+            .iter()
+            .map(|entry| entry["run_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(selected_ids, vec!["land-match"]);
+        for rejected in ["land-diff", "land-none"] {
+            let pending: String = connection
+                .query_row(
+                    "SELECT pending FROM land_batch_wait WHERE run_id = ?1",
+                    params![rejected],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(pending, "host preflight command differs", "{rejected}");
+        }
+
+        // Durable recording survives environment clearing and cleans up on clear.
+        record_land_host_preflight_command(
+            &connection,
+            "land-lead",
+            &["./scripts/check.py".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(
+            recorded_land_host_preflight_command(&connection, "land-lead").unwrap(),
+            Some(vec!["scripts/check.py".to_owned()])
+        );
+        assert_eq!(
+            recorded_land_host_preflight_command(&connection, "land-none").unwrap(),
+            None
+        );
+
+        // `publication_failure_reason` preserves `host-preflight-failed` even on exit 75 / 125.
+        let mut failed_run = leader.clone();
+        failed_run.failure_reason = Some(HOST_PREFLIGHT_FAILED.to_owned());
+        assert_eq!(
+            publication_failure_reason(&failed_run, 75),
+            Some(HOST_PREFLIGHT_FAILED)
+        );
+        assert_eq!(
+            publication_failure_reason(&failed_run, 125),
+            Some(HOST_PREFLIGHT_FAILED)
+        );
+
+        connection
+            .execute("DELETE FROM runs WHERE run_id = 'land-lead'", [])
+            .unwrap();
+        forget_cleared_land_host_preflight(&connection).unwrap();
+        assert_eq!(
+            recorded_land_host_preflight_command(&connection, "land-lead").unwrap(),
+            None
+        );
     }
 
     fn seed_enforced_history_run(
@@ -10436,6 +10965,11 @@ mod tests {
                 )
                 .unwrap();
         }
+        if crate::runtime_limit::column_present(connection, "main").unwrap() {
+            connection
+                .execute_batch("ALTER TABLE runs DROP COLUMN max_runtime;")
+                .unwrap();
+        }
         connection
             .execute_batch(
                 "DROP TABLE IF EXISTS claim_samples;
@@ -10501,6 +11035,7 @@ mod tests {
                  CREATE INDEX overflow_placements_live ON overflow_placements(settled);
                  DROP TABLE IF EXISTS run_local_images;
                  DROP TABLE IF EXISTS gate_environment_digests;
+                 DROP TABLE IF EXISTS land_host_preflight_commands;
                  DROP INDEX IF EXISTS runs_terminal_snapshot;
                  DROP INDEX IF EXISTS runs_filter_agent;
                  DROP INDEX IF EXISTS runs_filter_kind;
@@ -10582,8 +11117,10 @@ mod tests {
         run_race(crate::overflow::record_missing_placement_scopes);
         run_race(crate::local_image::ensure_schema);
         run_race(ensure_gate_environment_schema);
+        run_race(ensure_land_host_preflight_schema);
         run_race(ensure_snapshot_indexes);
         run_race(ensure_promotion_schema);
+        run_race(crate::runtime_limit::ensure_schema);
 
         // Rewind again BEFORE testing nested-savepoint execution inside an already-open
         // `BEGIN IMMEDIATE` caller transaction so every helper performs real DDL/backfill
@@ -10609,6 +11146,7 @@ mod tests {
                 .is_empty()
         );
         assert!(!gate_environment_schema_present(&rewinder).unwrap());
+        assert!(!land_host_preflight_schema_present(&rewinder).unwrap());
         assert!(!snapshot_indexes_present(&rewinder).unwrap());
         assert!(!promotion_columns_present(&rewinder, "main").unwrap());
         assert_eq!(
@@ -10630,6 +11168,7 @@ mod tests {
         crate::overflow::record_missing_placement_scopes(&outer).unwrap();
         crate::local_image::ensure_schema(&outer).unwrap();
         ensure_gate_environment_schema(&outer).unwrap();
+        ensure_land_host_preflight_schema(&outer).unwrap();
         ensure_snapshot_indexes(&outer).unwrap();
         ensure_promotion_schema(&outer).unwrap();
         assert!(!outer.is_autocommit());
@@ -10643,6 +11182,7 @@ mod tests {
                 .is_empty()
         );
         assert!(gate_environment_schema_present(&outer).unwrap());
+        assert!(land_host_preflight_schema_present(&outer).unwrap());
         assert!(snapshot_indexes_present(&outer).unwrap());
         assert_eq!(
             crate::overflow::placement_scopes(&outer, ["check-1"]).unwrap()["check-1"]
@@ -10678,6 +11218,7 @@ mod tests {
                 .is_empty()
         );
         assert!(!gate_environment_schema_present(&rolled_back).unwrap());
+        assert!(!land_host_preflight_schema_present(&rolled_back).unwrap());
         assert!(!snapshot_indexes_present(&rolled_back).unwrap());
         assert_eq!(
             crate::overflow::placement_scopes(&rolled_back, ["check-1"])
@@ -10755,6 +11296,7 @@ mod tests {
         crate::overflow::record_missing_placement_scopes(&outer).unwrap();
         crate::local_image::ensure_schema(&outer).unwrap();
         ensure_gate_environment_schema(&outer).unwrap();
+        ensure_land_host_preflight_schema(&outer).unwrap();
         ensure_snapshot_indexes(&outer).unwrap();
         ensure_promotion_schema(&outer).unwrap();
         assert!(!outer.is_autocommit());
