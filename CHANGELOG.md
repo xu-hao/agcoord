@@ -5,6 +5,31 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: `agc overflow-gcp-batch` (and the shared Cloud Logging relay used by `agc overflow-gcp-run`)
+  now drains a finished job's complete output under its own three-minute budget (30-second
+  per-request timeouts and bounded retries) before collecting optional memory telemetry under a
+  separate five-second budget, so a slow or timed-out memory reading never skips or truncates
+  command output. `LogRelay` now fetches bounded pages (`--limit=500`) and advances its timestamp
+  cursor page by page when live reads fall behind (keeping received pages across transient errors
+  without dropping or duplicating lines), surfaces transient live log-read failures in the job log
+  at least once, and prints the exact manual `gcloud logging read` command when output still cannot
+  be read after retries. On measured Batch jobs, structured `agcoord_preparation` records are
+  extracted directly from already-relayed `batch_task_logs` entries first (avoiding a slow second
+  query), and fallback preparation lookups use a lighter indexed-label filter with bounded retries
+  (30-second requests) before concluding no command verdict. The broker's post-`command-finished`
+  collection grace is raised from 30 seconds to four minutes to accommodate multi-minute log drains,
+  and it now covers every executor that drains output: both Batch (measured or not) and Cloud Run
+  report `command-finished` with the command's exit status before draining, the broker keeps that
+  verdict with the live placement for any placed attempt reported running, and the output is still
+  drained (with optional memory telemetry skipped) when the broker refuses or misses the report.
+  A finished job's output is also drained when the broker never accepted that the job was running;
+  that run ends without a verdict (exit status 125), even when its command completed.
+  Existing spools gain the placement's verdict columns in place.
+  See [GCP Batch executor](docs/coordinator.md#gcp-batch-executor) and
+  [overflow claims](docs/coordinator.md#overflow-claims).
+  #675 — Read the whole output of a finished Google Batch check, so that a real test failure does
+  not look like a broken machine.
+
 - New: repositories can declare `[gate] host_preflight_command` in `agcoord.toml` (or
   `[tool.agcoord.gate]` in `pyproject.toml`, and `host_preflight_command=` in
   `CoordinatorClient.submit_land`) to run an opt-in, forge-neutral host-side pre-publish hook

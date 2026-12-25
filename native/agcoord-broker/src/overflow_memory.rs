@@ -547,6 +547,11 @@ pub fn refusal(connection: &Connection, run: &RunRecord, pool: &Pool, logs: &Pat
 
 /// Attempt-bound terminal command report, separate from optional telemetry. This
 /// does not confer publication authority on a land worker.
+///
+/// Every overflow executor may report it once its provider finished the job, measured or
+/// not, so the run keeps its executor for the post-finish output drain
+/// ([`crate::overflow::COLLECTION_GRACE_MS`]) instead of being stopped at the pool's runtime
+/// bound. The verdict is kept on the run's live placement.
 pub fn record_finished(
     connection: &Connection,
     run: &RunRecord,
@@ -570,16 +575,31 @@ pub fn record_finished(
             "command finished after its bound",
         ));
     }
-    let changed=connection.execute("UPDATE overflow_memory_attempts SET finished_at=COALESCE(finished_at,?2),exit_status=COALESCE(exit_status,?3),collector_pid=COALESCE(collector_pid,?4),collector_token=COALESCE(collector_token,?5) WHERE run_id=?1 AND exit_status IS NULL AND EXISTS (SELECT 1 FROM overflow_placements WHERE run_id=?1 AND settled=0 AND running_at IS NOT NULL)",params![run.run_id,now,code,request.owner_pid,request.owner_start_token]).map_err(map_database_error)?;
+    let changed = connection
+        .execute(
+            "UPDATE overflow_placements
+                SET command_finished_at=?2, command_exit_status=?3,
+                    collector_pid=?4, collector_token=?5
+              WHERE run_id=?1 AND settled=0 AND running_at IS NOT NULL
+                AND command_exit_status IS NULL",
+            params![
+                run.run_id,
+                now,
+                code,
+                request.owner_pid,
+                request.owner_start_token
+            ],
+        )
+        .map_err(map_database_error)?;
     if changed != 1 {
         return Err(AppError::new(
             "broker-overflow-stage-invalid",
-            "command finish requires a running measured attempt and an unchanged verdict",
+            "command finish requires a running placed attempt and an unchanged verdict",
         ));
     }
     connection
         .query_row(
-            "SELECT finished_at FROM overflow_memory_attempts WHERE run_id=?1",
+            "SELECT command_finished_at FROM overflow_placements WHERE run_id=?1 AND settled=0",
             params![run.run_id],
             |r| r.get(0),
         )
@@ -599,7 +619,7 @@ pub fn finish_collection(connection: &Connection, run: &RunRecord) -> Result<Opt
     }
     let code: Option<i64> = connection
         .query_row(
-            "SELECT exit_status FROM overflow_memory_attempts WHERE run_id=?1",
+            "SELECT command_exit_status FROM overflow_placements WHERE run_id=?1 AND settled=0",
             params![run.run_id],
             |r| r.get(0),
         )
@@ -617,7 +637,7 @@ pub fn finish_collection(connection: &Connection, run: &RunRecord) -> Result<Opt
 /// exits. The collector's grace belongs to that process, not the enclosing land.
 pub fn clear_finished_land_collector(connection: &Connection, run_id: &str) -> Result<()> {
     let collector: Option<(u32,String)> = connection.query_row(
-        "SELECT collector_pid,collector_token FROM overflow_memory_attempts WHERE run_id=?1 AND finished_at IS NOT NULL",
+        "SELECT collector_pid,collector_token FROM overflow_placements WHERE run_id=?1 AND settled=0 AND command_finished_at IS NOT NULL",
         params![run_id], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(map_database_error)?;
     if let Some((pid, token)) = collector
         && !crate::platform::same_process(pid, &token)
@@ -629,7 +649,7 @@ pub fn clear_finished_land_collector(connection: &Connection, run_id: &str) -> R
             )
             .map_err(map_database_error)?
     {
-        connection.execute("UPDATE overflow_memory_attempts SET finished_at=NULL,exit_status=NULL,collector_pid=NULL,collector_token=NULL WHERE run_id=?1 AND collector_pid=?2 AND collector_token=?3",params![run_id,pid,token]).map_err(map_database_error)?;
+        connection.execute("UPDATE overflow_placements SET command_finished_at=NULL,command_exit_status=NULL,collector_pid=NULL,collector_token=NULL WHERE run_id=?1 AND settled=0 AND collector_pid=?2 AND collector_token=?3",params![run_id,pid,token]).map_err(map_database_error)?;
     }
     Ok(())
 }

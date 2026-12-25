@@ -160,7 +160,26 @@ elif argv[:2] == ["logging", "read"]:
     import re
     from datetime import datetime, timezone
     query = argv[2] if len(argv) > 2 else ""
-    if 'jsonPayload.agcoord_preparation:*' in query:
+    rules_path = state / "logging-failures.json"
+    if rules_path.exists():
+        rules = json.loads(rules_path.read_text())
+        for rule in rules:
+            if rule["times"] > 0:
+                kind = rule.get("kind", "any")
+                is_prep = 'labels."agcoord-preparation"' in query or 'jsonPayload.agcoord_preparation:*' in query
+                is_mem = 'jsonPayload.agcoord_memory:*' in query
+                is_output = not is_prep and not is_mem
+                matches = (
+                    kind == "any"
+                    or (kind == "output" and is_output)
+                    or (kind == "preparation" and is_prep)
+                    or (kind == "memory" and is_mem)
+                )
+                if matches and rule.get("contains", "") in query:
+                    rule["times"] -= 1
+                    rules_path.write_text(json.dumps(rules))
+                    refuse(rule.get("error", "fake logging read failure"))
+    if 'labels."agcoord-preparation"' in query or 'jsonPayload.agcoord_preparation:*' in query:
         doc = json.loads((state / "job.json").read_text())
         token = doc["taskGroups"][0]["taskSpec"]["runnables"][-1]["labels"]["agcoord-reading"]
         # A test may give one Batch job preparation evidence of its own, by its place.
@@ -193,6 +212,8 @@ elif argv[:2] == ["logging", "read"]:
         return (int(dt.timestamp()), nanos)
 
     min_ts = re.search(r'\\btimestamp>="([^"]+)"', query)
+    gt_ts = re.search(r'\\btimestamp>"([^"]+)"', query)
+    eq_ts = re.search(r'\\btimestamp="([^"]+)"', query)
     min_rx = re.search(r'\\breceiveTimestamp>="([^"]+)"', query)
     # A test may give one Batch job output of its own, by its place among the jobs asked for.
     of_job = re.search(r'labels\\.job_uid="job-uid-(\\d+)"', query)
@@ -201,11 +222,18 @@ elif argv[:2] == ["logging", "read"]:
     for item in next_of(own if (state / (own + ".json")).exists() else "logs", [[]]):
         if min_ts and "timestamp" in item and stamp_key(item["timestamp"]) < stamp_key(min_ts.group(1)):
             continue
+        if gt_ts and "timestamp" in item and stamp_key(item["timestamp"]) <= stamp_key(gt_ts.group(1)):
+            continue
+        if eq_ts and "timestamp" in item and stamp_key(item["timestamp"]) != stamp_key(eq_ts.group(1)):
+            continue
         if min_rx and "receiveTimestamp" in item and stamp_key(item["receiveTimestamp"]) < stamp_key(min_rx.group(1)):
             continue
         selected.append(item)
     if "--order=asc" in argv:
         selected.sort(key=lambda item: stamp_key(item.get("timestamp", "")))
+    limit_arg = next((word for word in argv if word.startswith("--limit=")), None)
+    if limit_arg is not None:
+        selected = selected[: int(limit_arg.split("=", 1)[1])]
     print(json.dumps(selected))
 
 # --- IAM: a service account key, written where the real gcloud would write it
@@ -711,6 +739,20 @@ class Cloud:
         self.state.joinpath("gcloud-fails-times.json").write_text(
             json.dumps({"match": match, "times": times})
         )
+
+    def fail_logging_reads(
+        self,
+        *,
+        kind: str = "output",
+        times: int = 1000,
+        contains: str = "",
+        error: str = "fake logging read failure",
+    ) -> None:
+        """Make matching ``gcloud logging read`` calls fail ``times`` times."""
+        path = self.state / "logging-failures.json"
+        rules = json.loads(path.read_text()) if path.exists() else []
+        rules.append({"kind": kind, "times": times, "contains": contains, "error": error})
+        path.write_text(json.dumps(rules))
 
     def stop_signal_leaves_waits_uninterrupted(self) -> None:
         """From the ``submitted`` report on, let a SIGTERM leave the executor's waits running.

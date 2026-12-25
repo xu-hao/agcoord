@@ -41,10 +41,13 @@ from agcoord.overflow_gcp import (
     CloudJobOutput,
     ExecutorLostContact,
     Gcloud,
+    LIVE_LOG_MAX_PAGES,
+    LIVE_LOG_READ_SECONDS,
     LogRelay,
     Registry,
     LOST_CONTACT_CHECKS,
     StageReports,
+    drain_job_output,
     follow_job,
     provider_run_limit,
     publish_job_image,
@@ -270,6 +273,7 @@ class RunJob(CloudJobOutput):
                 ("%2Fstdout", "%2Fstderr", "/stdout", "/stderr")
             ),
             log_token=self.log_token,
+            request_timeout=LIVE_LOG_READ_SECONDS,
         )
 
     def state(self, *, timeout: float | None = None) -> str:
@@ -487,25 +491,62 @@ def main(arguments: Sequence[str] | None = None) -> int:
             stages.submitted()
             if observed in {"RUNNING", "SUCCEEDED"}:
                 started = True
-                stages.running()
+                try:
+                    stages.running()
+                except ExecutorLostContact:
+                    # A finished job still has output to drain, so its refusal waits for
+                    # the report made after follow_job returns.
+                    if observed not in FINISHED:
+                        raise
 
         state = follow_job(
             state=job.state,
-            relay=job.relay_output,
+            relay=lambda: job.relay_output(max_pages=LIVE_LOG_MAX_PAGES),
             finished=FINISHED,
             poll_interval=options.poll_interval,
             sleep=stops.sleep,
             say=_say,
             has_pending=job.has_pending_output,
+            has_more=job.has_more_output,
             flush=job.flush_output,
             on_state=note_state,
+            drain_finished=False,
         )
-        if state == "SUCCEEDED":
-            status = 0
-        elif state == "FAILED":
-            status = job.exit_status(started=started)
-        else:
-            raise ExecutorError(f"the Cloud Run job ended as {state} without a verdict")
+        verdict_error: ExecutorError | None = None
+        status: int | None = None
+        try:
+            if state == "SUCCEEDED":
+                status = 0
+            elif state == "FAILED":
+                status = job.exit_status(started=started)
+            else:
+                raise ExecutorError(f"the Cloud Run job ended as {state} without a verdict")
+            # The verdict reaches the broker before the job's remaining output is drained,
+            # so the drain runs under the broker's collection grace rather than the pool's
+            # runtime bound.
+            stages.running()
+            if not stages.running_accepted:
+                raise ExecutorLostContact(
+                    "the broker did not accept that the job is running, "
+                    "so there is no command verdict"
+                )
+            report_stage("command-finished", _say, exit_status=status)
+        except ExecutorError as error:
+            verdict_error = error
+        drain_job_output(
+            relay=lambda req_timeout, deadline: job.relay_output(
+                timeout=req_timeout, deadline=deadline
+            ),
+            poll_interval=options.poll_interval,
+            sleep=stops.sleep,
+            say=_say,
+            has_pending=job.has_pending_output,
+            has_more=job.has_more_output,
+            flush=job.flush_output,
+            read_command=job.output_read_command,
+        )
+        if verdict_error is not None:
+            raise verdict_error
     except Stopped:
         ignore_stop_signals()
         # The execution is cancelled first: that is what stops the container.

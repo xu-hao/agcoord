@@ -1017,6 +1017,9 @@ state poll, up to 12 reports, so a lost report does not turn a wait for a machin
 failure. A `running` report that fails or is refused is retried: the Batch and Cloud Run executors
 send it again at each later state poll, and after 12 failed reports they end the job without a
 verdict (exit status 125, `failure_reason=overflow-executor-failed`) and delete the remote job.
+A job that finishes before any of those reports is accepted ends the same way, however few
+failed, after its output is drained: the broker takes no `command-finished` verdict for a job
+it has not recorded as running.
 The SSH executor sends it up to three times, a second apart, before it starts the container, and
 if none is accepted it exits 123 without starting anything, so the job is requeued. An executor
 that never reports `running`, such as one written before this callback existed, is bounded by the
@@ -1141,13 +1144,25 @@ turn a successful command into a failed job. The final step emits a
 structured Cloud Logging result labelled with the placement token. The executor
 selects that result by the provider job UID and label. Carried command output stays
 sequence-framed and cannot accidentally become this structured result. No job-output
-text is parsed as a measurement. Every Batch log request has a finite timeout. After
-provider completion, logs and memory telemetry share a five-second budget including
-requests, with no sleep after the final lookup. Before collection the executor reports
+text is parsed as a measurement. When a measured job ends `FAILED`, the executor first
+extracts any structured `agcoord_preparation` record already relayed from `batch_task_logs`
+(avoiding a redundant preparation query), and otherwise queries by indexed `job_uid`,
+`batch_task_logs`, and `agcoord-preparation` label with bounded retries (up to three
+30-second requests) before concluding that preparation evidence is missing. Every Batch
+log request has a finite timeout. After provider completion, the executor first drains the
+job's remaining output to completion under its own three-minute budget (30-second
+per-request timeout and bounded retries, advancing page by page when behind), and only
+afterwards collects optional memory telemetry under a separate five-second budget (using
+any structured `agcoord_memory` record already seen during output drain first), with no
+sleep after the final lookup of either phase. A slow or timed-out memory reading therefore
+never skips or truncates command output. Before collection the executor reports
 `command-finished` with the exit status through the existing descendant-checked stage
-API. Only a running measured attempt can report it before its runtime expires; any
-second completion verdict is refused, including after a duplicate running report. The broker then gives collection its own 30-second
-grace. If collection hangs, it drains the executor and preserves the known command
+API. Any placed attempt that was reported running can report it, measured or not (the Batch
+and Cloud Run executors report it for every job they finish with a verdict), before its runtime
+expires; the broker keeps the verdict with the live placement, and any
+second completion verdict is refused, including after a duplicate running report. The broker then gives collection, including the post-finish output drain, its own four-minute
+grace in place of the pool's runtime bound. If the report fails, the executor still drains the
+job's output but skips optional memory telemetry. If collection hangs, it drains the executor and preserves the known command
 verdict. Collection errors, including writing the optional result file, also preserve
 that verdict. Measured Batch output is flushed only after final collection, so late
 earlier sequence numbers remain in order. Explicit cancellation still cancels; a gate verdict never grants land
@@ -1614,10 +1629,23 @@ container wrapper merges standard error into standard output at capture and tags
 or chunk with a per-run token and monotonic sequence number (splitting long lines under 16 KiB).
 Reads stay anchored at the job's creation timestamp while advancing a `receiveTimestamp` lookback
 window and deduplicating by `insertId`, so buffered lines or entries indexed out of
-emission-timestamp order are still collected; `LogRelay` strips the sequence tags, holds
-out-of-order chunks until earlier sequences arrive, drains several polls after the job reaches a
-terminal state before deleting it, and flushes any remaining lines in sequence order on finish
-(reporting on standard error if a sequence gap remained). `agc overflow-ssh` also merges standard
+emission-timestamp order are still collected; each read fetches bounded pages (`--limit=500`)
+and advances its timestamp cursor page by page if live polling falls behind, keeping pages
+already received across transient errors without dropping or duplicating lines. Transient
+live log-read failures are reported in the job's log (at least once) rather than dropped
+silently. `LogRelay` strips the sequence tags, holds out-of-order chunks until earlier
+sequences arrive, drains finished output under a dedicated three-minute budget with
+30-second per-request timeouts and bounded retries before deleting the job, and flushes any
+remaining lines in sequence order on finish (reporting on standard error if a sequence gap
+remained). When output still cannot be read after retries, the executor reports the failure
+and prints the exact `gcloud logging read` command so `agc log` tells the operator how to
+fetch the job's logs later. Once Batch has finished a job with a command verdict, measured or
+not, the executor reports `command-finished` with that exit status before it drains the
+remaining output, so the broker gives the drain its four-minute collection grace instead of
+stopping it at the pool's runtime bound (see [overflow claims](#overflow-claims)); the output is
+drained even when that report fails, and a job that ends without a verdict is drained before
+the executor exits without one. That includes a finished job whose `running` report the broker
+never accepted, which ends without a verdict. `agc overflow-ssh` also merges standard
 error into standard output inside the container before streaming. The executor
 exits with the command's status. Operational failures or stops before the Batch job enters
 `RUNNING` (such as registry login, image push, `gcloud` submission, stops while `QUEUED` or
@@ -1831,7 +1859,13 @@ give it the count to use, for example `pytest -n 2` rather than `pytest -n auto`
 
 Output is relayed from Cloud Logging: the command's standard output and standard error as the
 job's output, and what Cloud Run itself reports about the job on standard error. A line the
-command printed as JSON is relayed as JSON. The executor exits with the command's status. Pre-start failures or stops before the Cloud Run
+command printed as JSON is relayed as JSON. Reads page, catch up, report transient failures, and
+print a recovery `gcloud logging read` command exactly as for Batch, and once the execution
+finished with a command verdict the executor reports `command-finished` before draining the
+remaining output, so the drain runs under the broker's four-minute collection grace rather than
+the pool's runtime bound. A finished execution is drained too when it ends without a verdict, as
+one does when the broker never accepted that it was running. The executor exits with the command's
+status. Pre-start failures or stops before the Cloud Run
 execution enters `RUNNING` (such as registry login, image push, job creation, `maxRetries`
 refusal, or `PENDING` failure/cancellation/stop) exit 123 so the job is requeued and counts
 toward the pool's pre-start circuit breaker. Once the execution has started, when Cloud Run ends
