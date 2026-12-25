@@ -893,8 +893,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             build_cache_limit=args.build_cache_limit,
             say=_say,
         )
-        with images.in_use():
-            toolchain = build_toolchain(tool, root, config)
+        with images.in_use() as in_use:
+            toolchain = build_toolchain(tool, root, config, in_use)
             reference, count = publish_job_image(
                 registry,
                 root,

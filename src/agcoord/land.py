@@ -736,14 +736,20 @@ class _BatchMember:
     title: str = ""
 
 
-def _resolve_local_image_id(checkout: Path, *, err: TextIO | None = None) -> str | None:
+def _resolve_local_image_id(
+    checkout: Path, *, state_dir: Path, err: TextIO | None = None
+) -> str | None:
     """Resolve the 64-hex content ID for ``checkout``'s declared image, or None on error."""
-    from .image_store import resolve_image_id
+    from .image_store import StepFailed, resolve_image_id
     from .overflow_image import ExecutorError
 
+    def say(message: str) -> None:
+        if err is not None:
+            print(f"Land coordinator: {message}", file=err, flush=True)
+
     try:
-        return resolve_image_id(checkout)
-    except (ExecutorError, OSError, subprocess.TimeoutExpired) as exc:
+        return resolve_image_id(checkout, state_dir=state_dir, say=say)
+    except (ExecutorError, StepFailed, OSError, subprocess.TimeoutExpired) as exc:
         if err is not None:
             print(
                 f"Land coordinator: cannot resolve local image ID for --reuse-full ({exc}); "
@@ -1305,7 +1311,9 @@ class _BatchRunner:
         singleton = merged[0][0]
         reuse_image_id: str | None = None
         if self.local_image:
-            reuse_image_id = _resolve_local_image_id(self.checkout, err=self.err)
+            reuse_image_id = _resolve_local_image_id(
+                self.checkout, state_dir=self.client.paths.state_dir, err=self.err
+            )
             if reuse_image_id is None:
                 return None
         if singleton.is_leader:
@@ -2429,6 +2437,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.local_image:
                 image_id = _resolve_local_image_id(
                     Path(args.checkout).expanduser().resolve(),
+                    state_dir=client.paths.state_dir,
                     err=sys.stderr,
                 )
                 if image_id is None:

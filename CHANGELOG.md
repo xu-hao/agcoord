@@ -5,6 +5,17 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: a placed job that ends no longer deletes the toolchain image that a local-image job, a
+  local-image land, or `agc image prepare` has just built and is about to unpack, which failed with
+  `export: … No such image` and, after three attempts, exit status `125`. They now hold the images
+  lock that placed jobs hold, from before the build until the export is over, and so does a land
+  that resolves its image for `--reuse-full`. Waiting for a placed job that is removing images is
+  bounded by the preparation's 15 minutes and reported as step `wait`. An overflow executor that
+  cannot open that lock now fails before it builds instead of building unprotected. See
+  [Images and build cache on this machine](docs/coordinator.md#images-and-build-cache-on-this-machine).
+  #691 — A landing in the local image fails with "No such image" because a placed job's clean-up
+  deletes the toolchain before its export.
+
 - Fixed: `agc overflow-gcp-batch` machine fallback now treats a "not found" answer from
   `gcloud batch tasks describe` (including `Could not fetch resource: Resource "..." was not
   found.` as well as `NOT_FOUND`) as proof that the task never started when the cancelled (or

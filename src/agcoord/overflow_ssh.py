@@ -654,8 +654,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
         images = LocalImages.for_placement(
             local_tool, os.environ, build_cache_limit=args.build_cache_limit, say=_say
         )
-        with images.in_use():
-            toolchain = build_toolchain(local_tool, root, config)
+        with images.in_use() as in_use:
+            toolchain = build_toolchain(local_tool, root, config, in_use)
             executor.ensure_toolchain(toolchain)
             images.keep(root, [toolchain] if config.dockerfile is not None else [])
         # The destination holds the toolchain, so this machine keeps only the current one.

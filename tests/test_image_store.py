@@ -8,6 +8,7 @@ import fcntl
 import io
 import json
 import os
+import shlex
 import shutil
 import signal
 import stat
@@ -23,13 +24,16 @@ from types import SimpleNamespace
 import pytest
 from conftest import HANG_GUARD, caller_environment
 
-from agcoord import cli, image_store, overflow_image
+from agcoord import cli, image_store, land, overflow_image
 from agcoord import config as broker_config_module
+from agcoord.overflow_local_images import ImagesInUse, LocalImages
 
 #: Stands in for Docker. ``images/KEY`` holds one image, where KEY is the first 24 digits of its
 #: content ID and the tag of every reference to it; ``remote/KEY`` holds one only a pull can get.
 #: A step named in ``broken`` fails and takes one line of that file with it. While ``gate`` exists,
 #: an export stops halfway, says so in ``halfway``, and goes on once ``gate`` is written to.
+#: ``tags`` holds the local tags, and ``gone/KEY`` marks an image that lost its last one, until a
+#: build makes it again. An executable ``after-tag`` or ``before-create`` runs at that moment.
 TOOL = r"""#!/bin/sh
 here=$(dirname "$0")
 printf '%s\n' "$1" >>"$here/calls"
@@ -40,11 +44,33 @@ if [ "$(head -n 1 "$here/broken")" = "$1" ]; then
     exit 1
 fi
 case "$1" in
-build) cat "$here/images/$(sed 's/^FROM //' "$4")/id" ;;
-tag) ;;
+build)
+    key=$(sed 's/^FROM //' "$4")
+    rm -f "$here/gone/$key"
+    cat "$here/images/$key/id" ;;
+tag)
+    touch "$here/tags/$3"
+    [ ! -x "$here/after-tag" ] || "$here/after-tag" ;;
+rmi) rm "$here/tags/$2" && touch "$here/gone/${2##*:}" ;;
+builder) ;;
 pull) mv "$here/remote/${2##*:}" "$here/images/" ;;
-image) cat "$here/images/${3##*:}/inspect.json" ;;
-create) printf '%.24s' "$6" >"$here/containers/$3" ;;
+image)
+    if [ "$2" = ls ]; then
+        ls "$here/tags"
+        exit
+    fi
+    if [ -e "$here/gone/${3##*:}" ]; then
+        echo "Error response from daemon: No such image: $3" >&2
+        exit 1
+    fi
+    cat "$here/images/${3##*:}/inspect.json" ;;
+create)
+    [ ! -x "$here/before-create" ] || "$here/before-create"
+    if [ -e "$here/gone/$(printf '%.24s' "$6")" ]; then
+        echo "Error response from daemon: No such image: sha256:$6" >&2
+        exit 1
+    fi
+    printf '%.24s' "$6" >"$here/containers/$3" ;;
 rm) rm -f "$here/containers/$3" ;;
 export)
     files=$here/images/$(cat "$here/containers/$2")/rootfs.tar
@@ -92,7 +118,7 @@ class Host:
 
     def __init__(self, root: Path) -> None:
         self.tool = root / "container-tool"
-        for name in ("images", "remote", "containers"):
+        for name in ("images", "remote", "containers", "tags", "gone"):
             (self.tool / name).mkdir(parents=True)
         (self.tool / "broken").touch()
         (self.tool / "docker").write_text(TOOL, encoding="utf-8")
@@ -252,6 +278,36 @@ class Host:
                 holder.stdin = None
             output, errors = holder.communicate(timeout=HANG_GUARD)
             assert holder.returncode == 0, output + errors
+
+    def placed_images(self) -> LocalImages:
+        """The local images as the executor of a job placed from this state directory has them."""
+        return LocalImages(
+            str(self.tool / "docker"),
+            self.state / "overflow-images",
+            pool="pool",
+            build_cache_limit=1,
+            say=lambda _line: None,
+        )
+
+    def end_placed_job_at(self, moment: str) -> None:
+        """Have a placed job end, and tidy in its own process, whenever the tool gets there."""
+        # An earlier placed job recorded the names that a tidy removes.
+        with self.placed_images().in_use():
+            pass
+        hook = self.tool / moment
+        tidy = [
+            sys.executable, "-m", "agcoord.overflow_local_images",
+            f"--tool={self.tool / 'docker'}", f"--directory={self.state / 'overflow-images'}",
+            "--pool=pool",
+        ]  # fmt: skip
+        hook.write_text(
+            f"#!/bin/sh\n{shlex.join(tidy)} && echo tidied >>{shlex.quote(str(self.tool))}/calls\n",
+            encoding="utf-8",
+        )
+        hook.chmod(0o755)
+
+    def tags(self) -> list[str]:
+        return sorted(path.name for path in (self.tool / "tags").iterdir())
 
     def gate_exports(self) -> None:
         os.mkfifo(self.tool / "gate")
@@ -1562,7 +1618,7 @@ def test_build_toolchain_applies_remaining_timeout_and_captures_stderr_on_tag(
         controlled.setattr(overflow_image.time, "monotonic", clock)
         controlled.setattr(overflow_image.subprocess, "run", run)
         with pytest.raises(subprocess.TimeoutExpired) as timed_out:
-            overflow_image.build_toolchain("docker", checkout, cfg, timeout=1.0)
+            overflow_image.build_toolchain("docker", checkout, cfg, ImagesInUse(), timeout=1.0)
     assert timed_out.value.cmd[1] == "tag"
     assert calls == [("build", 1.0), ("tag", 0.75)]
 
@@ -1576,7 +1632,7 @@ def test_build_toolchain_applies_remaining_timeout_and_captures_stderr_on_tag(
     )
     fail_tag.chmod(0o755)
     with pytest.raises(overflow_image.ExecutorError, match="daemon tag refused"):
-        overflow_image.build_toolchain(str(fail_tag), checkout, cfg, timeout=5.0)
+        overflow_image.build_toolchain(str(fail_tag), checkout, cfg, ImagesInUse(), timeout=5.0)
 
 
 def test_remove_maps_concurrent_eviction_to_image_unknown(host: Host):
@@ -1816,3 +1872,143 @@ def test_listed_copy_generation_check_does_not_follow_symlink(
     with pytest.raises(OSError) as error:
         image_store._listed_copy(path, image_id)
     assert error.value.errno in (errno.ENOTDIR, errno.ELOOP)
+
+
+# Placed jobs that tidy the container tool's images meanwhile
+
+
+@pytest.mark.parametrize("selected_by", ["option", "environment"])
+@pytest.mark.parametrize("moment", ["after-tag", "before-create"])
+def test_a_placed_job_that_ends_during_a_preparation_leaves_its_toolchain(
+    host: Host,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd,
+    moment: str,
+    selected_by: str,
+):
+    image_id = host.image("a")
+    host.end_placed_job_at(moment)
+    arguments = host.prepare_arguments()
+    if selected_by == "environment":
+        monkeypatch.setenv("AGCOORD_STATE_DIR", str(host.state))
+        arguments = arguments[2:]
+
+    status = cli.main(arguments)
+
+    output, errors = capfd.readouterr()
+    assert status == 0, errors
+    assert json.loads(output)["image"] == image_id
+    assert (host.calls("tidied"), host.calls("build"), host.calls("rmi")) == (1, 1, 0)
+    host.assert_complete(image_id)
+    # The preparation is over, so the next placed job to end removes the toolchain.
+    assert host.tags() == [f"agcoord-toolchain:{image_id[:24]}"]
+    host.placed_images().tidy()
+    assert host.tags() == []
+
+
+def test_a_placed_job_that_ends_while_a_land_resolves_its_image_leaves_the_toolchain(host: Host):
+    image_id = host.image("a")
+    host.end_placed_job_at("after-tag")
+    assert land._resolve_local_image_id(host.checkout, state_dir=host.state) == image_id
+    assert (host.calls("tidied"), host.calls("rmi")) == (1, 0)
+    host.placed_images().tidy()
+    assert host.tags() == []
+
+
+@contextlib.contextmanager
+def tidying(host: Host) -> Iterator[None]:
+    """Hold the images lock as a placed job does while it removes images."""
+    host.placed_images().directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(
+        host.placed_images().directory / "images.lock", os.O_RDWR | os.O_CREAT, 0o600
+    )
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def test_a_preparation_waits_for_a_tidy_before_it_builds_or_takes_a_store_lock(host: Host):
+    image_id = host.image("a")
+    host.prepared()
+    with tidying(host):
+        waiting = host.start_prepare()
+        wait_for_line(waiting, "waiting for another job to finish removing unused images")
+        assert host.calls("build") == 1
+        # Whoever waits for the images holds none of the locks that come after them.
+        for name in ("store", image_id):
+            lock = image_store.try_flock(host.store, name)
+            assert lock is not None
+            os.close(lock)
+    assert finish(waiting)["unpacked"] is False
+    assert host.calls("build") == 2
+
+
+def test_an_export_holds_up_neither_a_placed_job_nor_its_tidy(host: Host):
+    image_id = host.image("a")
+    host.gate_exports()
+    exporting = host.start_prepare()
+    host.wait_halfway()
+    # The exporter holds every lock of a preparation now, and stays until the gate opens.
+    assert image_store.try_flock(host.store, "store") is None
+    assert image_store.try_flock(host.store, image_id) is None
+
+    def refuse_to_wait() -> None:
+        raise AssertionError("a placed job waited for the export")
+
+    with host.placed_images().in_use(wait=refuse_to_wait):
+        pass
+    host.placed_images().tidy()
+    assert host.calls("rmi") == 0
+
+    host.open_gate()
+    assert finish(exporting)["unpacked"] is True
+
+
+def test_waiting_for_a_tidy_ends_after_fifteen_minutes(host: Host, clock: Clock, capfd):
+    host.image("a")
+    with tidying(host):
+        started = clock.now
+        assert cli.main(host.prepare_arguments()) == 125
+        assert 15 * 60 <= clock.now - started < 15 * 60 + 1
+        line = incident(capfd.readouterr().err)
+        assert "step wait failed" in line and "images.lock" in line
+
+        # A land that cannot resolve its image runs its gate instead.
+        errors = io.StringIO()
+        assert (
+            land._resolve_local_image_id(host.checkout, state_dir=host.state, err=errors) is None
+        )
+        assert "running gate instead" in errors.getvalue()
+    assert host.calls("build") == 0
+
+
+def test_a_toolchain_is_built_only_under_the_held_images_lock(host: Host):
+    image_id = host.image("a")
+    config = overflow_image.load_repository_config(host.checkout)
+    with pytest.raises(TypeError, match="in_use"):
+        overflow_image.build_toolchain("docker", host.checkout, config)
+    with host.placed_images().in_use() as in_use:
+        reference = overflow_image.build_toolchain("docker", host.checkout, config, in_use)
+    assert reference == f"agcoord-toolchain:{image_id[:24]}"
+    with pytest.raises(RuntimeError, match="already released"):
+        overflow_image.build_toolchain("docker", host.checkout, config, in_use)
+    assert host.calls("build") == 1
+
+
+def test_nothing_is_built_when_the_images_lock_cannot_be_opened(host: Host, clock: Clock, capfd):
+    host.image("a")
+    host.state.mkdir(mode=0o700)
+    (host.state / "overflow-images").write_text("not a directory", encoding="utf-8")
+    assert cli.main(host.prepare_arguments()) == 125
+    line = incident(capfd.readouterr().err)
+    assert "step wait failed" in line and "images.lock" in line
+    assert host.calls("build") == 0
+
+
+def test_the_first_preparation_creates_a_private_state_directory(host: Host):
+    host.image("a")
+    host.prepared()
+    assert stat.S_IMODE(host.state.stat().st_mode) == 0o700
