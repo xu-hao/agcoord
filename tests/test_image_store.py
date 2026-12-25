@@ -1614,11 +1614,14 @@ def test_build_toolchain_applies_remaining_timeout_and_captures_stderr_on_tag(
         assert command[1] == "tag"
         raise subprocess.TimeoutExpired(command, kwargs["timeout"])
 
-    with monkeypatch.context() as controlled:
+    images = LocalImages(
+        "docker", tmp_path / "overflow-images", pool="", build_cache_limit=1, say=print
+    )
+    with images.in_use() as in_use, monkeypatch.context() as controlled:
         controlled.setattr(overflow_image.time, "monotonic", clock)
         controlled.setattr(overflow_image.subprocess, "run", run)
         with pytest.raises(subprocess.TimeoutExpired) as timed_out:
-            overflow_image.build_toolchain("docker", checkout, cfg, ImagesInUse(), timeout=1.0)
+            overflow_image.build_toolchain("docker", checkout, cfg, in_use, timeout=1.0)
     assert timed_out.value.cmd[1] == "tag"
     assert calls == [("build", 1.0), ("tag", 0.75)]
 
@@ -1631,8 +1634,9 @@ def test_build_toolchain_applies_remaining_timeout_and_captures_stderr_on_tag(
         encoding="utf-8",
     )
     fail_tag.chmod(0o755)
-    with pytest.raises(overflow_image.ExecutorError, match="daemon tag refused"):
-        overflow_image.build_toolchain(str(fail_tag), checkout, cfg, ImagesInUse(), timeout=5.0)
+    with images.in_use() as in_use:
+        with pytest.raises(overflow_image.ExecutorError, match="daemon tag refused"):
+            overflow_image.build_toolchain(str(fail_tag), checkout, cfg, in_use, timeout=5.0)
 
 
 def test_remove_maps_concurrent_eviction_to_image_unknown(host: Host):
@@ -1990,6 +1994,12 @@ def test_a_toolchain_is_built_only_under_the_held_images_lock(host: Host):
     config = overflow_image.load_repository_config(host.checkout)
     with pytest.raises(TypeError, match="in_use"):
         overflow_image.build_toolchain("docker", host.checkout, config)
+    for forged in (None, SimpleNamespace(require_held=lambda: None)):
+        with pytest.raises(TypeError, match="LocalImages.in_use"):
+            overflow_image.build_toolchain("docker", host.checkout, config, forged)
+    with pytest.raises(TypeError, match="LocalImages.in_use"):
+        ImagesInUse()
+    assert host.calls("build") == 0
     with host.placed_images().in_use() as in_use:
         reference = overflow_image.build_toolchain("docker", host.checkout, config, in_use)
     assert reference == f"agcoord-toolchain:{image_id[:24]}"

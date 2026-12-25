@@ -7,11 +7,13 @@ versioning; dates use ISO 8601.
 
 - Fixed: a placed job that ends no longer deletes the toolchain image that a local-image job, a
   local-image land, or `agc image prepare` has just built and is about to unpack, which failed with
-  `export: … No such image` and, after three attempts, exit status `125`. They now hold the images
-  lock that placed jobs hold, from before the build until the export is over, and so does a land
-  that resolves its image for `--reuse-full`. Waiting for a placed job that is removing images is
-  bounded by the preparation's 15 minutes and reported as step `wait`. An overflow executor that
-  cannot open that lock now fails before it builds instead of building unprotected. See
+  `export: … No such image` and, after three attempts, exit status `125`. Local-image
+  jobs, including local-image gates, and `agc image prepare` now hold the images lock that placed
+  jobs hold, from before the build until the export is over. `agc land --reuse-full` with a local
+  image holds it only while it resolves the image's content ID. Waiting for a placed job that is
+  removing images is bounded at 15 minutes and reported as step `wait`. When that lock cannot be
+  opened, nothing is built unprotected: a preparation fails at step `wait`, `--reuse-full` runs the
+  gate instead, and an overflow executor, which used to build anyway, fails as not started. See
   [Images and build cache on this machine](docs/coordinator.md#images-and-build-cache-on-this-machine).
   #691 — A landing in the local image fails with "No such image" because a placed job's clean-up
   deletes the toolchain before its export.

@@ -1259,3 +1259,20 @@ def test_stopping_a_measured_ssh_executor_stops_and_removes_the_remote_container
         if process.poll() is None:
             process.kill()
         process.communicate()
+
+
+def test_a_job_whose_images_lock_cannot_be_opened_stops_before_it_builds(
+    destination: Destination,
+):
+    # A directory in the lock file's place cannot be opened for writing, not even by root.
+    lock = destination.broker_state / "overflow-images" / "images.lock"
+    lock.mkdir(parents=True)
+
+    completed = destination.run("true")
+
+    # Not started, so the job keeps its place in the queue.
+    assert completed.returncode == 123, completed.stderr
+    assert f"cannot hold {lock}" in completed.stderr
+    log = destination.state / "docker.log"
+    calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    assert [call for call in calls if json.loads(call)["argv"][0] in ("build", "run")] == []

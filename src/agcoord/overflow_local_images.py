@@ -28,8 +28,12 @@ before anything else is taken, or the image store's locks.  Nothing takes ``imag
 holds one of those, and a tidy, the only exclusive holder, never waits for it.
 
 Removal is never forced, so an image a container uses stays.  An image that stays, for that or any
-other reason, is tried again at every later tidy.  Nothing here fails a job: a failure is reported
-in the job's log, and the image stays until a later tidy removes it.
+other reason, is tried again at every later tidy.
+
+A job whose executor cannot open ``images.lock`` fails before anything is built, because nothing
+would protect its images.  Nothing else here fails a job: a :meth:`LocalImages.keep` or
+:meth:`LocalImages.tidy` that fails is reported in the job's log, and the images stay until a later
+tidy removes them.
 """
 
 from __future__ import annotations
@@ -86,10 +90,16 @@ def _name(reference: str) -> str:
     return name if separator and "/" not in tag else reference
 
 
+#: What only this module can pass, so that only :meth:`LocalImages.in_use` makes the proof below.
+_TOKEN = object()
+
+
 class ImagesInUse:
     """Proof that this process holds the images lock shared; :meth:`LocalImages.in_use` gives it."""
 
-    def __init__(self) -> None:
+    def __init__(self, token: object = None) -> None:
+        if token is not _TOKEN:
+            raise TypeError("only LocalImages.in_use() gives an ImagesInUse")
         self._held = True
 
     def require_held(self) -> None:
@@ -185,7 +195,7 @@ class LocalImages:
             from agcoord.overflow_image import ExecutorError
 
             raise ExecutorError(f"cannot hold {self.directory}/images.lock to keep local images")
-        held = ImagesInUse()
+        held = ImagesInUse(_TOKEN)
         try:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)

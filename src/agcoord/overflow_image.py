@@ -931,6 +931,8 @@ def build_toolchain(
     ``in_use`` is what :meth:`LocalImages.in_use` gives.  The image stays only while that lock is
     held, so the caller goes on holding it until it needs the image no more.
     """
+    if not isinstance(in_use, ImagesInUse):
+        raise TypeError(f"in_use must come from LocalImages.in_use(), not {in_use!r}")
     in_use.require_held()
     if config.image is not None:
         return config.image
