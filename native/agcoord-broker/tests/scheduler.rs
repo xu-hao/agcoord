@@ -19929,6 +19929,12 @@ if sys.argv[0] == '-c':
 }
 
 fn finished_command_case(mode: &str) {
+    finished_command_case_for(mode, "overflow-gcp-batch");
+}
+
+/// `executor_name` selects whether the broker asks the executor for its memory
+/// declaration: `overflow-gcp-batch` declares and measures, `overflow-gcp-run` never does.
+fn finished_command_case_for(mode: &str, executor_name: &str) {
     let mut fixture = LearnedClaimsFixture::new();
     let executor = fixture._directory.path().join("agc");
     let reported = fixture._directory.path().join("command-result");
@@ -19963,7 +19969,7 @@ while [ ! -e '{release}' ]; do {alive} || exit 125; sleep 0.02; done
         &mut fixture,
         json!([{
             "name":"collecting", "capacities":{"jobs":1,"cpu":2,"memory":16*GIB,"tmpfs":8*GIB,"tmpfs_inodes":128},
-            "executor":[executor,"overflow-gcp-batch"],"wait_threshold":0,"max_runtime":600
+            "executor":[executor,executor_name],"wait_threshold":0,"max_runtime":600
         }]),
         GIB,
     );
@@ -20010,6 +20016,21 @@ fn overflow_memory_finished_command_survives_collector_error() {
 #[test]
 fn overflow_memory_duplicate_running_cannot_replace_completion() {
     finished_command_case("duplicate");
+}
+// An executor that measures nothing (Cloud Run, or a Batch pool without the memory
+// declaration) still drains the job's output after the provider finished it, so its
+// `command-finished` report gives it the same collection grace and keeps its verdict.
+#[test]
+fn overflow_unmeasured_finished_command_survives_output_drain_past_runtime_bound() {
+    finished_command_case_for("expiry", "overflow-gcp-run");
+}
+#[test]
+fn overflow_unmeasured_finished_command_survives_collector_error() {
+    finished_command_case_for("error", "overflow-gcp-run");
+}
+#[test]
+fn overflow_unmeasured_duplicate_running_cannot_replace_completion() {
+    finished_command_case_for("duplicate", "overflow-gcp-run");
 }
 
 fn console_package_upgrade(safe: bool) {
