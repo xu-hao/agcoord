@@ -1495,6 +1495,7 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 require_capabilities=selected_capabilities,
                 runtimes=selected_runtimes,
                 gate_environment=repository_config.gate.environment,
+                host_preflight_command=repository_config.gate.host_preflight_command,
                 local_image=local_image,
                 max_runtime=max_runtime,
             )

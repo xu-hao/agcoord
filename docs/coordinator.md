@@ -818,8 +818,16 @@ on that signal at once, even during a wait of their own (between checks of a Goo
 or between the SSH executor's `running` reports) and even when it arrives just as the wait
 begins.
 
-Executors separate pre-start failures from post-start losses:
+Executors separate build-context failures, pre-start failures, and post-start losses:
 
+- **Exit status `122` (`EXIT_BUILD_CONTEXT_FAILED`):** writing the working tree's build context
+  failed before the remote command started—for example, a file in the working tree could not be
+  read, or a tracked file was missing for a run bound to an exact head. The job ends `interrupted`
+  at once with exit status `125` and `failure_reason=overflow-build-context-failed`, without
+  counting a pre-start failure against the pool or excluding the job from it; for a `land`
+  nothing is published and no gate verdict is claimed, while innocent batch followers return to
+  `queued`. A command that already reported `running` and then exited `122` keeps its own `failed`
+  verdict and exit status `122`.
 - **Exit status `123` (`EXIT_NOT_STARTED`):** nothing started remotely—for example, image build or
   push failed, registry or cloud authentication failed, job submission failed, the remote job
   ended before ever entering a running state, or the pool's `max_start_wait` stopped the executor
@@ -1287,7 +1295,17 @@ The built-in executors run a job from an image made of that toolchain plus the j
 one copied layer at `/workspace`, which is also the working directory. Nothing is compiled when
 the image is built. The source is the working tree's tracked files and untracked files not
 ignored by Git. Ignored untracked files are excluded, so keep local `.env` and credential
-files untracked and ignored; a tracked secret is still shipped. A job that needs excluded
+files untracked and ignored; a tracked secret is still shipped. An untracked file that
+disappears between listing and reading (such as a temporary `.merge_file_XXXXXX` written and
+deleted by Git during a concurrent merge-driver operation in the worktree) is omitted and the
+job runs with every other file. A tracked file that disappears between listing and reading is
+treated like one deleted before the listing: omitted for an ordinary working-tree `check`, while
+for a run bound to an exact head (`full`, `land`, or a `check` submitted with `head_sha`, where
+the broker passes `AGCOORD_OVERFLOW_HEAD`) the executor reports in one sentence which tracked
+file is missing and exits `122` (`EXIT_BUILD_CONTEXT_FAILED`). Any other error while reading or
+writing the build context (such as an unreadable file or non-regular special file) likewise exits
+`122` with a single-line diagnostic rather than a traceback, ending the row `interrupted` with
+exit status `125` and `failure_reason=overflow-build-context-failed`. A job that needs excluded
 files cannot overflow. A `full` or `land` runs from a clean exact head, so its image holds
 exactly that commit. Submodule contents are not included.
 
@@ -2689,6 +2707,7 @@ The only top-level tables are `gate` and `run`, and every key is optional.
 | --- | --- |
 | `[gate] command` | The gate for `agc full` and `agc land` when the command line gives none. A list is used as written. A string is split with Python's `shlex.split`; no shell interprets it, so pipes, `&&`, variables, and globs need an explicit `["bash", "-ec", "..."]`. It must name an executable. |
 | `[gate] docs_command` | The repository's documentation-only gate, in the same two forms. `agc` validates it and prints it from `agc repo-config` for people and tools that choose it; no `agc` submission selects it. |
+| `[gate] host_preflight_command` | Optional host-side pre-publish check for `agc land`, in the same two forms as `[gate] command`. Runs on the host gate checkout (with `.git` and host credentials) before `--reuse-full` substitution or the isolated `--local-image` / overflow / native gate command. Ignored by `agc full` and `agc run`. See [host-side land preflight hook](#host-side-land-preflight-hook). |
 | `[gate] environment` | The [declared gate environment](#declared-gate-environment): a list of variable names, the only ones a `full` or `land` gate on this machine receives from the submitter. Absent, a native gate receives the submitter's whole environment, whereas a local-image gate receives no submitter variables (`PATH`, `HOME`, and `AGCOORD_*` never enter a local image even when listed). |
 | `[run] environment` | Variable names a local-image check (`agc run` with `local_image = true` or `--local-image`) receives from the submitter. `PATH` and `HOME` always come from the image even if listed, and a submitter's `AGCOORD_*` never enters the image. Ignored for native `agc run`. |
 | `local_image` (`[gate]`, `[run]`) | `true` runs local jobs in the repository's unpacked `.agcoord/overflow.json` image unless `--no-local-image` is passed on the command line. `false` or absent keeps local runs native unless `--local-image` is passed. Independent of `no_overflow`. |
@@ -3211,10 +3230,10 @@ repository's recent gate-bearing `land` outcomes on that `repository_id`, newest
 submission (`sequence`) order: `status = 'passed'` rows, plus `status = 'failed'` rows whose
 `failure_reason` is a genuine gate or claim-limit failure (`gate-failed`, `memory-oom`,
 `runtime-exceeded`, or `overflow-runtime-exceeded`). Pre-gate merge/preflight refusals such as
-`merge-error`, `stale-main`, `head-changed`, `pr-not-ready`, and `avoided-commit`, post-gate
-`publish-failed` errors, and infrastructure/host failures such as `resource-enforcement-failed`,
-`gate-tree-setup-failed`, `gate-tree-checkout-missing`, `batch-leader-failed`, or `interrupted`
-rows are left out, so they neither count as failures nor break a clean streak.
+`merge-error`, `stale-main`, `head-changed`, `pr-not-ready`, `avoided-commit`, and
+`host-preflight-failed`, post-gate `publish-failed` errors, and infrastructure/host failures
+such as `resource-enforcement-failed`, `gate-tree-setup-failed`, `gate-tree-checkout-missing`,
+`batch-leader-failed`, or `interrupted` rows are left out, so they neither count as failures nor break a clean streak.
 
 With fewer than 4 gate-bearing outcomes, cold start uses $B = 4$ (clamped by
 `land_max_batch_size`). From 4 outcomes on, the coordinator estimates the failure rate over
@@ -3418,8 +3437,75 @@ A populated `batch` object records `leader_run_id`, `role`, `target_branch`, `ma
 `gate_exit_status`, `outcome`, `split`, `published_sha`, `started_at`, `finished_at`) across clean
 multi-PR gates, causal failure-attribution culprit evictions (`attributed-gate-failed`), recursive
 and deductive binary-split bisections (`bisected`, `deduced-bisected`, `deduced-gate-failed`),
+host-preflight failures (`host-preflight-failed`),
 merge-conflict drops, `--reuse-full` substitutions, stale-target or changed-head handbacks,
 publication failures, and cancellations.
+
+### Host-side land preflight hook
+
+When a repository runs land gates inside an isolated `--local-image` container or an overflow
+pool, the gate container intentionally receives neither `.git` nor host forge credentials. A
+repository that still needs mechanical host-side checks before publication—such as inspecting
+pull-request metadata on the forge, running `git diff --check`, or validating Git index and
+ignore invariants on the merged tip—can declare `[gate] host_preflight_command` in
+`agcoord.toml` (or `[tool.agcoord.gate]` in `pyproject.toml`), using the same string/argv form
+and repository trust model as `[gate] command` (or pass `host_preflight_command=` to
+`CoordinatorClient.submit_land`):
+
+```toml
+[gate]
+command = ["pytest", "-q"]
+host_preflight_command = ["python3", "scripts/check_land_hygiene.py"]
+local_image = true
+```
+
+Repositories that do not declare `host_preflight_command` see zero behavior change. The hook
+applies only to `agc land` (including when the command line supplies an explicit gate command);
+`agc run` and `agc full` ignore it. Submitting a `host_preflight_command` against an older
+broker that does not advertise support is refused before queueing as
+`broker-host-preflight-unsupported`.
+
+During `agc land`:
+
+- **Fail-fast host execution before the gate.** After Git/forge preflight prepares the exact
+  merged tip in the coordinator-owned gate tree, the land worker executes
+  `host_preflight_command` directly on the host gate checkout (`.git` intact) **before**
+  checking `--reuse-full` or starting the isolated `--local-image`, overflow, or native gate
+  command. The hook inherits the land worker's host environment and credentials, receives
+  `AGCOORD_RUN_ID`, `AGCOORD_RUN_KIND` (`land`), and `AGCOORD_STATE_DIR`, and omits
+  `AGCOORD_LAND_GATE_ENVIRONMENT` and `AGCOORD_OVERFLOW_*`. The hook must treat the gate tree
+  as read-only—never modifying tracked files or leaving untracked outputs behind (write any
+  temporary files under `$TMPDIR`). The isolated `--local-image` or
+  overflow gate container still receives neither `.git` nor host credentials.
+- **Always executed on `--reuse-full`.** Even when a passing `full` receipt covers the exact
+  head, `host_preflight_command` runs on the host checkout before publication so pull-request
+  metadata changes made between `agc full` and `agc land` cannot bypass verification.
+- **Verdict and isolation from infrastructure/claim accounting.** A non-zero exit stops the
+  slice before running the gate command or publishing, logs the hook's output and exit status,
+  and ends the failed PR with `status = "failed"`, `failure_reason = "host-preflight-failed"`,
+  and the hook's exit status. Because the isolated container or overflow executor was never
+  invoked, a hook exit status (including `123` or `125`) never triggers `local-image-unavailable`
+  or overflow pool circuit-breaking/requeueing, never records a misleading sample in learned
+  memory claims, and is excluded from the adaptive land-batch failure window alongside other
+  pre-gate refusals.
+- **Cross-worktree batching, `batch_slice`, bisection, and attribution.** Queued lands batch
+  across worktrees whenever their normalized `host_preflight_command` matches (leading `./`
+  stripped, or both absent); mismatched requests stay queued with `not_batched` set to
+  `host preflight command differs`. Before invoking the hook on any batch slice, the leader
+  publishes `batch_slice` (`gating_head_sha` and `members`), so the hook can inspect the active
+  slice via `agc show --json "$AGCOORD_RUN_ID"` and prove admission with `agc verify-admission`.
+  For multi-PR slices (`k >= 2`), the leader provides a dedicated `AGCOORD_BATCH_ATTRIBUTION_FILE`
+  (separate from and cleaned up before the subsequent gate command's file). If the hook fails
+  and writes a valid `agcoord-failure-attribution-v1` receipt that uniquely blames a strict
+  subset of PRs, those culprits are evicted immediately as `host-preflight-failed` (recording
+  `attributed-gate-failed` in batch history) and the unaffected PRs continue without paying
+  container gate time for the bad PR. Without attribution, the batch bisects normally into
+  smaller slices without deductive tree skipping so each slice's live metadata and checkout are
+  checked directly.
+  A leader rejected by the hook keeps `host-preflight-failed` and the hook's exit status even
+  if a later follower-only slice gets no verdict from the gate (`122`, `123`, or `125`).
+  Followers still unjudged when that leader exits are queued again; they never inherit its
+  verdict.
 
 ### Reusing a full receipt as the land gate
 
@@ -3463,7 +3549,9 @@ Land coordinator: gate reused from full-abc123def456; that receipt already gated
 On a miss nothing changes and the gate runs. Without the flag the coordinator is never asked.
 
 What reuse preserves, because each happens at land time regardless of where the verdict came
-from: preflight validates the target inside the barrier; publication is one atomic
+from: preflight validates the target inside the barrier; any declared
+[`[gate] host_preflight_command`](#host-side-land-preflight-hook) still runs on the host
+checkout before publication; publication is one atomic
 compare-and-swap on both refs; the barrier still serializes landings in the repository; and the
 avoided-commit check still re-reads the target. **A moved target cannot reuse a green result**,
 and not by policy: synchronizing an advanced target creates a merge commit, which changes the
