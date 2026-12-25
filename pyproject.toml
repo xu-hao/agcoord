@@ -201,6 +201,7 @@ inputs = [
 "tests/test_install_rust_toolchain.py" = { bundles = ["repository"] }
 "tests/test_land.py" = { bundles = ["broker"] }
 "tests/test_land_batch.py" = { bundles = ["broker"] }
+"tests/test_large_queue.py" = { bundles = ["broker"] }
 "tests/test_leases.py" = { bundles = ["broker"] }
 "tests/test_log_text.py" = { bundles = ["broker"] }
 "tests/test_merge.py" = { bundles = ["broker"] }

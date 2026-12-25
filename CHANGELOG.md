@@ -23,6 +23,14 @@ versioning; dates use ISO 8601.
   #692 — A promoted land still waits for hours behind older checks, because it may not stop them
   and nothing is held for it.
 
+- Fixed: `agc list`, `agc --json list`, and `agc tui` no longer fail with `returned oversized
+  output` when many runs are queued. The client now reads the snapshot through a broker subprocess
+  with no size limit, so every row and field is returned, and it no longer computes an oversized
+  answer twice or holds up the broker's scheduling thread while doing so. The broker also does less
+  repeated work for each queued row. See
+  [observation and cancellation](docs/coordinator.md#observation-and-cancellation).
+  #689 — `agc list` and `agc tui` fail with `oversized output` when a few hundred runs are queued.
+
 - Fixed: a placed job that ends no longer deletes the toolchain image that a local-image job, a
   local-image land, or `agc image prepare` has just built and is about to unpack, which failed with
   `export: … No such image` and, after three attempts, exit status `125`. Local-image
