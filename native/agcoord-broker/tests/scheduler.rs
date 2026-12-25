@@ -91,7 +91,7 @@ impl RunningBroker {
             .arg("--state-dir")
             .arg(state_dir)
             .arg("--idle-timeout")
-            .arg("30");
+            .arg(HANG_GUARD.as_secs().to_string());
         for (name, units) in capacities {
             command.arg("--capacity").arg(format!("{name}={units}"));
         }
@@ -234,7 +234,12 @@ fn start_crashing_broker_with_capacities(
         command.arg("--capacity").arg(format!("{name}={units}"));
     }
     let mut child = command
-        .args(["--idle-timeout", "30", "--crash-after", crash_after])
+        .args([
+            "--idle-timeout",
+            &HANG_GUARD.as_secs().to_string(),
+            "--crash-after",
+            crash_after,
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -253,13 +258,12 @@ fn start_crashing_broker_with_capacities(
     }
 }
 
-/// Whether the broker `pid` has started on `state_dir` and published itself in its snapshot.
+/// Whether the broker `pid` has started on `state_dir` and published itself as serving.
 ///
-/// The snapshot is read only once the broker's socket accepts a connection. The broker binds
-/// that socket after it has created, migrated and opened its spool, so no read of the spool
-/// here can overlap that startup. Reading a spool its broker is still creating would: under a
-/// short `database_timeout`, a read the host deschedules for longer than that bound refuses
-/// the broker's startup with `broker-database-busy`.
+/// The snapshot is read only once the broker's socket accepts a connection, and `snapshot`
+/// checks `broker.owner` before opening SQLite and refuses `phase=starting`. The broker binds
+/// its socket after it has created, migrated and opened its spool, so no read of the spool
+/// here can overlap that startup or return before `phase=serving` is atomically published.
 fn serves(state_dir: &Path, pid: u32) -> bool {
     connect_broker_socket(state_dir).is_ok()
         && snapshot(state_dir).is_some_and(|value| value["broker_pid"] == json!(pid))
@@ -2381,6 +2385,85 @@ fn inspect_reports_the_spool_generation_and_its_owner_without_requiring_one() {
     assert_eq!(idle["protocol"], 5);
     assert_eq!(idle["owner"], Value::Null);
     assert_eq!(idle["maintenance"], Value::Null);
+}
+
+#[test]
+fn starting_owner_refuses_ordinary_commands_and_readiness_until_serving_is_published() {
+    // A broker binds its socket before replacing `phase=starting` with `phase=serving`. While
+    // that final publication is still in flight on disk, readiness checks and ordinary commands
+    // must still see `broker-starting` rather than treating the bound socket as serving.
+    let temporary = TestDirectory::new("starting-readiness");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+
+    let child = Command::new(BROKER)
+        .args([
+            "serve",
+            "--state-dir",
+            state_argument(&state),
+            "--idle-timeout",
+            "120",
+            "--capacity",
+            "jobs=1",
+            "--stop-after",
+            "socket-bind",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start paused native broker");
+    let pid = child.id();
+    let mut pending = RunningBroker { child: Some(child) };
+    wait_for(|| {
+        process_state(u64::from(pid)).as_deref() == Some("T")
+            && connect_broker_socket(&state).is_ok()
+    });
+
+    let starting = json_output(&[
+        "inspect",
+        "--state-dir",
+        state_argument(&state),
+        "--include-starting",
+    ]);
+    assert_eq!(starting["owner"]["pid"], json!(pid));
+    assert_eq!(starting["owner"]["phase"], "starting");
+
+    for refused in [
+        run(&["inspect", "--state-dir", state_argument(&state)]),
+        run(&["snapshot", "--state-dir", state_argument(&state)]),
+        submit(
+            &state,
+            &Submission {
+                run_id: "check-before-serving",
+                kind: "check",
+                repository: "repo-starting",
+                checkout: &checkout,
+                command: vec!["/bin/true".to_owned()],
+                gate_run_id: None,
+            },
+        ),
+    ] {
+        assert!(
+            !refused.status.success(),
+            "command accepted a starting owner: stdout={} stderr={}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr),
+        );
+        let payload: Value = serde_json::from_slice(&refused.stderr).unwrap();
+        assert_eq!(payload["code"], "broker-starting", "{payload}");
+    }
+    assert!(
+        !serves(&state, pid),
+        "readiness predicate returned true before phase=serving was published"
+    );
+
+    signal_process(pid, "-CONT");
+    let mut broker = RunningBroker::wait_until_ready(&state, pending.child.take().unwrap());
+    let served = json_output(&["inspect", "--state-dir", state_argument(&state)]);
+    assert_eq!(served["owner"]["pid"], json!(pid));
+    assert_eq!(served["owner"]["phase"], "serving");
+    assert!(broker.terminate().success());
 }
 
 #[test]

@@ -43,10 +43,13 @@ A test's outcome must not depend on how much real time passes between two of its
 because a saturated host can stretch any of them:
 
 - Both suites wait for a broker they start to serve only once its socket accepts a
-  connection. The broker binds the socket after it has created and opened its spool, so the
-  wait never reads a spool its broker is still creating. Such a read could refuse the start of
-  a broker given a short `database_timeout`, because the host can stop the read for longer
-  than that bound. The wait ends only at the suite's hang guard (`HANG_GUARD`).
+  connection and its snapshot reports that serving owner. The broker binds the socket after it
+  has created and opened its spool, and `snapshot` checks the owner record before opening
+  SQLite and refuses `phase=starting`, so the wait neither reads a spool its broker is still
+  creating nor returns before `phase=serving` is published. Such an overlapping read could
+  refuse the start of a broker given a short `database_timeout`, because the host can stop the
+  read for longer than that bound. Readiness and worker or drain waits end only at the suite's
+  hang guard (`HANG_GUARD`).
 - The overflow clock that debug brokers read is real time plus the offset a test writes, so
   it keeps moving after the test sets it. A test that sets it short of a bound, to show the
   bound is not reached yet, leaves `CLOCK_MARGIN`, one hang guard, between the clock and the

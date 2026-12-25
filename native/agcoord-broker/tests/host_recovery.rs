@@ -86,7 +86,7 @@ impl Fixture {
                     "--capacity",
                     "cpu=1",
                     "--idle-timeout",
-                    "30",
+                    "120",
                 ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())

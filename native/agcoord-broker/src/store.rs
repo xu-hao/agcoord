@@ -2360,6 +2360,10 @@ fn parse_capacities(value: &str) -> Result<BTreeMap<String, u64>> {
 }
 
 pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
+    owner_info_with_phase(paths, false)
+}
+
+fn owner_info_with_phase(paths: &Paths, include_starting: bool) -> Result<OwnerInfo> {
     let fields = live_owner_metadata(&paths.state_dir)?.ok_or_else(|| {
         AppError::new(
             "broker-not-running",
@@ -2465,7 +2469,7 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
                 )
             })
     };
-    Ok(OwnerInfo {
+    let owner = OwnerInfo {
         pid,
         implementation: identity("implementation")?,
         version: identity("version")?,
@@ -2481,7 +2485,17 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
         overflow_pools,
         queue_promotion,
         host_preflight,
-    })
+    };
+    if owner.phase == "starting" && !include_starting {
+        return Err(AppError::new(
+            "broker-starting",
+            format!(
+                "native broker {} ({}) is starting; phase=starting; retry shortly",
+                owner.version, owner.build
+            ),
+        ));
+    }
+    Ok(owner)
 }
 
 /// Answer what a client needs to know about a spool without letting it read the spool.
@@ -2492,7 +2506,7 @@ pub fn owner_info(paths: &Paths) -> Result<OwnerInfo> {
 pub fn inspect(paths: &Paths, include_starting: bool) -> Result<Value> {
     // Inspect the owner first: startup may be migrating a large spool, or may not
     // even have created it yet. Its identity and phase do not require opening SQLite.
-    let owner = match owner_info(paths) {
+    let owner = match owner_info_with_phase(paths, include_starting) {
         Ok(owner) => Some(owner),
         Err(error) if error.code == "broker-not-running" => None,
         Err(error) => return Err(error),
@@ -2523,16 +2537,6 @@ pub fn inspect(paths: &Paths, include_starting: bool) -> Result<Value> {
         .as_ref()
         .is_some_and(|owner| owner.phase == "starting")
     {
-        if !include_starting {
-            let owner = owner.as_ref().expect("starting owner");
-            return Err(AppError::new(
-                "broker-starting",
-                format!(
-                    "native broker {} ({}) is starting; phase=starting; retry shortly",
-                    owner.version, owner.build
-                ),
-            ));
-        }
         return Ok(
             json!({"protocol": PROTOCOL, "owner": owner_value, "maintenance": null, "live": null}),
         );
@@ -3761,15 +3765,22 @@ fn load_recent_terminal_runs(
 }
 
 pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
+    // Refuse a starting or malformed live owner before opening SQLite, so snapshot polls
+    // neither contend with startup migrations nor report a starting broker as serving.
+    match owner_info(paths) {
+        Ok(_) => {}
+        Err(error) if error.code == "broker-not-running" => {}
+        Err(error) => return Err(error),
+    }
     let connection = open_protocol5(paths)?;
     connection
         .execute_batch("BEGIN")
         .map_err(map_database_error)?;
     let maintenance = maintenance_record(&connection)?;
-    let owner = if live_owner_metadata(&paths.state_dir)?.is_some() {
-        Some(owner_info(paths)?)
-    } else {
-        None
+    let owner = match owner_info(paths) {
+        Ok(owner) => Some(owner),
+        Err(error) if error.code == "broker-not-running" => None,
+        Err(error) => return Err(error),
     };
     if owner.is_none() && maintenance.is_none() {
         return Err(AppError::new(
@@ -4042,9 +4053,11 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
         .iter()
         .position(|candidate| candidate.run_id == run.run_id)
         .map(|index| index + 1);
-    let live_owner = live_owner_metadata(&paths.state_dir)?
-        .map(|_| owner_info(paths))
-        .transpose()?;
+    let live_owner = match owner_info_with_phase(paths, true) {
+        Ok(owner) => Some(owner),
+        Err(error) if error.code == "broker-not-running" => None,
+        Err(error) => return Err(error),
+    };
     let overflow_pools = match &live_owner {
         Some(owner) => owner.overflow_pools.clone(),
         None => crate::overflow::load_pools(&paths.state_dir)?,
@@ -6017,12 +6030,17 @@ pub fn clear(paths: &Paths) -> Result<Value> {
 pub fn reset_pool(paths: &Paths, pool_name: &str) -> Result<Value> {
     let selected = pool_name.trim();
     validate_identifier(selected, "overflow pool name")?;
+    match owner_info(paths) {
+        Ok(_) => {}
+        Err(error) if error.code == "broker-not-running" => {}
+        Err(error) => return Err(error),
+    }
     let connection = open_protocol5(paths)?;
     let maintenance = maintenance_record(&connection)?;
-    let owner = if live_owner_metadata(&paths.state_dir)?.is_some() {
-        Some(owner_info(paths)?)
-    } else {
-        None
+    let owner = match owner_info(paths) {
+        Ok(owner) => Some(owner),
+        Err(error) if error.code == "broker-not-running" => None,
+        Err(error) => return Err(error),
     };
     if owner.is_none() && maintenance.is_none() {
         return Err(AppError::new(

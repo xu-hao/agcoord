@@ -56,8 +56,9 @@ commands against the private state directory, never by reading or writing `queue
 
 The exclusion file stays at the same inode. The broker publishes a complete `broker.owner`
 record by atomic rename, with a process start token and a `starting` or `serving` phase.
-Ordinary inspection refuses startup; clients that understand it explicitly request the
-starting identity and validate it before retrying. See the [host startup ownership wait](native_host.md#startup-ownership-wait).
+Ordinary commands and inspection refuse startup with `broker-starting`; clients that understand
+it explicitly request the starting identity (`inspect --include-starting`) and validate it
+before retrying. See the [host startup ownership wait](native_host.md#startup-ownership-wait).
 
 Native startup retries acquisition for at most 250 milliseconds so a short ownership probe
 cannot make the selected broker abandon startup. A lock held through that bounded interval is
@@ -587,7 +588,7 @@ The scheduler/state implementation freezes these refusal families:
 | Family | Stable codes |
 | --- | --- |
 | Command and configuration | `broker-command-invalid`, `broker-config-invalid`, `broker-wait-invalid`, `broker-wait-abandoned` |
-| State and ownership | `broker-state-invalid`, `broker-state-missing`, `broker-already-owned`, `broker-not-running`, `broker-owner-lock-unavailable`, `broker-owner-metadata-invalid` |
+| State and ownership | `broker-state-invalid`, `broker-state-missing`, `broker-already-owned`, `broker-not-running`, `broker-starting`, `broker-owner-lock-unavailable`, `broker-owner-metadata-invalid` |
 | Protocol and storage | `broker-protocol-mismatch`, `broker-protocol-unsupported`, `broker-schema-invalid`, `broker-row-invalid`, `broker-wal-unavailable`, `broker-database-busy`, `broker-database-error` |
 | Submission and admission | `broker-submission-invalid`, `broker-run-exists`, `broker-run-unknown`, `broker-run-terminal`, `broker-resource-unavailable`, `broker-active-state-invalid` |
 | Gate and land authority | `broker-gate-required`, `broker-gate-mismatch`, `stale-gate-verdict`, `broker-land-phase-invalid`, `broker-land-identity-mismatch`, `broker-land-cancelled`, `broker-publication-authoritative` |

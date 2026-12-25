@@ -103,6 +103,11 @@ versioning; dates use ISO 8601.
   [repository opt-in and the job image](docs/coordinator.md#repository-opt-in-and-the-job-image).
   #670 — Keep a remote check alive when a temporary file disappears while its build context is
   written.
+- Fixed: native broker commands that require a serving owner (`snapshot`, `submit`, and live
+  mutations and worker callbacks) now refuse a `phase=starting` owner record with
+  `broker-starting` before opening SQLite, matching ordinary `inspect`, so callers cannot treat
+  a newly bound socket as serving before `phase=serving` is published.
+  #669 — Refuse ordinary broker commands until `phase=serving` is published.
 
 ## 0.20.0 — 2026-12-24
 

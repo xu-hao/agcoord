@@ -527,7 +527,10 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
                     return Err(AppError::usage("unknown option: --stop-after"));
                 }
                 let point = option_value(arguments, &mut index, "--stop-after")?;
-                if !matches!(point.as_str(), "preemption-request" | "finish-commit") {
+                if !matches!(
+                    point.as_str(),
+                    "socket-bind" | "preemption-request" | "finish-commit"
+                ) {
                     return Err(AppError::usage("unknown broker stop point"));
                 }
                 stop_after = Some(point);

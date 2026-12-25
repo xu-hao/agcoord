@@ -46,7 +46,11 @@ def test_public_checker_lists_both_implementation_selector_sets():
     assert completed.returncode == 0, completed.stderr
     selectors = json.loads(completed.stdout)
     assert set(selectors) == {"rust_native"}
-    assert len(selectors["rust_native"]) == 147
+    assert len(selectors["rust_native"]) == 148
+    assert (
+        "scheduler::starting_owner_refuses_ordinary_commands_and_readiness_until_serving_is_published"
+        in selectors["rust_native"]
+    )
     assert (
         "scheduler::learned_claims_land_waits_for_a_fresh_measurement_before_publication"
         in selectors["rust_native"]
