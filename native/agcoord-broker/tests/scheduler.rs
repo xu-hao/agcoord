@@ -21865,13 +21865,18 @@ fn promoted_rows_of_every_kind_dispatch_ahead_of_older_queued_rows() {
     let order = temporary.path().join("order");
     let _releases = ReleaseFiles(vec![release.clone()]);
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
-    submit_check(
-        &state,
-        &checkout,
-        "anchor",
-        "repo-anchor",
-        blocking_command(&entered, &release, None),
-        &[],
+    // An exempt check holds the single slot while the test inspects queued promotion order.
+    let anchor = Submission {
+        run_id: "anchor",
+        kind: "check",
+        repository: "repo-anchor",
+        checkout: &checkout,
+        command: blocking_command(&entered, &release, None),
+        gate_run_id: None,
+    };
+    assert_submitted(
+        &anchor,
+        submit_with_environment(&state, &anchor, &[("_AGCOORD_NO_PREEMPT", "1")]),
     );
     wait_for(|| entered.exists());
     for (run_id, kind) in [
@@ -22052,13 +22057,17 @@ fn promotion_refuses_rows_that_are_not_queued_and_owners_without_support() {
         submit_check(&state, &checkout, run_id, "repo-a", command, &[]);
         wait_status(&state, run_id, run_id.strip_prefix("check-").unwrap());
     }
-    submit_check(
-        &state,
-        &checkout,
-        "check-running",
-        "repo-a",
-        blocking_command(&entered, &release, None),
-        &[],
+    let running = Submission {
+        run_id: "check-running",
+        kind: "check",
+        repository: "repo-a",
+        checkout: &checkout,
+        command: blocking_command(&entered, &release, None),
+        gate_run_id: None,
+    };
+    assert_submitted(
+        &running,
+        submit_with_environment(&state, &running, &[("_AGCOORD_NO_PREEMPT", "1")]),
     );
     wait_for(|| entered.exists());
     for run_id in ["check-cancelled", "check-queued"] {
@@ -22278,7 +22287,27 @@ fn a_check_promoted_ahead_of_a_starving_row_is_not_preempted_for_it() {
         );
     };
     for name in ["one", "two"] {
-        check(name, 1);
+        let holder = Submission {
+            run_id: &format!("check-{name}"),
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: attempt_command(
+                &path(&format!("{name}-starts")),
+                &path(&format!("{name}-release")),
+            ),
+            gate_run_id: None,
+        };
+        assert_submitted(
+            &holder,
+            submit_in_worktree(
+                &state,
+                &holder,
+                &[("cpu", 1)],
+                &[("_AGCOORD_NO_PREEMPT", "1")],
+                None,
+            ),
+        );
         wait_status(&state, &format!("check-{name}"), "running");
     }
     check("starving", 2);
@@ -22312,6 +22341,738 @@ fn a_check_promoted_ahead_of_a_starving_row_is_not_preempted_for_it() {
 }
 
 #[test]
+fn a_promoted_land_preempts_older_checks_and_requeues_them_at_their_places() {
+    let temporary = TestDirectory::new("promote-land-preempts-older");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    write_broker_config(&state, json!({"preempt_after": 3600}));
+    let mut broker = RunningBroker::start(&state, &[("jobs", 16), ("cpu", 24)]);
+    let path = |name: &str| temporary.path().join(name);
+    let names = [
+        "check-1", "check-2", "check-3", "check-4", "check-5", "land",
+    ];
+    let _releases = ReleaseFiles(
+        names
+            .iter()
+            .map(|name| path(&format!("{name}-release")))
+            .collect(),
+    );
+    let submit = |name: &str| {
+        submit_check(
+            &state,
+            &checkout,
+            name,
+            "repo-a",
+            attempt_command(
+                &path(&format!("{name}-starts")),
+                &path(&format!("{name}-release")),
+            ),
+            &[("cpu", 8)],
+        );
+    };
+
+    // Three older 8-CPU checks run on the 24-CPU host, with distinct start times.
+    let mut admitted = std::collections::BTreeMap::new();
+    for name in ["check-1", "check-2", "check-3"] {
+        submit(name);
+        let running = wait_status(&state, name, "running");
+        admitted.insert(name, running);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        admitted["check-1"]["started_at"].as_str().unwrap()
+            < admitted["check-2"]["started_at"].as_str().unwrap()
+    );
+    assert!(
+        admitted["check-2"]["started_at"].as_str().unwrap()
+            < admitted["check-3"]["started_at"].as_str().unwrap()
+    );
+    // More older 8-CPU checks are queued behind them.
+    for name in ["check-4", "check-5"] {
+        submit(name);
+        assert_eq!(status(&state, name)["blocked_by"], json!(["resource:cpu"]));
+    }
+
+    // A newer 16-CPU land is submitted and promoted.
+    submit_ok_in_worktree(
+        &state,
+        &Submission {
+            run_id: "land-promoted",
+            kind: "land",
+            repository: "repo-b",
+            checkout: &checkout,
+            command: attempt_command(&path("land-starts"), &path("land-release")),
+            gate_run_id: None,
+        },
+        &[("cpu", 16)],
+        Some("worktree-land"),
+    );
+    assert_eq!(
+        status(&state, "land-promoted")["blocked_by"],
+        json!(["resource:cpu"])
+    );
+    promote(&state, "land-promoted");
+
+    // The promoted land preempts the two youngest older checks immediately and starts.
+    wait_for(|| attempts_started(&path("land-starts")) == 1);
+    let spared = status(&state, "check-1");
+    assert_eq!(spared["status"], "running");
+    assert_eq!(spared["cancel_requested"], false);
+    assert_eq!(spared["attempts"], 1);
+    for name in ["check-2", "check-3"] {
+        let requeued = status(&state, name);
+        assert_eq!(requeued["status"], "queued");
+        assert_eq!(requeued["attempts"], 2);
+        assert_eq!(requeued["preempted_by"], "land-promoted");
+        assert_eq!(requeued["sequence"], admitted[name]["sequence"]);
+        assert_eq!(requeued["created_at"], admitted[name]["created_at"]);
+    }
+    // The two stopped checks returned to their original places ahead of check-4 and check-5.
+    assert_eq!(
+        queued_ids(&state),
+        vec![
+            "check-2".to_owned(),
+            "check-3".to_owned(),
+            "check-4".to_owned(),
+            "check-5".to_owned(),
+        ]
+    );
+
+    // Once the land passes, the two stopped checks take the freed slots first and pass on
+    // their second attempts, followed by the remaining queued checks.
+    fs::write(path("land-release"), "release").unwrap();
+    wait_status(&state, "land-promoted", "passed");
+    wait_for(|| attempts_started(&path("check-2-starts")) == 2);
+    wait_for(|| attempts_started(&path("check-3-starts")) == 2);
+    assert_eq!(status(&state, "check-4")["status"], "queued");
+    assert_eq!(status(&state, "check-5")["status"], "queued");
+
+    for name in ["check-1", "check-2", "check-3", "check-4", "check-5"] {
+        fs::write(path(&format!("{name}-release")), "release").unwrap();
+    }
+    assert_eq!(wait_status(&state, "check-1", "passed")["attempts"], 1);
+    assert_eq!(wait_status(&state, "check-2", "passed")["attempts"], 2);
+    assert_eq!(wait_status(&state, "check-3", "passed")["attempts"], 2);
+    assert_eq!(wait_status(&state, "check-4", "passed")["attempts"], 1);
+    assert_eq!(wait_status(&state, "check-5", "passed")["attempts"], 1);
+    assert_eq!(
+        snapshot(&state).unwrap()["allocations"],
+        json!({"cpu": 0, "jobs": 0})
+    );
+    assert!(retained_environments(&state).is_empty());
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn an_unpromoted_land_does_not_preempt_older_checks_on_the_same_queue() {
+    let temporary = TestDirectory::new("unpromoted-land-waits-for-older");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    write_broker_config(&state, json!({"preempt_after": 0}));
+    let mut broker = RunningBroker::start(&state, &[("jobs", 16), ("cpu", 24), ("gpu", 1)]);
+    let path = |name: &str| temporary.path().join(name);
+    let names = [
+        "check-1", "check-2", "check-3", "check-4", "check-5", "land",
+    ];
+    let _releases = ReleaseFiles(
+        names
+            .iter()
+            .map(|name| path(&format!("{name}-release")))
+            .collect(),
+    );
+    let submit = |name: &str| {
+        submit_check(
+            &state,
+            &checkout,
+            name,
+            "repo-a",
+            attempt_command(
+                &path(&format!("{name}-starts")),
+                &path(&format!("{name}-release")),
+            ),
+            &[("cpu", 8)],
+        );
+    };
+
+    for name in ["check-1", "check-2", "check-3"] {
+        submit(name);
+        wait_status(&state, name, "running");
+    }
+    for name in ["check-4", "check-5"] {
+        submit(name);
+        assert_eq!(status(&state, name)["blocked_by"], json!(["resource:cpu"]));
+    }
+    submit_ok_in_worktree(
+        &state,
+        &Submission {
+            run_id: "land-unpromoted",
+            kind: "land",
+            repository: "repo-b",
+            checkout: &checkout,
+            command: attempt_command(&path("land-starts"), &path("land-release")),
+            gate_run_id: None,
+        },
+        &[("cpu", 16)],
+        Some("worktree-land"),
+    );
+
+    // Without a promotion, releasing one 8-CPU check admits the next older 8-CPU check and
+    // never preempts older running checks for the newer land.
+    fs::write(path("check-1-release"), "release").unwrap();
+    wait_status(&state, "check-1", "passed");
+    wait_status(&state, "check-4", "running");
+    submit_check(
+        &state,
+        &checkout,
+        "check-probe",
+        "repo-c",
+        touch_command(&path("probe")),
+        &[("gpu", 1)],
+    );
+    wait_status(&state, "check-probe", "passed");
+    assert_eq!(status(&state, "land-unpromoted")["status"], "queued");
+    assert_eq!(
+        status(&state, "land-unpromoted")["blocked_by"],
+        json!(["resource:cpu"])
+    );
+    for name in ["check-2", "check-3", "check-4"] {
+        let running = status(&state, name);
+        assert_eq!(running["status"], "running");
+        assert_eq!(running["cancel_requested"], false);
+        assert_eq!(running["attempts"], 1);
+    }
+
+    for name in ["check-2", "check-3", "check-4", "check-5"] {
+        fs::write(path(&format!("{name}-release")), "release").unwrap();
+    }
+    for name in ["check-2", "check-3", "check-4", "check-5"] {
+        assert_eq!(wait_status(&state, name, "passed")["attempts"], 1);
+    }
+    wait_for(|| attempts_started(&path("land-starts")) == 1);
+    fs::write(path("land-release"), "release").unwrap();
+    wait_status(&state, "land-unpromoted", "passed");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_promoted_run_never_preempts_exempt_or_earlier_promoted_work() {
+    // Part 1: exempt kinds (full, land), --no-preempt checks, and earlier-promoted checks are
+    // never stopped even for a promoted land, and capacity is not held back while it waits.
+    for blocker_case in ["full", "land", "no-preempt", "earlier-promoted"] {
+        let temporary = TestDirectory::new(&format!("promote-exempt-{blocker_case}"));
+        let state = temporary.path().join("state");
+        let checkout = temporary.path().join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        write_broker_config(&state, json!({"preempt_after": 0}));
+        let mut broker = RunningBroker::start(&state, &[("jobs", 8), ("cpu", 4)]);
+        let path = |name: &str| temporary.path().join(name);
+        let _releases = ReleaseFiles(vec![
+            path("hold-release"),
+            path("blocker-release"),
+            path("land-release"),
+        ]);
+
+        if blocker_case == "earlier-promoted" {
+            // Hold all CPUs briefly with a non-preemptible check so the earlier-promoted check
+            // can be promoted while queued without preempting the holder.
+            let hold = Submission {
+                run_id: "check-hold",
+                kind: "check",
+                repository: "repo-a",
+                checkout: &checkout,
+                command: attempt_command(&path("hold-starts"), &path("hold-release")),
+                gate_run_id: None,
+            };
+            assert_submitted(
+                &hold,
+                submit_in_worktree(
+                    &state,
+                    &hold,
+                    &[("cpu", 4)],
+                    &[("_AGCOORD_NO_PREEMPT", "1")],
+                    None,
+                ),
+            );
+            wait_status(&state, "check-hold", "running");
+            submit_check(
+                &state,
+                &checkout,
+                "blocker",
+                "repo-a",
+                attempt_command(&path("blocker-starts"), &path("blocker-release")),
+                &[("cpu", 2)],
+            );
+            promote(&state, "blocker");
+            fs::write(path("hold-release"), "release").unwrap();
+            wait_status(&state, "check-hold", "passed");
+        } else {
+            let kind = if blocker_case == "no-preempt" {
+                "check"
+            } else {
+                blocker_case
+            };
+            let submission = Submission {
+                run_id: "blocker",
+                kind,
+                repository: "repo-a",
+                checkout: &checkout,
+                command: attempt_command(&path("blocker-starts"), &path("blocker-release")),
+                gate_run_id: None,
+            };
+            let environment: &[(&str, &str)] = if blocker_case == "no-preempt" {
+                &[("_AGCOORD_NO_PREEMPT", "1")]
+            } else {
+                &[]
+            };
+            assert_submitted(
+                &submission,
+                submit_in_worktree(&state, &submission, &[("cpu", 2)], environment, None),
+            );
+        }
+        wait_for(|| attempts_started(&path("blocker-starts")) == 1);
+
+        // Submit and promote a 3-CPU land: 2 CPUs are free beside the 2-CPU blocker.
+        submit_ok_in_worktree(
+            &state,
+            &Submission {
+                run_id: "land-urgent",
+                kind: "land",
+                repository: "repo-b",
+                checkout: &checkout,
+                command: attempt_command(&path("land-starts"), &path("land-release")),
+                gate_run_id: None,
+            },
+            &[("cpu", 3)],
+            Some("worktree-land"),
+        );
+        promote(&state, "land-urgent");
+
+        // Pure preemption only (no capacity holdback): a 1-CPU check still fits beside the
+        // unstoppable blocker and finishes, while the blocker stays running and the land waits.
+        submit_check(
+            &state,
+            &checkout,
+            "check-fits",
+            "repo-c",
+            touch_command(&path("fits")),
+            &[("cpu", 1)],
+        );
+        wait_status(&state, "check-fits", "passed");
+        let blocker = status(&state, "blocker");
+        assert_eq!(blocker["status"], "running", "case {blocker_case}");
+        assert_eq!(blocker["cancel_requested"], false, "case {blocker_case}");
+        assert_eq!(blocker["attempts"], 1, "case {blocker_case}");
+        let waiting = status(&state, "land-urgent");
+        assert_eq!(waiting["status"], "queued", "case {blocker_case}");
+        assert_eq!(waiting["blocked_by"], json!(["resource:cpu"]));
+
+        fs::write(path("blocker-release"), "release").unwrap();
+        assert_eq!(wait_status(&state, "blocker", "passed")["attempts"], 1);
+        wait_for(|| attempts_started(&path("land-starts")) == 1);
+        fs::write(path("land-release"), "release").unwrap();
+        wait_status(&state, "land-urgent", "passed");
+        assert!(broker.terminate().success());
+    }
+
+    // Part 2: a check already preempted twice is never stopped again, even for a promoted land.
+    let temporary = TestDirectory::new("promote-exempt-preempt-cap");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    write_broker_config(&state, json!({"preempt_after": 3600}));
+    let mut broker = RunningBroker::start(&state, &[("jobs", 8), ("cpu", 4)]);
+    let path = |name: &str| temporary.path().join(name);
+    let _releases = ReleaseFiles(vec![
+        path("victim-release"),
+        path("land-1-release"),
+        path("land-2-release"),
+        path("land-3-release"),
+    ]);
+    submit_check(
+        &state,
+        &checkout,
+        "check-capped",
+        "repo-a",
+        attempt_command(&path("victim-starts"), &path("victim-release")),
+        &[("cpu", 2)],
+    );
+    wait_for(|| attempts_started(&path("victim-starts")) == 1);
+
+    for (attempt_after, name) in [(2_u64, "land-1"), (3_u64, "land-2")] {
+        submit_ok_in_worktree(
+            &state,
+            &Submission {
+                run_id: name,
+                kind: "land",
+                repository: "repo-b",
+                checkout: &checkout,
+                command: attempt_command(
+                    &path(&format!("{name}-starts")),
+                    &path(&format!("{name}-release")),
+                ),
+                gate_run_id: None,
+            },
+            &[("cpu", 4)],
+            Some(name),
+        );
+        promote(&state, name);
+        wait_for(|| attempts_started(&path(&format!("{name}-starts"))) == 1);
+        let requeued = status(&state, "check-capped");
+        assert_eq!(requeued["status"], "queued");
+        assert_eq!(requeued["attempts"], attempt_after);
+        fs::write(path(&format!("{name}-release")), "release").unwrap();
+        wait_status(&state, name, "passed");
+        wait_for(|| attempts_started(&path("victim-starts")) == attempt_after as usize);
+    }
+
+    // On its third attempt, check-capped cannot be preempted even by a third promoted land.
+    assert!(!retained_environments(&state).contains(&"check-capped".to_owned()));
+    submit_ok_in_worktree(
+        &state,
+        &Submission {
+            run_id: "land-3",
+            kind: "land",
+            repository: "repo-b",
+            checkout: &checkout,
+            command: attempt_command(&path("land-3-starts"), &path("land-3-release")),
+            gate_run_id: None,
+        },
+        &[("cpu", 3)],
+        Some("land-3"),
+    );
+    promote(&state, "land-3");
+    submit_check(
+        &state,
+        &checkout,
+        "check-fits",
+        "repo-c",
+        touch_command(&path("fits-after-cap")),
+        &[("cpu", 1)],
+    );
+    wait_status(&state, "check-fits", "passed");
+    let capped = status(&state, "check-capped");
+    assert_eq!(capped["status"], "running");
+    assert_eq!(capped["cancel_requested"], false);
+    assert_eq!(capped["attempts"], 3);
+    assert_eq!(status(&state, "land-3")["status"], "queued");
+
+    fs::write(path("victim-release"), "release").unwrap();
+    assert_eq!(wait_status(&state, "check-capped", "passed")["attempts"], 3);
+    wait_for(|| attempts_started(&path("land-3-starts")) == 1);
+    fs::write(path("land-3-release"), "release").unwrap();
+    wait_status(&state, "land-3", "passed");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn promoted_preemption_prefers_unpromoted_and_youngest_running_checks() {
+    // Part 1: an unpromoted check (even one started earlier) is preempted before a
+    // later-promoted check.
+    {
+        let temporary = TestDirectory::new("promote-victim-tier");
+        let state = temporary.path().join("state");
+        let checkout = temporary.path().join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        write_broker_config(&state, json!({"preempt_after": 3600}));
+        let mut broker = RunningBroker::start(&state, &[("jobs", 16), ("cpu", 4), ("gpu", 1)]);
+        let path = |name: &str| temporary.path().join(name);
+        let _releases = ReleaseFiles(vec![
+            path("hold-gpu-release"),
+            path("hold-cpu-release"),
+            path("unpromoted-release"),
+            path("later-promoted-release"),
+            path("urgent-release"),
+        ]);
+
+        let submit_holder = |name: &str, resources: &[(&str, u64)]| {
+            let submission = Submission {
+                run_id: name,
+                kind: "check",
+                repository: "repo-a",
+                checkout: &checkout,
+                command: attempt_command(
+                    &path(&format!("{name}-starts")),
+                    &path(&format!("{name}-release")),
+                ),
+                gate_run_id: None,
+            };
+            assert_submitted(
+                &submission,
+                submit_in_worktree(
+                    &state,
+                    &submission,
+                    resources,
+                    &[("_AGCOORD_NO_PREEMPT", "1")],
+                    None,
+                ),
+            );
+        };
+        submit_holder("hold-gpu", &[("gpu", 1)]);
+        submit_holder("hold-cpu", &[("cpu", 2)]);
+        submit_check(
+            &state,
+            &checkout,
+            "check-unpromoted",
+            "repo-a",
+            attempt_command(&path("unpromoted-starts"), &path("unpromoted-release")),
+            &[("cpu", 2)],
+        );
+        wait_status(&state, "hold-gpu", "running");
+        wait_status(&state, "hold-cpu", "running");
+        let unpromoted_admitted = wait_status(&state, "check-unpromoted", "running");
+
+        // Promote the starving land first (promoted_seq = 1), blocked by GPU + CPU.
+        submit_ok_in_worktree(
+            &state,
+            &Submission {
+                run_id: "land-urgent",
+                kind: "land",
+                repository: "repo-b",
+                checkout: &checkout,
+                command: attempt_command(&path("urgent-starts"), &path("urgent-release")),
+                gate_run_id: None,
+            },
+            &[("cpu", 2), ("gpu", 1)],
+            Some("worktree-land"),
+        );
+        promote(&state, "land-urgent");
+
+        // Promote a second check later (promoted_seq = 2) and let it start after check-unpromoted.
+        submit_check(
+            &state,
+            &checkout,
+            "check-later-promoted",
+            "repo-c",
+            attempt_command(
+                &path("later-promoted-starts"),
+                &path("later-promoted-release"),
+            ),
+            &[("cpu", 2)],
+        );
+        promote(&state, "check-later-promoted");
+        thread::sleep(Duration::from_millis(10));
+        fs::write(path("hold-cpu-release"), "release").unwrap();
+        wait_status(&state, "hold-cpu", "passed");
+        let later_admitted = wait_status(&state, "check-later-promoted", "running");
+        assert!(
+            unpromoted_admitted["started_at"].as_str().unwrap()
+                < later_admitted["started_at"].as_str().unwrap()
+        );
+
+        // Releasing the GPU leaves land-urgent short of 2 CPUs.  Both checks are eligible, but
+        // the unpromoted check is stopped first so the later-promoted check keeps running.
+        fs::write(path("hold-gpu-release"), "release").unwrap();
+        wait_status(&state, "hold-gpu", "passed");
+        wait_for(|| attempts_started(&path("urgent-starts")) == 1);
+
+        let stopped = status(&state, "check-unpromoted");
+        assert_eq!(stopped["status"], "queued");
+        assert_eq!(stopped["attempts"], 2);
+        assert_eq!(stopped["preempted_by"], "land-urgent");
+        let kept = status(&state, "check-later-promoted");
+        assert_eq!(kept["status"], "running");
+        assert_eq!(kept["cancel_requested"], false);
+        assert_eq!(kept["attempts"], 1);
+
+        fs::write(path("urgent-release"), "release").unwrap();
+        wait_status(&state, "land-urgent", "passed");
+        fs::write(path("later-promoted-release"), "release").unwrap();
+        assert_eq!(
+            wait_status(&state, "check-later-promoted", "passed")["attempts"],
+            1
+        );
+        fs::write(path("unpromoted-release"), "release").unwrap();
+        assert_eq!(
+            wait_status(&state, "check-unpromoted", "passed")["attempts"],
+            2
+        );
+        assert!(broker.terminate().success());
+    }
+
+    // Part 2: within the same tier, a younger running attempt (later started_at, even with an
+    // older sequence) is preempted before a longer-running attempt (earlier started_at).
+    {
+        let temporary = TestDirectory::new("promote-victim-youngest");
+        let state = temporary.path().join("state");
+        let checkout = temporary.path().join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        write_broker_config(&state, json!({"preempt_after": 3600}));
+        let mut broker = RunningBroker::start(
+            &state,
+            &[("jobs", 16), ("cpu", 4), ("gpu", 1), ("license", 1)],
+        );
+        let path = |name: &str| temporary.path().join(name);
+        let _releases = ReleaseFiles(vec![
+            path("hold-gpu-release"),
+            path("hold-license-release"),
+            path("older-seq-release"),
+            path("newer-seq-release"),
+            path("urgent-release"),
+        ]);
+
+        let submit_holder = |name: &str, resources: &[(&str, u64)]| {
+            let submission = Submission {
+                run_id: name,
+                kind: "check",
+                repository: "repo-a",
+                checkout: &checkout,
+                command: attempt_command(
+                    &path(&format!("{name}-starts")),
+                    &path(&format!("{name}-release")),
+                ),
+                gate_run_id: None,
+            };
+            assert_submitted(
+                &submission,
+                submit_in_worktree(
+                    &state,
+                    &submission,
+                    resources,
+                    &[("_AGCOORD_NO_PREEMPT", "1")],
+                    None,
+                ),
+            );
+        };
+        submit_holder("hold-gpu", &[("gpu", 1)]);
+        submit_holder("hold-license", &[("license", 1)]);
+        wait_status(&state, "hold-gpu", "running");
+        wait_status(&state, "hold-license", "running");
+
+        // Older sequence waits for license; newer sequence starts first.
+        submit_check(
+            &state,
+            &checkout,
+            "check-older-seq",
+            "repo-a",
+            attempt_command(&path("older-seq-starts"), &path("older-seq-release")),
+            &[("cpu", 2), ("license", 1)],
+        );
+        submit_check(
+            &state,
+            &checkout,
+            "check-newer-seq",
+            "repo-b",
+            attempt_command(&path("newer-seq-starts"), &path("newer-seq-release")),
+            &[("cpu", 2)],
+        );
+        let newer_admitted = wait_status(&state, "check-newer-seq", "running");
+        thread::sleep(Duration::from_millis(10));
+        fs::write(path("hold-license-release"), "release").unwrap();
+        wait_status(&state, "hold-license", "passed");
+        let older_admitted = wait_status(&state, "check-older-seq", "running");
+        assert!(
+            older_admitted["sequence"].as_i64().unwrap()
+                < newer_admitted["sequence"].as_i64().unwrap()
+        );
+        assert!(
+            older_admitted["started_at"].as_str().unwrap()
+                > newer_admitted["started_at"].as_str().unwrap()
+        );
+
+        submit_ok_in_worktree(
+            &state,
+            &Submission {
+                run_id: "land-urgent",
+                kind: "land",
+                repository: "repo-c",
+                checkout: &checkout,
+                command: attempt_command(&path("urgent-starts"), &path("urgent-release")),
+                gate_run_id: None,
+            },
+            &[("cpu", 2), ("gpu", 1)],
+            Some("worktree-land"),
+        );
+        promote(&state, "land-urgent");
+        fs::write(path("hold-gpu-release"), "release").unwrap();
+        wait_status(&state, "hold-gpu", "passed");
+        wait_for(|| attempts_started(&path("urgent-starts")) == 1);
+
+        // The younger running attempt (older sequence) is preempted; the longer-running check
+        // (newer sequence) stays running.
+        let stopped = status(&state, "check-older-seq");
+        assert_eq!(stopped["status"], "queued");
+        assert_eq!(stopped["attempts"], 2);
+        assert_eq!(stopped["preempted_by"], "land-urgent");
+        let kept = status(&state, "check-newer-seq");
+        assert_eq!(kept["status"], "running");
+        assert_eq!(kept["cancel_requested"], false);
+        assert_eq!(kept["attempts"], 1);
+
+        fs::write(path("urgent-release"), "release").unwrap();
+        wait_status(&state, "land-urgent", "passed");
+        fs::write(path("newer-seq-release"), "release").unwrap();
+        assert_eq!(
+            wait_status(&state, "check-newer-seq", "passed")["attempts"],
+            1
+        );
+        fs::write(path("older-seq-release"), "release").unwrap();
+        assert_eq!(
+            wait_status(&state, "check-older-seq", "passed")["attempts"],
+            2
+        );
+        assert!(broker.terminate().success());
+    }
+}
+
+#[test]
+fn a_promoted_check_or_full_preempts_immediately_without_waiting_preempt_after() {
+    for kind in ["check", "full"] {
+        let temporary = TestDirectory::new(&format!("promote-immediate-{kind}"));
+        let state = temporary.path().join("state");
+        let checkout = temporary.path().join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        write_broker_config(&state, json!({"preempt_after": 3600}));
+        let mut broker = RunningBroker::start(&state, &[("jobs", 8), ("cpu", 4)]);
+        let path = |name: &str| temporary.path().join(name);
+        let _releases = ReleaseFiles(vec![path("older-release"), path("promoted-release")]);
+
+        submit_check(
+            &state,
+            &checkout,
+            "check-older",
+            "repo-a",
+            attempt_command(&path("older-starts"), &path("older-release")),
+            &[("cpu", 2)],
+        );
+        wait_status(&state, "check-older", "running");
+
+        submit_ok_in_worktree(
+            &state,
+            &Submission {
+                run_id: "promoted-starving",
+                kind,
+                repository: "repo-b",
+                checkout: &checkout,
+                command: attempt_command(&path("promoted-starts"), &path("promoted-release")),
+                gate_run_id: None,
+            },
+            &[("cpu", 4)],
+            Some("worktree-promoted"),
+        );
+        assert_eq!(
+            status(&state, "promoted-starving")["blocked_by"],
+            json!(["resource:cpu"])
+        );
+        promote(&state, "promoted-starving");
+
+        wait_for(|| attempts_started(&path("promoted-starts")) == 1);
+        let requeued = status(&state, "check-older");
+        assert_eq!(requeued["status"], "queued");
+        assert_eq!(requeued["attempts"], 2);
+        assert_eq!(requeued["preempted_by"], "promoted-starving");
+
+        fs::write(path("promoted-release"), "release").unwrap();
+        wait_status(&state, "promoted-starving", "passed");
+        wait_for(|| attempts_started(&path("older-starts")) == 2);
+        fs::write(path("older-release"), "release").unwrap();
+        assert_eq!(wait_status(&state, "check-older", "passed")["attempts"], 2);
+        assert!(broker.terminate().success());
+    }
+}
+
+#[test]
 fn a_promoted_land_is_offered_first_to_a_batch_leader() {
     let temporary = TestDirectory::new("promote-batch");
     let state = temporary.path().join("state");
@@ -22319,13 +23080,18 @@ fn a_promoted_land_is_offered_first_to_a_batch_leader() {
     let _releases = ReleaseFiles(vec![path("hold-release"), path("gate-release")]);
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
     fs::create_dir(path("hold")).unwrap();
-    submit_check(
-        &state,
-        &path("hold"),
-        "hold-slot",
-        "repo-hold",
-        blocking_command(&path("hold-entered"), &path("hold-release"), None),
-        &[],
+    // Keep the slot holder non-preemptible so both lands are promoted before the leader starts.
+    let hold_slot = Submission {
+        run_id: "hold-slot",
+        kind: "check",
+        repository: "repo-hold",
+        checkout: &path("hold"),
+        command: blocking_command(&path("hold-entered"), &path("hold-release"), None),
+        gate_run_id: None,
+    };
+    assert_submitted(
+        &hold_slot,
+        submit_with_environment(&state, &hold_slot, &[("_AGCOORD_NO_PREEMPT", "1")]),
     );
     wait_for(|| path("hold-entered").exists());
     let gate = blocking_command(&path("gate-entered"), &path("gate-release"), None);

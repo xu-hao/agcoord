@@ -1,11 +1,12 @@
 //! Preemption of running local checks.
 //!
 //! Admission is first fit: a queued row starts whenever its complete claim fits this machine,
-//! and nothing is reserved for a row that does not fit yet.  The first queued row that lacks
-//! only local capacity may therefore keep waiting while later rows keep fitting.  Once it has
-//! waited long enough, the broker stops the latest-submitted checks that together free what
-//! it lacks and returns each of them to the queue at its original sequence, so a waiting
-//! caller observes only the final attempt.
+//! and nothing is reserved for a row that does not fit yet.  The first queued row in queue
+//! order that lacks only local capacity may therefore keep waiting while other rows keep
+//! fitting.  Once it is allowed to preempt, the broker stops lower-priority checks (lowest
+//! priority tier first, then youngest running attempt first) that together free what it lacks
+//! and returns each of them to the queue at its original sequence, so a waiting caller
+//! observes only the final attempt.
 //!
 //! Only checks are ever stopped, so preemption bounds no wait: a row whose shortage is held
 //! by work that is never stopped keeps waiting for as long as such work keeps starting.
@@ -378,11 +379,14 @@ fn shortage<'a>(
 
 /// Choose the running checks whose claims, once released, let `starving` fit.
 ///
-/// Candidates are taken latest submission first, and among equals youngest start first,
-/// until the freed units cover every shortage, so the work that is restarted belongs to the
-/// jobs that arrived last.  The selection is then reduced to a minimal covering set by
-/// sparing, earliest submission first, each victim whose claim is not needed after all.
-/// `None` means the candidates cannot cover the shortage together, so nothing is preempted.
+/// Candidates are ordered lowest priority tier first (unpromoted checks before
+/// later-promoted checks, and higher `promoted_seq` before earlier `promoted_seq`), and
+/// within the same tier youngest running attempt first (`started_at` descending, then
+/// `sequence` descending) so the least work in flight is restarted.  Victims are taken in
+/// that order until the freed units cover every shortage, then reduced to a minimal covering
+/// set by sparing unnecessary victims in reverse order (highest priority and earliest started
+/// first).  `None` means the candidates cannot cover the shortage together, so nothing is
+/// preempted.
 pub fn plan<'a>(
     starving: &RunRecord,
     used: &BTreeMap<String, u64>,
@@ -405,9 +409,11 @@ pub fn plan<'a>(
     let mut ordered: Vec<&'a RunRecord> = candidates.to_vec();
     ordered.sort_by(|first, second| {
         second
-            .sequence
-            .cmp(&first.sequence)
+            .promoted_seq
+            .unwrap_or(i64::MAX)
+            .cmp(&first.promoted_seq.unwrap_or(i64::MAX))
             .then_with(|| second.started_at.cmp(&first.started_at))
+            .then_with(|| second.sequence.cmp(&first.sequence))
     });
     let mut selected: Vec<&'a RunRecord> = Vec::new();
     for candidate in ordered {
@@ -790,6 +796,12 @@ mod tests {
         }
     }
 
+    fn promoted(mut record: RunRecord, promoted_seq: i64) -> RunRecord {
+        record.promoted_seq = Some(promoted_seq);
+        record.promoted_at = Some(format!("2026-01-01T00:00:{promoted_seq:02}.000Z"));
+        record
+    }
+
     fn victims(selected: Option<Vec<&RunRecord>>) -> Option<Vec<String>> {
         selected.map(|runs| runs.iter().map(|run| run.run_id.clone()).collect())
     }
@@ -815,9 +827,9 @@ mod tests {
     }
 
     #[test]
-    fn submission_order_decides_before_start_order() {
+    fn within_a_tier_youngest_attempt_is_stopped_before_older_started_attempt() {
         let starving = run("starving", 1, 0, &[("cpu", 4)]);
-        // The earlier submission waited for something else and so started last.
+        // The earlier submission waited for something else (or restarted) and so started last.
         let earlier_submitted = run("earlier-submitted", 2, 30, &[("cpu", 1)]);
         let later_submitted = run("later-submitted", 3, 10, &[("cpu", 1)]);
         let capacities = claim(&[("cpu", 5)]);
@@ -829,7 +841,113 @@ mod tests {
                 &capacities,
                 &[&earlier_submitted, &later_submitted]
             )),
+            Some(vec!["earlier-submitted".to_owned()])
+        );
+    }
+
+    #[test]
+    fn equal_start_times_fall_back_to_latest_submission() {
+        let starving = run("starving", 1, 0, &[("cpu", 4)]);
+        let earlier_submitted = run("earlier-submitted", 2, 20, &[("cpu", 1)]);
+        let later_submitted = run("later-submitted", 3, 20, &[("cpu", 1)]);
+        let capacities = claim(&[("cpu", 5)]);
+        let used = claim(&[("cpu", 2)]);
+        assert_eq!(
+            victims(plan(
+                &starving,
+                &used,
+                &capacities,
+                &[&earlier_submitted, &later_submitted]
+            )),
             Some(vec!["later-submitted".to_owned()])
+        );
+    }
+
+    #[test]
+    fn unpromoted_checks_are_stopped_before_later_promoted_checks() {
+        let starving = promoted(run("starving", 10, 0, &[("cpu", 4)]), 1);
+        let unpromoted_long = run("unpromoted-long", 1, 1, &[("cpu", 2)]);
+        let later_promoted_young = promoted(run("later-promoted-young", 5, 50, &[("cpu", 2)]), 2);
+        let even_later_promoted_old =
+            promoted(run("even-later-promoted-old", 4, 5, &[("cpu", 2)]), 3);
+        let capacities = claim(&[("cpu", 6)]);
+        // Shortage of 2: the unpromoted check is taken before any promoted check, even though
+        // it has been running the longest and was submitted earliest.
+        let used_short_2 = claim(&[("cpu", 4)]);
+        assert_eq!(
+            victims(plan(
+                &starving,
+                &used_short_2,
+                &capacities,
+                &[
+                    &later_promoted_young,
+                    &even_later_promoted_old,
+                    &unpromoted_long,
+                ]
+            )),
+            Some(vec!["unpromoted-long".to_owned()])
+        );
+        // Shortage of 3: unpromoted first, then the higher (later) promoted_seq before the
+        // earlier promoted_seq, even though the earlier promoted_seq started more recently.
+        let used_short_3 = claim(&[("cpu", 5)]);
+        assert_eq!(
+            victims(plan(
+                &starving,
+                &used_short_3,
+                &capacities,
+                &[
+                    &later_promoted_young,
+                    &even_later_promoted_old,
+                    &unpromoted_long,
+                ]
+            )),
+            Some(vec![
+                "unpromoted-long".to_owned(),
+                "even-later-promoted-old".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn minimal_set_sparing_keeps_highest_priority_and_longest_running_checks() {
+        // Cross-tier sparing: unpromoted + later-promoted(large) covers 4 CPUs, so the
+        // interchangeable even-later-promoted check is spared instead of the unpromoted one.
+        let starving_promoted = promoted(run("starving", 10, 0, &[("cpu", 4)]), 1);
+        let unpromoted = run("unpromoted", 1, 1, &[("cpu", 1)]);
+        let even_later_promoted = promoted(run("even-later-promoted", 2, 50, &[("cpu", 1)]), 3);
+        let later_promoted_large = promoted(run("later-promoted-large", 3, 40, &[("cpu", 3)]), 2);
+        let capacities = claim(&[("cpu", 5)]);
+        let used = claim(&[("cpu", 5)]);
+        assert_eq!(
+            victims(plan(
+                &starving_promoted,
+                &used,
+                &capacities,
+                &[&later_promoted_large, &even_later_promoted, &unpromoted]
+            )),
+            Some(vec![
+                "unpromoted".to_owned(),
+                "later-promoted-large".to_owned(),
+            ])
+        );
+
+        // Same-tier sparing: among two interchangeable 1-CPU checks, the longer-running one
+        // (older started_at, even with higher sequence) is spared over the younger attempt.
+        let starving = run("starving", 1, 0, &[("cpu", 4)]);
+        let younger_started = run("younger-started", 2, 40, &[("cpu", 1)]);
+        let older_started = run("older-started", 3, 20, &[("cpu", 1)]);
+        let oldest_large = run("oldest-large", 4, 10, &[("cpu", 3)]);
+        assert_eq!(
+            victims(plan(
+                &starving,
+                &used,
+                &capacities,
+                &[&oldest_large, &older_started, &younger_started]
+            )),
+            Some(vec![
+                "younger-started".to_owned(),
+                "oldest-large".to_owned(),
+            ])
         );
     }
 

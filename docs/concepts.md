@@ -79,13 +79,14 @@ claim that no allowed runtime can hold, is refused at submission.
 
 Jobs are admitted *first fit* in submission order: whatever fits starts, and nothing is held
 back for a job that does not fit yet. An operator can move one queued job to the front with
-[`agc promote`](coordinator.md#promoting-a-queued-run). A large job can therefore keep waiting while later,
-smaller ones keep fitting. To shorten that wait, the oldest job that lacks only capacity may
-*preempt* later checks once it has been queued for `preempt_after` since it last entered the
-queue, and a land may do so at once. The checks submitted last are stopped like cancelled jobs
+[`agc promote`](coordinator.md#promoting-a-queued-run). A large job can therefore keep waiting while other,
+smaller ones keep fitting. To shorten that wait, the first job in queue order that lacks only capacity may
+*preempt* running checks behind it in queue order once it has been queued for `preempt_after` since it last entered the
+queue, and a land or any promoted run may do so at once (including older unpromoted checks for a promoted run).
+Lower-priority checks are stopped first—unpromoted before later-promoted, and youngest running attempt first within a tier—like cancelled jobs
 and requeued at their original place, and their callers keep waiting for the final attempt. A
-full, a land, a merge, a check submitted with `--no-preempt`, and a check that was already
-preempted twice are never stopped, so a job whose shortage only such work could free may wait
+full, a land, a merge, a job in an overflow pool, a check submitted with `--no-preempt`, a check that was already
+preempted twice, and any check promoted ahead of the starving job are never stopped, so a job whose shortage only such work could free may wait
 indefinitely while that work keeps starting.
 Exact rules: [first-fit admission and preemption](coordinator.md#first-fit-admission-and-preemption).
 
