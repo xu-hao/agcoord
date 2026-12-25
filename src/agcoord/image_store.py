@@ -16,6 +16,11 @@ into a directory once per content ID, so that they can be used without a contain
 A directory named after an image is complete: it is flushed to disk before it gets that name, and
 loses the name before any of it is deleted.  Whoever holds the store's lock owns everything under
 the other two names.  Lock files stay, because a process may already have opened one.
+
+A preparation holds three locks, always taken in this order: the container tool's images, shared
+(``overflow-images/images.lock`` in the same state directory, see
+:mod:`agcoord.overflow_local_images`), from before the build until the export is over; the image's;
+and the store's.  Nothing asks for the first while it holds one of the other two.
 """
 
 from __future__ import annotations
@@ -47,6 +52,7 @@ from .overflow_image import (
     load_repository_config,
     repository_root,
 )
+from .overflow_local_images import ImagesInUse, LocalImages
 from .queue import CoordinatorError, _process_start_token, _same_process
 
 DIRECTORY = "images"
@@ -373,35 +379,40 @@ class ImageStore:
     def _prepare(
         self, checkout: Path, config: RepositoryOverflow, deadline: _Deadline
     ) -> tuple[dict[str, object], dict[str, object]]:
-        with _step("build" if config.image is None else "fetch"):
+        step = "build" if config.image is None else "fetch"
+        with _step(step):
             tool = container_tool()
-            image = _obtain(tool, checkout, config, deadline)
-        with _step("check"):
-            self.root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self.root.mkdir(mode=0o700, exist_ok=True)
-            # When the lock is taken, its holder swept before it began to unpack an image.
-            if (lock := self._try_lock("store")) is not None:
-                try:
-                    self._sweep(tool)
-                finally:
-                    os.close(lock)
-        path = self.root / image.id
-        with self._locked(image.id, deadline):
+        # A placed job that ends removes toolchains that no pool uses, such as this one, so the
+        # images stay in use until the export is over. This lock comes before the store's own.
+        with _images_in_use(tool, self.root.parent, deadline, self.say) as in_use:
+            with _step(step):
+                image = _obtain(tool, checkout, config, in_use, deadline)
             with _step("check"):
-                record = self._check(path)
-            unpacked = record is None
-            if record is None:
-                with self._locked("store", deadline) as lock:
-                    if path.exists():
-                        with _step("check"):
-                            self.say(
-                                f"the copy of image {image.id[:12]} is damaged and will be unpacked again"
-                            )
-                            self._set_aside(path)
-                    record = self._unpack(tool, image, lock, deadline)
-            else:
+                self.root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self.root.mkdir(mode=0o700, exist_ok=True)
+                # When the lock is taken, its holder swept before it began to unpack an image.
+                if (lock := self._try_lock("store")) is not None:
+                    try:
+                        self._sweep(tool)
+                    finally:
+                        os.close(lock)
+            path = self.root / image.id
+            with self._locked(image.id, deadline):
                 with _step("check"):
-                    _note_use(path)
+                    record = self._check(path)
+                unpacked = record is None
+                if record is None:
+                    with self._locked("store", deadline) as lock:
+                        if path.exists():
+                            with _step("check"):
+                                self.say(
+                                    f"the copy of image {image.id[:12]} is damaged and will be unpacked again"
+                                )
+                                self._set_aside(path)
+                        record = self._unpack(tool, image, lock, deadline)
+                else:
+                    with _step("check"):
+                        _note_use(path)
         summary: dict[str, object] = {
             "image": image.id,
             "path": str(path / "rootfs"),
@@ -739,19 +750,54 @@ def locked_file(
         os.close(descriptor)
 
 
-def resolve_image_id(checkout: Path, *, timeout: float = TIME_LIMIT) -> str:
-    """Resolve the 64-hex content ID of the toolchain image declared in ``checkout``."""
+@contextlib.contextmanager
+def _images_in_use(
+    tool: str, state_dir: Path, deadline: _Deadline, say: Callable[[str], None]
+) -> Iterator[ImagesInUse]:
+    """Keep placed jobs that end from removing local images, waiting for one while there is time."""
+    images = LocalImages.for_image_store(tool, state_dir, say=say)
+
+    def wait() -> None:
+        if not deadline.left():
+            raise StepFailed(
+                "wait", f"another process still holds {images.directory / 'images.lock'}"
+            )
+        time.sleep(LOCK_INTERVAL)
+
+    with contextlib.ExitStack() as held:
+        with _step("wait"):
+            in_use = held.enter_context(images.in_use(wait=wait))
+        yield in_use
+
+
+def resolve_image_id(
+    checkout: Path,
+    *,
+    state_dir: Path,
+    say: Callable[[str], None],
+    timeout: float = TIME_LIMIT,
+) -> str:
+    """Resolve the 64-hex content ID of the toolchain image declared in ``checkout``.
+
+    ``state_dir`` is the coordinator's, whose placed jobs remove images from the container tool.
+    """
     root = repository_root(checkout)
     config = load_repository_config(root)
     tool = container_tool()
-    return _obtain(tool, root, config, _Deadline(timeout)).id
+    deadline = _Deadline(timeout)
+    with _images_in_use(tool, state_dir, deadline, say) as in_use:
+        return _obtain(tool, root, config, in_use, deadline).id
 
 
 def _obtain(
-    tool: str, checkout: Path, config: RepositoryOverflow, deadline: _Deadline
+    tool: str,
+    checkout: Path,
+    config: RepositoryOverflow,
+    in_use: ImagesInUse,
+    deadline: _Deadline,
 ) -> _Image:
     """Build or fetch the declared image, and return what the container tool says about it."""
-    reference = build_toolchain(tool, checkout, config, timeout=deadline.left())
+    reference = build_toolchain(tool, checkout, config, in_use, timeout=deadline.left())
     inspect = [tool, "image", "inspect", reference]
     try:
         described = _run(inspect, deadline.left())

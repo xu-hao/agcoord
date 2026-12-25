@@ -26,6 +26,8 @@ import tarfile
 import time
 from typing import IO, Callable, Mapping, Sequence
 
+from .overflow_local_images import ImagesInUse
+
 
 REPOSITORY_CONFIG = ".agcoord/overflow.json"
 WORKSPACE = "/workspace"
@@ -913,14 +915,25 @@ def container_tool(preferred: str | None = None) -> str:
 
 
 def build_toolchain(
-    tool: str, root: Path, config: RepositoryOverflow, *, timeout: float | None = None
+    tool: str,
+    root: Path,
+    config: RepositoryOverflow,
+    in_use: ImagesInUse,
+    *,
+    timeout: float | None = None,
 ) -> str:
     """Return a local reference to the repository's toolchain image, building it if needed.
 
     A Dockerfile is built with the tool's own layer cache and tagged by its image ID, so
     an unchanged toolchain is found again without rebuilding or re-sending it.  A build that
     takes longer than ``timeout`` seconds is stopped with :class:`subprocess.TimeoutExpired`.
+
+    ``in_use`` is what :meth:`LocalImages.in_use` gives.  The image stays only while that lock is
+    held, so the caller goes on holding it until it needs the image no more.
     """
+    if not isinstance(in_use, ImagesInUse):
+        raise TypeError(f"in_use must come from LocalImages.in_use(), not {in_use!r}")
+    in_use.require_held()
     if config.image is not None:
         return config.image
     assert config.dockerfile is not None

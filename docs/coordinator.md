@@ -1417,7 +1417,14 @@ them, it holds a shared lock in the `overflow-images` directory of the broker's 
 Removal and trimming happen only while no job holds it: a job that finishes with another job still
 holding it leaves the removal to that job, which removes what both left once it is done. The same
 directory records the current toolchain of each pool and repository, and the names the executors
-tag images under, so whichever executor tidies removes what any other left.
+tag images under, so whichever executor tidies removes what any other left. An executor that cannot
+open the lock file builds nothing, because nothing would protect its images.
+
+[`agc image prepare`](#unpacked-repository-images), a local-image job, and a land that resolves its
+image for `--reuse-full` build the same toolchain. They hold the same shared lock, from before the
+build until the image is unpacked or its content ID is known. They do not tidy: what a placed job
+leaves to them is removed when a later placed job tidies. The lock covers one state directory. A
+broker with another state directory that uses the same container tool does not see it.
 
 #### SSH executor
 
@@ -1932,7 +1939,7 @@ without Docker, Podman. The steps have these names in messages:
 | Step | What happens |
 | --- | --- |
 | `build` or `fetch` | The container tool builds the Dockerfile as the overflow executors do, or pulls the named image if it does not have it. The result is the image's content ID. |
-| `wait` | Another process holds the lock for this image or for the store. |
+| `wait` | Another process holds the lock for this image or for the store, or a placed job is [removing unused images](#images-and-build-cache-on-this-machine) from the container tool. |
 | `check` | The files of an existing copy are compared with the record made when it was unpacked. |
 | `room` | Older images are deleted if the new one would not fit otherwise. |
 | `export` | The container tool writes out the image's files. It creates a container for this, never starts it, and removes it afterwards. |

@@ -9,7 +9,8 @@ here instead of building it again.
 Each executor therefore does three things:
 
 - While it needs its local images, from the toolchain's build until the destination holds them,
-  it holds this machine's images lock shared (:meth:`LocalImages.in_use`).
+  it holds this machine's images lock shared (:meth:`LocalImages.in_use`).  Building the
+  toolchain takes the held lock as an argument, so no caller can build without it.
 - Once the destination holds a toolchain, it records that toolchain's local tags as current for
   its pool and repository (:meth:`LocalImages.keep`).
 - After that, and at every end of its job however the job ends, it tidies
@@ -19,9 +20,20 @@ Each executor therefore does three things:
   is left to it.  A stopped executor tidies from a process of its own
   (:meth:`LocalImages.tidy_detached`), because the broker kills it shortly after stopping it.
 
+The image store (:mod:`agcoord.image_store`) builds the same toolchain to unpack it, and holds the
+same lock until it has.  It never tidies: what a placed job left to it goes at a later tidy.
+
+Locks are taken in one order: ``images.lock``, then either the record's lock, which is released
+before anything else is taken, or the image store's locks.  Nothing takes ``images.lock`` while it
+holds one of those, and a tidy, the only exclusive holder, never waits for it.
+
 Removal is never forced, so an image a container uses stays.  An image that stays, for that or any
-other reason, is tried again at every later tidy.  Nothing here fails a job: a failure is reported
-in the job's log, and the image stays until a later tidy removes it.
+other reason, is tried again at every later tidy.
+
+A job whose executor cannot open ``images.lock`` fails before anything is built, because nothing
+would protect its images.  Nothing else here fails a job: a :meth:`LocalImages.keep` or
+:meth:`LocalImages.tidy` that fails is reported in the job's log, and the images stay until a later
+tidy removes them.
 """
 
 from __future__ import annotations
@@ -78,6 +90,27 @@ def _name(reference: str) -> str:
     return name if separator and "/" not in tag else reference
 
 
+#: What only this module can pass, so that only :meth:`LocalImages.in_use` makes the proof below.
+_TOKEN = object()
+
+
+class ImagesInUse:
+    """Proof that this process holds the images lock shared; :meth:`LocalImages.in_use` gives it."""
+
+    def __init__(self, token: object = None) -> None:
+        if token is not _TOKEN:
+            raise TypeError("only LocalImages.in_use() gives an ImagesInUse")
+        self._held = True
+
+    def require_held(self) -> None:
+        """Refuse to go on once the lock was released."""
+        if not self._held:
+            raise RuntimeError("the lock on this machine's images was already released")
+
+    def _release(self) -> None:
+        self._held = False
+
+
 class LocalImages:
     """The images of one placed job's executor in this machine's container tool.
 
@@ -132,25 +165,54 @@ class LocalImages:
             say=say,
         )
 
+    @classmethod
+    def for_image_store(
+        cls, tool: str, state_dir: Path, *, say: Callable[[str], None]
+    ) -> LocalImages:
+        """Return the images as the image store of this state directory uses them.
+
+        The store belongs to no pool, and only holds the lock: it neither keeps nor tidies.
+        """
+        return cls(
+            tool,
+            state_dir / DIRECTORY,
+            pool="",
+            build_cache_limit=DEFAULT_BUILD_CACHE_LIMIT,
+            say=say,
+        )
+
     @contextlib.contextmanager
-    def in_use(self) -> Iterator[None]:
+    def in_use(self, *, wait: Callable[[], None] | None = None) -> Iterator[ImagesInUse]:
         """Keep this machine's images from removal while the block runs.
 
-        The lock belongs to the open file, so it ends with this process however it ends.
+        The lock belongs to the open file, so it ends with this process however it ends.  While
+        a tidy holds it, ``wait`` is called between attempts and may raise to give up; without
+        ``wait`` this waits as long as the tidy takes.  A lock that cannot be opened is refused
+        with ``ExecutorError``, because nothing would protect the images.
         """
         descriptor = self._open("images.lock")
+        if descriptor is None:
+            from agcoord.overflow_image import ExecutorError
+
+            raise ExecutorError(f"cannot hold {self.directory}/images.lock to keep local images")
+        held = ImagesInUse(_TOKEN)
         try:
-            if descriptor is not None:
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    self.say("waiting for another job to finish removing unused images")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.say("waiting for another job to finish removing unused images")
+                while wait is not None:
+                    wait()
+                    with contextlib.suppress(BlockingIOError):
+                        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        break
+                else:
                     fcntl.flock(descriptor, fcntl.LOCK_SH)
-                self._update(self._add_repositories)
-            yield
+            self._update(self._add_repositories)
+            yield held
         finally:
-            if descriptor is not None:
-                os.close(descriptor)
+            held._release()
+            os.close(descriptor)
 
     def keep(self, root: Path, references: Sequence[str]) -> None:
         """Record ``references`` as the current toolchain of this pool and repository.
@@ -223,7 +285,9 @@ class LocalImages:
 
     def _open(self, name: str) -> int | None:
         try:
-            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # mkdir gives its mode only to the last directory, and the state directory is private.
+            self.directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.directory.mkdir(mode=0o700, exist_ok=True)
             return os.open(self.directory / name, os.O_CREAT | os.O_RDWR, 0o600)
         except OSError as error:
             self.say(f"cannot open {self.directory / name} to manage local images: {error}")
