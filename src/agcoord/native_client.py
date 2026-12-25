@@ -2,7 +2,8 @@
 
 The Python package remains the user-facing CLI and TUI.  It treats the Rust executable as a
 versioned local protocol peer: selection is explicit, identity is checked before execution,
-and every command exchanges one bounded JSON value over standard streams.
+and every command exchanges one JSON value over standard streams, bounded unless its size
+grows with the live queue.
 """
 
 from __future__ import annotations
@@ -52,7 +53,6 @@ _NON_SOCKET_COMMANDS = frozenset(
 _SOCKET_READONLY_COMMANDS = frozenset(
     {
         "inspect",
-        "snapshot",
         "status",
         "log",
         "lease-list",
@@ -248,6 +248,15 @@ class NativeBrokerCommand:
             return self._subprocess_invoke(
                 command, state_dir=state_dir, arguments=arguments,
                 max_stdout_bytes=None, timeout=None,
+            )
+        # A snapshot has one row for every live run, so no frame or receipt limit fits it.  Read
+        # it from the spool in a subprocess: every row arrives, and the broker's one serving
+        # thread never stops to build or send the answer.
+        if command == "snapshot":
+            remaining = _remaining(deadline) if deadline is not None else 30.0
+            return self._subprocess_invoke(
+                command, state_dir=state_dir, arguments=arguments,
+                max_stdout_bytes=None, timeout=min(30.0, remaining),
             )
         if command not in _NON_SOCKET_COMMANDS:
             socket_result = self._socket_invoke(

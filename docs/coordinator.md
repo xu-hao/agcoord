@@ -3671,6 +3671,12 @@ it ends looks the same as one that hangs, and only the
 started is shown as `preparing` instead. `output_age_seconds` in the JSON output has the exact
 time for every running job.
 
+`agc list`, `agc list --json`, and `agc tui` show every queued and running job with all its fields,
+however long the queue; `--limit` bounds only the terminal history under `recent`. The client reads
+the list straight from the spool through a broker subprocess, so it needs write access to the state
+directory, not only to `broker.sock`
+(see [the owner socket](native_broker.md#why-the-durable-spool-remains-the-client-protocol-and-the-optional-owner-socket)).
+
 Optional `--repository`, `--agent`, `--kind`, `--pool`, and `--limit` filter flags query the broker for
 matching runs across the durable spool rather than limiting matches to the global default window.
 `--pool local` selects runs without an overflow placement, including queued runs.
@@ -3876,7 +3882,7 @@ visible in the unfiltered snapshot with their separate caller PID diagnostic int
 Refresh reconciles keyed rows in place, preserving the selected run and both viewport offsets
 when that row still exists without first painting a reset-to-top frame. Periodic refreshes wait
 the full `refresh_interval` after each completed snapshot (and yield while a log read is in
-flight) so a slow snapshot never chains back-to-back on the broker socket, while explicit `r`
+flight) so slow snapshots never chain back-to-back, while explicit `r`
 refreshes and filter selections still queue an immediate update. Pressing `l` reads up to 1 MiB
 of the selected job's log under a single spool preflight.
 At 80 columns the compact table is exactly

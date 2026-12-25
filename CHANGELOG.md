@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: `agc list`, `agc --json list`, and `agc tui` no longer fail with `returned oversized
+  output` when many runs are queued. The client now reads the snapshot through a broker subprocess
+  with no size limit, so every row and field is returned, and it no longer computes an oversized
+  answer twice or holds up the broker's scheduling thread while doing so. The broker also does less
+  repeated work for each queued row. See
+  [observation and cancellation](docs/coordinator.md#observation-and-cancellation).
+  #689 — `agc list` and `agc tui` fail with `oversized output` when a few hundred runs are queued.
+
 - Fixed: `agc overflow-gcp-batch` machine fallback now treats a "not found" answer from
   `gcloud batch tasks describe` (including `Could not fetch resource: Resource "..." was not
   found.` as well as `NOT_FOUND`) as proof that the task never started when the cancelled (or
