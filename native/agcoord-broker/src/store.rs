@@ -3121,33 +3121,6 @@ pub fn local_allocations(
     allocations(&local)
 }
 
-/// Everything that keeps a queued row from starting on this machine right now.
-#[allow(clippy::too_many_arguments)]
-pub fn blocked_by(
-    run: &RunRecord,
-    active: &[RunRecord],
-    queued: &[RunRecord],
-    local_runtime: &crate::overflow::Runtime,
-    placed: &BTreeMap<String, String>,
-    batch_followers: &BTreeMap<String, String>,
-    local_images: &LocalImageState,
-    hold: Option<&crate::preempt::Hold>,
-) -> Vec<String> {
-    // Pool placements keep their repository exclusions but consume no local capacity.
-    let used = local_allocations(active, placed, batch_followers);
-    local_blockers(
-        run,
-        active,
-        queued,
-        local_runtime,
-        &used,
-        placed,
-        batch_followers,
-        local_images,
-        hold,
-    )
-}
-
 /// The placement constraints of a queued row that may leave this machine now: its submitter
 /// allowed overflow and nothing but this machine's capacity, runtime, capabilities, local
 /// image preparation, or an in-flight preemption keeps it here.  `None` for any other row.
@@ -3181,6 +3154,7 @@ pub fn overflow_blockers(
     pools: &[Pool],
     active: &[RunRecord],
     placed: &BTreeMap<String, String>,
+    excluded: &BTreeSet<String>,
     now: &str,
 ) -> Result<Vec<String>> {
     let Some((allowed_runtimes, required_capabilities)) = overflow_constraints(run, local_reasons)
@@ -3188,7 +3162,6 @@ pub fn overflow_blockers(
         return Ok(Vec::new());
     };
     let waited = crate::overflow::waited(connection, &run.created_at)?;
-    let excluded = crate::overflow::excluded_pools(connection, &run.run_id)?;
     let mut reasons = Vec::new();
     for pool in pools {
         let resources = crate::overflow_memory::for_pool(connection, run, pool)?;
@@ -3198,7 +3171,7 @@ pub fn overflow_blockers(
             &resources,
             allowed_runtimes.as_ref(),
             &required_capabilities,
-            &excluded,
+            excluded,
             waited,
             active,
             placed,
@@ -3230,28 +3203,43 @@ fn reported_blockers(
     queued: &[RunRecord],
     local_runtime: &crate::overflow::Runtime,
     pools: &[Pool],
+    used: &BTreeMap<String, u64>,
     placed: &BTreeMap<String, String>,
     batch_followers: &BTreeMap<String, String>,
     local_images: &LocalImageState,
     hold: Option<&crate::preempt::Hold>,
+    exclusions: &BTreeMap<String, BTreeSet<String>>,
     now: &str,
 ) -> Result<Vec<String>> {
-    let mut reasons = blocked_by(
+    let mut reasons = local_blockers(
         run,
         active,
         queued,
         local_runtime,
+        used,
         placed,
         batch_followers,
         local_images,
         hold,
     );
-    let overflow = overflow_blockers(connection, run, &reasons, pools, active, placed, now)?;
+    let none = BTreeSet::new();
+    let overflow = overflow_blockers(
+        connection,
+        run,
+        &reasons,
+        pools,
+        active,
+        placed,
+        exclusions.get(&run.run_id).unwrap_or(&none),
+        now,
+    )?;
     reasons.extend(overflow);
     Ok(reasons)
 }
 
-/// `blocked_by` against local allocations the caller already summed.
+/// Everything that keeps a queued row from starting on this machine right now, against local
+/// allocations the caller summed once for all its rows.  Pool placements keep their repository
+/// exclusions but consume no local capacity.
 ///
 /// Admission is first fit: a row is blocked by its repository, by an active local-image
 /// preparation for its repository, by a runtime or capability this machine lacks, or by a
@@ -3790,34 +3778,27 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
     }
     let available_filters = snapshot_available_filters(&connection)?;
     let live_runs = load_live_runs(&connection)?;
-    let all_active: Vec<_> = live_runs
-        .iter()
-        .filter(|run| run.status == "running")
-        .cloned()
-        .collect();
-    let all_queued: Vec<_> = live_runs
-        .iter()
-        .filter(|run| run.status == "queued")
-        .cloned()
-        .collect();
+    // A live row carries its whole environment, so rows move and are borrowed, never copied.
+    let (all_active, all_queued): (Vec<_>, Vec<_>) = live_runs
+        .into_iter()
+        .partition(|run| run.status == "running");
     let limit = filter.limit.unwrap_or(RECENT_LIMIT);
     let recent_owned = load_recent_terminal_runs(&connection, filter, limit)?;
     let placed = crate::overflow::placements_for(
         &connection,
-        live_runs
+        all_active
             .iter()
+            .chain(&all_queued)
             .chain(&recent_owned)
             .map(|run| run.run_id.as_str()),
     )?;
     let active: Vec<_> = all_active
         .iter()
         .filter(|run| matches_snapshot_filter(run, filter, &placed))
-        .cloned()
         .collect();
     let queued: Vec<_> = all_queued
         .iter()
         .filter(|run| matches_snapshot_filter(run, filter, &placed))
-        .cloned()
         .collect();
     let capacities = if let Some(owner) = &owner {
         owner.capacities.clone()
@@ -3872,6 +3853,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
         active
             .iter()
             .chain(&queued)
+            .copied()
             .chain(recent_runs.iter().copied()),
     )?;
     let scopes = crate::overflow::placement_scopes(
@@ -3879,6 +3861,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
         active
             .iter()
             .chain(&queued)
+            .copied()
             .chain(recent_runs.iter().copied())
             .map(|run| run.run_id.as_str()),
     )?;
@@ -3920,6 +3903,8 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
         )?);
         active_public.push(row);
     }
+    let local_used = local_allocations(&all_active, &live_placed, &batch_followers);
+    let exclusions = crate::overflow::exclusions(&connection)?;
     let mut queued_public = Vec::with_capacity(queued.len());
     for (index, run) in queued.iter().enumerate() {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
@@ -3934,10 +3919,12 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
                 &all_queued,
                 &local_runtime,
                 &overflow_pools,
+                &local_used,
                 &live_placed,
                 &batch_followers,
                 &local_images,
                 hold.as_ref(),
+                &exclusions,
                 &overflow_clock,
             )?,
             &placed,
@@ -4106,10 +4093,12 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
             &queued,
             &local_runtime,
             &overflow_pools,
+            &local_allocations(&active, &live_placed, &batch_followers),
             &live_placed,
             &batch_followers,
             &local_images,
             hold.as_ref(),
+            &crate::overflow::exclusions(connection)?,
             &overflow_clock,
         )?,
         &placed,

@@ -24,6 +24,7 @@ from agcoord.config import (
 from agcoord.native_client import (
     NativeBrokerCommand,
     NativeBrokerIdentity,
+    MAX_SOCKET_FRAME_BYTES,
     NativeClientError,
 )
 from agcoord.queue import (
@@ -1165,7 +1166,7 @@ def _socket_identity_executable(path: Path) -> Path:
         f"  printf '%s\\n' '{identity}'\n"
         "  exit 0\n"
         "fi\n"
-        "if [ \"$1\" = snapshot ]; then\n"
+        "if [ \"$1\" = snapshot ] || [ \"$1\" = status ]; then\n"
         f"  printf '%s\\n' '{fallback_result}'\n"
         "  exit 0\n"
         "fi\n"
@@ -1239,24 +1240,50 @@ def test_native_client_uses_owner_socket_and_preserves_refusal_and_fallback(tmp_
             },
         ],
     )
-    assert selected.invoke("snapshot", state_dir=state_dir) == {"source": "socket"}
+    assert selected.invoke("status", state_dir=state_dir) == {"source": "socket"}
     with pytest.raises(NativeClientError, match="refused from socket") as refused:
-        selected.invoke("snapshot", state_dir=state_dir)
+        selected.invoke("status", state_dir=state_dir)
     assert refused.value.code == "broker-state-missing"
     # Unsupported wire version falls back cleanly to subprocess execution.
-    assert selected.invoke("snapshot", state_dir=state_dir) == {
+    assert selected.invoke("status", state_dir=state_dir) == {
         "source": "subprocess",
         "ok": True,
     }
     thread.join(timeout=2)
-    assert [req["command"] for req in received] == ["snapshot", "snapshot", "snapshot"]
+    assert [req["command"] for req in received] == ["status", "status", "status"]
 
     # Unreachable or absent socket falls back cleanly to subprocess execution.
     sock_path.unlink()
-    assert selected.invoke("snapshot", state_dir=state_dir) == {
+    assert selected.invoke("status", state_dir=state_dir) == {
         "source": "subprocess",
         "ok": True,
     }
+
+
+def test_native_client_reads_a_snapshot_of_any_size_from_the_spool_not_the_socket(
+    tmp_path: Path, monkeypatch
+):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    queued = [{"run_id": f"check-{number}", "label": "x" * 2048} for number in range(1000)]
+    document = tmp_path / "snapshot.json"
+    document.write_text(json.dumps({"queued": queued}), encoding="utf-8")
+    assert document.stat().st_size > MAX_SOCKET_FRAME_BYTES
+    executable = _identity_executable(tmp_path / "broker")
+    script = executable.read_text(encoding="utf-8")
+    executable.write_text(
+        script.replace("exit 97\n", f'[ "$1" = snapshot ] && exec cat "{document}"\nexit 97\n'),
+        encoding="utf-8",
+    )
+    selected = NativeBrokerCommand.select(
+        NativeBrokerConfig(path=str(executable), allow_development=True)
+    )
+
+    def stall_the_scheduler(*_args, **_kwargs):
+        pytest.fail("a snapshot was asked of the broker's serving thread")
+
+    monkeypatch.setattr(NativeBrokerCommand, "_socket_invoke", stall_the_scheduler)
+    assert selected.invoke("snapshot", state_dir=state_dir) == {"queued": queued}
 
 
 def test_native_client_falls_back_when_socket_closes_before_reply_on_readonly_command(
@@ -1289,7 +1316,7 @@ def test_native_client_falls_back_when_socket_closes_before_reply_on_readonly_co
     thread = threading.Thread(target=accept_and_reset, daemon=True)
     thread.start()
     try:
-        assert selected.invoke("snapshot", state_dir=state_dir) == {
+        assert selected.invoke("status", state_dir=state_dir) == {
             "source": "subprocess",
             "ok": True,
         }
@@ -1610,7 +1637,7 @@ def test_client_reads_inspect_once_per_operation_and_once_across_multipage_read_
     try:
         client = CoordinatorClient(state_dir=state_dir, autostart=False)
         client.snapshot()
-        assert received == ["inspect", "snapshot"]
+        assert received == ["inspect"]
         received.clear()
 
         client.status("check-1")

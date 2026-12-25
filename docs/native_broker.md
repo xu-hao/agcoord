@@ -82,11 +82,15 @@ private `0700` state directory:
 - When `broker.sock` is present in the state directory, Python clients try the socket first
   (keeping `identity --json` keys unchanged for `0.9.x` worker-environment compatibility) and fall
   back to subprocess invocation when the socket is absent, unreachable, or reports
-  `broker-wire-unsupported`. The database file and state directory are mode `0600` and `0700`
+  `broker-wire-unsupported`. `snapshot` is the exception described below. The database file and state directory are mode `0600` and `0700`
   respectively and must be owned by the broker account.
 - A queue-cancelling drain uses a native subprocess without a client-imposed time or receipt-size
   limit. `drain --cancel-queued` requests on the framed socket receive
   `broker-drain-subprocess-required` before the spool changes.
+- A `snapshot` (`agc list`, `agc tui`) returns one row for every queued and running job, so its
+  size grows with the queue past what one socket frame holds. Python clients therefore always read
+  it through a native subprocess with no receipt-size limit. Every queued row is returned with every
+  field, none is omitted, and the broker's single serving thread does not stop to build the answer.
 
 The state directory is not a boundary between mutually hostile processes with the same UID.
 Any same-UID process that can write the spool is inside the coordinator trust domain. The native
