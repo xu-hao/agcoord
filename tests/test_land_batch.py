@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 
 import pytest
 
-from conftest import caller_environment, wait_for
+from conftest import HANG_GUARD, caller_environment, wait_for
 
 GIT = shutil.which("git") or "git"
 
@@ -1699,7 +1701,8 @@ def test_land_batch_ignores_merge_error_failures_in_adaptive_window(
             {"pr": 6, "base": "main", "branch": "feat/conflict-6", "files": {"shared.txt": "conflict-6\n"}},
             {"pr": 7, "base": "main", "branch": "feat/conflict-7", "files": {"shared.txt": "conflict-7\n"}},
             {"pr": 8, "base": "main", "branch": "feat/conflict-8", "files": {"shared.txt": "conflict-8\n"}},
-            # Clean PRs queued after the 4 merge-errors should still batch together (p_hat = 0 / 4 -> B = 8).
+            # Clean PRs queued after the 4 merge-errors should still batch together
+            # (Laplace p_hat = (0 + 1) / (4 + 2) = 1/6 -> B = 4, vs 5/10 -> B = 1 if counted).
             {"pr": 9, "base": "main", "branch": "feat/batch-9", "files": {"ok9.txt": "9\n"}},
             {"pr": 10, "base": "main", "branch": "feat/batch-10", "files": {"ok10.txt": "10\n"}},
         ],
@@ -1743,4 +1746,101 @@ def test_land_batch_ignores_merge_error_failures_in_adaptive_window(
     assert row9["batch"] is not None
     assert row10["batch"] is not None
     assert len(row9["batch"]["members"]) == 2
-    assert row9["batch"]["max_batch_size"] == 8
+    assert row9["batch"]["max_batch_size"] == 4
+
+
+def _clone_terminal_land(state_dir: Path, template: str, copies: int) -> None:
+    """Record ``copies`` more finished lands exactly like ``template``, after it."""
+    with closing(sqlite3.connect(state_dir / "queue.sqlite3", timeout=HANG_GUARD)) as db:
+        columns = ", ".join(
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM pragma_table_info('runs') "
+                "WHERE name NOT IN ('sequence', 'run_id') ORDER BY cid"
+            )
+        )
+        db.execute("BEGIN IMMEDIATE")
+        for index in range(copies):
+            run_id = f"{template}-copy-{index}"
+            db.execute(
+                f"INSERT INTO runs (run_id, {columns}) SELECT ?, {columns} FROM runs WHERE run_id = ?",
+                (run_id, template),
+            )
+            db.execute(
+                "INSERT INTO run_claims (run_id, decision_json) "
+                "SELECT ?, decision_json FROM run_claims WHERE run_id = ?",
+                (run_id, template),
+            )
+            db.execute(
+                "INSERT INTO run_placement_scopes "
+                "(run_id, allowed_runtimes_json, required_capabilities_json) "
+                "SELECT ?, allowed_runtimes_json, required_capabilities_json "
+                "FROM run_placement_scopes WHERE run_id = ?",
+                (run_id, template),
+            )
+        db.commit()
+
+
+def test_land_batch_unbounded_config_claims_more_than_eight_after_a_clean_streak(tmp_path: Path):
+    """With ``land_max_batch_size: null``, 16 clean gate outcomes earn a batch of 16 lands."""
+    from agcoord.queue import format_batch_history
+    from agcoord.tui import _compact_batch_detail
+    from conftest import RunningCoordinator, write_broker_config
+
+    state_dir = tmp_path / "state"
+    write_broker_config(state_dir, land_max_batch_size=None)
+    broker = RunningCoordinator(state_dir, capacities={"jobs": 2})
+    client = broker.start()
+    try:
+        repo_dir = tmp_path / "unbounded-repo"
+        prs = range(1, 18)
+        remote, state_file, checkouts, _ = _setup_remote_and_worktrees(
+            repo_dir,
+            [
+                {"pr": pr, "base": "main", "branch": f"feat/p{pr}", "files": {f"p{pr}.txt": f"{pr}\n"}}
+                for pr in prs
+            ],
+        )
+        bin_dir = _install_stateful_gh(repo_dir / "bin", remote, state_file, repo_dir / "gh.jsonl")
+        env = _env_with_gh(bin_dir)
+        gate = _python("import sys; sys.exit(0)")
+
+        # One real clean land, recorded 16 times: a clean streak of 16 -> p_hat = 1/18 -> B = 16.
+        first = client.submit_land(
+            "github", 1, gate, checkout=str(checkouts[1]),
+            label="land #1 clean history",
+            resources={"jobs": 1}, caller_pid=os.getpid(), environment=env,
+        )
+        _wait_terminal(client, first, "passed")
+        _clone_terminal_land(state_dir, first, 15)
+
+        hold, release = _submit_hold(client, repo_dir, checkouts[2], "unbounded")
+        ids = {
+            pr: client.submit_land(
+                "github", pr, gate, checkout=str(checkouts[pr]),
+                label=f"land #{pr} unbounded",
+                resources={"jobs": 1}, caller_pid=os.getpid(), environment=env,
+            )
+            for pr in prs[1:]
+        }
+        release.touch()
+        _wait_terminal(client, hold, "passed")
+        rows = {pr: _wait_terminal(client, run_id, "passed") for pr, run_id in ids.items()}
+        batch = rows[2]["batch"]
+        assert batch is not None
+        assert batch["max_batch_size"] == 16
+        assert [member["run_id"] for member in batch["members"]] == list(ids.values())
+    finally:
+        broker.stop()
+
+    large_batch = {
+        "leader_run_id": "land-1",
+        "role": "leader",
+        "target_branch": "main",
+        "max_batch_size": 2048,
+        "members": [{"position": 0, "run_id": "land-1", "branch": "feat/p1", "status": "passed"}],
+        "steps": [{"step": 1, "outcome": "published"}],
+    }
+    assert "Max batch (B): 2048" in format_batch_history(large_batch)
+    _phase, branch = _compact_batch_detail({"run_id": "land-1", "batch": large_batch})
+    assert "(B=2048)" in branch

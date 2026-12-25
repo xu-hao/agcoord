@@ -70,6 +70,24 @@ versioning; dates use ISO 8601.
   and is the next land once its worktree is free. See
   [lands and busy worktrees](docs/coordinator.md#lands-and-busy-worktrees).
   #671 — Let lands pass one that waits only for its own worktree.
+- Changed: adaptive land batch sizing now picks each power-of-two batch size from the exact
+  deductive binary-splitting golden-ratio curve (double from `B/2` to `B` while
+  `p < 1 - phi^(-2/B)`), instead of three hardcoded failure-rate cutoffs over the last 16 runs. The
+  failure rate is a multi-horizon estimate over the repository's gate-bearing `land` outcomes in
+  submission order: the largest of `1 / (max(4, s) + 2)` for the current clean streak `s` and
+  `(j + 1) / (max(4, d_j) + 2)` for the `j`-th most recent gate failure at age `d_j` within the last
+  4096 outcomes. One gate failure after any clean streak drops `B` to `2` at once, a second within
+  four outcomes drops it to `1`, and clean streaks double `B` again (`16` clean outcomes earn `16`,
+  `4256` earn `4096`, and so on, without an upper bound). Fewer than four outcomes still use
+  `B = 4`, and a `runtime-exceeded` gate counts as a gate failure. `land_max_batch_size` in
+  `config.json` no longer stops at `1024`: it accepts any positive signed 64-bit integer, or `null`
+  for no configured ceiling (batches are then bounded only by the curve and the queue), still
+  defaults to `8`, and `1` still disables batching. Earlier brokers and clients refuse `null` and
+  values above `1024`, so set them only after upgrading both. In the Python API,
+  `BrokerConfig.land_max_batch_size` is now `8` when the key is omitted and `None` only for an
+  explicit `null`. See
+  [batching and bisecting queued lands](docs/coordinator.md#batching-and-bisecting-queued-lands).
+  #674 — Adaptive golden-ratio doubling curve and unbounded ceiling for land batch sizing.
 - Fixed: overflow executors (`agc overflow-ssh`, `agc overflow-gcp-batch`, and
   `agc overflow-gcp-run`) no longer abort with a `FileNotFoundError` traceback and exit status 1
   when a temporary untracked file (such as Git's `.merge_file_XXXXXX` during a concurrent merge

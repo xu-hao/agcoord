@@ -20,6 +20,8 @@ from typing import Any, Mapping
 
 CONFIG_FILENAME = "config.json"
 MAX_DATABASE_TIMEOUT = 2_147_483.647
+DEFAULT_LAND_MAX_BATCH_SIZE = 8
+MAX_LAND_MAX_BATCH_SIZE = (1 << 63) - 1
 DEFAULT_NATIVE_BROKER_PATH = "/usr/libexec/agcoord/agcoord-broker"
 #: The longest runtime limit a submission or a configuration may name, in seconds.
 LONGEST_RUNTIME = 2_147_483_647
@@ -70,7 +72,7 @@ class BrokerConfig:
     native_broker: NativeBrokerConfig
     overflow_pools: tuple[Mapping[str, Any], ...] = ()
     capabilities: tuple[str, ...] = ()
-    land_max_batch_size: int | None = None
+    land_max_batch_size: int | None = DEFAULT_LAND_MAX_BATCH_SIZE
     preempt_after: float | None = None
     #: The host's default runtime limits in seconds, by `agcoord.toml` section.
     max_runtime: Mapping[str, int] = field(default_factory=dict)
@@ -337,13 +339,20 @@ def _land_max_batch_size(
     *,
     source: str | os.PathLike[str],
 ) -> int | None:
-    """Maximum power-of-two size ceiling for batched lands; 1 disables batching."""
-    value = document.get("land_max_batch_size")
+    """Maximum power-of-two size ceiling for batched lands; 1 disables batching, None is unbounded."""
+    if "land_max_batch_size" not in document:
+        return DEFAULT_LAND_MAX_BATCH_SIZE
+    value = document["land_max_batch_size"]
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 1024:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 1 <= value <= MAX_LAND_MAX_BATCH_SIZE
+    ):
         raise BrokerConfigError(
-            f"broker configuration {source} land_max_batch_size must be an integer from 1 to 1024"
+            f"broker configuration {source} land_max_batch_size must be a positive "
+            f"signed 64-bit integer or null"
         )
     return value
 
