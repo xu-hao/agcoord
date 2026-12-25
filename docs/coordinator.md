@@ -1781,8 +1781,16 @@ that its task never started:
    running (`runDuration`), a status event of the job or of the task that names `RUNNING`, a
    task that is or was `RUNNING`, `SUCCEEDED`, or `FAILED`, any execution of the task with or
    without an exit code, and, on a measured placement, the preparation step's report from the
-   machine. An answer that is not a job or a task with its status shows nothing either way,
-   and counts as a read that failed.
+   machine. When Batch never created the task, `gcloud batch tasks describe` answers "not found"
+   (such as `Could not fetch resource: Resource "..." was not found.` or `NOT_FOUND`); that
+   counts as proof that the task never started only when the job's own status proves it never
+   left `QUEUED` (a final `CANCELLED` or `FAILED` state, readable `statusEvents` showing
+   `QUEUED` with no `SCHEDULED`, `RUNNING`, `SUCCEEDED`, or `ASSIGNED` event, no non-zero
+   `runDuration`, no allocated instances, and no unexpected or executed task-group counts).
+   Any other task-read failure (such as permission denied, timeouts, invalid JSON, or server
+   errors), a "not found" task whose job status does not prove it never left `QUEUED`, or an
+   answer that is not a job or a task with its status shows nothing either way, and counts as a
+   read that failed.
 4. Only a job without any of them is deleted, and only then is the next machine type
    submitted. Its deletion also stays in the cleanup that runs when the executor ends, so a
    deletion that fails does not hold up the next machine type: the job can no longer start.
