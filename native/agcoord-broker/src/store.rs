@@ -36,6 +36,8 @@ const LAND_BATCH_HISTORY_WINDOW: usize = 4096;
 /// Most gate-bearing outcomes one estimate reads while counting a clean streak past the window.
 const LAND_BATCH_MAX_STREAK_SCAN: u64 = 1 << 24;
 const LAND_BATCH_COLD_START_MIN_RUNS: usize = 4;
+/// Gate-bearing outcomes after which a failure carries half its weight in the batch estimate.
+const LAND_BATCH_FAILURE_HALF_LIFE: f64 = 8.0;
 const BATCH_LOG_UNAVAILABLE: &str = "broker-batch-log-unavailable";
 const STOP_GRACE: Duration = Duration::from_secs(600);
 const RECENT_LIMIT: usize = 50;
@@ -1494,17 +1496,29 @@ fn land_batch_streak_scan_limit(ceiling: u64) -> u64 {
         .min(LAND_BATCH_MAX_STREAK_SCAN)
 }
 
-/// Multi-horizon suffix-max failure-rate estimate over gate-bearing outcomes, newest first.
+/// Recency-weighted suffix-max failure-rate estimate over gate-bearing outcomes.
 ///
-/// `streak` is the count of leading passes and `failure_ages` the 1-indexed ages of the
-/// failures within the lookback window, ascending:
-/// `p_hat = max(1 / (max(4, s) + 2), max_j (j + 1) / (max(4, d_j) + 2))`.
+/// `streak` is the count of leading passes and `failure_ages` the 1-indexed ages (newest first)
+/// of the failures within the lookback window, ascending. A failure of age `a` weighs
+/// `gamma^(a - 1)`, where `gamma = 0.5^(1 / H)` and `H` is the half-life. With `cf(d)` the total
+/// weight of the failures no older than `d` and `nd(d) = (1 - gamma^d) / (1 - gamma)` the
+/// discounted number of outcomes in that suffix:
+/// `p_hat = max(1 / (max(4, s) + 2), max_d min(1, 1 / (max(4, d) + 2) + cf(d) / (max(4, nd(d)) + 2)))`
+/// over the failure ages `d`.
+///
+/// A further pass never raises the estimate: it shrinks every failure's weight while the streak,
+/// the ages, and the discounted counts only grow.
 fn land_batch_failure_estimate(streak: u64, failure_ages: &[u64]) -> f64 {
     let floor = LAND_BATCH_COLD_START_MIN_RUNS as u64;
+    let gamma = 0.5_f64.powf(1.0 / LAND_BATCH_FAILURE_HALF_LIFE);
     let mut p_hat = 1.0 / (streak.max(floor) as f64 + 2.0);
-    for (index, age) in failure_ages.iter().enumerate() {
-        let suffix = (index as f64 + 2.0) / ((*age).max(floor) as f64 + 2.0);
-        p_hat = p_hat.max(suffix);
+    let mut weighted_failures = 0.0;
+    for &age in failure_ages {
+        weighted_failures += gamma.powf((age - 1) as f64);
+        let weighted_outcomes = (1.0 - gamma.powf(age as f64)) / (1.0 - gamma);
+        let suffix = 1.0 / (age.max(floor) as f64 + 2.0)
+            + weighted_failures / (weighted_outcomes.max(floor as f64) + 2.0);
+        p_hat = p_hat.max(suffix.min(1.0));
     }
     p_hat
 }
@@ -9967,7 +9981,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_land_batch_size_follows_multi_horizon_suffix_max_estimator() {
+    fn adaptive_land_batch_size_follows_recency_weighted_suffix_max_estimator() {
         let (state_dir, paths, connection) =
             adaptive_test_store("adaptive-curve", Some(r#"{"land_max_batch_size":null}"#));
         let estimate = |repo: &str, demand: Option<u64>| {
@@ -10008,7 +10022,7 @@ mod tests {
         assert_eq!(estimate("onset-two", None), 1);
 
         // A single flake recovers by doubling as its clean streak grows.
-        for (streak, expected) in [(0, 2), (8, 4), (16, 8), (32, 16), (66, 32), (132, 64)] {
+        for (streak, expected) in [(0, 2), (8, 4), (16, 8), (32, 16), (66, 64), (132, 128)] {
             let repo = format!("flake-{streak}");
             let mut outcomes = vec![true; 200];
             outcomes.push(false);
@@ -10017,17 +10031,34 @@ mod tests {
             assert_eq!(estimate(&repo, None), expected, "flake then {streak} clean");
         }
 
-        // A failure counts while it is within the last 4096 gate outcomes, and not after.
-        let mut inside = vec![true; 100];
-        inside.push(false);
-        inside.extend(vec![true; 4095]);
-        seed_gate_outcomes(&connection, "lookback-4096", &inside);
-        assert_eq!(estimate("lookback-4096", None), 1024);
-        let mut outside = vec![true; 100];
-        outside.push(false);
-        outside.extend(vec![true; 4096]);
-        seed_gate_outcomes(&connection, "lookback-4097", &outside);
-        assert_eq!(estimate("lookback-4097", None), 2048);
+        // A failure far back has decayed away: it neither pins the estimate inside the
+        // lookback window nor stops the streak count past it.
+        for (repo, streak, expected) in [
+            ("decayed-4095", 4095_usize, 2048_u64),
+            ("decayed-4096", 4096, 2048),
+            ("decayed-8512", 8512, 8192),
+        ] {
+            let mut outcomes = vec![true; 100];
+            outcomes.push(false);
+            outcomes.extend(vec![true; streak]);
+            seed_gate_outcomes(&connection, repo, &outcomes);
+            assert_eq!(estimate(repo, None), expected, "{repo}");
+        }
+
+        // A second failure within five outcomes of the first stops batching; later ones do not.
+        for (age, expected) in [(2_usize, 1_u64), (5, 1), (6, 2)] {
+            let repo = format!("second-at-{age}");
+            let mut outcomes = vec![true; 100];
+            outcomes.push(false);
+            outcomes.extend(vec![true; age - 2]);
+            outcomes.push(false);
+            seed_gate_outcomes(&connection, &repo, &outcomes);
+            assert_eq!(
+                estimate(&repo, None),
+                expected,
+                "second failure at age {age}"
+            );
+        }
 
         // A burst of failures collapses to B = 1 and recovers monotonically.
         let mut burst = vec![false; 6];
@@ -10038,7 +10069,7 @@ mod tests {
             },
             1
         );
-        for (added, expected) in [(12, 2), (15, 4), (29, 8), (58, 16)] {
+        for (added, expected) in [(8, 2), (4, 4), (15, 8), (5, 16), (10, 32), (24, 64)] {
             burst.extend(vec![true; added]);
             let repo = format!("burst-{}", burst.len());
             seed_gate_outcomes(&connection, &repo, &burst);
@@ -10057,6 +10088,76 @@ mod tests {
         )
         .unwrap();
         assert_eq!(estimate("clean-8512", None), 2048);
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    /// `failures` gate failures spread evenly over `total` outcomes, ending on a failure.
+    fn spread_outcomes(total: usize, failures: usize) -> Vec<bool> {
+        (0..total)
+            .map(|index| (index + 1) * failures / total == index * failures / total)
+            .collect()
+    }
+
+    #[test]
+    fn adaptive_land_batch_size_recovers_from_old_outages_on_clean_passes() {
+        let (state_dir, paths, connection) =
+            adaptive_test_store("adaptive-outage", Some(r#"{"land_max_batch_size":null}"#));
+        // A high lifetime failure count followed by a severe burst of 18 failures in 45 runs.
+        let mut history = spread_outcomes(1896, 457);
+        history.extend(spread_outcomes(45, 18));
+        seed_gate_outcomes(&connection, "outage", &history);
+
+        let mut previous = 0;
+        let mut first_reached = BTreeMap::new();
+        for clean in 0..=140_u64 {
+            if clean > 0 {
+                seed_gate_outcomes(&connection, "outage", &[true]);
+            }
+            let batch =
+                compute_adaptive_land_batch_size(&paths, &connection, "outage", None).unwrap();
+            assert!(
+                batch >= previous,
+                "a clean pass lowered B from {previous} to {batch} after {clean} passes"
+            );
+            previous = batch;
+            first_reached.entry(batch).or_insert(clean);
+        }
+        assert_eq!(
+            first_reached,
+            BTreeMap::from([
+                (1, 0),
+                (2, 3),
+                (4, 8),
+                (8, 16),
+                (16, 25),
+                (32, 38),
+                (64, 66),
+                (128, 132),
+            ])
+        );
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn adaptive_land_batch_size_stays_conservative_at_stationary_flake_rates() {
+        let (state_dir, paths, connection) =
+            adaptive_test_store("adaptive-flake", Some(r#"{"land_max_batch_size":null}"#));
+        // One failure in every `period` outcomes, sampled at each phase of the cycle.
+        for (period, largest) in [(2_usize, 1_u64), (4, 2), (10, 4)] {
+            let repo = format!("rate-{period}");
+            seed_gate_outcomes(&connection, &repo, &spread_outcomes(50 * period, 50));
+            for phase in 0..period {
+                let batch =
+                    compute_adaptive_land_batch_size(&paths, &connection, &repo, None).unwrap();
+                assert!(
+                    batch <= largest,
+                    "one failure in {period}, phase {phase}: B = {batch} exceeds {largest}"
+                );
+                seed_gate_outcomes(&connection, &repo, &[phase + 1 < period]);
+            }
+        }
 
         let _ = fs::remove_dir_all(&state_dir);
     }

@@ -3307,14 +3307,20 @@ such as `resource-enforcement-failed`, `gate-tree-setup-failed`, `gate-tree-chec
 `batch-leader-failed`, or `interrupted` rows are left out, so they neither count as failures nor break a clean streak.
 
 With fewer than 4 gate-bearing outcomes, cold start uses $B = 4$ (clamped by
-`land_max_batch_size`). From 4 outcomes on, the coordinator estimates the failure rate over
-every horizon at once and keeps the largest estimate. Let $s$ be the current clean streak (passes
-since the most recent gate failure) and $d_1 < d_2 < \dots \le 4096$ the ages of the gate failures
-among the last 4096 outcomes, counting the newest outcome as age `1`:
+`land_max_batch_size`). From 4 outcomes on, the coordinator estimates the current failure rate,
+weighting recent failures most, so a resolved outage is forgotten instead of limiting batches for
+thousands of lands. Count the newest outcome as age `1`. A failure of age $a$ weighs
+$\gamma^{a-1}$, where $\gamma = 0.5^{1/8}$: its weight halves every 8 gate-bearing outcomes. Let
+$s$ be the current clean streak (passes since the most recent gate failure), $d$ range over the
+ages of the gate failures among the last 4096 outcomes, $c_d$ be the summed weight of the
+failures no older than $d$, and $n_d = (1 - \gamma^d) / (1 - \gamma)$ be the discounted number of
+outcomes in that span (never more than about `12`). The estimate is the largest over every span:
 
 ```text
-p_hat = max( 1 / (max(4, s) + 2),  max over j of (j + 1) / (max(4, d_j) + 2) )
+p_hat = max( 1 / (max(4, s) + 2),  max over d of min(1, 1 / (max(4, d) + 2) + c_d / (max(4, n_d) + 2)) )
 ```
+
+A further pass never raises $\hat{p}$, so clean lands only ever keep or grow $B$.
 
 $B$ is then the largest power of two on the exact deductive binary-splitting golden-ratio doubling
 curve (Sobel-Groll / Hwang / Ungar): doubling from $B/2$ to $B$ reduces expected gate runs per PR
@@ -3336,13 +3342,16 @@ $\hat{p} < 1 - \phi^{-2/B}$, and $B = 1$ for $\hat{p} \ge 1 - 1/\phi \approx 0.3
 | `2048` | `0.000470` | `2127` |
 | `4096` | `0.000235` | `4256` |
 
-The suffix terms make the estimate react to a failure at once, however long the clean history
-before it: the first gate failure gives $\hat{p} = 2/6$ and $B = 2$, and a second failure within
-four outcomes gives $3/6$ and $B = 1$. After an isolated failure the clean streak doubles $B$ back
-(`8` clean outcomes earn `4`, `16` earn `8`, `32` earn `16`, `66` earn `32`, `132` earn `64`), and a
-failure stops counting once it is older than 4096 outcomes. A clean streak has no upper bound: when
-all of the last 4096 outcomes passed and more than 2048 lands could share the batch, the
-coordinator keeps counting the streak past 4096, only as far as that batch could use. When $Q$
+The failure terms make the estimate react at once, however long the clean history before it: the
+first gate failure gives $\hat{p} = 2/6$ and $B = 2$, and a second failure within five outcomes of
+it gives $B = 1$. After an isolated failure the clean streak doubles $B$ back (`8` clean outcomes
+earn `4`, `16` earn `8`, `32` earn `16`, `66` earn `64`, `132` earn `128`). A burst of failures
+decays the same way: after 18 failures in 45 lands, `8` clean outcomes earn `4`, `16` earn `8`,
+`25` earn `16`, and `66` earn `64`, however many failures came before the burst. A steady failure
+rate keeps batches small: one failure in every 2 lands holds $B = 1$, one in 4 holds $B \le 2$, and
+one in 10 holds $B \le 4$. A clean streak has no upper bound: when all of the last 4096 outcomes
+passed and more than 2048 lands could share the batch, the coordinator keeps counting the streak
+past 4096, only as far as that batch could use. When $Q$
 ready compatible `land` requests are available, the leader claims the
 largest power of two $\le \min(Q, B)$ (leaving trailing requests queued for the next batch):
 

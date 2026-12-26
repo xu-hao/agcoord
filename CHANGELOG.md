@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: old gate failures no longer pin adaptive land batching to `B = 1` or `B = 2`. The
+  failure-rate estimate now halves a failure's weight every 8 gate-bearing lands instead of
+  counting each of the last 4096 in full, so a repository recovers from an outage within tens of
+  clean lands rather than hundreds or thousands. A fresh failure still shrinks the next batch at
+  once, and clean streaks still grow `B` without bound. #699 — Weight adaptive land batch failure
+  estimates by recency. See
+  [batching and bisecting queued lands](docs/coordinator.md#batching-and-bisecting-queued-lands).
+
 ## 0.21.0 — 2026-12-26
 
 - **Upgrade:** crossing from 0.20.x to 0.21.0 crosses a release line, so upgrade the Python
