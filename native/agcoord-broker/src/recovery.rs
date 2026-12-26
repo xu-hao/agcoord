@@ -197,17 +197,25 @@ fn receipt(value: &Value) -> Value {
     result
 }
 
-fn process_fields(pid: u32) -> Result<Option<(String, u32)>> {
-    let raw = match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(AppError::new(
-                "host-recovery-worker-live",
-                format!("worker identity unavailable: {error}"),
-            ));
-        }
-    };
+fn is_vanished_process_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+fn is_dead_process_state(state: &str) -> bool {
+    matches!(state, "Z" | "X" | "x")
+}
+
+fn map_stat_io_error(error: std::io::Error) -> Result<Option<(String, u32)>> {
+    if is_vanished_process_error(&error) {
+        return Ok(None);
+    }
+    Err(AppError::new(
+        "host-recovery-worker-live",
+        format!("worker identity unavailable: {error}"),
+    ))
+}
+
+fn parse_process_stat(raw: &str) -> Result<Option<(String, u32)>> {
     let fields: Vec<_> = raw
         .rsplit_once(')')
         .ok_or_else(|| refused("malformed process identity"))?
@@ -220,12 +228,35 @@ fn process_fields(pid: u32) -> Result<Option<(String, u32)>> {
         .to_string();
     let group = fields
         .get(2)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| refused("missing process group"))?;
+        .ok_or_else(|| refused("missing process group"))?
+        .parse::<i32>()
+        .map_err(|_| refused("missing process group"))?;
+    if group == -1 {
+        // Linux `do_task_stat` emits `pgrp = -1` only when `lock_task_sighand` fails
+        // because `__exit_signal` has already detached `sighand` and `PIDTYPE_PGID`.
+        return Ok(None);
+    }
+    let group = u32::try_from(group).map_err(|_| refused("invalid process group"))?;
     Ok(Some((state, group)))
 }
 
-fn prove_workers_gone(paths: &Paths, connection: &Connection) -> Result<()> {
+fn read_process_stat(reader: &mut impl Read) -> Result<Option<(String, u32)>> {
+    let mut raw = Vec::new();
+    match reader.read_to_end(&mut raw) {
+        Ok(_) => parse_process_stat(&String::from_utf8_lossy(&raw)),
+        Err(error) => map_stat_io_error(error),
+    }
+}
+
+fn process_fields(proc_root: &Path, pid: u32) -> Result<Option<(String, u32)>> {
+    let mut file = match fs::File::open(proc_root.join(pid.to_string()).join("stat")) {
+        Ok(file) => file,
+        Err(error) => return map_stat_io_error(error),
+    };
+    read_process_stat(&mut file)
+}
+
+fn prove_workers_gone(paths: &Paths, connection: &Connection, proc_root: &Path) -> Result<()> {
     let running: Vec<_> = load_live_runs(connection)?
         .into_iter()
         .filter(|r| r.status == "running")
@@ -239,7 +270,7 @@ fn prove_workers_gone(paths: &Paths, connection: &Connection) -> Result<()> {
         if run.worker_start_token.as_deref().is_none_or(str::is_empty) {
             return Err(refused("running row has no worker start token"));
         }
-        if process_fields(pid)?.is_some_and(|(s, _)| !matches!(s.as_str(), "Z" | "X")) {
+        if process_fields(proc_root, pid)?.is_some_and(|(s, _)| !is_dead_process_state(&s)) {
             return Err(AppError::new(
                 "host-recovery-worker-live",
                 format!("worker for {} is present or ambiguous", run.run_id),
@@ -248,7 +279,7 @@ fn prove_workers_gone(paths: &Paths, connection: &Connection) -> Result<()> {
         groups.insert(pid);
     }
     if !groups.is_empty() {
-        for entry in fs::read_dir("/proc")
+        for entry in fs::read_dir(proc_root)
             .map_err(|e| refused(format!("cannot inspect process groups: {e}")))?
         {
             let entry = entry.map_err(|e| refused(format!("cannot inspect process entry: {e}")))?;
@@ -259,8 +290,8 @@ fn prove_workers_gone(paths: &Paths, connection: &Connection) -> Result<()> {
             else {
                 continue;
             };
-            if process_fields(pid)?.is_some_and(|(state, group)| {
-                groups.contains(&group) && !matches!(state.as_str(), "Z" | "X")
+            if process_fields(proc_root, pid)?.is_some_and(|(state, group)| {
+                groups.contains(&group) && !is_dead_process_state(&state)
             }) {
                 return Err(AppError::new(
                     "host-recovery-worker-live",
@@ -294,12 +325,12 @@ fn prove_workers_gone(paths: &Paths, connection: &Connection) -> Result<()> {
 }
 
 /// Called only while the host maintenance holder owns the spool lock.
-pub fn prepare(paths: &Paths, probe: &Path) -> Result<Value> {
+pub fn prepare(paths: &Paths, probe: &Path, proc_root: &Path) -> Result<Value> {
     let connection = store::open_protocol5(paths)?;
     connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(map_database_error)?;
-    prove_workers_gone(paths, &connection)?;
+    prove_workers_gone(paths, &connection, proc_root)?;
     let digest = probe_digest(probe)?;
     if let Some(value) = record(&connection)? {
         if value["probe"] != probe.to_string_lossy().as_ref() || value["probe_sha256"] != digest {
@@ -559,4 +590,60 @@ pub fn park(paths: &Paths, recovery_id: &str, reason: &str) -> Result<Value> {
         .execute_batch("COMMIT")
         .map_err(map_database_error)?;
     Ok(receipt(&value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{map_stat_io_error, parse_process_stat, read_process_stat};
+    use std::fs::File;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn reading_opened_proc_stat_after_child_reap_treats_esrch_as_vanished() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stat_file = File::open(format!("/proc/{}/stat", child.id())).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(read_process_stat(&mut stat_file).unwrap(), None);
+
+        let denied =
+            map_stat_io_error(std::io::Error::from_raw_os_error(libc::EACCES)).unwrap_err();
+        assert_eq!(denied.code, "host-recovery-worker-live");
+    }
+
+    #[test]
+    fn parse_process_stat_handles_sighand_teardown_and_rejects_malformed_groups() {
+        assert_eq!(
+            parse_process_stat("42 (exiting) X 0 -1 -1 0 -1 4227084").unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_process_stat("42 (torn-exit) R 0 -1 -1 0 -1 4227084").unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_process_stat("2 (kthreadd) S 0 0 0 0 -1").unwrap(),
+            Some(("S".to_owned(), 0))
+        );
+        assert_eq!(
+            parse_process_stat("77 (worker (sub)) S 1 77 77 0 -1").unwrap(),
+            Some(("S".to_owned(), 77))
+        );
+        for malformed in [
+            "77 broken S 1 77",
+            "77 (empty)",
+            "77 (short) S 1",
+            "77 (nan) S 1 nope",
+            "77 (negative) S 1 -2",
+        ] {
+            assert_eq!(
+                parse_process_stat(malformed).unwrap_err().code,
+                "host-recovery-invalid"
+            );
+        }
+    }
 }

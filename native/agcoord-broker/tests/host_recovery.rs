@@ -38,6 +38,7 @@ struct Fixture {
     state: PathBuf,
     worker: Option<(u32, String)>,
     cgroup_fixture: Option<PathBuf>,
+    proc_fixture: Option<PathBuf>,
 }
 
 impl Fixture {
@@ -59,6 +60,7 @@ impl Fixture {
             root,
             worker: None,
             cgroup_fixture: None,
+            proc_fixture: None,
         }
     }
 
@@ -69,6 +71,9 @@ impl Fixture {
             command
                 .arg("--probe")
                 .arg(self.root.join("enforcement-probe"));
+            if let Some(proc_root) = &self.proc_fixture {
+                command.arg("--proc-fixture").arg(proc_root);
+            }
         }
         command
     }
@@ -214,7 +219,9 @@ impl Fixture {
             // and the recorded leader's start token still matches before signalling it.
             unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
         }
-        wait_for(|| process_identity(pid).is_none_or(|(state, _)| state == "Z"));
+        wait_for(|| {
+            process_identity(pid).is_none_or(|(state, _)| matches!(state.as_str(), "Z" | "X" | "x"))
+        });
     }
 
     fn configure_cpu_fixture(&mut self) {
@@ -347,7 +354,8 @@ impl Drop for Fixture {
 }
 
 fn process_identity(pid: u32) -> Option<(String, String)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let raw = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let stat = String::from_utf8_lossy(&raw);
     let fields: Vec<_> = stat[stat.rfind(')')? + 2..].split_whitespace().collect();
     Some((fields.first()?.to_string(), fields.get(19)?.to_string()))
 }
@@ -859,4 +867,93 @@ fn malformed_original_drain_cannot_be_read_or_reused_as_a_recovery_guard() {
         assert_eq!(fixture.status("retained-queued")["status"], "queued");
         assert!(!fixture.root.join("executed").exists());
     }
+}
+
+#[test]
+fn recovery_ignores_tearing_down_proc_entries_without_process_group_while_refusing_live_members() {
+    fn write_proc_stat(proc_root: &std::path::Path, pid: u32, stat: &[u8]) {
+        let entry = proc_root.join(pid.to_string());
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("stat"), stat).unwrap();
+    }
+
+    let mut fixture = Fixture::new();
+    let mut old = fixture.queue_behind_worker();
+    let queued = fixture.status("retained-queued");
+    let (worker_pid, _) = fixture.worker.clone().unwrap();
+    old.kill();
+    fixture.stop_worker();
+
+    let proc_root = fixture.root.join("proc-fixture");
+    fs::create_dir(&proc_root).unwrap();
+    fixture.proc_fixture = Some(proc_root.clone());
+
+    let grandchild_pid = if worker_pid == 900_000 {
+        900_001
+    } else {
+        900_000
+    };
+    write_proc_stat(
+        &proc_root,
+        grandchild_pid,
+        format!("{grandchild_pid} (grandchild) S 1 {worker_pid} {worker_pid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 100\n").as_bytes(),
+    );
+    assert_eq!(
+        refused(fixture.command("host-recover-hold").output().unwrap())["code"],
+        "host-recovery-worker-live"
+    );
+    fs::remove_dir_all(proc_root.join(grandchild_pid.to_string())).unwrap();
+
+    write_proc_stat(
+        &proc_root,
+        worker_pid,
+        format!("{worker_pid} (retained) S 1 {worker_pid} {worker_pid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 100\n").as_bytes(),
+    );
+    assert_eq!(
+        refused(fixture.command("host-recover-hold").output().unwrap())["code"],
+        "host-recovery-worker-live"
+    );
+    fs::remove_dir_all(proc_root.join(worker_pid.to_string())).unwrap();
+
+    for malformed in [
+        "900010 (truncated) S 1\n",
+        "900010 (invalid-negative) S 1 -2 -2 0 -1\n",
+    ] {
+        write_proc_stat(&proc_root, 900_010, malformed.as_bytes());
+        assert_eq!(
+            refused(fixture.command("host-recover-hold").output().unwrap())["code"],
+            "host-recovery-invalid"
+        );
+        fs::remove_dir_all(proc_root.join("900010")).unwrap();
+    }
+
+    // Linux `do_task_stat` emits `pgrp = -1` once `__exit_signal` detaches `sighand` and
+    // `PIDTYPE_PGID` during `release_task`, including when `state` was sampled right before exit.
+    write_proc_stat(
+        &proc_root,
+        worker_pid,
+        format!("{worker_pid} (sleep) X 0 -1 -1 0 -1 4227084 0 0 0 0 0 0 0 0 20 0 0 0 100\n")
+            .as_bytes(),
+    );
+    write_proc_stat(
+        &proc_root,
+        900_011,
+        b"900011 (concurrent) X 0 -1 -1 0 -1 4227084 1738 165 0 0 3 1 0 0 20 0 0 0 84384143\n",
+    );
+    write_proc_stat(
+        &proc_root,
+        900_012,
+        b"900012 (torn-exit) R 0 -1 -1 0 -1 4227084 0 0 0 0 0 0 0 0 20 0 0 0 84384144\n",
+    );
+    write_proc_stat(
+        &proc_root,
+        900_013,
+        b"900013 (kworker/\xff:0) I 2 0 0 0 -1 69238880 0 0 0 0 0 0 0 0 20 0 1 0 5\n",
+    );
+
+    let (mut holder, receipt) = fixture.hold();
+    assert_eq!(receipt["state"], "recovering");
+    assert_retained_queue(&fixture.status("retained-queued"), &queued);
+    drop(holder.0.stdin.take());
+    assert!(holder.0.wait().unwrap().success());
 }
