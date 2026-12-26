@@ -5,6 +5,25 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Added: unify local and overflow scheduling under one provider-neutral constrained-placement
+  model (`native/agcoord-broker/src/placement.rs`). Each `overflow_pools` entry in `config.json`
+  may now declare arbitrary named quota buckets in `capacities` (such as `family:c3d:cpu`) and
+  an optional `shapes` array of execution shapes `{"name", "supply", "consume", "cost",
+  "capabilities"?}`, decoupling per-job resource ceilings (`supply`) from pool-wide quota
+  deductions (`consume`) so VM-per-job and discrete container pools neither require artificial
+  cross-VM memory ceilings nor under-count rounded VM sizes. When `shapes` is omitted, the
+  broker synthesizes a continuous pass-through `"host"` shape bounded by `capacities` and
+  `max_claim`, keeping existing configurations backward compatible. Placed runs deduct the
+  chosen shape's `consume` vector from pool buckets, charge `consume.cpu` (provisioned vCPUs)
+  against `budget.cpu_hours_per_day` across reservation, `running`-stage lowering, and
+  settlement, refuse statically unsatisfiable claims immediately with the unmatched demand,
+  record `placement_shape` on placed rows in `agc --json show` and `agc --json list` (and in
+  `agc show` and the TUI detail modal), and pass `AGCOORD_PLACEMENT_SHAPE=<name>` to placed
+  executors. See [constrained-placement CSP](docs/placement_csp.md) and
+  [overflow pools](docs/coordinator.md#overflow-pools).
+  #704 — Add provider-neutral CSP placement engine, discrete pool shapes, and placement
+  technical report.
+
 - Documentation: the Google Cloud overflow guide now explains how to inspect and raise the
   Compute Engine quotas that limit concurrent Batch VMs (project-wide CPUs, regional and VM-family
   CPUs, external IP addresses, and instances), what to do when Google grants only part of a request

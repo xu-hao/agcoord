@@ -7,6 +7,7 @@
 //! cancellation, logs, and the exit status keep their existing contracts.
 
 use crate::error::{AppError, Result};
+use crate::placement::{ExecutionShape, HOST_SHAPE, PlacementPool, compare_shape_rank};
 use crate::resources::{initial_receipt, name_valid};
 use crate::store::{RunRecord, map_database_error, now};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -110,7 +111,9 @@ CREATE TABLE IF NOT EXISTS overflow_placements (
     command_finished_at TEXT,
     command_exit_status INTEGER,
     collector_pid INTEGER,
-    collector_token TEXT
+    collector_token TEXT,
+    shape TEXT,
+    consume_json TEXT
 );
 CREATE INDEX IF NOT EXISTS overflow_placements_budget
     ON overflow_placements(pool, budget_day);
@@ -172,7 +175,7 @@ CREATE TABLE IF NOT EXISTS run_placement_scopes (
 
 /// Columns added after their table was first released, with their definitions, so that a
 /// spool an earlier broker wrote gains them when it is next opened.
-const ADDED_COLUMNS: [(&str, &str, &str); 10] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 12] = [
     ("overflow_placements", "image_pushed_at", "TEXT"),
     ("overflow_placements", "submitted_at", "TEXT"),
     ("overflow_placements", "scheduled_at", "TEXT"),
@@ -183,6 +186,8 @@ const ADDED_COLUMNS: [(&str, &str, &str); 10] = [
     ("overflow_placements", "command_exit_status", "INTEGER"),
     ("overflow_placements", "collector_pid", "INTEGER"),
     ("overflow_placements", "collector_token", "TEXT"),
+    ("overflow_placements", "shape", "TEXT"),
+    ("overflow_placements", "consume_json", "TEXT"),
     (
         "overflow_pool_state",
         "start_wait_timeouts",
@@ -202,31 +207,36 @@ pub struct Budget {
     pub rollover_minutes: u32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Runtime {
     pub name: String,
     pub capacities: BTreeMap<String, u64>,
     pub max_claim: BTreeMap<String, u64>,
     pub privileged: bool,
     pub capabilities: BTreeSet<String>,
+    pub shapes: Vec<ExecutionShape>,
 }
 
 impl Runtime {
     pub fn local(capacities: BTreeMap<String, u64>, capabilities: BTreeSet<String>) -> Self {
+        let shapes = vec![ExecutionShape::host(&capacities, &BTreeMap::new())];
         Self {
             name: LOCAL_RUNTIME.to_owned(),
             capacities,
             max_claim: BTreeMap::new(),
             privileged: false,
             capabilities,
+            shapes,
         }
     }
 
-    pub fn can_ever_fit(&self, resources: &BTreeMap<String, u64>) -> bool {
-        resources.iter().all(|(name, units)| {
-            self.capacities.get(name).is_some_and(|cap| units <= cap)
-                && self.max_claim.get(name).is_none_or(|limit| units <= limit)
-        })
+    pub fn placement_pool(&self) -> PlacementPool {
+        PlacementPool {
+            name: self.name.clone(),
+            capacities: self.capacities.clone(),
+            capabilities: self.capabilities.clone(),
+            shapes: self.shapes.clone(),
+        }
     }
 
     pub fn satisfies(
@@ -234,7 +244,8 @@ impl Runtime {
         resources: &BTreeMap<String, u64>,
         required_capabilities: &BTreeSet<String>,
     ) -> bool {
-        self.can_ever_fit(resources) && required_capabilities.is_subset(&self.capabilities)
+        self.placement_pool()
+            .satisfies(resources, required_capabilities)
     }
 }
 
@@ -242,8 +253,10 @@ impl Runtime {
 pub struct Pool {
     pub name: String,
     pub capacities: BTreeMap<String, u64>,
-    /// The largest single claim the pool's target can run, per resource.
+    /// The largest single claim the pool's target can run, per resource (when `shapes` is omitted).
     pub max_claim: BTreeMap<String, u64>,
+    pub configured_shapes: Option<Vec<ExecutionShape>>,
+    pub shapes: Vec<ExecutionShape>,
     pub executor: Vec<String>,
     pub wait_threshold: u64,
     /// Whole seconds from placement until the command must be reported running.
@@ -1171,6 +1184,7 @@ impl Pool {
             "name",
             "capacities",
             "max_claim",
+            "shapes",
             "executor",
             "wait_threshold",
             "max_start_wait",
@@ -1242,6 +1256,11 @@ impl Pool {
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?,
         };
+        let configured_shapes =
+            crate::placement::parse_shapes(object.get("shapes"), &name, &capacities, &max_claim)?;
+        let shapes = configured_shapes
+            .clone()
+            .unwrap_or_else(|| vec![ExecutionShape::host(&capacities, &max_claim)]);
         let executor = object
             .get("executor")
             .and_then(Value::as_array)
@@ -1386,6 +1405,8 @@ impl Pool {
             name,
             capacities,
             max_claim,
+            configured_shapes,
+            shapes,
             executor,
             wait_threshold,
             max_start_wait,
@@ -1399,13 +1420,29 @@ impl Pool {
         })
     }
 
-    pub fn runtime(&self) -> Runtime {
+    pub fn placement_pool(&self) -> PlacementPool {
+        PlacementPool {
+            name: self.name.clone(),
+            capacities: self.capacities.clone(),
+            capabilities: self.capabilities.clone(),
+            shapes: self.shapes.clone(),
+        }
+    }
+
+    /// The runtime view of one specific placed execution shape, so land batching onto a
+    /// placed leader checks compatibility against the concrete shape already chosen.
+    pub fn runtime_for_shape(&self, shape_name: Option<&str>) -> Runtime {
+        let shapes = shape_name
+            .and_then(|target| self.shapes.iter().find(|shape| shape.name == target))
+            .map(|shape| vec![shape.clone()])
+            .unwrap_or_else(|| self.shapes.clone());
         Runtime {
             name: self.name.clone(),
             capacities: self.capacities.clone(),
             max_claim: self.max_claim.clone(),
             privileged: self.privileged,
             capabilities: self.capabilities.clone(),
+            shapes,
         }
     }
 
@@ -1415,6 +1452,12 @@ impl Pool {
         value.insert("name".to_owned(), json!(self.name));
         value.insert("capacities".to_owned(), json!(self.capacities));
         value.insert("max_claim".to_owned(), json!(self.max_claim));
+        if let Some(shapes) = &self.configured_shapes {
+            value.insert(
+                "shapes".to_owned(),
+                Value::Array(shapes.iter().map(ExecutionShape::to_value).collect()),
+            );
+        }
         value.insert("executor".to_owned(), json!(self.executor));
         value.insert("wait_threshold".to_owned(), json!(self.wait_threshold));
         value.insert("max_start_wait".to_owned(), json!(self.max_start_wait));
@@ -1439,33 +1482,80 @@ impl Pool {
         Value::Object(value)
     }
 
-    /// Whether the pool offers every claimed resource in the claimed amount at all, as one
-    /// job.
-    pub fn can_ever_fit(&self, resources: &BTreeMap<String, u64>) -> bool {
-        resources.iter().all(|(name, units)| {
-            self.capacities.get(name).is_some_and(|cap| units <= cap)
-                && self.max_claim.get(name).is_none_or(|limit| units <= limit)
-        })
+    /// Whether at least one execution shape in this pool supplies `(resources, required_capabilities)`
+    /// and fits the pool's total bucket capacities `C`.
+    pub fn satisfies(
+        &self,
+        resources: &BTreeMap<String, u64>,
+        required_capabilities: &BTreeSet<String>,
+    ) -> bool {
+        self.placement_pool()
+            .satisfies(resources, required_capabilities)
     }
 
-    /// Whether the claim fits beside the pool's running rows right now.
-    pub fn fits(&self, resources: &BTreeMap<String, u64>, used: &BTreeMap<String, u64>) -> bool {
-        self.can_ever_fit(resources)
-            && resources.iter().all(|(name, units)| {
-                self.capacities.get(name).is_some_and(|capacity| {
-                    used.get(name).copied().unwrap_or(0).saturating_add(*units) <= *capacity
+    /// Whether at least one execution shape in this pool can ever place `(resources, required_capabilities)`
+    /// including the pool's full daily CPU-hour budget.
+    pub fn can_ever_place(
+        &self,
+        resources: &BTreeMap<String, u64>,
+        required_capabilities: &BTreeSet<String>,
+    ) -> bool {
+        self.preferred_eligible_shape(resources, required_capabilities)
+            .is_some()
+    }
+
+    /// The lowest-cost statically eligible shape whose worst-case reservation fits a whole
+    /// budget day on this pool, if any.
+    pub fn preferred_eligible_shape(
+        &self,
+        resources: &BTreeMap<String, u64>,
+        required_capabilities: &BTreeSet<String>,
+    ) -> Option<&ExecutionShape> {
+        let ranked_indices: Vec<usize> = self
+            .placement_pool()
+            .ranked_eligible_shapes(resources, required_capabilities)
+            .into_iter()
+            .map(|(idx, _)| idx)
+            .collect();
+        ranked_indices
+            .into_iter()
+            .map(|idx| &self.shapes[idx])
+            .find(|shape| {
+                self.budget.as_ref().is_none_or(|budget| {
+                    self.shape_reservation(shape, resources) <= budget.cpu_seconds
                 })
             })
     }
 
-    /// The worst-case CPU-seconds a placed row can be charged: its claimed CPUs from
-    /// placement through the whole start wait and the whole runtime.
-    pub fn reservation(&self, resources: &BTreeMap<String, u64>) -> u64 {
-        resources
-            .get(BUDGET_RESOURCE)
-            .copied()
-            .unwrap_or(0)
+    /// Worst-case CPU-seconds reserved when placing `resources` on `shape`: actual provisioned
+    /// vCPUs (`consume.cpu`) across the whole start wait and whole runtime.
+    pub fn shape_reservation(
+        &self,
+        shape: &ExecutionShape,
+        resources: &BTreeMap<String, u64>,
+    ) -> u64 {
+        shape
+            .provisioned_cpus(resources, &self.capacities)
             .saturating_mul(self.max_start_wait.saturating_add(self.max_runtime))
+    }
+
+    /// Worst-case CPU-seconds reserved by the lowest-cost eligible shape for `resources`
+    /// (or the pool's first shape when called with partial test claims).
+    #[cfg(test)]
+    pub fn reservation(&self, resources: &BTreeMap<String, u64>) -> u64 {
+        let first_ranked = self
+            .placement_pool()
+            .ranked_eligible_shapes(resources, &BTreeSet::new())
+            .into_iter()
+            .map(|(idx, _)| idx)
+            .next();
+        if let Some(idx) = first_ranked {
+            self.shape_reservation(&self.shapes[idx], resources)
+        } else if let Some(first) = self.shapes.first() {
+            self.shape_reservation(first, resources)
+        } else {
+            0
+        }
     }
 }
 
@@ -1845,6 +1935,109 @@ pub fn excluded_pools(connection: &Connection, run_id: &str) -> Result<BTreeSet<
     Ok(exclusions(connection)?.remove(run_id).unwrap_or_default())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlacementRecord {
+    pub pool: String,
+    pub shape: Option<String>,
+    pub consume: Option<BTreeMap<String, u64>>,
+}
+
+fn has_shape_columns(connection: &Connection) -> Result<bool> {
+    if !schema_present(connection)? {
+        return Ok(false);
+    }
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('overflow_placements')
+             WHERE name IN ('shape', 'consume_json')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_database_error)?;
+    Ok(count == 2)
+}
+
+fn parse_stored_consume(raw: Option<String>) -> Option<BTreeMap<String, u64>> {
+    raw.and_then(|text| serde_json::from_str::<BTreeMap<String, u64>>(&text).ok())
+}
+
+/// Live placement records (`settled = 0`) keyed by run ID, including recorded shape and
+/// bucket consumption vector.
+pub fn live_placement_records(
+    connection: &Connection,
+) -> Result<BTreeMap<String, PlacementRecord>> {
+    if !schema_present(connection)? {
+        return Ok(BTreeMap::new());
+    }
+    let mut records = BTreeMap::new();
+    if has_shape_columns(connection)? {
+        let mut statement = connection
+            .prepare(
+                "SELECT run_id, pool, shape, consume_json
+                 FROM overflow_placements WHERE settled = 0",
+            )
+            .map_err(map_database_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(map_database_error)?;
+        for row in rows {
+            let (run_id, pool, shape, consume_raw) = row.map_err(map_database_error)?;
+            records.insert(
+                run_id,
+                PlacementRecord {
+                    pool,
+                    shape,
+                    consume: parse_stored_consume(consume_raw),
+                },
+            );
+        }
+    } else {
+        for (run_id, pool) in placements(connection, true)? {
+            records.insert(
+                run_id,
+                PlacementRecord {
+                    pool,
+                    shape: None,
+                    consume: None,
+                },
+            );
+        }
+    }
+    Ok(records)
+}
+
+/// The recorded placement shape of each requested run ID that has one.
+pub fn shapes_for<'a>(
+    connection: &Connection,
+    run_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeMap<String, String>> {
+    if !has_shape_columns(connection)? {
+        return Ok(BTreeMap::new());
+    }
+    let mut statement = connection
+        .prepare("SELECT shape FROM overflow_placements WHERE run_id = ?1")
+        .map_err(map_database_error)?;
+    let mut selected = BTreeMap::new();
+    for run_id in run_ids {
+        let shape = statement
+            .query_row(params![run_id], |row| row.get::<_, Option<String>>(0))
+            .optional()
+            .map_err(map_database_error)?
+            .flatten();
+        if let Some(shape) = shape {
+            selected.insert(run_id.to_owned(), shape);
+        }
+    }
+    Ok(selected)
+}
+
 fn placements(connection: &Connection, live_only: bool) -> Result<BTreeMap<String, String>> {
     if !schema_present(connection)? {
         return Ok(BTreeMap::new());
@@ -1940,18 +2133,26 @@ pub fn has_placements_table(connection: &Connection) -> Result<bool> {
     schema_present(connection)
 }
 
-/// The summed claims of the running rows placed in one pool.
-pub fn pool_allocations(
+/// The summed bucket deductions of the running rows placed in one pool: each placement's
+/// recorded `consume` vector, falling back to `run.resources` only for pre-shape spool rows.
+pub fn pool_allocations_from_records(
     active: &[RunRecord],
-    placed: &BTreeMap<String, String>,
+    live_records: &BTreeMap<String, PlacementRecord>,
     pool: &str,
 ) -> BTreeMap<String, u64> {
     let mut used = BTreeMap::new();
     for run in active {
-        if placed.get(&run.run_id).map(String::as_str) != Some(pool) {
+        let Some(record) = live_records.get(&run.run_id) else {
+            continue;
+        };
+        if record.pool != pool {
             continue;
         }
-        for (name, units) in &run.resources {
+        let source = record.consume.as_ref().unwrap_or(&run.resources);
+        for (name, units) in source {
+            if *units == 0 {
+                continue;
+            }
             let entry = used.entry(name.clone()).or_insert(0_u64);
             *entry = entry.saturating_add(*units);
         }
@@ -1993,36 +2194,101 @@ pub fn budget_used(connection: &Connection, pool: &Pool) -> Result<u64> {
     Ok((used.max(0) as u64).saturating_add(previous.max(0) as u64))
 }
 
-/// Whether the pool's remaining daily budget covers this claim's worst case.
-pub fn budget_allows(
+pub struct PoolOfferSelection {
+    pub offer: PoolOffer,
+    pub shape: Option<(usize, ExecutionShape)>,
+    pub retry_in: Option<f64>,
+}
+
+impl PoolOfferSelection {
+    fn unavailable(retry_in: Option<f64>) -> Self {
+        Self {
+            offer: PoolOffer::Unavailable,
+            shape: None,
+            retry_in,
+        }
+    }
+}
+
+/// Decide what `pool` can do now for a row whose local blockers allow it to overflow,
+/// measured against the overflow clock `now`, returning the offer, the chosen
+/// `(shape_order, ExecutionShape)` when `PoolOffer::Places`, and the earliest time threshold
+/// (in seconds) that could change the answer without a spool change.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_offer_selection(
     connection: &Connection,
     pool: &Pool,
     resources: &BTreeMap<String, u64>,
-) -> Result<bool> {
-    let Some(budget) = &pool.budget else {
-        return Ok(true);
+    allowed_runtimes: Option<&BTreeSet<String>>,
+    required_capabilities: &BTreeSet<String>,
+    excluded: &BTreeSet<String>,
+    waited: f64,
+    active: &[RunRecord],
+    _placed: &BTreeMap<String, String>,
+    now: &str,
+) -> Result<PoolOfferSelection> {
+    if allowed_runtimes.is_some_and(|allowed| !allowed.contains(&pool.name))
+        || !pool.satisfies(resources, required_capabilities)
+    {
+        return Ok(PoolOfferSelection::unavailable(None));
+    }
+    if excluded.contains(&pool.name) {
+        return Ok(PoolOfferSelection {
+            offer: PoolOffer::Excluded,
+            shape: None,
+            retry_in: None,
+        });
+    }
+    let threshold = pool.wait_threshold as f64;
+    if waited < threshold {
+        return Ok(PoolOfferSelection::unavailable(Some(threshold - waited)));
+    }
+    let live_records = live_placement_records(connection)?;
+    let pool_used = pool_allocations_from_records(active, &live_records, &pool.name);
+    let placement_pool = pool.placement_pool();
+    let feasible = placement_pool.feasible_shapes(resources, required_capabilities, &pool_used);
+    if feasible.is_empty() {
+        return Ok(PoolOfferSelection::unavailable(None));
+    }
+    if let Some(remaining) = capacity_backoff_remaining(connection, &pool.name, now)? {
+        return Ok(PoolOfferSelection {
+            offer: PoolOffer::BackingOff,
+            shape: None,
+            retry_in: Some(remaining),
+        });
+    }
+    let Some(opens_in) = unavailable_wait(connection, pool, &pool_used)? else {
+        return Ok(PoolOfferSelection::unavailable(None));
     };
-    let used = budget_used(connection, pool)?;
-    Ok(used.saturating_add(pool.reservation(resources)) <= budget.cpu_seconds)
-}
-
-/// What one pool can do now for a queued row that is eligible to leave this machine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PoolOffer {
-    /// The row may run on the pool by its constraints, but an earlier placement of this
-    /// row there failed before start, so it is never placed there again.
-    Excluded,
-    /// The pool cannot take the row now for a reason other than its budget or capacity
-    /// backoff: the row may not run there, has not waited the pool's threshold, does not
-    /// fit beside the pool's running rows, or the pool is unavailable.
-    Unavailable,
-    /// The pool has room for the row, but is in capacity backoff after a start-wait timeout
-    /// and accepts no new placements until that backoff ends.
-    BackingOff,
-    /// The pool would place the row now but for its remaining daily budget.
-    BudgetShort,
-    /// The pool places the row now.
-    Places,
+    if opens_in > 0.0 {
+        return Ok(PoolOfferSelection::unavailable(Some(opens_in)));
+    }
+    if let Some(budget) = &pool.budget {
+        let used_budget = budget_used(connection, pool)?;
+        if let Some((idx, shape)) = feasible.into_iter().find(|(_, shape)| {
+            used_budget.saturating_add(pool.shape_reservation(shape, resources))
+                <= budget.cpu_seconds
+        }) {
+            Ok(PoolOfferSelection {
+                offer: PoolOffer::Places,
+                shape: Some((idx, shape.clone())),
+                retry_in: None,
+            })
+        } else {
+            Ok(PoolOfferSelection {
+                offer: PoolOffer::BudgetShort,
+                shape: None,
+                retry_in: Some(budget_rollover_in(connection, pool)?),
+            })
+        }
+    } else {
+        let (idx, shape) = feasible[0];
+        Ok(PoolOfferSelection {
+            offer: PoolOffer::Places,
+            shape: Some((idx, shape.clone())),
+            retry_in: None,
+        })
+    }
 }
 
 /// Decide what `pool` can do now for a row whose local blockers allow it to overflow,
@@ -2043,39 +2309,38 @@ pub fn pool_offer_wait(
     placed: &BTreeMap<String, String>,
     now: &str,
 ) -> Result<(PoolOffer, Option<f64>)> {
-    if allowed_runtimes.is_some_and(|allowed| !allowed.contains(&pool.name))
-        || !required_capabilities.is_subset(&pool.capabilities)
-    {
-        return Ok((PoolOffer::Unavailable, None));
-    }
-    if excluded.contains(&pool.name) {
-        return Ok((PoolOffer::Excluded, None));
-    }
-    let threshold = pool.wait_threshold as f64;
-    if waited < threshold {
-        return Ok((PoolOffer::Unavailable, Some(threshold - waited)));
-    }
-    let pool_used = pool_allocations(active, placed, &pool.name);
-    if !pool.fits(resources, &pool_used) {
-        return Ok((PoolOffer::Unavailable, None));
-    }
-    if let Some(remaining) = capacity_backoff_remaining(connection, &pool.name, now)? {
-        return Ok((PoolOffer::BackingOff, Some(remaining)));
-    }
-    let Some(opens_in) = unavailable_wait(connection, pool, &pool_used)? else {
-        return Ok((PoolOffer::Unavailable, None));
-    };
-    if opens_in > 0.0 {
-        return Ok((PoolOffer::Unavailable, Some(opens_in)));
-    }
-    if budget_allows(connection, pool, resources)? {
-        Ok((PoolOffer::Places, None))
-    } else {
-        Ok((
-            PoolOffer::BudgetShort,
-            Some(budget_rollover_in(connection, pool)?),
-        ))
-    }
+    let selection = pool_offer_selection(
+        connection,
+        pool,
+        resources,
+        allowed_runtimes,
+        required_capabilities,
+        excluded,
+        waited,
+        active,
+        placed,
+        now,
+    )?;
+    Ok((selection.offer, selection.retry_in))
+}
+
+/// What one pool can do now for a queued row that is eligible to leave this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolOffer {
+    /// The row may run on the pool by its constraints, but an earlier placement of this
+    /// row there failed before start, so it is never placed there again.
+    Excluded,
+    /// The pool cannot take the row now for a reason other than its budget or capacity
+    /// backoff: the row may not run there, has not waited the pool's threshold, does not
+    /// fit beside the pool's running rows, or the pool is unavailable.
+    Unavailable,
+    /// The pool has room for the row, but is in capacity backoff after a start-wait timeout
+    /// and accepts no new placements until that backoff ends.
+    BackingOff,
+    /// The pool would place the row now but for its remaining daily budget.
+    BudgetShort,
+    /// The pool places the row now.
+    Places,
 }
 
 /// Decide what `pool` can do now for a row whose local blockers allow it to overflow,
@@ -2108,24 +2373,62 @@ pub fn pool_offer(
     .0)
 }
 
-/// The refusal for a claim whose worst-case reservation is larger than the pool's whole
-/// daily budget, so that no budget day can ever place it there; `None` when a day can.
-pub fn budget_never_covers(pool: &Pool, resources: &BTreeMap<String, u64>) -> Option<String> {
+/// The refusal for a claim whose eligible shapes on `pool` all reserve more CPU-seconds
+/// than the pool's whole daily budget, so that no budget day can ever place it there;
+/// `None` when the pool is ineligible by supply/capabilities/buckets or when at least one
+/// eligible shape fits a fresh budget day.
+pub fn budget_never_covers_for(
+    pool: &Pool,
+    resources: &BTreeMap<String, u64>,
+    required_capabilities: &BTreeSet<String>,
+) -> Option<String> {
     let budget = pool.budget.as_ref()?;
-    let reservation = pool.reservation(resources);
-    (reservation > budget.cpu_seconds).then(|| {
-        format!(
+    let placement_pool = pool.placement_pool();
+    let eligible = placement_pool.ranked_eligible_shapes(resources, required_capabilities);
+    if eligible.is_empty() {
+        return None;
+    }
+    if eligible
+        .iter()
+        .any(|(_, shape)| pool.shape_reservation(shape, resources) <= budget.cpu_seconds)
+    {
+        return None;
+    }
+    let (_, min_shape) = eligible
+        .into_iter()
+        .min_by(|(l_idx, l_shape), (r_idx, r_shape)| {
+            pool.shape_reservation(l_shape, resources)
+                .cmp(&pool.shape_reservation(r_shape, resources))
+                .then_with(|| compare_shape_rank(l_shape.cost, 0, *l_idx, r_shape.cost, 0, *r_idx))
+        })?;
+    let reservation = pool.shape_reservation(min_shape, resources);
+    let provisioned_cpus = min_shape.provisioned_cpus(resources, &pool.capacities);
+    if pool.configured_shapes.is_none() && min_shape.name == HOST_SHAPE {
+        Some(format!(
             "overflow pool {} can never hold this claim: it reserves {} CPU-hours \
              ({} CPUs for the {}-second start wait plus the {}-second runtime), more than \
              the pool's daily budget of {} CPU-hours",
             pool.name,
             hours_text(reservation),
-            resources.get(BUDGET_RESOURCE).copied().unwrap_or(0),
+            provisioned_cpus,
             pool.max_start_wait,
             pool.max_runtime,
             hours_text(budget.cpu_seconds),
-        )
-    })
+        ))
+    } else {
+        Some(format!(
+            "overflow pool {} can never hold this claim: shape {} reserves {} CPU-hours \
+             ({} CPUs for the {}-second start wait plus the {}-second runtime), more than \
+             the pool's daily budget of {} CPU-hours",
+            pool.name,
+            min_shape.name,
+            hours_text(reservation),
+            provisioned_cpus,
+            pool.max_start_wait,
+            pool.max_runtime,
+            hours_text(budget.cpu_seconds),
+        ))
+    }
 }
 
 /// CPU-seconds as hours with at most two decimals and no trailing zeros.
@@ -2164,19 +2467,29 @@ pub fn waited(connection: &Connection, since: &str) -> Result<f64> {
     Ok(waited.unwrap_or(0.0).max(0.0))
 }
 
-/// Record a placement, its worst-case reservation, and the pre-placement row state needed
-/// if the executor fails before starting the job.  The caller holds the admission
-/// transaction, so the reservation commits with the row's transition to running.
+/// Record a placement, its chosen execution shape, bucket consumption vector, worst-case
+/// provisioned-CPU budget reservation, and the pre-placement row state needed if the executor
+/// fails before starting the job.  The caller holds the admission transaction, so the
+/// reservation commits with the row's transition to running.
 pub fn place(
     connection: &Connection,
     run: &RunRecord,
     pool: &Pool,
+    shape: &ExecutionShape,
     log_offset: u64,
     now: &str,
 ) -> Result<()> {
     ensure_schema(connection)?;
     archive_settled_attempt(connection, &run.run_id)?;
     let day = budget_day(connection, pool.budget.as_ref())?;
+    let consume = shape.consume_for(&run.resources, &pool.capacities);
+    let consume_json = serde_json::to_string(&consume).map_err(|error| {
+        AppError::new(
+            "broker-row-invalid",
+            format!("cannot encode placement consumption vector: {error}"),
+        )
+    })?;
+    let reservation = pool.shape_reservation(shape, &run.resources);
     connection
         .execute(
             "DELETE FROM overflow_charge_history WHERE julianday(placed_at)<julianday('now')-?1",
@@ -2192,14 +2505,17 @@ pub fn place(
         .map_err(map_database_error)?;
     connection
         .execute(
-            "INSERT INTO overflow_placements (run_id, pool, budget_day, cpu_seconds, placed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO overflow_placements
+                 (run_id, pool, budget_day, cpu_seconds, placed_at, shape, consume_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 run.run_id,
                 pool.name,
                 day,
-                pool.reservation(&run.resources).min(i64::MAX as u64) as i64,
+                reservation.min(i64::MAX as u64) as i64,
                 now,
+                shape.name,
+                consume_json,
             ],
         )
         .map_err(map_database_error)?;
@@ -2679,9 +2995,7 @@ pub fn runtime_remains(
             let resources = &envelopes[&pool.name];
             may(&pool.name)
                 && !excluded.contains(&pool.name)
-                && required.is_subset(&pool.capabilities)
-                && pool.can_ever_fit(resources)
-                && budget_never_covers(pool, resources).is_none()
+                && pool.can_ever_place(resources, &required)
         })
 }
 
@@ -2837,8 +3151,27 @@ fn record_pool_prestart_failure(
     Ok(())
 }
 
+fn provisioned_cpus_of_live_placement(connection: &Connection, run: &RunRecord) -> Result<u64> {
+    if has_shape_columns(connection)? {
+        let consume_raw: Option<String> = connection
+            .query_row(
+                "SELECT consume_json FROM overflow_placements WHERE run_id = ?1 AND settled = 0",
+                params![run.run_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(map_database_error)?
+            .flatten();
+        if let Some(consume) = parse_stored_consume(consume_raw) {
+            return Ok(consume.get(BUDGET_RESOURCE).copied().unwrap_or(0));
+        }
+    }
+    Ok(run.resources.get(BUDGET_RESOURCE).copied().unwrap_or(0))
+}
+
 /// Release a finished run's pool capacity and return the unused part of its reservation:
-/// the charge becomes the claimed CPUs times the seconds the run actually held them.
+/// the charge becomes the chosen shape's provisioned CPUs (`consume.cpu`) times the seconds
+/// the run actually held them.
 /// Also updates pool health: a placed run that started clears consecutive pre-start
 /// failures (and restores an unavailable pool on a successful probe); an aborted run clears
 /// any probe lock without altering pool availability.
@@ -2860,7 +3193,7 @@ pub fn settle(
     } else {
         None
     };
-    let cpus = run.resources.get(BUDGET_RESOURCE).copied().unwrap_or(0);
+    let cpus = provisioned_cpus_of_live_placement(connection, run)?;
     if schema_present(connection)? {
         connection
             .execute(
@@ -3071,7 +3404,7 @@ pub fn record_stage(
         )
         .map_err(map_database_error)?;
     if stage == "running" {
-        let cpus = run.resources.get(BUDGET_RESOURCE).copied().unwrap_or(0);
+        let cpus = provisioned_cpus_of_live_placement(connection, run)?;
         connection
             .execute(
                 "UPDATE overflow_placements
@@ -3201,9 +3534,10 @@ pub fn public_pools(
 ) -> Result<Value> {
     let has_state_table = table_present(connection, "overflow_pool_state")?;
     let exclusions = exclusions(connection)?;
+    let live_records = live_placement_records(connection)?;
     let mut selected = Vec::new();
     for pool in pools {
-        let used = pool_allocations(active, placed, &pool.name);
+        let used = pool_allocations_from_records(active, &live_records, &pool.name);
         let allocations: BTreeMap<_, _> = pool
             .capacities
             .keys()
@@ -3261,37 +3595,39 @@ pub fn public_pools(
             json!(start_wait_timeouts),
         );
         object.insert("allocations".to_owned(), json!(allocations));
-        object.insert(
-            "waiting".to_owned(),
-            json!(waiting_claims(
-                &pool.capacities,
-                &queued
-                    .iter()
-                    .map(|run| {
-                        let mut measured = run.clone();
-                        measured.resources =
-                            crate::overflow_memory::for_pool(connection, run, pool)?;
-                        Ok(measured)
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-                |run| {
-                    crate::store::overflow_candidate(&run.kind, &run.environment)
-                        && parse_placement_constraints(&run.environment).is_ok_and(
-                            |(allowed, required)| {
-                                allowed
-                                    .as_ref()
-                                    .is_none_or(|allowed| allowed.contains(&pool.name))
-                                    && required.is_subset(&pool.capabilities)
-                            },
-                        )
-                        && !exclusions
-                            .get(&run.run_id)
-                            .is_some_and(|excluded| excluded.contains(&pool.name))
-                        && pool.can_ever_fit(&run.resources)
-                        && budget_never_covers(pool, &run.resources).is_none()
+        let mut pool_waiting: BTreeMap<String, u64> = pool
+            .capacities
+            .keys()
+            .map(|name| (name.clone(), 0))
+            .collect();
+        for run in queued {
+            if !crate::store::overflow_candidate(&run.kind, &run.environment)
+                || exclusions
+                    .get(&run.run_id)
+                    .is_some_and(|excluded| excluded.contains(&pool.name))
+            {
+                continue;
+            }
+            let Ok((allowed, required)) = parse_placement_constraints(&run.environment) else {
+                continue;
+            };
+            if allowed
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&pool.name))
+            {
+                continue;
+            }
+            let resources = crate::overflow_memory::for_pool(connection, run, pool)?;
+            if let Some(shape) = pool.preferred_eligible_shape(&resources, &required) {
+                for (bucket, units) in shape.consume_for(&resources, &pool.capacities) {
+                    if let Some(entry) = pool_waiting.get_mut(&bucket) {
+                        *entry = entry.saturating_add(units);
+                    }
                 }
-            )),
-        );
+            }
+        }
+        let _ = placed;
+        object.insert("waiting".to_owned(), json!(pool_waiting));
         let (probe_at, probe_run_id) = if has_state_table && unavailable_since.is_some() {
             // As in `unavailable_wait`: no probe is let through while one is out or while
             // jobs still run in the pool, so no time can be promised then.

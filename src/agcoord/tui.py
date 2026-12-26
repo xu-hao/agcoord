@@ -975,6 +975,12 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
     cancellation = f"Cancellation reason: {reason!r}\n" if reason is not None else ""
     not_batched = f"Not batched: {row['not_batched']}\n" if row.get("not_batched") else ""
     promoted = f"Promoted: {row['promoted_at']}\n" if row.get("promoted_at") else ""
+    shape_val = row.get("placement_shape")
+    shape_line = (
+        f"Shape: {shape_val}\n"
+        if row.get("pool") and isinstance(shape_val, str) and shape_val
+        else ""
+    )
     image_line = (
         f"Image: {row.get('local_image_id') or '—'}\n"
         if row.get("local_image")
@@ -989,6 +995,7 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
         f"Phase: {row['phase']}\n"
         f"Pool: {_pool_label(row)}\n"
         f"Execution: {_execution_label(row, compact=False)}\n"
+        f"{shape_line}"
         f"{image_line}"
         f"Gate exit: {row['gate_exit_status'] if row['gate_exit_status'] is not None else '—'}\n"
         f"Repository: {row['repository']} ({row['repository_id']})\n"

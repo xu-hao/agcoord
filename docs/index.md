@@ -37,6 +37,9 @@ Canonical contracts, schemas, and architecture. Guides link here for exact rules
 
 - [Coordinator contract and operations](coordinator.md) — scheduling, resource and pool
   schemas, repository lanes, atomic landing, cleanup, CLI, and TUI contracts.
+- [Constrained-placement CSP](placement_csp.md) — unified quota-bucket and execution-shape
+  formulation, Filter/Score selection, discrete vs. continuous packing, worked scenarios, and
+  model limits.
 - [Maintenance command reference](reference.md) — drain, cancel, image, and upgrade options.
 - [Native broker architecture](native_broker.md) — executable scope, trust model, durable
   protocol, worker boundary, and compatibility.
@@ -84,6 +87,7 @@ troubleshooting
 :caption: Reference
 
 coordinator
+placement_csp
 reference
 native_broker
 native_host
