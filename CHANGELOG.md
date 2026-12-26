@@ -5,6 +5,15 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Documentation: added a dedicated technical report on adaptive land batching covering the
+  group-testing objective and latency tradeoffs, the Sobel-Groll / Hwang / Ungar golden-ratio
+  doubling curve, the recency-weighted pure-Laplace failure-rate estimator, worked recovery and
+  flake scenarios, and operational model limits. See
+  [Adaptive land batching](docs/adaptive_land_batching.md) and
+  [batching and bisecting queued lands](docs/coordinator.md#batching-and-bisecting-queued-lands).
+  #707 — Add educational technical report for adaptive land batching in
+  `docs/adaptive_land_batching.md`.
+
 ## 0.21.1 — 2026-12-26
 
 - **Upgrade:** 0.21.1 stays on the 0.21 release line: a 0.21.1 client works with a 0.21.0 broker,
