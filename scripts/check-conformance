@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+import ast
+from collections import Counter, deque
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
+import tomllib
 from typing import Any
 
 
@@ -61,10 +64,1300 @@ ID_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+$")
 NATIVE_SELECTOR = re.compile(
     r"^(client_compatibility|identity|scheduler|host_recovery)::[a-z][a-z0-9_]+$"
 )
+BROKER_BUNDLE = "broker"
+NATIVE_BROKER_ENV = "AGCOORD_TEST_NATIVE_BROKER"
+BROKER_BINARY_PATHS = (
+    "target/python-suite/agcoord-broker",
+    "target/python-suite/agcoord-image",
+    "target/debug/agcoord-broker",
+    "target/debug/agcoord-image",
+)
+WELL_KNOWN_CONFTEST_SEEDS = frozenset(
+    {"native_broker_executable", "RunningCoordinator", "coordinator"}
+)
+WELL_KNOWN_BROKER_FIXTURES = frozenset({"coordinator", "broker"})
+COORDINATOR_CLIENT_MODULES = frozenset(
+    {"agcoord", "agcoord.queue", "agcoord.cli", "agcoord.native_host"}
+)
+LIFECYCLE_METHODS = frozenset(
+    {
+        "__init__",
+        "__new__",
+        "__init_subclass__",
+        "setup_method",
+        "teardown_method",
+        "setup_class",
+        "teardown_class",
+        "setUp",
+        "tearDown",
+        "setUpClass",
+        "tearDownClass",
+    }
+)
 
 
 class ConformanceError(RuntimeError):
     """A stable conformance-manifest or coverage refusal."""
+
+
+@dataclass
+class _ImportBinding:
+    module: str
+    name: str | None
+    level: int = 0
+
+
+@dataclass
+class _MarkerScope:
+    telescoped: bool | None = None
+    bundles: tuple[str, ...] = ()
+
+
+@dataclass
+class _NodeInfo:
+    kind: str
+    local_refs: set[str] = field(default_factory=set)
+    attr_refs: set[tuple[str, ...]] = field(default_factory=set)
+    local_imports: dict[str, _ImportBinding] = field(default_factory=dict)
+    is_fixture: bool = False
+    autouse: bool = False
+    fixture_name: str | None = None
+    fixture_params: tuple[str, ...] = ()
+    usefixtures: tuple[str, ...] = ()
+    parametrized: set[str] = field(default_factory=set)
+    direct_broker_reason: str | None = None
+    marker_scope: _MarkerScope = field(default_factory=_MarkerScope)
+
+
+@dataclass
+class _FileInfo:
+    rel_path: str
+    imports: dict[str, _ImportBinding] = field(default_factory=dict)
+    star_imports: list[tuple[str, int]] = field(default_factory=list)
+    nodes: dict[str, _NodeInfo] = field(default_factory=dict)
+    classes: dict[str, list[str]] = field(default_factory=dict)
+    class_methods: dict[str, list[str]] = field(default_factory=dict)
+    class_has_init: set[str] = field(default_factory=set)
+    fixtures_by_name: dict[str, str] = field(default_factory=dict)
+    pytest_plugins: list[str] = field(default_factory=list)
+    module_usefixtures: tuple[str, ...] = ()
+    module_parametrized: set[str] = field(default_factory=set)
+    module_marker_scope: _MarkerScope = field(default_factory=_MarkerScope)
+
+
+def _dotted_chain(expr: ast.AST) -> tuple[str, ...] | None:
+    parts: list[str] = []
+    current = expr
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+        parts.reverse()
+        return tuple(parts)
+    return None
+
+
+def _is_type_checking_guard(test: ast.AST) -> bool:
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    return (
+        isinstance(test, ast.Attribute)
+        and test.attr == "TYPE_CHECKING"
+        and isinstance(test.value, ast.Name)
+    )
+
+
+def _is_main_guard(test: ast.AST) -> bool:
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return False
+    if not isinstance(test.ops[0], ast.Eq):
+        return False
+    left, right = test.left, test.comparators[0]
+    return (
+        isinstance(left, ast.Name)
+        and left.id == "__name__"
+        and isinstance(right, ast.Constant)
+        and right.value == "__main__"
+    ) or (
+        isinstance(right, ast.Name)
+        and right.id == "__name__"
+        and isinstance(left, ast.Constant)
+        and left.value == "__main__"
+    )
+
+
+def _extract_string_list(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [part.strip() for part in node.value.split(",") if part.strip()]
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return [
+            elt.value.strip()
+            for elt in node.elts
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value.strip()
+        ]
+    return []
+
+
+def _mark_name(node: ast.AST) -> str | None:
+    target = node.func if isinstance(node, ast.Call) else node
+    if isinstance(target, ast.Attribute):
+        if isinstance(target.value, ast.Attribute) and target.value.attr == "mark":
+            return target.attr
+        if isinstance(target.value, ast.Name) and target.value.id == "mark":
+            return target.attr
+    return None
+
+
+def _iter_marks(expr: ast.AST) -> list[ast.AST]:
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return list(expr.elts)
+    return [expr]
+
+
+def _parse_marks(mark_nodes: list[ast.AST]) -> tuple[list[str], set[str], _MarkerScope]:
+    usefixtures: list[str] = []
+    parametrized: set[str] = set()
+    telescoped: bool | None = None
+    bundles: list[str] = []
+    for item in mark_nodes:
+        name = _mark_name(item)
+        if name == "usefixtures" and isinstance(item, ast.Call):
+            for arg in item.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    usefixtures.append(arg.value)
+        elif name == "parametrize" and isinstance(item, ast.Call) and item.args:
+            names = _extract_string_list(item.args[0])
+            indirect: bool | set[str] = False
+            for kw in item.keywords:
+                if kw.arg == "indirect":
+                    if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
+                        indirect = kw.value.value
+                    else:
+                        indirect = set(_extract_string_list(kw.value))
+            if indirect is True:
+                continue
+            if isinstance(indirect, set):
+                parametrized.update(n for n in names if n not in indirect)
+            else:
+                parametrized.update(names)
+        elif name == "telescope" and isinstance(item, ast.Call):
+            for kw in item.keywords:
+                if (
+                    kw.arg == "telescoped"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, bool)
+                ):
+                    telescoped = kw.value.value
+                elif kw.arg == "bundles":
+                    bundles.extend(_extract_string_list(kw.value))
+    return usefixtures, parametrized, _MarkerScope(telescoped=telescoped, bundles=tuple(bundles))
+
+
+def _fixture_decorator_info(
+    decorators: list[ast.AST],
+    imports: dict[str, _ImportBinding],
+    default_name: str,
+) -> tuple[bool, bool, str]:
+    for dec in decorators:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        is_fixture = False
+        if isinstance(target, ast.Name):
+            binding = imports.get(target.id)
+            if target.id == "fixture" and (binding is None or binding.module == "pytest"):
+                is_fixture = True
+        elif isinstance(target, ast.Attribute) and target.attr == "fixture":
+            is_fixture = True
+        if not is_fixture:
+            continue
+        autouse = False
+        fixture_name = default_name
+        if isinstance(dec, ast.Call):
+            for kw in dec.keywords:
+                if (
+                    kw.arg == "autouse"
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value is True
+                ):
+                    autouse = True
+                elif (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    fixture_name = kw.value.value
+        return True, autouse, fixture_name
+    return False, False, default_name
+
+
+def _is_imported_coordinator_client(
+    expr: ast.AST,
+    enclosing_imports: dict[str, _ImportBinding],
+    local_imports: dict[str, _ImportBinding] | None = None,
+) -> bool:
+    chain = _dotted_chain(expr)
+    if chain is None:
+        return False
+    binding = (local_imports or {}).get(chain[0]) or enclosing_imports.get(chain[0])
+    if binding is None:
+        return False
+    if len(chain) == 1:
+        return (
+            binding.name == "CoordinatorClient"
+            and binding.module in COORDINATOR_CLIENT_MODULES
+        )
+    if chain[-1] != "CoordinatorClient":
+        return False
+    if binding.name is None:
+        first_parts = (
+            binding.module.split(".")[:1] if "." in binding.module else [binding.module]
+        )
+    else:
+        first_parts = [
+            f"{binding.module}.{binding.name}" if binding.module else binding.name
+        ]
+    return ".".join([*first_parts, *chain[1:-1]]) in COORDINATOR_CLIENT_MODULES
+
+
+def _scan_ast_nodes(
+    roots: list[ast.AST],
+    info: _NodeInfo,
+    enclosing_imports: dict[str, _ImportBinding],
+    module_constants: dict[str, str],
+    *,
+    descend_functions: bool,
+    shadowed_names: frozenset[str] = frozenset(),
+) -> None:
+    def effective_binding(name: str) -> _ImportBinding | None:
+        if name in shadowed_names:
+            return None
+        return info.local_imports.get(name) or enclosing_imports.get(name)
+
+    def is_native_broker_env_expr(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Constant) and expr.value == NATIVE_BROKER_ENV:
+            return True
+        if isinstance(expr, ast.Name) and expr.id not in shadowed_names:
+            return (
+                expr.id == "NATIVE_BROKER_ENV"
+                or module_constants.get(expr.id) == NATIVE_BROKER_ENV
+            )
+        return isinstance(expr, ast.Attribute) and expr.attr == "NATIVE_BROKER_ENV"
+
+    def is_os_member(expr: ast.AST, member: str) -> bool:
+        if isinstance(expr, ast.Name):
+            binding = effective_binding(expr.id)
+            return binding is not None and binding.module == "os" and binding.name == member
+        if (
+            isinstance(expr, ast.Attribute)
+            and expr.attr == member
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id not in shadowed_names
+        ):
+            binding = effective_binding(expr.value.id)
+            return (
+                binding is not None and binding.module == "os" and binding.name is None
+            ) or expr.value.id == "os"
+        return False
+
+    if descend_functions:
+        import_stack = list(roots)
+        while import_stack:
+            current = import_stack.pop()
+            if isinstance(current, ast.If) and (
+                _is_type_checking_guard(current.test) or _is_main_guard(current.test)
+            ):
+                import_stack.extend(current.orelse)
+                continue
+            if isinstance(current, ast.Import):
+                for alias in current.names:
+                    local = alias.asname or alias.name.split(".", 1)[0]
+                    info.local_imports[local] = _ImportBinding(
+                        module=alias.name, name=None, level=0
+                    )
+                continue
+            if isinstance(current, ast.ImportFrom):
+                mod = current.module or ""
+                for alias in current.names:
+                    if alias.name != "*":
+                        local = alias.asname or alias.name
+                        info.local_imports[local] = _ImportBinding(
+                            module=mod, name=alias.name, level=current.level
+                        )
+                continue
+            import_stack.extend(ast.iter_child_nodes(current))
+
+    stack = list(reversed(roots))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and node.id not in shadowed_names:
+                info.local_refs.add(node.id)
+            continue
+        if isinstance(node, ast.Constant):
+            if (
+                isinstance(node.value, str)
+                and info.direct_broker_reason is None
+                and "\n" not in node.value
+            ):
+                for binary_path in BROKER_BINARY_PATHS:
+                    if binary_path in node.value:
+                        info.direct_broker_reason = f"references {binary_path}"
+                        break
+            continue
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.ctx, ast.Load):
+                chain = _dotted_chain(node)
+                if chain is not None and len(chain) >= 2:
+                    if chain[0] not in shadowed_names or chain[0] in ("self", "cls"):
+                        info.attr_refs.add(chain)
+                elif (
+                    isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == "super"
+                ):
+                    info.attr_refs.add(("super", node.attr))
+            stack.append(node.value)
+            continue
+        if isinstance(node, ast.Call):
+            if info.direct_broker_reason is None:
+                if _is_imported_coordinator_client(
+                    node.func, enclosing_imports, info.local_imports
+                ):
+                    info.direct_broker_reason = "instantiates CoordinatorClient"
+                elif (
+                    is_os_member(node.func, "getenv")
+                    and node.args
+                    and is_native_broker_env_expr(node.args[0])
+                ):
+                    info.direct_broker_reason = f"reads {NATIVE_BROKER_ENV}"
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "get"
+                    and is_os_member(node.func.value, "environ")
+                    and node.args
+                    and is_native_broker_env_expr(node.args[0])
+                ):
+                    info.direct_broker_reason = f"reads {NATIVE_BROKER_ENV}"
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "getfixturevalue"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                info.usefixtures = (*info.usefixtures, node.args[0].value)
+            elif _mark_name(node) == "usefixtures":
+                for arg in node.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        info.usefixtures = (*info.usefixtures, arg.value)
+            stack.extend(reversed(list(ast.iter_child_nodes(node))))
+            continue
+        if isinstance(node, ast.Subscript):
+            if (
+                isinstance(node.ctx, ast.Load)
+                and is_os_member(node.value, "environ")
+                and is_native_broker_env_expr(node.slice)
+                and info.direct_broker_reason is None
+            ):
+                info.direct_broker_reason = f"reads {NATIVE_BROKER_ENV}"
+            stack.append(node.slice)
+            stack.append(node.value)
+            continue
+        if isinstance(node, ast.If):
+            if _is_type_checking_guard(node.test) or _is_main_guard(node.test):
+                stack.extend(reversed(node.orelse))
+                continue
+            stack.extend(reversed(list(ast.iter_child_nodes(node))))
+            continue
+        if isinstance(node, ast.AnnAssign):
+            if node.value is not None:
+                stack.append(node.value)
+            stack.append(node.target)
+            continue
+        if isinstance(node, (ast.arg, ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if descend_functions:
+                stack.extend(reversed(node.body))
+            for default in reversed(node.args.kw_defaults):
+                if default is not None:
+                    stack.append(default)
+            stack.extend(reversed(node.args.defaults))
+            stack.extend(reversed(node.decorator_list))
+            continue
+        if isinstance(node, ast.ClassDef):
+            if not descend_functions:
+                continue
+            for base in node.bases:
+                if (
+                    _is_imported_coordinator_client(
+                        base, enclosing_imports, info.local_imports
+                    )
+                    and info.direct_broker_reason is None
+                ):
+                    info.direct_broker_reason = "subclasses CoordinatorClient"
+            stack.extend(reversed(node.body))
+            for kw in reversed(node.keywords):
+                stack.append(kw.value)
+            stack.extend(reversed(node.bases))
+            stack.extend(reversed(node.decorator_list))
+            continue
+        if hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias):
+            continue
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+def _parse_python_test_file(root: Path, path: Path) -> _FileInfo:
+    rel_path = path.relative_to(root).as_posix()
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConformanceError(f"cannot read Python test source {rel_path}: {exc}") from exc
+    try:
+        tree = ast.parse(source, filename=rel_path)
+    except SyntaxError as exc:
+        raise ConformanceError(f"invalid Python syntax in {rel_path}: {exc}") from exc
+
+    finfo = _FileInfo(rel_path=rel_path)
+    module_constants: dict[str, str] = {}
+    top_marks: list[ast.AST] = []
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.If) and (
+            _is_type_checking_guard(stmt.test) or _is_main_guard(stmt.test)
+        ):
+            continue
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                local = alias.asname or alias.name.split(".", 1)[0]
+                finfo.imports[local] = _ImportBinding(module=alias.name, name=None, level=0)
+        elif isinstance(stmt, ast.ImportFrom):
+            mod = stmt.module or ""
+            for alias in stmt.names:
+                if alias.name == "*":
+                    finfo.star_imports.append((mod, stmt.level))
+                else:
+                    local = alias.asname or alias.name
+                    finfo.imports[local] = _ImportBinding(
+                        module=mod, name=alias.name, level=stmt.level
+                    )
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                        module_constants[target.id] = stmt.value.value
+                    if target.id == "pytestmark":
+                        top_marks.extend(_iter_marks(stmt.value))
+                    elif target.id == "pytest_plugins":
+                        finfo.pytest_plugins.extend(_extract_string_list(stmt.value))
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
+            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                module_constants[stmt.target.id] = stmt.value.value
+            if stmt.target.id == "pytestmark":
+                top_marks.extend(_iter_marks(stmt.value))
+            elif stmt.target.id == "pytest_plugins":
+                finfo.pytest_plugins.extend(_extract_string_list(stmt.value))
+
+    mod_use, mod_param, mod_scope = _parse_marks(top_marks)
+    finfo.module_usefixtures = tuple(mod_use)
+    finfo.module_parametrized = mod_param
+    finfo.module_marker_scope = mod_scope
+
+    for local, binding in finfo.imports.items():
+        if binding.name is not None:
+            rnode = _NodeInfo(kind="reexport")
+            rnode.local_imports[local] = binding
+            rnode.local_refs.add(local)
+            finfo.nodes[local] = rnode
+
+    def scan_callable(
+        fn: ast.FunctionDef | ast.AsyncFunctionDef,
+        node_key: str,
+        *,
+        is_method: bool,
+        class_parametrized: set[str] | None = None,
+    ) -> _NodeInfo:
+        is_fixture, autouse, fixture_name = _fixture_decorator_info(
+            fn.decorator_list, finfo.imports, fn.name
+        )
+        use_fix, fn_param, fn_scope = _parse_marks(fn.decorator_list)
+        all_param = set(finfo.module_parametrized) | (class_parametrized or set()) | fn_param
+        all_args = [
+            *(arg.arg for arg in fn.args.posonlyargs),
+            *(arg.arg for arg in fn.args.args),
+            *(arg.arg for arg in fn.args.kwonlyargs),
+        ]
+        own_param_names = frozenset(
+            [
+                *all_args,
+                *([fn.args.vararg.arg] if fn.args.vararg is not None else []),
+                *([fn.args.kwarg.arg] if fn.args.kwarg is not None else []),
+            ]
+        )
+        candidate_params = (
+            all_args[1:] if is_method and all_args and all_args[0] in ("self", "cls") else all_args
+        )
+        fixture_params = tuple(
+            param for param in candidate_params if param not in all_param and param != "request"
+        )
+        ninfo = _NodeInfo(
+            kind="method" if is_method else "function",
+            is_fixture=is_fixture,
+            autouse=autouse,
+            fixture_name=fixture_name if is_fixture else None,
+            fixture_params=(
+                fixture_params if (is_fixture or fn.name.startswith("test_")) else ()
+            ),
+            usefixtures=tuple(use_fix),
+            parametrized=fn_param,
+            marker_scope=fn_scope,
+        )
+        outer_roots: list[ast.AST] = [
+            *fn.decorator_list,
+            *fn.args.defaults,
+            *(default for default in fn.args.kw_defaults if default is not None),
+        ]
+        _scan_ast_nodes(
+            outer_roots, ninfo, finfo.imports, module_constants, descend_functions=True
+        )
+        _scan_ast_nodes(
+            list(fn.body),
+            ninfo,
+            finfo.imports,
+            module_constants,
+            descend_functions=True,
+            shadowed_names=own_param_names,
+        )
+        finfo.nodes[node_key] = ninfo
+        if is_fixture and not is_method:
+            finfo.fixtures_by_name[fixture_name] = node_key
+        return ninfo
+
+    module_stmts: list[ast.AST] = []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.If) and (
+            _is_type_checking_guard(stmt.test) or _is_main_guard(stmt.test)
+        ):
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scan_callable(stmt, stmt.name, is_method=False)
+        elif isinstance(stmt, ast.ClassDef):
+            cls_marks = list(stmt.decorator_list)
+            for cstmt in stmt.body:
+                if isinstance(cstmt, ast.Assign):
+                    for target in cstmt.targets:
+                        if isinstance(target, ast.Name) and target.id == "pytestmark":
+                            cls_marks.extend(_iter_marks(cstmt.value))
+            cls_use, cls_param, cls_scope = _parse_marks(cls_marks)
+            cinfo = _NodeInfo(
+                kind="class",
+                usefixtures=tuple(cls_use),
+                parametrized=cls_param,
+                marker_scope=cls_scope,
+            )
+            bases: list[str] = []
+            for base in stmt.bases:
+                if (
+                    _is_imported_coordinator_client(base, finfo.imports)
+                    and cinfo.direct_broker_reason is None
+                ):
+                    cinfo.direct_broker_reason = "subclasses CoordinatorClient"
+                chain = _dotted_chain(base)
+                if chain is not None:
+                    bases.append(".".join(chain))
+            finfo.classes[stmt.name] = bases
+            cls_roots: list[ast.AST] = [
+                *stmt.decorator_list,
+                *stmt.bases,
+                *(kw.value for kw in stmt.keywords),
+            ]
+            methods: list[str] = []
+            for cstmt in stmt.body:
+                if isinstance(cstmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    mkey = f"{stmt.name}.{cstmt.name}"
+                    methods.append(cstmt.name)
+                    if cstmt.name in ("__init__", "__new__"):
+                        finfo.class_has_init.add(stmt.name)
+                    scan_callable(cstmt, mkey, is_method=True, class_parametrized=cls_param)
+                    if cstmt.name in LIFECYCLE_METHODS or not stmt.name.startswith("Test"):
+                        cinfo.local_refs.add(mkey)
+                else:
+                    cls_roots.append(cstmt)
+            _scan_ast_nodes(
+                cls_roots, cinfo, finfo.imports, module_constants, descend_functions=False
+            )
+            finfo.class_methods[stmt.name] = methods
+            finfo.nodes[stmt.name] = cinfo
+        elif isinstance(stmt, ast.Assign):
+            module_stmts.append(stmt)
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and target.id != "pytestmark":
+                    ainfo = _NodeInfo(kind="assign")
+                    _scan_ast_nodes(
+                        [stmt.value],
+                        ainfo,
+                        finfo.imports,
+                        module_constants,
+                        descend_functions=True,
+                    )
+                    finfo.nodes[target.id] = ainfo
+        elif isinstance(stmt, ast.AnnAssign):
+            module_stmts.append(stmt)
+            if (
+                isinstance(stmt.target, ast.Name)
+                and stmt.value is not None
+                and stmt.target.id != "pytestmark"
+            ):
+                ainfo = _NodeInfo(kind="assign")
+                _scan_ast_nodes(
+                    [stmt.value],
+                    ainfo,
+                    finfo.imports,
+                    module_constants,
+                    descend_functions=True,
+                )
+                finfo.nodes[stmt.target.id] = ainfo
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            continue
+        else:
+            module_stmts.append(stmt)
+
+    module_node = _NodeInfo(kind="module")
+    _scan_ast_nodes(
+        module_stmts, module_node, finfo.imports, module_constants, descend_functions=False
+    )
+    finfo.nodes["<module>"] = module_node
+
+    if Path(rel_path).name == "conftest.py":
+        for seed_name in WELL_KNOWN_CONFTEST_SEEDS:
+            if seed_name in finfo.nodes and finfo.nodes[seed_name].direct_broker_reason is None:
+                finfo.nodes[seed_name].direct_broker_reason = f"conftest {seed_name}"
+    return finfo
+
+
+def verify_python_broker_bundles(root: Path) -> None:
+    """Verify every scoped Python test referencing broker fixtures or helpers declares `broker`."""
+    pyproject_path = root / "pyproject.toml"
+    try:
+        raw_toml = pyproject_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConformanceError(f"cannot read {pyproject_path}: {exc}") from exc
+    try:
+        pyproject = tomllib.loads(raw_toml)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConformanceError(f"{pyproject_path} is invalid TOML: {exc}") from exc
+
+    tool = pyproject.get("tool", {})
+    telescope = tool.get("pytest_telescope", {}) if isinstance(tool, dict) else {}
+    if not isinstance(telescope, dict):
+        raise ConformanceError("[tool.pytest_telescope] in pyproject.toml must be a table")
+
+    raw_bundles = telescope.get("bundles", {})
+    if not isinstance(raw_bundles, dict):
+        raise ConformanceError("[tool.pytest_telescope.bundles] in pyproject.toml must be a table")
+    broker_bundles: set[str] = {BROKER_BUNDLE}
+    changed = True
+    while changed:
+        changed = False
+        for bname, bspec in raw_bundles.items():
+            if bname not in broker_bundles and isinstance(bspec, dict):
+                nested = bspec.get("bundles", ())
+                if isinstance(nested, list) and set(nested) & broker_bundles:
+                    broker_bundles.add(bname)
+                    changed = True
+
+    defaults = telescope.get("defaults", {})
+    if isinstance(defaults, dict):
+        default_bundles = defaults.get("bundles", ())
+        if isinstance(default_bundles, list) and set(default_bundles) & broker_bundles:
+            return
+
+    dep_graph = telescope.get("dependency_graph", {})
+    if not isinstance(dep_graph, dict):
+        raise ConformanceError(
+            "[tool.pytest_telescope.dependency_graph] in pyproject.toml must be a table"
+        )
+    default_scoped = dep_graph.get("default_scoped", True) is not False
+    raw_overrides = dep_graph.get("overrides", {})
+    if not isinstance(raw_overrides, dict):
+        raise ConformanceError(
+            "[tool.pytest_telescope.dependency_graph.overrides] in pyproject.toml must be a table"
+        )
+
+    suites = telescope.get("suites", {})
+    test_roots: list[str] = []
+    if isinstance(suites, dict):
+        for sspec in suites.values():
+            if isinstance(sspec, dict):
+                roots_entry = sspec.get("test_roots", ())
+                if isinstance(roots_entry, list):
+                    test_roots.extend(r for r in roots_entry if isinstance(r, str))
+    if not test_roots:
+        pytest_opts = (
+            tool.get("pytest", {}).get("ini_options", {}) if isinstance(tool, dict) else {}
+        )
+        configured = pytest_opts.get("testpaths", ["tests"]) if isinstance(pytest_opts, dict) else ["tests"]
+        test_roots = [r for r in configured if isinstance(r, str)] if isinstance(configured, list) else ["tests"]
+
+    all_paths: dict[str, Path] = {}
+    for troot in test_roots:
+        tdir = root / troot
+        if not tdir.exists():
+            continue
+        for py in sorted(tdir.rglob("*.py")):
+            rel_parts = py.relative_to(root).parts
+            if "__pycache__" in rel_parts or any(part.startswith(".") for part in rel_parts):
+                continue
+            all_paths[py.relative_to(root).as_posix()] = py
+
+    if not all_paths:
+        return
+
+    module_to_file: dict[str, str] = {}
+    for rel in all_paths:
+        path_obj = Path(rel)
+        parts = list(path_obj.with_suffix("").parts)
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        if parts:
+            module_to_file[".".join(parts)] = rel
+        for troot in test_roots:
+            tpath = Path(troot)
+            if path_obj.is_relative_to(tpath):
+                sub = list(path_obj.relative_to(tpath).with_suffix("").parts)
+                if sub and sub[-1] == "__init__":
+                    sub = sub[:-1]
+                if sub:
+                    module_to_file.setdefault(".".join(sub), rel)
+
+    inner_telescoped_true_files = {
+        key.split("::", 1)[0]
+        for key, ov in raw_overrides.items()
+        if "::" in key and isinstance(ov, dict) and ov.get("telescoped") is True
+    }
+
+    def file_unconditionally_covered(rel: str) -> bool:
+        file_ov = raw_overrides.get(rel)
+        mod_ov = raw_overrides.get(f"{rel}::<module>")
+        ov_bundles: set[str] = set()
+        for ov in (file_ov, mod_ov):
+            if isinstance(ov, dict) and isinstance(ov.get("bundles"), list):
+                ov_bundles.update(b for b in ov["bundles"] if isinstance(b, str))
+        if ov_bundles & broker_bundles:
+            return True
+        if isinstance(file_ov, dict) and file_ov.get("telescoped") is False:
+            if rel in inner_telescoped_true_files:
+                return False
+            try:
+                return "telescope" not in all_paths[rel].read_text(encoding="utf-8")
+            except OSError:
+                return False
+        return False
+
+    def resolve_module(from_file: str, module: str, level: int) -> str | None:
+        if level > 0:
+            parent_parts = list(Path(from_file).parent.parts)
+            up = level - 1
+            if up > len(parent_parts):
+                return None
+            base_parts = parent_parts[: len(parent_parts) - up]
+            if module:
+                base_parts.extend(module.split("."))
+            candidate = "/".join(base_parts)
+            if candidate and f"{candidate}.py" in all_paths:
+                return f"{candidate}.py"
+            init_candidate = f"{candidate}/__init__.py" if candidate else "__init__.py"
+            if init_candidate in all_paths:
+                return init_candidate
+            return None
+        return module_to_file.get(module)
+
+    files: dict[str, _FileInfo] = {}
+    parse_queue: deque[str] = deque()
+    candidate_test_files: list[str] = []
+    for rel in sorted(all_paths):
+        leaf = Path(rel).name
+        if leaf == "conftest.py":
+            parse_queue.append(rel)
+        elif leaf.startswith("test_") or leaf.endswith("_test.py"):
+            if not file_unconditionally_covered(rel):
+                candidate_test_files.append(rel)
+                parse_queue.append(rel)
+
+    if not candidate_test_files:
+        return
+
+    def enqueue_imports(finfo: _FileInfo) -> None:
+        bindings = list(finfo.imports.values())
+        for ninfo in finfo.nodes.values():
+            bindings.extend(ninfo.local_imports.values())
+        for binding in bindings:
+            target = resolve_module(finfo.rel_path, binding.module, binding.level)
+            if target is not None and target not in files:
+                parse_queue.append(target)
+            if binding.name is not None:
+                sub = f"{binding.module}.{binding.name}" if binding.module else binding.name
+                sub_target = resolve_module(finfo.rel_path, sub, binding.level)
+                if sub_target is not None and sub_target not in files:
+                    parse_queue.append(sub_target)
+        for star_mod, star_lvl in finfo.star_imports:
+            star_target = resolve_module(finfo.rel_path, star_mod, star_lvl)
+            if star_target is not None and star_target not in files:
+                parse_queue.append(star_target)
+        for plugin_mod in finfo.pytest_plugins:
+            plugin_target = module_to_file.get(plugin_mod)
+            if plugin_target is not None and plugin_target not in files:
+                parse_queue.append(plugin_target)
+
+    while parse_queue:
+        rel = parse_queue.popleft()
+        if rel in files:
+            continue
+        finfo = _parse_python_test_file(root, all_paths[rel])
+        files[rel] = finfo
+        enqueue_imports(finfo)
+
+    def conftests_for(rel_file: str) -> list[str]:
+        ancestors: list[str] = []
+        current = Path(rel_file).parent
+        while True:
+            cand = (current / "conftest.py").as_posix() if current.parts else "conftest.py"
+            if cand in files and cand != rel_file:
+                ancestors.append(cand)
+            if not current.parts:
+                break
+            current = current.parent
+        return ancestors
+
+    def resolve_symbol_in_file(
+        rel_file: str, symbol: str, visited: set[tuple[str, str]] | None = None
+    ) -> tuple[str, str] | str | None:
+        if visited is None:
+            visited = set()
+        if (rel_file, symbol) in visited or rel_file not in files:
+            return None
+        visited.add((rel_file, symbol))
+        finfo = files[rel_file]
+        if symbol in finfo.nodes and finfo.nodes[symbol].kind != "reexport":
+            return (rel_file, symbol)
+        if symbol in finfo.imports:
+            binding = finfo.imports[symbol]
+            if binding.name is not None:
+                target_file = resolve_module(rel_file, binding.module, binding.level)
+                if target_file is not None:
+                    return resolve_symbol_in_file(target_file, binding.name, visited)
+                if (
+                    binding.module in ("conftest", "tests.conftest")
+                    and binding.name in WELL_KNOWN_CONFTEST_SEEDS
+                ):
+                    return f"seed:conftest.{binding.name}"
+        for star_mod, star_lvl in finfo.star_imports:
+            target_file = resolve_module(rel_file, star_mod, star_lvl)
+            if target_file is not None:
+                resolved = resolve_symbol_in_file(target_file, symbol, visited)
+                if resolved is not None:
+                    return resolved
+        return None
+
+    def imported_fixtures_in(holder_file: str) -> tuple[dict[str, tuple[str, str]], list[tuple[str, str]]]:
+        finfo = files[holder_file]
+        by_name: dict[str, tuple[str, str]] = {}
+        autouse_nodes: list[tuple[str, str]] = []
+        for local_name, binding in finfo.imports.items():
+            if binding.name is None:
+                continue
+            target = resolve_symbol_in_file(holder_file, local_name)
+            if isinstance(target, tuple):
+                tfile, tkey = target
+                tnode = files[tfile].nodes.get(tkey)
+                if tnode is not None and tnode.is_fixture:
+                    registered = (
+                        tnode.fixture_name
+                        if tnode.fixture_name and tnode.fixture_name != tkey
+                        else local_name
+                    )
+                    by_name[registered] = target
+                    if tnode.autouse:
+                        autouse_nodes.append(target)
+        for star_mod, star_lvl in finfo.star_imports:
+            target_mod = resolve_module(holder_file, star_mod, star_lvl)
+            if target_mod is not None and target_mod in files:
+                tf = files[target_mod]
+                for fname, fkey in tf.fixtures_by_name.items():
+                    by_name.setdefault(fname, (target_mod, fkey))
+                    if tf.nodes[fkey].autouse:
+                        autouse_nodes.append((target_mod, fkey))
+        return by_name, autouse_nodes
+
+    def resolve_fixture(
+        from_file: str, cls_name: str | None, fix_name: str
+    ) -> tuple[str, str] | str | None:
+        finfo = files[from_file]
+        if cls_name is not None:
+            cls_q = deque([(from_file, cls_name)])
+            seen_c: set[tuple[str, str]] = set()
+            while cls_q:
+                cf_name, cn = cls_q.popleft()
+                if (cf_name, cn) in seen_c or cf_name not in files:
+                    continue
+                seen_c.add((cf_name, cn))
+                cf_obj = files[cf_name]
+                for mname in cf_obj.class_methods.get(cn, ()):
+                    mkey = f"{cn}.{mname}"
+                    mnode = cf_obj.nodes[mkey]
+                    if mnode.is_fixture and (mnode.fixture_name or mname) == fix_name:
+                        return (cf_name, mkey)
+                for bname in cf_obj.classes.get(cn, ()):
+                    bt = resolve_symbol_in_file(cf_name, bname)
+                    if isinstance(bt, tuple):
+                        cls_q.append(bt)
+        if fix_name in finfo.fixtures_by_name:
+            return (from_file, finfo.fixtures_by_name[fix_name])
+        imp_by_name, _ = imported_fixtures_in(from_file)
+        if fix_name in imp_by_name:
+            return imp_by_name[fix_name]
+        for plugin_mod in finfo.pytest_plugins:
+            target_mod = module_to_file.get(plugin_mod)
+            if target_mod and target_mod in files and fix_name in files[target_mod].fixtures_by_name:
+                return (target_mod, files[target_mod].fixtures_by_name[fix_name])
+        for conf in conftests_for(from_file):
+            cf = files[conf]
+            if fix_name in cf.fixtures_by_name:
+                return (conf, cf.fixtures_by_name[fix_name])
+            conf_imp, _ = imported_fixtures_in(conf)
+            if fix_name in conf_imp:
+                return conf_imp[fix_name]
+            for plugin_mod in cf.pytest_plugins:
+                target_mod = module_to_file.get(plugin_mod)
+                if (
+                    target_mod
+                    and target_mod in files
+                    and fix_name in files[target_mod].fixtures_by_name
+                ):
+                    return (target_mod, files[target_mod].fixtures_by_name[fix_name])
+        if fix_name in WELL_KNOWN_BROKER_FIXTURES:
+            return f"fixture:{fix_name}"
+        return None
+
+    reverse_edges: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    node_reason: dict[tuple[str, str], str] = {}
+    bfs_queue: deque[tuple[str, str]] = deque()
+
+    def add_edge(src: tuple[str, str], dst: tuple[str, str] | str) -> None:
+        if isinstance(dst, str) and dst.startswith("seed:"):
+            if src not in node_reason:
+                detail = dst.removeprefix("seed:")
+                node_reason[src] = detail if src[1] in detail else f"{src[1]} ({detail})"
+                bfs_queue.append(src)
+            return
+        if isinstance(dst, tuple):
+            reverse_edges.setdefault(dst, []).append(src)
+
+    for rel_file, finfo in files.items():
+        for node_key, ninfo in finfo.nodes.items():
+            key = (rel_file, node_key)
+            if ninfo.direct_broker_reason is not None:
+                add_edge(key, f"seed:{ninfo.direct_broker_reason}")
+
+            cls_owner = node_key.split(".", 1)[0] if "." in node_key else None
+
+            for ref in ninfo.local_refs:
+                if ref in ninfo.local_imports:
+                    binding = ninfo.local_imports[ref]
+                    if binding.name is not None:
+                        tfile = resolve_module(rel_file, binding.module, binding.level)
+                        if tfile is not None:
+                            resolved = resolve_symbol_in_file(tfile, binding.name)
+                            if resolved is not None:
+                                add_edge(key, resolved)
+                        elif (
+                            binding.module in ("conftest", "tests.conftest")
+                            and binding.name in WELL_KNOWN_CONFTEST_SEEDS
+                        ):
+                            add_edge(key, f"seed:conftest.{binding.name}")
+                    continue
+                if ref in finfo.nodes and finfo.nodes[ref].kind != "reexport":
+                    add_edge(key, (rel_file, ref))
+                    continue
+                resolved = resolve_symbol_in_file(rel_file, ref)
+                if resolved is not None:
+                    add_edge(key, resolved)
+
+            for chain in ninfo.attr_refs:
+                obj_name, attr_name = chain[0], chain[-1]
+                if (
+                    len(chain) == 2
+                    and obj_name in ("self", "cls", "super")
+                    and cls_owner is not None
+                ):
+                    mro_q = deque([(rel_file, cls_owner)])
+                    seen_mro: set[tuple[str, str]] = set()
+                    while mro_q:
+                        mfile, mcls = mro_q.popleft()
+                        if (mfile, mcls) in seen_mro or mfile not in files:
+                            continue
+                        seen_mro.add((mfile, mcls))
+                        mf = files[mfile]
+                        if not (obj_name == "super" and mfile == rel_file and mcls == cls_owner):
+                            cand_m = f"{mcls}.{attr_name}"
+                            if cand_m in mf.nodes:
+                                add_edge(key, (mfile, cand_m))
+                        for bname in mf.classes.get(mcls, ()):
+                            bt = resolve_symbol_in_file(mfile, bname)
+                            if isinstance(bt, tuple):
+                                mro_q.append(bt)
+                    continue
+                binding = ninfo.local_imports.get(obj_name) or finfo.imports.get(obj_name)
+                if binding is not None:
+                    if binding.name is None:
+                        first_parts = (
+                            binding.module.split(".")[:1]
+                            if "." in binding.module
+                            else [binding.module]
+                        )
+                        mod_path = ".".join([*first_parts, *chain[1:-1]])
+                        tfile = resolve_module(rel_file, mod_path, binding.level)
+                        if tfile is not None:
+                            resolved = resolve_symbol_in_file(tfile, attr_name)
+                            if resolved is not None:
+                                add_edge(key, resolved)
+                        elif (
+                            mod_path in ("conftest", "tests.conftest")
+                            and attr_name in WELL_KNOWN_CONFTEST_SEEDS
+                        ):
+                            add_edge(key, f"seed:conftest.{attr_name}")
+                    else:
+                        base_mod = (
+                            f"{binding.module}.{binding.name}"
+                            if binding.module
+                            else binding.name
+                        )
+                        mod_path = ".".join([base_mod, *chain[1:-1]])
+                        tfile = resolve_module(rel_file, mod_path, binding.level)
+                        if tfile is not None:
+                            resolved = resolve_symbol_in_file(tfile, attr_name)
+                            if resolved is not None:
+                                add_edge(key, resolved)
+                        elif len(chain) == 2:
+                            cfile = resolve_module(rel_file, binding.module, binding.level)
+                            if cfile is not None and cfile in files:
+                                m_cand = f"{binding.name}.{attr_name}"
+                                if m_cand in files[cfile].nodes:
+                                    add_edge(key, (cfile, m_cand))
+                            elif (
+                                base_mod in ("conftest", "tests.conftest")
+                                and attr_name in WELL_KNOWN_CONFTEST_SEEDS
+                            ):
+                                add_edge(key, f"seed:conftest.{attr_name}")
+                elif (
+                    len(chain) == 2
+                    and obj_name in finfo.classes
+                    and f"{obj_name}.{attr_name}" in finfo.nodes
+                ):
+                    add_edge(key, (rel_file, f"{obj_name}.{attr_name}"))
+
+            for fix_name in (*ninfo.fixture_params, *ninfo.usefixtures):
+                fres = resolve_fixture(rel_file, cls_owner, fix_name)
+                if fres is not None:
+                    add_edge(key, fres if isinstance(fres, tuple) else f"seed:{fres}")
+
+    while bfs_queue:
+        current = bfs_queue.popleft()
+        reason = node_reason[current]
+        for caller in reverse_edges.get(current, ()):
+            if caller not in node_reason:
+                node_reason[caller] = reason
+                bfs_queue.append(caller)
+
+    def item_is_covered(
+        rel_file: str, owners: tuple[str, ...], marker_scopes: tuple[_MarkerScope, ...]
+    ) -> bool:
+        file_ov = raw_overrides.get(rel_file, {})
+        mod_ov = raw_overrides.get(f"{rel_file}::<module>", {})
+
+        telescoped: bool | None = None
+        for ms in reversed(marker_scopes[1:]):
+            if ms.telescoped is not None:
+                telescoped = ms.telescoped
+                break
+        if telescoped is None:
+            for depth in range(len(owners), 0, -1):
+                ov = raw_overrides.get(f"{rel_file}::{'.'.join(owners[:depth])}")
+                if isinstance(ov, dict) and isinstance(ov.get("telescoped"), bool):
+                    telescoped = ov["telescoped"]
+                    break
+        if telescoped is None and marker_scopes and marker_scopes[0].telescoped is not None:
+            telescoped = marker_scopes[0].telescoped
+        if (
+            telescoped is None
+            and isinstance(file_ov, dict)
+            and isinstance(file_ov.get("telescoped"), bool)
+        ):
+            telescoped = file_ov["telescoped"]
+        if telescoped is None:
+            telescoped = default_scoped
+        if telescoped is False:
+            return True
+
+        declared_bundles: set[str] = set()
+        for ov in (file_ov, mod_ov):
+            if isinstance(ov, dict) and isinstance(ov.get("bundles"), list):
+                declared_bundles.update(b for b in ov["bundles"] if isinstance(b, str))
+        for depth in range(1, len(owners) + 1):
+            ov = raw_overrides.get(f"{rel_file}::{'.'.join(owners[:depth])}")
+            if isinstance(ov, dict) and isinstance(ov.get("bundles"), list):
+                declared_bundles.update(b for b in ov["bundles"] if isinstance(b, str))
+        for ms in marker_scopes:
+            declared_bundles.update(ms.bundles)
+        return bool(declared_bundles & broker_bundles)
+
+    violations: list[str] = []
+    for rel_file in candidate_test_files:
+        finfo = files[rel_file]
+        file_autouse: list[tuple[str, str]] = []
+        for conf in conftests_for(rel_file):
+            cf = files[conf]
+            for nk, ni in cf.nodes.items():
+                if ni.is_fixture and ni.autouse:
+                    file_autouse.append((conf, nk))
+            _, conf_imp_autouse = imported_fixtures_in(conf)
+            file_autouse.extend(conf_imp_autouse)
+            for plugin_mod in cf.pytest_plugins:
+                pmod = module_to_file.get(plugin_mod)
+                if pmod and pmod in files:
+                    for nk, ni in files[pmod].nodes.items():
+                        if ni.is_fixture and ni.autouse:
+                            file_autouse.append((pmod, nk))
+        for nk, ni in finfo.nodes.items():
+            if ni.is_fixture and ni.autouse and "." not in nk:
+                file_autouse.append((rel_file, nk))
+        _, file_imp_autouse = imported_fixtures_in(rel_file)
+        file_autouse.extend(file_imp_autouse)
+        for plugin_mod in finfo.pytest_plugins:
+            pmod = module_to_file.get(plugin_mod)
+            if pmod and pmod in files:
+                for nk, ni in files[pmod].nodes.items():
+                    if ni.is_fixture and ni.autouse:
+                        file_autouse.append((pmod, nk))
+
+        mod_extra_fixtures = [
+            resolve_fixture(rel_file, None, fx) for fx in finfo.module_usefixtures
+        ]
+
+        test_items: list[
+            tuple[tuple[str, ...], list[tuple[str, str] | str], tuple[_MarkerScope, ...]]
+        ] = []
+        for nk, ni in finfo.nodes.items():
+            if ni.kind == "function" and not ni.is_fixture and nk.startswith("test_"):
+                roots: list[tuple[str, str] | str] = [
+                    (rel_file, "<module>"),
+                    (rel_file, nk),
+                    *file_autouse,
+                ]
+                for fx in mod_extra_fixtures:
+                    if fx is not None:
+                        roots.append(fx if isinstance(fx, tuple) else f"seed:{fx}")
+                test_items.append(((nk,), roots, (finfo.module_marker_scope, ni.marker_scope)))
+            elif ni.kind == "reexport" and nk.startswith("test_"):
+                target = resolve_symbol_in_file(rel_file, nk)
+                if isinstance(target, tuple):
+                    tfile, tnk = target
+                    tni = files[tfile].nodes.get(tnk)
+                    if tni and not tni.is_fixture:
+                        roots = [(rel_file, "<module>"), target, *file_autouse]
+                        for fx in mod_extra_fixtures:
+                            if fx is not None:
+                                roots.append(fx if isinstance(fx, tuple) else f"seed:{fx}")
+                        test_items.append(
+                            ((nk,), roots, (finfo.module_marker_scope, tni.marker_scope))
+                        )
+
+        for cls_name in finfo.classes:
+            if not cls_name.startswith("Test") or cls_name in finfo.class_has_init:
+                continue
+            cls_node = finfo.nodes[cls_name]
+            cls_use = [resolve_fixture(rel_file, cls_name, fx) for fx in cls_node.usefixtures]
+            cls_autouse: list[tuple[str, str]] = []
+            seen_methods: set[str] = set()
+            cls_queue = deque([(rel_file, cls_name)])
+            visited_cls: set[tuple[str, str]] = set()
+            collected_methods: list[tuple[str, str, _NodeInfo]] = []
+            while cls_queue:
+                cfile, cname = cls_queue.popleft()
+                if (cfile, cname) in visited_cls or cfile not in files:
+                    continue
+                visited_cls.add((cfile, cname))
+                cf = files[cfile]
+                for mname in cf.class_methods.get(cname, ()):
+                    mkey = f"{cname}.{mname}"
+                    mnode = cf.nodes[mkey]
+                    if mnode.is_fixture and mnode.autouse:
+                        cls_autouse.append((cfile, mkey))
+                    if mname in seen_methods:
+                        continue
+                    seen_methods.add(mname)
+                    if not mnode.is_fixture and mname.startswith("test_"):
+                        collected_methods.append((cfile, mkey, mnode))
+                for bname in cf.classes.get(cname, ()):
+                    btarget = resolve_symbol_in_file(cfile, bname)
+                    if isinstance(btarget, tuple):
+                        cls_queue.append(btarget)
+            for cfile, mkey, mnode in collected_methods:
+                mname = mkey.split(".", 1)[1]
+                roots = [
+                    (rel_file, "<module>"),
+                    (rel_file, cls_name),
+                    (cfile, mkey),
+                    *file_autouse,
+                    *cls_autouse,
+                ]
+                for fx in (*mod_extra_fixtures, *cls_use):
+                    if fx is not None:
+                        roots.append(fx if isinstance(fx, tuple) else f"seed:{fx}")
+                test_items.append(
+                    (
+                        (cls_name, mname),
+                        roots,
+                        (finfo.module_marker_scope, cls_node.marker_scope, mnode.marker_scope),
+                    )
+                )
+
+        if not test_items:
+            mreason = node_reason.get((rel_file, "<module>"))
+            if mreason and not item_is_covered(rel_file, (), (finfo.module_marker_scope,)):
+                violations.append(f"{rel_file} ({mreason})")
+            continue
+
+        uncovered: list[tuple[str, str]] = []
+        for owners, roots, mscopes in test_items:
+            if item_is_covered(rel_file, owners, mscopes):
+                continue
+            item_reason: str | None = None
+            for root_ref in roots:
+                if isinstance(root_ref, str) and root_ref.startswith("seed:"):
+                    item_reason = root_ref.removeprefix("seed:")
+                    break
+                if isinstance(root_ref, tuple) and root_ref in node_reason:
+                    item_reason = node_reason[root_ref]
+                    break
+            if item_reason is not None:
+                uncovered.append((".".join(owners), item_reason))
+
+        if uncovered:
+            sample_item, sample_reason = uncovered[0]
+            extra = f" (+{len(uncovered) - 1} more)" if len(uncovered) > 1 else ""
+            violations.append(f"{rel_file}::{sample_item}{extra} ({sample_reason})")
+
+    if violations:
+        raise ConformanceError(
+            'Python tests use the native broker without declaring bundles = ["broker"] or '
+            "telescoped = false under [tool.pytest_telescope.dependency_graph.overrides] in "
+            "pyproject.toml: " + "; ".join(violations)
+        )
 
 
 def _object(value: Any, subject: str, keys: set[str]) -> dict[str, Any]:
@@ -284,14 +1577,26 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="validate and run the versioned AGCoord conformance gate"
     )
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--manifest", type=Path, default=None)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--validate-only", action="store_true")
+    mode.add_argument("--broker-bundles-only", action="store_true")
     mode.add_argument("--coverage-only", action="store_true")
     mode.add_argument("--list-selectors", action="store_true")
     arguments = parser.parse_args()
+    root = arguments.root.resolve()
+    manifest_path = (
+        arguments.manifest.resolve()
+        if arguments.manifest is not None
+        else (root / DEFAULT_MANIFEST.relative_to(ROOT)).resolve()
+    )
     try:
-        manifest = load_manifest(arguments.manifest.resolve())
+        if arguments.broker_bundles_only:
+            verify_python_broker_bundles(root)
+            print("python broker bundle declarations passed")
+            return 0
+        manifest = load_manifest(manifest_path)
         if arguments.list_selectors:
             print(
                 json.dumps(
@@ -305,6 +1610,7 @@ def main() -> int:
                 )
             )
             return 0
+        verify_python_broker_bundles(root)
         if not arguments.validate_only:
             verify_collected_coverage(manifest)
         if not arguments.validate_only and not arguments.coverage_only:

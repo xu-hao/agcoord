@@ -209,8 +209,9 @@ runs them cheapest first and stops at the first failure:
    `docs_command` for a change to the documentation alone.
 3. `cargo clippy --frozen --workspace --all-targets -- -D warnings`.
 4. `scripts/check-conformance --coverage-only`, which validates the
-   [conformance manifest](conformance.md) and confirms that every native selector it names is
-   collected.
+   [conformance manifest](conformance.md), checks that every scoped Python test module using the
+   native broker declares the `broker` bundle (or `telescoped = false`) in `pyproject.toml`, and
+   confirms that every native selector the manifest names is collected.
 5. The Python suite, `scripts/run-python-suite`, as
    [described below](#the-python-suite-in-the-gate).
 6. The native suites, `cargo test --frozen --workspace -- --test-threads=1`, with the single
@@ -269,7 +270,11 @@ for any other file that no import statement names. Declare a module, or a single
 `path.py::name`, `telescoped = false` when it needs the host itself, when an environment variable
 enables it, when it races a real deadline of a second or two, or when it edits a copied checkout
 file. The host tests run alone, before any sandboxed module, so nothing slows a deadline down. The
-sandbox makes checkout files read-only, and a copy keeps the mode. The runner refuses a suite in
+sandbox makes checkout files read-only, and a copy keeps the mode. Before compiling Rust or running
+pytest, both `scripts/check-conformance` and `scripts/run-python-suite` inspect the `tests/` AST
+and refuse any scoped test that uses broker fixtures or helpers without declaring the `broker`
+bundle (or `telescoped = false`) under `[tool.pytest_telescope.dependency_graph.overrides]` in
+`pyproject.toml`. The runner also refuses a suite in
 which a sandboxed test skipped, because a sandbox can hide the program or service the test looked
 for, and one in which any collected test has no result. It also refuses a module that leaves a
 process running more than 30 seconds after its last test.
