@@ -355,6 +355,56 @@ def _env_with_gh(bin_dir: Path, extra: dict[str, str] | None = None) -> dict[str
     return env
 
 
+def _record_passed_lands(client, template: str, count: int) -> None:
+    """Record ``count`` passed lands, finished now, as copies of the passed check ``template``."""
+    with closing(sqlite3.connect(client.paths.state_dir / "queue.sqlite3", timeout=HANG_GUARD)) as db:
+        columns = ", ".join(
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM pragma_table_info('runs') "
+                "WHERE name NOT IN ('sequence', 'run_id', 'kind', 'finished_at') ORDER BY cid"
+            )
+        )
+        db.execute("BEGIN IMMEDIATE")
+        for index in range(count):
+            run_id = f"{template}-land-{index}"
+            db.execute(
+                f"INSERT INTO runs (run_id, kind, finished_at, {columns}) "
+                f"SELECT ?, 'land', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), {columns} "
+                "FROM runs WHERE run_id = ?",
+                (run_id, template),
+            )
+            db.execute(
+                "INSERT INTO run_claims (run_id, decision_json) "
+                "SELECT ?, json_set(decision_json, '$.identity.kind', 'land') "
+                "FROM run_claims WHERE run_id = ?",
+                (run_id, template),
+            )
+            db.execute(
+                "INSERT INTO run_placement_scopes "
+                "(run_id, allowed_runtimes_json, required_capabilities_json) "
+                "SELECT ?, allowed_runtimes_json, required_capabilities_json "
+                "FROM run_placement_scopes WHERE run_id = ?",
+                (run_id, template),
+            )
+        db.commit()
+
+
+def _earn_batches_of_four(client, checkout: Path) -> None:
+    """Give ``checkout``'s repository the three passed lands that earn it batches of four."""
+    run_id = client.submit(
+        _python("pass"),
+        kind="check",
+        checkout=str(checkout),
+        label="clean land history",
+        resources={"jobs": 1},
+        caller_pid=os.getpid(),
+        environment=caller_environment(),
+    )
+    _wait_terminal(client, run_id, "passed")
+    _record_passed_lands(client, run_id, 3)
+
+
 def _submit_hold(client, tmp_path: Path, checkout: Path, suffix: str) -> tuple[str, Path]:
     """Keep every later land queued until the release file exists.
 
@@ -411,6 +461,7 @@ if Path('follower.txt').exists():
         gate_entered,
         gate_release,
     )
+    _earn_batches_of_four(client, checkouts[1])
     hold, hold_release = _submit_hold(client, tmp_path, checkouts[1], "log-retry")
     obstruction = None
     try:
@@ -482,6 +533,7 @@ if good.returncode or not wrong.returncode:
 if os.environ["BAD_PR"] and Path("p" + os.environ["BAD_PR"] + ".txt").exists():
     sys.exit(5)
 ''')
+    _earn_batches_of_four(client, checkouts[1])
     hold_id, release = _submit_hold(client, tmp_path, checkouts[1], "slice")
     clear_log = tmp_path / "cleared-slices.jsonl"
     env = _env_with_gh(bin_dir, {"BATCH_GATE_LOG": str(gate_log), "BAD_PR": str(bad_pr or ""),
@@ -558,6 +610,7 @@ with Path(os.environ["BATCH_GATE_LOG"]).open("a", encoding="utf-8") as s:
     s.write(json.dumps({"head": head, "files": files}) + "\\n")
 """,
     )
+    _earn_batches_of_four(client, checkouts[1])
     hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "clean")
 
     env = _env_with_gh(bin_dir, {"BATCH_GATE_LOG": str(gate_log)})
@@ -731,6 +784,7 @@ if os.environ["SCENARIO"] == "fairness" and Path("shared.txt").exists():
                 "CoordinatorClient.claim_batch = claim\n"
             )
             extra["PYTHONPATH"] = str(hook_dir) + os.pathsep + str(Path(__file__).resolve().parents[1] / "src")
+    _earn_batches_of_four(client, checkouts[10])
     hold_id, release = _submit_hold(client, tmp_path, checkouts[10], scenario)
     env = _env_with_gh(bin_dir, extra)
     run_ids = {
@@ -766,7 +820,8 @@ if os.environ["SCENARIO"] == "fairness" and Path("shared.txt").exists():
         assert _git(remote, "show", "refs/heads/main:shared.txt") == "first"
     elif scenario == "fairness":
         assert [m["run_id"] for m in rows[10]["batch"]["members"]] == [run_ids[10], run_ids[11]]
-        assert rows[12]["batch"]["leader_run_id"] != rows[10]["batch"]["leader_run_id"]
+        # It lands afterwards, alone: the fresh gate failure dropped the batch size to 1.
+        assert rows[12]["batch"] is None
         assert _git(remote, "show", "refs/heads/main:shared.txt") == "second"
     elif scenario == "leader":
         assert bad["batch"] is None
@@ -817,6 +872,7 @@ if not ok:
     raise SystemExit(5)
 """,
     )
+    _earn_batches_of_four(client, checkouts[21])
     hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[21], "bisect")
 
     env = _env_with_gh(bin_dir, {"BATCH_GATE_LOG": str(gate_log)})
@@ -921,6 +977,7 @@ while not Path(sys.argv[2]).exists():
         gate_entered,
         gate_release,
     )
+    _earn_batches_of_four(client, checkouts[31])
     hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[31], "head-a")
     env = _env_with_gh(bin_dir)
     r31 = client.submit_land(
@@ -987,6 +1044,7 @@ while not Path(sys.argv[2]).exists():
         gate_entered_b,
         gate_release_b,
     )
+    _earn_batches_of_four(client, checkouts_b[41])
     hold_id_b, hold_release_b = _submit_hold(client, tmp_path, checkouts_b[41], "stale-b")
     env_b = _env_with_gh(bin_dir_b)
     r41 = client.submit_land(
@@ -1059,6 +1117,7 @@ def test_land_batch_records_publish_failure_reuse_full_and_requeued_follower_reb
         ),
         encoding="utf-8",
     )
+    _earn_batches_of_four(client, checkouts[51])
     hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[51], "pf")
     env_pf = _env_with_gh(bin_dir)
     r51 = client.submit_land(
@@ -1123,6 +1182,7 @@ if Path("bad63.txt").exists():
     _wait_terminal(client, full62, "passed")
     gate_armed.touch()
 
+    _earn_batches_of_four(client, checkouts2[61])
     hold_rq, release_rq = _submit_hold(client, tmp_path, checkouts2[61], "rq")
     r61 = client.submit_land(
         "github", 61, gate_cmd, checkout=str(checkouts2[61]),
@@ -1205,6 +1265,7 @@ if bad:
     sys.exit(3)
 """,
         )
+        _earn_batches_of_four(client, checkouts[1])
         hold_id, release = _submit_hold(client, case_dir, checkouts[1], name)
         env = _env_with_gh(bin_dir, {"BATCH_GATE_LOG": str(gate_log)})
         ids = {
@@ -1281,6 +1342,7 @@ if Path("p71.txt").exists() and not Path(sys.argv[1]).exists():
         left_gate_hit,
         left_gate_go,
     )
+    _earn_batches_of_four(client, checkouts_i[71])
     hold_i, release_i = _submit_hold(client, inv_dir, checkouts_i[71], "inv")
     env_i = _env_with_gh(bin_i)
     ids_i = {
@@ -1345,6 +1407,7 @@ if bad:
     sys.exit(4)
 """,
     )
+    _earn_batches_of_four(client, checkouts_6[81])
     hold_6, release_6 = _submit_hold(client, six_dir, checkouts_6[81], "six")
     env_6 = _env_with_gh(bin_6, {"BATCH_GATE_LOG": str(six_gate_log)})
     ids_6 = {
@@ -1377,6 +1440,7 @@ if bad:
         )
         _wait_terminal(client, rid, "failed")
 
+    _earn_batches_of_four(client, checkouts_6[89])
     hold_b1, release_b1 = _submit_hold(client, six_dir, checkouts_6[89], "b1")
     r89 = client.submit_land(
         "github", 89, six_gate, checkout=str(checkouts_6[89]),
@@ -1506,6 +1570,7 @@ if failures:
     sys.exit(5)
 """,
         )
+        _earn_batches_of_four(client, checkouts[1])
         hold_id, release = _submit_hold(client, case_dir, checkouts[1], name)
         env = _env_with_gh(bin_dir, {"BATCH_GATE_LOG": str(gate_log)})
         ids = {
@@ -1598,6 +1663,7 @@ if failures:
     sys.exit(4)
 """,
     )
+    _earn_batches_of_four(client, checkouts_m[1])
     hold_m, release_m = _submit_hold(client, multi_dir, checkouts_m[1], "multi")
     env_m = _env_with_gh(bin_m, {"BATCH_GATE_LOG": str(multi_log)})
     ids_m = {
@@ -1657,6 +1723,7 @@ if bad:
     sys.exit(6)
 """,
     )
+    _earn_batches_of_four(client, checkouts_a[1])
     hold_a, release_a = _submit_hold(client, ambig_dir, checkouts_a[1], "ambig")
     env_a = _env_with_gh(bin_a, {"BATCH_GATE_LOG": str(ambig_log)})
     ra1 = client.submit_land(
@@ -1747,6 +1814,38 @@ def test_land_batch_ignores_merge_error_failures_in_adaptive_window(
     assert row10["batch"] is not None
     assert len(row9["batch"]["members"]) == 2
     assert row9["batch"]["max_batch_size"] == 4
+
+
+def test_land_batch_new_repository_earns_larger_batches_by_passing(coordinator, tmp_path: Path):
+    """With no history the first land runs alone, the next two batch, then the next four."""
+    _broker, client = coordinator
+    prs = range(1, 8)
+    remote, state_file, checkouts, _ = _setup_remote_and_worktrees(
+        tmp_path,
+        [{"pr": pr, "branch": f"feat/p{pr}", "files": {f"p{pr}.txt": "ok\n"}} for pr in prs],
+    )
+    environment = _env_with_gh(
+        _install_stateful_gh(tmp_path, remote, state_file, tmp_path / "gh.jsonl")
+    )
+    hold, release = _submit_hold(client, tmp_path, checkouts[1], "new-repository")
+    ids = {
+        pr: client.submit_land(
+            "github", pr, _python("pass"), checkout=str(checkouts[pr]), label=f"land #{pr}",
+            resources={"jobs": 1}, caller_pid=os.getpid(), environment=environment,
+        )
+        for pr in prs
+    }
+    release.touch()
+    _wait_terminal(client, hold, "passed")
+    rows = {pr: _wait_terminal(client, run_id, "passed") for pr, run_id in ids.items()}
+
+    assert rows[1]["batch"] is None
+    for leader, followers, size in ((2, (3,), 2), (4, (5, 6, 7), 4)):
+        batch = rows[leader]["batch"]
+        assert batch["max_batch_size"] == size
+        assert [member["run_id"] for member in batch["members"]] == [
+            ids[pr] for pr in (leader, *followers)
+        ]
 
 
 def _clone_terminal_land(state_dir: Path, template: str, copies: int) -> None:

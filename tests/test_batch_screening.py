@@ -16,7 +16,9 @@ from conftest import (
     HANG_GUARD, RunningCoordinator, broker_listening, caller_environment,
     native_broker_executable, wait_for, write_broker_config,
 )
-from test_land_batch import _env_with_gh, _install_stateful_gh, _python, _setup_remote_and_worktrees
+from test_land_batch import (
+    _earn_batches_of_four, _env_with_gh, _install_stateful_gh, _python, _setup_remote_and_worktrees,
+)
 
 
 def set_gate_path(state, path):
@@ -171,6 +173,7 @@ def test_surviving_leader_claims_under_its_original_gate_path(tmp_path):
                 "CoordinatorClient.claim_batch = paused\n"
             )
             env["PYTHONPATH"] = str(hook) + os.pathsep + env["PYTHONPATH"]
+            _earn_batches_of_four(client, checkouts[1])
             with holding_lane(client, tmp_path, checkouts[1]):
                 first, second = [submit(client, checkouts, env, i, gate) for i in (1, 2)]
             entered()
@@ -191,6 +194,7 @@ def test_unknown_target_keeps_the_last_confirmed_reason(tmp_path):
     with running(tmp_path) as (_, client):
         with pause(tmp_path, "other") as (other, entered_other):
             with pause(tmp_path, "main") as (main, entered_main):
+                _earn_batches_of_four(client, checkouts[1])
                 with holding_lane(client, tmp_path, checkouts[1]):
                     first = submit(client, checkouts, env, 1, _python(main))
                     second = submit(client, checkouts, env, 2, _python(other))
@@ -214,6 +218,7 @@ def test_incompatibilities_take_precedence_over_batch_size(tmp_path, limit):
     checkouts, env = requests(tmp_path, 8, conflicts=(1, 4), draft=(3,))
     with running(tmp_path, land_max_batch_size=limit) as (_, client):
         with pause(tmp_path, "gate") as (code, entered):
+            _earn_batches_of_four(client, checkouts[1])
             with holding_lane(client, tmp_path, checkouts[1]):
                 ids = {}
                 for i in checkouts:
@@ -318,6 +323,7 @@ print(client.submit_land("github", 1, ["true"], **options))
 def test_missing_batch_wait_table_is_not_a_null_reason(tmp_path):
     checkouts, env = requests(tmp_path, 1)
     with running(tmp_path) as (broker, client):
+        _earn_batches_of_four(client, checkouts[1])
         with holding_lane(client, tmp_path, checkouts[1]):
             land = submit(client, checkouts, env, 1, ["true"])
             with closing(sqlite3.connect(broker.paths.state_dir / "queue.sqlite3")) as db:
