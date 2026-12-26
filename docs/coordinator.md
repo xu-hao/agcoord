@@ -3297,7 +3297,8 @@ target branch, normalized gate command, compatible resource envelope, and
 [identical gate environment](#one-gate-environment-per-batch), the coordinator bounds the
 batch to an adaptive power-of-two size $B = 2^k$ (clamped by `land_max_batch_size`, default `8`,
 or bounded only by the queue when `land_max_batch_size` is `null`). $B$ follows the
-repository's recent gate-bearing `land` outcomes on that `repository_id`, newest first: `status = 'passed'` rows, plus `status = 'failed'` rows whose
+repository's recent gate-bearing `land` outcomes on that `repository_id`, newest first:
+`status = 'passed'` rows, plus `status = 'failed'` rows whose
 `failure_reason` is a genuine gate or claim-limit failure (`gate-failed`, `memory-oom`,
 `runtime-exceeded`, or `overflow-runtime-exceeded`). Pre-gate merge/preflight refusals such as
 `merge-error`, `stale-main`, `head-changed`, `pr-not-ready`, `avoided-commit`, and
@@ -3305,7 +3306,8 @@ repository's recent gate-bearing `land` outcomes on that `repository_id`, newest
 such as `resource-enforcement-failed`, `gate-tree-setup-failed`, `gate-tree-checkout-missing`,
 `batch-leader-failed`, or `interrupted` rows are left out, so they neither count as failures nor break a clean streak.
 
-"Newest" means last finished (`finished_at`, then `sequence` for a tie), so a
+"Newest" means last finished: rows sort by `COALESCE(finished_at, created_at)` (every passed or
+failed gate write sets `finished_at`), then by `sequence` for a tie. So a
 [promoted](#first-fit-admission-and-preemption) land that finishes first never hides the later
 failure of a land submitted before it.
 
@@ -3344,7 +3346,7 @@ $\hat{p} < 1 - \phi^{-2/B}$, and $B = 1$ for $\hat{p} \ge 1 - 1/\phi \approx 0.3
 | `512` | `0.001878` | `531` |
 | `1024` | `0.000939` | `1063` |
 | `2048` | `0.000470` | `2127` |
-| `4096` | `0.000235` | `4256` |
+| `4096` | `0.000235` | `4255` |
 
 The failure terms make the estimate react at once: whenever the newest outcome is a gate failure,
 $\hat{p} \ge 2/3$ and $B = 1$, however long the clean history before it. After an isolated failure
@@ -3354,9 +3356,10 @@ after 18 failures in 45 lands, `3` clean outcomes earn `2`, `8` earn `4`, `16` e
 `16`, and `66` earn `64`, however many failures came before the burst. A steady failure rate keeps
 batches small at every point of its cycle: one failure in every 2 lands holds $B = 1$, one in 3 or
 4 holds $B \le 2$, one in 10 holds $B \le 4$, one in 20 holds $B \le 8$, and one in 100 holds
-$B \le 64$. A clean streak has no upper bound: when all of the last 4096 outcomes passed and more
-than 2048 lands could share the batch, the coordinator keeps counting the streak
-past 4096, only as far as that batch could use. When $Q$
+$B \le 64$. When all of the last 4096 outcomes passed and more than 2048 lands could share the
+batch, the coordinator keeps counting the streak past 4096, only as far as that batch could use and
+never past `1 << 24` outcomes, so a clean streak earns $B$ up to $2^{23}$ (`8,388,608`), before any
+`land_max_batch_size` cap. When $Q$
 ready compatible `land` requests are available, the leader claims the
 largest power of two $\le \min(Q, B)$ (leaving trailing requests queued for the next batch):
 

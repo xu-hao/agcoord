@@ -1372,7 +1372,7 @@ if Path("p71.txt").exists() and not Path(sys.argv[1]).exists():
     assert row73["failure_reason"] == "head-changed"
     assert row74["status"] == "passed"
 
-    # 3. N = 6 multi-failure vector at cold-start B = 4 -> adaptive B = 2 -> adaptive B = 1:
+    # 3. N = 6 multi-failure vector at an earned B = 4 -> adaptive B = 2 -> adaptive B = 1:
     # 6 queued PRs (#81..#86) where #82 and #86 fail -> chunks into batch of 4 (B=4) + batch of 2 (B=2)!
     # With deductive skipping: [81..84] (root fail -> [81,82] fail -> [81] pass -> [82] deduced!
     # -> [83,84] pass = 4 gates) + [85,86] (root fail -> [85] pass -> [86] deduced! = 2 gates) = 6 gates total!
@@ -1430,8 +1430,9 @@ if bad:
     assert rows_6[85]["batch"]["max_batch_size"] == 2
     assert len(six_gate_log.read_text(encoding="utf-8").splitlines()) == 6
 
-    # Submit two more failing PRs (#87, #88) so repository history reaches 4 passed + 4 failed
-    # (p_hat = 0.50 >= 0.38), clamping adaptive B = 1 so #89 and #90 execute sequentially unbatched!
+    # Submit two more failing PRs (#87, #88). With the passes earned below, #89 then sees a clean
+    # streak of 3 and failures at ages 4, 5, 6, and 10 (p_hat ~= 0.434; the age-6 failure, #86,
+    # pushes it past 0.382), clamping adaptive B = 1 so #89 and #90 execute sequentially unbatched!
     for pr in (87, 88):
         rid = client.submit_land(
             "github", pr, six_gate, checkout=str(checkouts_6[pr]),

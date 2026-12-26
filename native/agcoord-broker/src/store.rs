@@ -10034,8 +10034,9 @@ mod tests {
             assert_eq!(estimate(&repo, None), expected, "flake then {streak} clean");
         }
 
-        // A failure far back has decayed away: it neither pins the estimate inside the
-        // lookback window nor stops the streak count past it.
+        // A failure far back has decayed away and does not pin the estimate. It still ends the
+        // clean streak (at 8512 in the last case); past the 4096-run lookback window it is only
+        // left out of the recency estimate.
         for (repo, streak, expected) in [
             ("decayed-4095", 4095_usize, 2048_u64),
             ("decayed-4096", 4096, 2048),
@@ -10212,7 +10213,7 @@ mod tests {
         let (state_dir, paths, connection) =
             adaptive_test_store("adaptive-flake", Some(r#"{"land_max_batch_size":null}"#));
         // One failure in every `period` outcomes, sampled at each phase of the cycle.
-        for (period, largest) in [
+        for (period, per_cycle_max) in [
             (2_usize, 1_u64),
             (3, 2),
             (4, 2),
@@ -10222,15 +10223,14 @@ mod tests {
         ] {
             let repo = format!("rate-{period}");
             seed_gate_outcomes(&connection, &repo, &spread_outcomes(50 * period, 50));
+            let mut largest = 0;
             for phase in 0..period {
                 let batch =
                     compute_adaptive_land_batch_size(&paths, &connection, &repo, None).unwrap();
-                assert!(
-                    batch <= largest,
-                    "one failure in {period}, phase {phase}: B = {batch} exceeds {largest}"
-                );
+                largest = largest.max(batch);
                 seed_gate_outcomes(&connection, &repo, &[phase + 1 < period]);
             }
+            assert_eq!(largest, per_cycle_max, "one failure in {period}");
         }
 
         let _ = fs::remove_dir_all(&state_dir);

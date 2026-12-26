@@ -8,7 +8,9 @@ versioning; dates use ISO 8601.
 - Fixed: old gate failures no longer pin adaptive land batching to `B = 1` or `B = 2`. The
   failure-rate estimate now halves a failure's weight every 8 gate-bearing lands instead of
   counting each of the last 4096 in full, so a repository recovers from an outage within tens of
-  clean lands rather than hundreds or thousands. Clean streaks still grow `B` without bound.
+  clean lands rather than hundreds or thousands. Clean streaks still grow `B`, up to
+  `2^23 = 8,388,608` (the streak scan stops at `1 << 24` outcomes) before any
+  `land_max_batch_size` cap.
 - Changed: there is no cold start any more. A new repository begins at `B = 1` instead of `4` and
   earns `2` after one passed gate, `4` after three, and `8` after seven, and any fresh gate failure
   drops the next batch to `B = 1`.
