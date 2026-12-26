@@ -5,6 +5,18 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: overflow executors (`agc overflow-gcp-batch`, `agc overflow-gcp-run`, and
+  `agc overflow-ssh`) no longer lose a `SIGTERM` or `SIGINT` stop signal when Python delivers it
+  inside an object or stream finalizer (such as `subprocess.Popen.__del__` at the end of a `gcloud`
+  or container-tool call) or a generic `except Exception:` cleanup block, nor wait out an in-flight
+  `gcloud` call whose pipe wait began just after the signal check. Stop requests now stay latched
+  until `ignore_stop_signals()` acknowledges them in the executor's stop handler, suppress spurious
+  unraisable finalizer tracebacks in the job log, and wake in-flight `gcloud` subprocess waits via
+  the stop wakeup pipe so pre-start stops hand off cleanup and exit `123` within the broker's stop
+  grace. See [stop budget](docs/coordinator.md#stop-budget).
+  #688 — Test `test_stopping_the_executor_before_the_batch_job_runs_reports_not_started` flakes on
+  10s subprocess timeout.
+
 - Fixed: old gate failures no longer pin adaptive land batching to `B = 1` or `B = 2`. The
   failure-rate estimate now halves a failure's weight every 8 gate-bearing lands instead of
   counting each of the last 4096 in full, so a repository recovers from an outage within tens of

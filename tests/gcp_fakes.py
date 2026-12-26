@@ -157,6 +157,11 @@ verb = argv[:3]
 if argv[:2] == ["auth", "print-access-token"]:
     print("fake-access-token")
 elif argv[:2] == ["logging", "read"]:
+    if (state / "hold-logging-read").exists():
+        (state / "logging-read-held").touch()
+        deadline = time.monotonic() + 20
+        while (state / "hold-logging-read").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
     import re
     from datetime import datetime, timezone
     query = argv[2] if len(argv) > 2 else ""
@@ -777,6 +782,29 @@ class Cloud:
         wait, made certain instead of left to timing; the stage stand-in describes how.
         """
         self.state.joinpath("stop-signal-off-main-thread").touch()
+
+    def deliver_stop_in_subprocess_finalizer(self) -> None:
+        """From ``submitted`` on, deliver SIGTERM inside ``subprocess.Popen.__del__``."""
+        self.state.joinpath("stop-signal-in-finalizer").touch()
+
+    def hold_logging_reads(self) -> None:
+        """Keep every later ``gcloud logging read`` call running until released."""
+        self.state.joinpath("hold-logging-read").touch()
+
+    def release_logging_reads(self) -> None:
+        """Let held ``gcloud logging read`` calls finish."""
+        self.state.joinpath("hold-logging-read").unlink(missing_ok=True)
+
+    def wait_until_logging_read_held(self, process: subprocess.Popen[str]) -> None:
+        """Return once the executor is blocked inside a held ``gcloud logging read`` call."""
+        held = self.state / "logging-read-held"
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            assert process.poll() is None, process.communicate()
+            if held.exists():
+                return
+            time.sleep(0.01)
+        pytest.fail("the executor never reached a held gcloud logging read")
 
     def hold_job_deletions(self) -> None:
         """Keep every later deletion of a job in progress, with the job still there.
