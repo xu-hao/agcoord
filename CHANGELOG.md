@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Documentation: the Google Cloud overflow guide now explains how to inspect and raise the
+  Compute Engine quotas that limit concurrent Batch VMs (project-wide CPUs, regional and VM-family
+  CPUs, external IP addresses, and instances), what to do when Google grants only part of a request
+  or denies it, and how to size a pool from the granted limits. See
+  [Scale Batch quotas manually](docs/overflow_gcp.md#scale-batch-quotas-manually).
+  #701 — Document manual GCP Batch quota scaling across all-regions CPUs, VM families, external
+  IPs, and instances.
+
 ## 0.21.0 — 2026-12-26
 
 - **Upgrade:** crossing from 0.20.x to 0.21.0 crosses a release line, so upgrade the Python
