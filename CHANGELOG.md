@@ -5,6 +5,17 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.21.1 — 2026-12-26
+
+- **Upgrade:** 0.21.1 stays on the 0.21 release line: a 0.21.1 client works with a 0.21.0 broker,
+  and a 0.21.0 client with a 0.21.1 broker. On a 0.21.0 host, upgrade the Python client to
+  `agcoord==0.21.1` with the installer it came from and run `agc host upgrade --download` to pick
+  up the broker's adaptive land batching changes; see
+  [upgrading within a release line](docs/native_host.md#upgrading-within-a-release-line). On a
+  0.20.x host, drain first with the installed 0.20 client (`agc drain`), upgrade the client, then
+  run `agc host upgrade --download`; see
+  [upgrading across release lines](docs/native_host.md#upgrading-across-release-lines).
+
 - Fixed: old gate failures no longer pin adaptive land batching to `B = 1` or `B = 2`. The
   failure-rate estimate now halves a failure's weight every 8 gate-bearing lands instead of
   counting each of the last 4096 in full, so a repository recovers from an outage within tens of
