@@ -95,11 +95,10 @@ cannot start within those limits, the placed job holds pool capacity while it wa
 start wait runs out the job is stopped and requeued with nothing charged, and the pool enters a
 [capacity backoff](coordinator.md#capacity-backoff) that grows with each consecutive timeout; such timeouts
 never mark the pool unavailable and never end the job. Google decides each request,
-and may hold a new project ineligible for an increase until it has usage history; `gcloud beta
-quotas info describe CPUS-ALL-REGIONS-per-project --service=compute.googleapis.com
---project=PROJECT_ID` reports that as `quotaIncreaseEligibility`. Size the Batch pool from
-`granted_cpu_quota` after `terraform apply -refresh-only` picks up Google's
-decision. Without `cpu_quota`, read the two limits from `gcloud compute project-info describe`
+and may hold a new project [ineligible for an increase](#scale-batch-quotas-manually) until it
+has usage history. `granted_cpu_quota` shows Google's decision after
+`terraform apply -refresh-only` picks it up. Without `cpu_quota`, read the two
+limits from `gcloud compute project-info describe`
 (`CPUS_ALL_REGIONS`) and `gcloud compute regions describe REGION` (`CPUS`). Returning `cpu_quota`
 to `null` removes the requests from Terraform state without lowering either quota.
 
@@ -110,8 +109,10 @@ such as `C3_CPUS`, `C2D_CPUS`, `N2_CPUS`, `N2D_CPUS`, `T2D_CPUS`, or `E2_CPUS`. 
 are also counted under `PREEMPTIBLE_CPUS` where a project has that quota. A pool that names a
 family with `--machine-type` or `--machine-family` therefore needs that family's quota as well
 as `CPUS_ALL_REGIONS`; `cpu_quota` and `granted_cpu_quota` cover neither. Read a region's family
-quotas from `gcloud compute regions describe REGION` and from the project's quota page, and
-request increases there. A pool that lists several machine types
+quotas from `gcloud compute regions describe REGION` and from the project's quota page. External
+IP addresses and VM instances have regional quotas too;
+[Scale Batch quotas manually](#scale-batch-quotas-manually) covers inspecting and raising all of
+them, and sizing the pool from the result. A pool that lists several machine types
 [falls back](coordinator.md#gcp-batch-machine-types-and-fallback) to the next one at once when
 the family quota of the one in use is exhausted, or when Batch reports a zone without such a
 machine available; a job held by `CPUS`, `CPUS_ALL_REGIONS`, or `IN_USE_ADDRESSES` waits for
@@ -219,6 +220,117 @@ of operator-only steps that remain outside Terraform state:
    environment to the new bucket URL, and retire or shut down any superseded overflow project only
    after every broker and workstation cache has cut over.
 
+### Scale Batch quotas manually
+
+Terraform's `cpu_quota` requests only the project-wide and regional CPU quotas. Use these steps
+to raise the others, or to manage all of them without Terraform. Limits differ by project,
+billing account, and region, and change over time, so read the live values instead of assuming a
+default. While `cpu_quota` is set, change those two quotas through Terraform, because a later
+apply can undo a manual change.
+
+Four kinds of Compute Engine quota limit how many Batch VMs run at once:
+
+| Quota | Quota ID | What it limits |
+| --- | --- | --- |
+| Project-wide CPUs | `CPUS-ALL-REGIONS-per-project` | Total vCPUs across every region of the project. |
+| Regional and VM-family CPUs | `CPUS-per-project-region`; `CPUS-PER-VM-FAMILY-per-project-region` for newer series; `<FAMILY>-CPUS-per-project-region` for older families | vCPUs in `REGION`, in total or for one family. Check every family the pool can fall back to. |
+| Regional external IP addresses | `IN-USE-ADDRESSES-per-project-region` | Concurrent VMs in `REGION`: on default networking each Batch VM holds one ephemeral external IP, even when CPU quota remains. |
+| Regional VM instances | `INSTANCES-per-project-region` | Concurrent VMs in `REGION`. It must cover `ceil(capacities.cpu / smallest_job_cpus)`, where `smallest_job_cpus` is the smallest CPU claim the pool accepts. |
+
+#### Inspect limits and eligibility
+
+These commands only read:
+
+```bash
+# Project-wide limits and usage, including CPUS_ALL_REGIONS
+gcloud compute project-info describe --project=PROJECT_ID
+
+# Regional limits and usage: CPUs, older families, external IPs, and instances
+gcloud compute regions describe REGION --project=PROJECT_ID
+
+# One quota: its limit for each region or family, and whether it can be increased
+gcloud beta quotas info describe QUOTA_ID \
+  --service=compute.googleapis.com --project=PROJECT_ID
+
+# Earlier requests, with their preferred and granted values
+gcloud beta quotas preferences list --project=PROJECT_ID
+```
+
+Check `quotaIncreaseEligibility` in the `quotas info describe` output first. Google often holds
+new projects and billing accounts ineligible until they have real usage history. In that case,
+run the pool within its current limits and check again later.
+
+#### Request an increase
+
+Each request is a quota preference with a `PREFERENCE_ID` of your choosing. If
+`preferences list` already shows one for the same quota and dimensions, reuse its ID.
+`--allow-missing` creates the preference if it does not exist. `CONTACT_EMAIL` must belong to an
+account with quota update permission on the project. Add `--validate-only` to check a request
+without sending it.
+
+```bash
+# Project-wide CPUs
+gcloud beta quotas preferences update PREFERENCE_ID \
+  --service=compute.googleapis.com --project=PROJECT_ID \
+  --quota-id=CPUS-ALL-REGIONS-per-project \
+  --preferred-value=TARGET_CPUS --email=CONTACT_EMAIL --allow-missing
+
+# CPUs of one newer VM family in one region
+gcloud beta quotas preferences update PREFERENCE_ID \
+  --service=compute.googleapis.com --project=PROJECT_ID \
+  --quota-id=CPUS-PER-VM-FAMILY-per-project-region \
+  --dimensions=region=REGION,vm_family=VM_FAMILY \
+  --preferred-value=TARGET_CPUS --email=CONTACT_EMAIL --allow-missing
+
+# External IP addresses in one region
+gcloud beta quotas preferences update PREFERENCE_ID \
+  --service=compute.googleapis.com --project=PROJECT_ID \
+  --quota-id=IN-USE-ADDRESSES-per-project-region \
+  --dimensions=region=REGION \
+  --preferred-value=TARGET_VMS --email=CONTACT_EMAIL --allow-missing
+
+# VM instances in one region
+gcloud beta quotas preferences update PREFERENCE_ID \
+  --service=compute.googleapis.com --project=PROJECT_ID \
+  --quota-id=INSTANCES-per-project-region \
+  --dimensions=region=REGION \
+  --preferred-value=TARGET_VMS --email=CONTACT_EMAIL --allow-missing
+```
+
+Write `VM_FAMILY` as `quotas info describe` prints it. For `CPUS-per-project-region` or an older
+family's quota, use the regional form with that quota ID and `TARGET_CPUS`.
+
+An accepted command is not a granted increase. Run `preferences list` again and compare
+`grantedValue` with `preferredValue`:
+
+- **Partial approval:** `grantedValue` is lower than `preferredValue`, as can happen for VM-family
+  CPUs. Size the pool from the granted value.
+- **Denial:** the limit does not move. Google may refuse a large jump outright, notably for
+  `CPUS-ALL-REGIONS-per-project`. Retry with a smaller step, such as the granted VM-family limit,
+  request a review on the Quotas page of the Google Cloud console, or spread the load across
+  [several overflow projects](#several-overflow-projects).
+
+#### Size the pool to the granted quotas
+
+The lowest of the granted limits decides what the pool can run, so raising one alone may
+change nothing. Leave room for anything else that uses the project, then set in `config.json`:
+
+- `capacities.cpu` within the lowest CPU limit that applies: project-wide, regional, and VM-family.
+  Quotas count the vCPUs of the machine, which can exceed the job's claim when the claim falls
+  between machine sizes or needs a larger machine for its memory.
+- `capacities.jobs` within the external IP and instance limits, since each job runs on its own VM.
+- `capacities.memory`, `tmpfs`, and `tmpfs_inodes` in proportion to `capacities.cpu`, following
+  what your jobs claim, so that none of them fills up long before the CPUs do.
+- `budget.cpu_hours_per_day` in the same proportion, if the larger pool should also be allowed to
+  spend more.
+
+Jobs that claim much memory per CPU use less CPU quota with a series flag such as
+`--machine-family c3d`, which can select `standard` and `highmem` shapes. A flag limited to
+`c3d-highcpu` has to pick a machine with more vCPUs to reach the same memory.
+
+Changes to `overflow_pools` take effect at the next broker restart. Follow
+[updating configuration and overflow pools on a live host](native_host.md#updating-configuration-and-overflow-pools-on-a-live-host).
+
 ### Several overflow projects
 
 Each project's Compute Engine quotas limit the number of Batch VMs it can run at once. A broker
@@ -291,7 +403,7 @@ TF_VAR_second_access_token="$(gcloud auth print-access-token --account=ops@examp
 
 Add a third project the same way. The broker then gets one pool per project, each executor
 naming its project, registry, job service account, and the account it acts as. Size each
-Batch pool's `capacities.cpu` to that project's available Compute Engine CPU quota.
+Batch pool from [that project's granted quotas](#size-the-pool-to-the-granted-quotas).
 
 ```json
 "overflow_pools": [
@@ -622,7 +734,8 @@ before adding it. These are pool entries to merge into `overflow_pools` in the b
 ```
 
 Replace the project, region, registry, and runner email with the Terraform outputs.
-Set `capacities.cpu` within the granted Compute Engine quota. Include **every** resource
+Size `capacities` from the [granted Compute Engine quotas](#size-the-pool-to-the-granted-quotas).
+Include **every** resource
 your repository claims, including `tmpfs` and `tmpfs_inodes` when used. Capacities are aggregate pool
 limits; `max_claim` limits one job. Set `"privileged": true` for a trusted Batch pool
 that provides `userns`. Use `--account` for the executor identity and `--service-account`
