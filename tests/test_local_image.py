@@ -2028,7 +2028,7 @@ def test_full_gate_runs_in_local_image_and_supports_no_local_image_override(
 def test_local_image_lands_batch_across_different_path_pwd_virtualenv_and_home(
     tmp_path: Path, declared_env
 ):
-    from test_land_batch import _submit_hold
+    from test_land_batch import _earn_batches_of_four, _submit_hold
 
     running, client, _state, _fixture = _start_scratch_broker(tmp_path)
     try:
@@ -2050,6 +2050,7 @@ def test_local_image_lands_batch_across_different_path_pwd_virtualenv_and_home(
             "ls -1 /workspace | sort | tr '\\n' ',' && echo '' && "
             "env | grep '^_*AGCOORD_'"
         )
+        _earn_batches_of_four(client, checkouts[1])
         hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "batch-img")
         claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
 
@@ -2115,7 +2116,7 @@ def test_local_image_lands_with_different_declared_env_and_native_vs_image_never
     tmp_path: Path,
 ):
     from test_batch_screening import pause
-    from test_land_batch import _submit_hold
+    from test_land_batch import _earn_batches_of_four, _submit_hold
 
     running, client, _state, _fixture = _start_scratch_broker(tmp_path)
     try:
@@ -2139,6 +2140,7 @@ def test_local_image_lands_with_different_declared_env_and_native_vs_image_never
 
         # 1. Native leader (PR #1) + local-image follower (PR #2) NEVER batch.
         with pause(tmp_path, "native-leader") as (pause_code, entered_native):
+            _earn_batches_of_four(client, checkouts[1])
             hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "mix1")
             env_shared = _land_env(gh_bin, tool_dir, tmp_path, tag="mix", extra={"GATE_MODE": "same"})
             r1 = client.submit_land(
@@ -2219,7 +2221,7 @@ def test_local_image_lands_with_different_declared_env_and_native_vs_image_never
 def test_local_image_batch_editing_dockerfile_and_bisection_resolve_image_from_gated_tree(
     tmp_path: Path,
 ):
-    from test_land_batch import _submit_hold
+    from test_land_batch import _earn_batches_of_four, _submit_hold
 
     running, client, _state, _fixture = _start_scratch_broker(tmp_path)
     try:
@@ -2252,6 +2254,7 @@ def test_local_image_batch_editing_dockerfile_and_bisection_resolve_image_from_g
         gate_a = ["/bin/sh", "-c", 'echo "GATED_IN=$TOOLCHAIN_VER" && test "$TOOLCHAIN_VER" = "v2"']
         hold_a_dir = tmp_path / "hold-a"
         hold_a_dir.mkdir()
+        _earn_batches_of_four(client, checkouts_a[1])
         hold_a, release_a = _submit_hold(client, hold_a_dir, checkouts_a[1], "df-batch")
         r1 = client.submit_land(
             "github", 1, gate_a,
@@ -2306,6 +2309,7 @@ def test_local_image_batch_editing_dockerfile_and_bisection_resolve_image_from_g
         ]
         hold_b_dir = tmp_path / "hold-b"
         hold_b_dir.mkdir()
+        _earn_batches_of_four(client, checkouts_b[10])
         hold_b, release_b = _submit_hold(client, hold_b_dir, checkouts_b[10], "df-bisect")
         r10 = client.submit_land(
             "github", 10, gate_b,
@@ -2586,7 +2590,7 @@ def test_local_image_land_preflight_failure_and_unavailable_image_classification
 @pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
 def test_entered_gate_exit_125_bisects_leader_and_follower_slices_as_gate_failed(tmp_path: Path):
     """A real gate exiting 125 inside an entered image must bisect and end gate-failed, not local-image-unavailable."""
-    from test_land_batch import _submit_hold
+    from test_land_batch import _earn_batches_of_four, _submit_hold
 
     running, client, _state, _fixture = _start_scratch_broker(tmp_path)
     try:
@@ -2607,6 +2611,7 @@ def test_entered_gate_exit_125_bisects_leader_and_follower_slices_as_gate_failed
         gate = ["/bin/sh", "-c", "test ! -f /workspace/exit125.txt || exit 125"]
         hold_dir = tmp_path / "hold"
         hold_dir.mkdir()
+        _earn_batches_of_four(client, checkouts[1])
         hold_id, hold_release = _submit_hold(client, hold_dir, checkouts[1], "exit125")
 
         # 4-PR batch with deductive_bisect=False exercises:
@@ -2664,7 +2669,7 @@ def test_entered_gate_exit_125_bisects_leader_and_follower_slices_as_gate_failed
 @pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
 def test_follower_local_image_unavailable_keeps_image_id_none_and_logs_incident(tmp_path: Path):
     """After leader succeeds in IMAGE_V1, a follower failing build keeps local_image_id=None and logs an incident."""
-    from test_land_batch import _submit_hold
+    from test_land_batch import _earn_batches_of_four, _submit_hold
 
     running, client, _state, _fixture = _start_scratch_broker(tmp_path)
     try:
@@ -2702,6 +2707,7 @@ def test_follower_local_image_unavailable_keeps_image_id_none_and_logs_incident(
         gate = ["/bin/sh", "-c", "test ! -f /workspace/broken.txt"]
         hold_dir = tmp_path / "hold"
         hold_dir.mkdir()
+        _earn_batches_of_four(client, checkouts[1])
         hold_id, hold_release = _submit_hold(client, hold_dir, checkouts[1], "f-unavail")
 
         r1 = client.submit_land(
@@ -2743,7 +2749,7 @@ def test_follower_local_image_unavailable_keeps_image_id_none_and_logs_incident(
 @pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
 def test_batch_member_reuse_full_checks_image_id(tmp_path: Path):
     """In a bisected batch, reuse_batch_member_gate reuses only when the follower's image ID matches."""
-    from test_land_batch import _submit_hold
+    from test_land_batch import _earn_batches_of_four, _submit_hold
 
     running, client, _state, _fixture = _start_scratch_broker(tmp_path)
     try:
@@ -2785,6 +2791,7 @@ def test_batch_member_reuse_full_checks_image_id(tmp_path: Path):
 
         hold_a = tmp_path / "hold-a"
         hold_a.mkdir()
+        _earn_batches_of_four(client, checkouts[1])
         hid_a, hrel_a = _submit_hold(client, hold_a, checkouts[1], "bm-a")
         r1 = client.submit_land(
             "github", 1, gate, checkout=str(checkouts[1]), label="bad leader 1",
@@ -2827,6 +2834,7 @@ def test_batch_member_reuse_full_checks_image_id(tmp_path: Path):
         (tool_dir / "active-tag").write_text("v2", encoding="utf-8")
         hold_b = tmp_path / "hold-b"
         hold_b.mkdir()
+        _earn_batches_of_four(client, checkouts[3])
         hid_b, hrel_b = _submit_hold(client, hold_b, checkouts[3], "bm-b")
         r3 = client.submit_land(
             "github", 3, gate, checkout=str(checkouts[3]), label="bad leader 2",
@@ -4521,7 +4529,7 @@ def test_executor_takes_the_attribution_file_only_from_its_option(
 @pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
 @pytest.mark.parametrize("receipt", ["valid", "malformed", "oversized"])
 def test_batched_local_image_land_attributes_its_failure_or_bisects(tmp_path: Path, receipt: str):
-    from test_land_batch import _submit_hold
+    from test_land_batch import _earn_batches_of_four, _submit_hold
 
     running, client, _state, _fixture = _start_scratch_broker(tmp_path)
     try:
@@ -4552,6 +4560,7 @@ def test_batched_local_image_land_attributes_its_failure_or_bisects(tmp_path: Pa
             f'if test -n "$AGCOORD_BATCH_ATTRIBUTION_FILE"; then {write_receipt} '
             '>"$AGCOORD_BATCH_ATTRIBUTION_FILE"; fi; exit 7; fi'
         )
+        _earn_batches_of_four(client, checkouts[1])
         hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "attribution")
         run_ids = {
             pr: client.submit_land(
@@ -5049,7 +5058,7 @@ def test_local_image_job_is_refused_when_the_workstation_key_is_a_symlink(tmp_pa
 def test_local_image_lands_batch_whatever_key_each_submitter_holds(
     tmp_path: Path, follower: str
 ):
-    from test_land_batch import _submit_hold
+    from test_land_batch import _earn_batches_of_four, _submit_hold
 
     running, client, _state, _fixture = _start_scratch_broker(
         tmp_path, overflow_pools=[_google_cloud_pool(tmp_path)]
@@ -5064,6 +5073,7 @@ def test_local_image_lands_batch_whatever_key_each_submitter_holds(
             ],
             base_files={".agcoord/overflow.json": json.dumps({"image": "toolchain:test"})},
         )
+        _earn_batches_of_four(client, checkouts[1])
         hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "batch-key")
         claims = {"cpu": 1, "disk": 8 * 1024 * 1024, "disk_inodes": 256}
         leader_text = '{"private_key_id": "leader-key"}\n'
@@ -5182,7 +5192,7 @@ def test_executor_leaves_the_key_out_for_an_entrypoint_too_old_to_mount_it(
 
 @pytest.mark.skipif(not _bwrap_available(), reason="bubblewrap user namespaces unavailable")
 def test_batched_local_image_land_gets_the_key_beside_its_attribution_file(tmp_path: Path):
-    from test_land_batch import _submit_hold
+    from test_land_batch import _earn_batches_of_four, _submit_hold
 
     running, client, _state, _fixture = _start_scratch_broker(
         tmp_path, overflow_pools=[_google_cloud_pool(tmp_path)]
@@ -5214,6 +5224,7 @@ def test_batched_local_image_land_gets_the_key_beside_its_attribution_file(tmp_p
             f"if test -n \"$AGCOORD_BATCH_ATTRIBUTION_FILE\"; then printf %s '{document}' "
             '>"$AGCOORD_BATCH_ATTRIBUTION_FILE"; fi; exit 7; fi'
         )
+        _earn_batches_of_four(client, checkouts[1])
         hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "key-attribution")
         run_ids = {}
         for pr in (1, 2):
