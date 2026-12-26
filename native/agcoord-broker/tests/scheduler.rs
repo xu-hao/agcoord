@@ -1844,6 +1844,84 @@ fn copy_claim_decisions(connection: &Connection, prefix: &str, copies: i64, temp
         .unwrap();
 }
 
+/// Record `count` passed lands of `repository`, finished now, as copies of the finished run
+/// `template`.
+fn record_passed_lands(state: &Path, template: &str, repository: &str, count: i64) {
+    let writer = lock_queue_writes(state);
+    let prefix = format!("{template}-{repository}-");
+    let recorded: i64 = writer
+        .query_row(
+            "SELECT COUNT(*) FROM runs WHERE run_id >= ?1 AND run_id < ?1 || '~'",
+            params![prefix],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let columns = writer
+        .prepare(
+            "SELECT name FROM pragma_table_info('runs')
+             WHERE name NOT IN ('sequence', 'run_id', 'kind', 'repository_id', 'finished_at')
+             ORDER BY cid",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join(", ");
+    for number in recorded..recorded + count {
+        let run_id = format!("{prefix}{number}");
+        writer
+            .execute(
+                &format!(
+                    "INSERT INTO runs (run_id, kind, repository_id, finished_at, {columns})
+                     SELECT ?1, 'land', ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), {columns}
+                     FROM runs WHERE run_id = ?3"
+                ),
+                params![run_id, repository, template],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO run_claims (run_id, decision_json)
+                 SELECT ?1, json_set(decision_json, '$.identity.kind', 'land',
+                                     '$.identity.repository', ?2)
+                 FROM run_claims WHERE run_id = ?3",
+                params![run_id, repository, template],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO run_placement_scopes
+                     (run_id, allowed_runtimes_json, required_capabilities_json)
+                 SELECT ?1, allowed_runtimes_json, required_capabilities_json
+                 FROM run_placement_scopes WHERE run_id = ?2",
+                params![run_id, template],
+            )
+            .unwrap();
+    }
+    writer.execute_batch("COMMIT").unwrap();
+}
+
+/// Give `repository` the three passed lands that earn it batches of four. Needs a free job
+/// slot.
+fn earn_batches_of_four(state: &Path, temporary: &Path, repository: &str) {
+    let checkout = temporary.join("clean-history");
+    fs::create_dir(&checkout).unwrap();
+    submit_ok(
+        state,
+        &Submission {
+            run_id: "clean-history",
+            kind: "check",
+            repository: "repo-clean-history",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+    );
+    wait_status(state, "clean-history", "passed");
+    record_passed_lands(state, "clean-history", repository, 3);
+}
+
 /// Queue `copies` more rows exactly like `template`, behind it, in one external commit.
 fn queue_copies(state: &Path, template: &str, prefix: &str, copies: i64) {
     let writer = lock_queue_writes(state);
@@ -13938,6 +14016,7 @@ fn land_batch_selects_compatible_candidates_and_manages_claims() {
         fs::create_dir(wt).unwrap();
     }
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    earn_batches_of_four(&state, temporary.path(), "repo-batch");
 
     let entered_hold = temporary.path().join("hold-entered");
     let release_hold = temporary.path().join("hold-release");
@@ -14506,6 +14585,7 @@ fn land_batch_members_share_the_environment_their_gate_receives() {
         fs::create_dir(worktree).unwrap();
     }
     let _broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    earn_batches_of_four(&state, temporary.path(), "repo-batch");
     let entered_hold = temporary.path().join("hold-entered");
     let release_hold = temporary.path().join("hold-release");
     let entered_gate = temporary.path().join("gate-entered");
@@ -14657,6 +14737,7 @@ fn a_batch_follower_keeps_no_environment_once_it_ends_or_leaves_the_batch() {
         fs::create_dir(worktree).unwrap();
     }
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    earn_batches_of_four(&state, temporary.path(), "repo-batch");
     let entered_hold = temporary.path().join("hold-entered");
     let release_hold = temporary.path().join("hold-release");
     let entered_gate = temporary.path().join("gate-entered");
@@ -15059,6 +15140,11 @@ fn exercise_batch_member_log_retry(restart_broker: bool) {
     for worktree in &worktrees {
         fs::create_dir(worktree).unwrap();
     }
+    {
+        let mut seeding = RunningBroker::start(&state, &[("jobs", 1)]);
+        earn_batches_of_four(&state, temporary.path(), "repo-batch");
+        assert!(seeding.terminate().success());
+    }
     // The broker stops itself right after each commit that ends a run.
     let mut broker = RunningBroker::start_with_options(
         &state,
@@ -15420,6 +15506,7 @@ print(json.dumps({'remote': str(remote), 'state': str(state), 'bin': str(bin_dir
         )
         .unwrap();
         let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+        earn_batches_of_four(&state, base, "repo-slice");
         let hold_release = base.join("hold-release");
         let _releases = ReleaseFiles(vec![hold_release.clone()]);
         submit_ok(
@@ -16088,6 +16175,7 @@ fn land_batch_retains_history_across_bisect_follower_views_and_requeue() {
         fs::create_dir(wt).unwrap();
     }
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    earn_batches_of_four(&state, temporary.path(), "repo-batch-history");
 
     let entered_hold = temporary.path().join("hold-entered");
     let release_hold = temporary.path().join("hold-release");
@@ -16491,6 +16579,8 @@ fn land_batch_retains_history_across_bisect_follower_views_and_requeue() {
     // Requeued land-4 has batch == null before claiming a new batch, and can claim land-5 cleanly!
     let row4 = status(&state, "land-4");
     assert!(row4["batch"].is_null());
+    // The fresh gate failure dropped the batch size to 1; later passes earn batches again.
+    record_passed_lands(&state, "clean-history", "repo-batch-history", 6);
     let pid4 = row4["worker_pid"].as_u64().unwrap().to_string();
     let db = rusqlite::Connection::open(state.join("queue.sqlite3")).unwrap();
     let token4: String = db
@@ -16661,7 +16751,8 @@ fn land_batch_retains_history_across_bisect_follower_views_and_requeue() {
     assert!(recent_by_id["land-3"]["batch"].is_null());
 
     // Deduced step outcomes ("deduced-bisected", "deduced-gate-failed") and adaptive B = 2^k clamping:
-    // After 1 failed ("land-2") + 2 passed ("land-4", "land-5") = 3 runs (< 4 cold-start), B is 4.
+    // Six passes recorded after the failed "land-2", plus "land-3", earned B = 4 before this batch
+    // was claimed.
     assert_eq!(recent_by_id["land-4"]["batch"]["max_batch_size"], 4);
     assert_eq!(
         recent_by_id["land-4"]["batch"]["steps"][0]["attributed"],
@@ -23810,6 +23901,7 @@ fn start_batch_leader(
     limits: [&str; 2],
     never: &Path,
 ) -> BatchLeader {
+    earn_batches_of_four(state, temporary, "repo-a");
     let entered = temporary.join("leader-entered");
     for (run_id, limit) in ["land-1", "land-2"].into_iter().zip(limits) {
         submit_limited_ok(

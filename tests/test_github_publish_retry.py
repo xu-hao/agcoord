@@ -27,6 +27,7 @@ from agcoord.github import (
 
 # The stateful fake forge and repository fixtures are shared with the batch suite.
 from test_land_batch import (
+    _earn_batches_of_four,
     _env_with_gh,
     _git,
     _head,
@@ -518,6 +519,7 @@ with Path(os.environ["BATCH_GATE_LOG"]).open("a", encoding="utf-8") as stream:
     stream.write("gated\\n")
 """
     )
+    _earn_batches_of_four(client, checkouts[91])
     hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[91], "retry")
     env = _env_with_gh(
         bin_dir,
