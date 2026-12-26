@@ -172,3 +172,100 @@ def test_new_client_limits_legacy_inspection_to_host_maintenance(tmp_path):
     finally:
         process.terminate()
         process.communicate(timeout=HANG_GUARD)
+
+
+def test_concurrent_readers_ride_out_replacement_owner_pre_rename_window(
+    tmp_path, publication_pause
+):
+    import threading
+
+    state = tmp_path / "state"
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    write_broker_config(
+        state,
+        native_broker={"path": str(native_broker_executable()), "allow_development": True},
+    )
+    broker = RunningCoordinator(state, idle_timeout=None)
+    try:
+        broker.start()
+        client = CoordinatorClient(state_dir=state, autostart=False)
+        run_id = client.submit(["/bin/true"], checkout=str(checkout), label="before replacement")
+        wait_for(
+            lambda: client.status(run_id)["status"] == "passed",
+            "initial run did not finish",
+            timeout=HANG_GUARD,
+        )
+    finally:
+        broker.stop()
+
+    with publication_pause(state) as (process, event, advance):
+        # Paused right before `rename(..., "broker.owner")` while holding `broker.lock`.
+        event(b"P")
+        results = {}
+
+        def run_inspect():
+            results["inspect"] = subprocess.run(
+                [
+                    str(native_broker_executable()),
+                    "inspect",
+                    "--state-dir",
+                    str(state),
+                    "--include-starting",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=HANG_GUARD,
+            )
+
+        def run_native_status():
+            results["native_status"] = subprocess.run(
+                [
+                    str(native_broker_executable()),
+                    "status",
+                    "--state-dir",
+                    str(state),
+                    "--run-id",
+                    run_id,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=HANG_GUARD,
+            )
+
+        def run_client_snapshot():
+            results["snapshot"] = CoordinatorClient(
+                state_dir=state, autostart=False
+            ).snapshot()
+
+        inspect_thread = threading.Thread(target=run_inspect)
+        status_thread = threading.Thread(target=run_native_status)
+        snapshot_thread = threading.Thread(target=run_client_snapshot)
+        for worker in (inspect_thread, status_thread, snapshot_thread):
+            worker.start()
+
+        # Let the replacement broker complete its atomic rename of `phase=starting`.
+        advance()
+        event(b"S")
+        for worker in (inspect_thread, status_thread):
+            worker.join(timeout=HANG_GUARD)
+            assert not worker.is_alive()
+
+        assert results["inspect"].returncode == 0, results["inspect"].stderr
+        inspected = json.loads(results["inspect"].stdout)
+        assert inspected["owner"]["pid"] == process.pid
+        assert inspected["owner"]["phase"] == "starting"
+        assert results["native_status"].returncode == 0, results["native_status"].stderr
+        assert json.loads(results["native_status"].stdout)["status"] == "passed"
+
+        # Now let the replacement broker publish `phase=serving`; the waiting `snapshot`
+        # (`agc list`) reader finishes against the replacement owner.
+        advance()
+        event(b"P")
+        advance()
+        event(b"S")
+        advance()
+        snapshot_thread.join(timeout=HANG_GUARD)
+        assert not snapshot_thread.is_alive()
+        assert results["snapshot"]["broker_pid"] == process.pid
+
