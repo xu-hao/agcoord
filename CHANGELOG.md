@@ -5,6 +5,16 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.21.0 — 2026-12-26
+
+- **Upgrade:** crossing from 0.20.x to 0.21.0 crosses a release line, so upgrade the Python
+  client and the host's broker together: a 0.20 client refuses a 0.21.0 broker, and a 0.21.0
+  client refuses a 0.20 broker. Drain the running 0.20 broker with the installed 0.20 client
+  (`agc drain`) until `drained`, upgrade the Python client to `agcoord==0.21.0`, then run
+  `agc host upgrade --download`, which keeps the host's nested Bubblewrap setting. Existing
+  spools upgrade in place when the 0.21.0 broker first starts. See
+  [upgrading across release lines](docs/native_host.md#upgrading-across-release-lines).
+
 - Fixed: a promoted run (`agc promote <run-id>`, whether `land`, `full`, or `check`) now waives
   `preempt_after` once its non-capacity blockers clear and may immediately preempt running local
   `check` jobs behind it in queue order—including older unpromoted checks submitted before it and
