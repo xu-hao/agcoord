@@ -5,14 +5,6 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
-- Documentation: the Google Cloud overflow guide now explains how to inspect and raise the
-  Compute Engine quotas that limit concurrent Batch VMs (project-wide CPUs, regional and VM-family
-  CPUs, external IP addresses, and instances), what to do when Google grants only part of a request
-  or denies it, and how to size a pool from the granted limits. See
-  [Scale Batch quotas manually](docs/overflow_gcp.md#scale-batch-quotas-manually).
-  #701 — Document manual GCP Batch quota scaling across all-regions CPUs, VM families, external
-  IPs, and instances.
-
 - Documentation: added a dedicated technical report on adaptive land batching covering the
   group-testing objective and latency tradeoffs, the Sobel-Groll / Hwang / Ungar golden-ratio
   doubling curve, the recency-weighted pure-Laplace failure-rate estimator, worked recovery and
@@ -21,6 +13,39 @@ versioning; dates use ISO 8601.
   [batching and bisecting queued lands](docs/coordinator.md#batching-and-bisecting-queued-lands).
   #707 — Add educational technical report for adaptive land batching in
   `docs/adaptive_land_batching.md`.
+
+## 0.21.1 — 2026-12-26
+
+- **Upgrade:** 0.21.1 stays on the 0.21 release line: a 0.21.1 client works with a 0.21.0 broker,
+  and a 0.21.0 client with a 0.21.1 broker. On a 0.21.0 host, upgrade the Python client to
+  `agcoord==0.21.1` with the installer it came from and run `agc host upgrade --download` to pick
+  up the broker's adaptive land batching changes; see
+  [upgrading within a release line](docs/native_host.md#upgrading-within-a-release-line). On a
+  0.20.x host, drain first with the installed 0.20 client (`agc drain`), upgrade the client, then
+  run `agc host upgrade --download`; see
+  [upgrading across release lines](docs/native_host.md#upgrading-across-release-lines).
+
+- Fixed: old gate failures no longer pin adaptive land batching to `B = 1` or `B = 2`. The
+  failure-rate estimate now halves a failure's weight every 8 gate-bearing lands instead of
+  counting each of the last 4096 in full, so a repository recovers from an outage within tens of
+  clean lands rather than hundreds or thousands. Clean streaks still grow `B`, up to
+  `2^23 = 8,388,608` (the streak scan stops at `1 << 24` outcomes) before any
+  `land_max_batch_size` cap.
+- Changed: there is no cold start any more. A new repository begins at `B = 1` instead of `4` and
+  earns `2` after one passed gate, `4` after three, and `8` after seven, and any fresh gate failure
+  drops the next batch to `B = 1`.
+- Fixed: adaptive land batching reads gate outcomes in the order they finished, not the order they
+  were submitted, so promoted lands that passed earlier no longer hide a later failure.
+  #699 — Weight adaptive land batch failure estimates by recency. See
+  [batching and bisecting queued lands](docs/coordinator.md#batching-and-bisecting-queued-lands).
+
+- Documentation: the Google Cloud overflow guide now explains how to inspect and raise the
+  Compute Engine quotas that limit concurrent Batch VMs (project-wide CPUs, regional and VM-family
+  CPUs, external IP addresses, and instances), what to do when Google grants only part of a request
+  or denies it, and how to size a pool from the granted limits. See
+  [Scale Batch quotas manually](docs/overflow_gcp.md#scale-batch-quotas-manually).
+  #701 — Document manual GCP Batch quota scaling across all-regions CPUs, VM families, external
+  IPs, and instances.
 
 ## 0.21.0 — 2026-12-26
 
