@@ -15,6 +15,7 @@ from agcoord.queue import CoordinatorError, wait
 from conftest import ROOT, RunningCoordinator, caller_environment
 from test_batch_screening import holding_lane, pause, set_gate_path
 from test_land_batch import (
+    _earn_batches_of_four,
     _env_with_gh,
     _install_stateful_gh,
     _python,
@@ -161,6 +162,7 @@ def test_lands_with_different_gate_environments_never_share_a_gate(
     _remote, checkouts, bin_dir = _pull_requests(tmp_path, {1: "one.txt", 2: "two.txt"})
     log = tmp_path / "gates.jsonl"
     gate = _python(RECORDING_GATE, log)
+    _earn_batches_of_four(client, checkouts[1])
     hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "split")
 
     run_ids = {
@@ -196,6 +198,7 @@ def test_lands_with_one_declared_gate_environment_batch_and_bisect_under_it(
     log = tmp_path / "gates.jsonl"
     # The gate fails only on a tree that holds both left.txt and right_boom.txt.
     gate = _python(RECORDING_GATE, log, "right_boom.txt")
+    _earn_batches_of_four(client, checkouts[21])
     hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[21], "bisect")
 
     # Each submitter's shell differs outside the declaration, which must not matter.
@@ -249,6 +252,7 @@ def test_lands_declaring_different_names_never_share_a_gate(coordinator, tmp_pat
     _remote, checkouts, bin_dir = _pull_requests(tmp_path, {1: "one.txt", 2: "two.txt"})
     log = tmp_path / "gates.jsonl"
     gate = _python(RECORDING_GATE, log)
+    _earn_batches_of_four(client, checkouts[1])
     hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "names")
     environment = _env_with_gh(bin_dir, {"GATE_MODE": "shared", "GATE_EXTRA": "extra"})
 
@@ -460,6 +464,7 @@ def test_batch_across_worktrees_and_show_why_a_land_waited(coordinator, tmp_path
     _, checkouts, bin_dir = _pull_requests(tmp_path, {1: "one.txt", 2: "two.txt"})
     ids = []
     with pause(tmp_path, "gate") as (code, entered):
+        _earn_batches_of_four(client, checkouts[1])
         with holding_lane(client, tmp_path, checkouts[1]):
             for pr in (1, 2):
                 env = _env_with_gh(bin_dir)
@@ -501,6 +506,7 @@ def test_batch_reasons_include_worker_screening_and_respect_the_target(coordinat
     env = _env_with_gh(_install_stateful_gh(tmp_path, remote, state, tmp_path / "gh.jsonl"))
     ids = {}
     with pause(tmp_path, "gate") as (code, entered):
+        _earn_batches_of_four(client, checkouts[1])
         with holding_lane(client, tmp_path, checkouts[1]):
             for pr, checkout in checkouts.items():
                 gate = _python(code)
@@ -554,6 +560,7 @@ def test_latest_batch_reason_replaces_a_bounded_names_only_difference(coordinato
     env = _env_with_gh(bin_dir)
     with pause(tmp_path, "second") as (second_code, second_entered):
         with pause(tmp_path, "first") as (first_code, first_entered):
+            _earn_batches_of_four(client, checkouts[1])
             with holding_lane(client, tmp_path, checkouts[1]):
                 first = _land(client, 1, checkouts[1], _python(first_code), env, names)
                 second = _land(client, 2, checkouts[2], _python(second_code), env, names)
