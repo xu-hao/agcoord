@@ -889,9 +889,253 @@ def test_telescope_marker_scoping_precedence_and_param_marks(
             "tests/test_compound.py::test_inside_with_block",
             id="top-level-with-block",
         ),
+        pytest.param(
+            {
+                "tests/test_compound.py": """
+                    import sys
+
+                    match sys.platform:
+                        case "linux":
+                            from conftest import RunningCoordinator
+
+                            def test_inside_match_case(tmp_path):
+                                RunningCoordinator(tmp_path)
+                """,
+            },
+            "tests/test_compound.py::test_inside_match_case",
+            id="top-level-match-block",
+        ),
+        pytest.param(
+            {
+                "tests/test_compound.py": """
+                    for _ in (0,):
+                        from conftest import native_broker_executable
+
+                        def test_inside_for_loop():
+                            native_broker_executable()
+                """,
+            },
+            "tests/test_compound.py::test_inside_for_loop",
+            id="top-level-for-block",
+        ),
+        pytest.param(
+            {
+                "tests/test_compound.py": """
+                    try:
+                        pass
+                    finally:
+                        from conftest import RunningCoordinator
+
+                        def test_inside_try_finally(tmp_path):
+                            RunningCoordinator(tmp_path)
+                """,
+            },
+            "tests/test_compound.py::test_inside_try_finally",
+            id="top-level-try-finally-block",
+        ),
     ],
 )
 def test_top_level_compound_blocks_unwrap_imports_fixtures_and_tests(
+    tmp_path: Path,
+    files: dict[str, str],
+    expected_item: str,
+):
+    checkout = _write_checkout(tmp_path, files)
+
+    completed = _run("--root", str(checkout), "--broker-bundles-only")
+
+    assert completed.returncode == 1
+    assert expected_item in completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("files", "expected_item"),
+    [
+        pytest.param(
+            {
+                "tests/pure_helpers.py": """
+                    import pytest
+
+                    @pytest.fixture
+                    def coordinator():
+                        return "pure-stand-in"
+                """,
+                "tests/test_fixture_resolution.py": """
+                    import os
+
+                    if os.environ.get("USE_PURE_FIXTURE"):
+                        from pure_helpers import coordinator  # noqa: F401
+                    else:
+                        from conftest import coordinator  # noqa: F401
+
+                    def test_multi_branch_fixture_import_keeps_broker_branch(coordinator):
+                        assert coordinator is not None
+                """,
+            },
+            "tests/test_fixture_resolution.py::test_multi_branch_fixture_import_keeps_broker_branch",
+            id="multi-branch-fixture-import-pure-then-conftest",
+        ),
+        pytest.param(
+            {
+                "tests/pure_helpers.py": """
+                    import pytest
+
+                    @pytest.fixture
+                    def custom_env():
+                        return "pure-stand-in"
+                """,
+                "tests/broker_helpers.py": """
+                    import pytest
+                    from conftest import RunningCoordinator
+
+                    @pytest.fixture
+                    def custom_env(tmp_path):
+                        return RunningCoordinator(tmp_path)
+                """,
+                "tests/test_fixture_resolution.py": """
+                    import os
+
+                    if os.environ.get("USE_PURE_FIXTURE"):
+                        from pure_helpers import custom_env  # noqa: F401
+                    else:
+                        from broker_helpers import custom_env  # noqa: F401
+
+                    def test_multi_branch_non_conftest_fixture_import(custom_env):
+                        assert custom_env is not None
+                """,
+            },
+            "tests/test_fixture_resolution.py::test_multi_branch_non_conftest_fixture_import",
+            id="multi-branch-non-conftest-fixture-import",
+        ),
+        pytest.param(
+            {
+                "tests/test_fixture_resolution.py": """
+                    import os
+                    import pytest
+
+                    if os.environ.get("USE_PURE_FIXTURE"):
+                        @pytest.fixture
+                        def coordinator():
+                            return "pure-stand-in"
+
+                    def test_conditional_local_shadow_still_checks_conftest(coordinator):
+                        assert coordinator is not None
+                """,
+            },
+            "tests/test_fixture_resolution.py::test_conditional_local_shadow_still_checks_conftest",
+            id="conditional-local-fixture-does-not-mask-conftest",
+        ),
+        pytest.param(
+            {
+                "tests/pure_helpers.py": """
+                    import pytest
+
+                    @pytest.fixture
+                    def coordinator():
+                        return "pure-stand-in"
+                """,
+                "tests/test_fixture_resolution.py": """
+                    import pytest
+                    from pure_helpers import coordinator
+
+                    @pytest.fixture
+                    def coordinator(coordinator):  # noqa: F811
+                        return coordinator
+
+                    def test_shadowed_import_with_self_override_resolves_conftest(coordinator):
+                        assert coordinator is not None
+                """,
+            },
+            "tests/test_fixture_resolution.py::test_shadowed_import_with_self_override_resolves_conftest",
+            id="shadowed-same-name-import-plus-self-override",
+        ),
+        pytest.param(
+            {
+                "tests/pure_plugin.py": """
+                    import pytest
+
+                    @pytest.fixture
+                    def coordinator():
+                        return "pure-plugin"
+                """,
+                "tests/test_fixture_resolution.py": """
+                    pytest_plugins = ["pure_plugin"]
+
+                    def test_conftest_takes_precedence_over_pytest_plugins(coordinator):
+                        assert coordinator is not None
+                """,
+            },
+            "tests/test_fixture_resolution.py::test_conftest_takes_precedence_over_pytest_plugins",
+            id="conftest-precedence-over-pytest-plugins-normal",
+        ),
+        pytest.param(
+            {
+                "tests/pure_plugin.py": """
+                    import pytest
+
+                    @pytest.fixture
+                    def coordinator():
+                        return "pure-plugin"
+                """,
+                "tests/test_fixture_resolution.py": """
+                    import pytest
+
+                    pytest_plugins = ["pure_plugin"]
+
+                    @pytest.fixture
+                    def coordinator(coordinator):
+                        return coordinator
+
+                    def test_conftest_precedence_over_pytest_plugins_on_self_override(coordinator):
+                        assert coordinator is not None
+                """,
+            },
+            "tests/test_fixture_resolution.py::test_conftest_precedence_over_pytest_plugins_on_self_override",
+            id="conftest-precedence-over-pytest-plugins-self-override",
+        ),
+        pytest.param(
+            {
+                "tests/broker_plugin.py": """
+                    import pytest
+                    from conftest import native_broker_executable
+
+                    @pytest.fixture
+                    def plugin_only_broker():
+                        return native_broker_executable()
+                """,
+                "tests/test_fixture_resolution.py": """
+                    pytest_plugins = ["broker_plugin"]
+
+                    def test_pytest_plugins_broker_fixture_is_resolved(plugin_only_broker):
+                        assert plugin_only_broker is not None
+                """,
+            },
+            "tests/test_fixture_resolution.py::test_pytest_plugins_broker_fixture_is_resolved",
+            id="pytest-plugins-broker-fixture",
+        ),
+        pytest.param(
+            {
+                "tests/sub/helper.py": """
+                    from conftest import native_broker_executable
+
+                    class Helper:
+                        @staticmethod
+                        def boot():
+                            return native_broker_executable()
+                """,
+                "tests/test_fixture_resolution.py": """
+                    import tests.sub.helper as h
+
+                    def test_aliased_dotted_class_method_call():
+                        h.Helper.boot()
+                """,
+            },
+            "tests/test_fixture_resolution.py::test_aliased_dotted_class_method_call",
+            id="aliased-dotted-class-method-call",
+        ),
+    ],
+)
+def test_multi_branch_fixture_imports_shadowing_and_conftest_plugin_precedence(
     tmp_path: Path,
     files: dict[str, str],
     expected_item: str,

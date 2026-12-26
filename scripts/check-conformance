@@ -143,7 +143,10 @@ class _FileInfo:
     classes: dict[str, list[str]] = field(default_factory=dict)
     class_methods: dict[str, list[str]] = field(default_factory=dict)
     class_has_init: set[str] = field(default_factory=set)
-    fixtures_by_name: dict[str, str] = field(default_factory=dict)
+    fixtures_by_name: dict[str, list[str]] = field(default_factory=dict)
+    unconditional_defs: set[str] = field(default_factory=set)
+    unconditional_imports: dict[str, _ImportBinding] = field(default_factory=dict)
+    unconditional_methods: set[str] = field(default_factory=set)
     pytest_plugins: list[str] = field(default_factory=list)
     module_usefixtures: tuple[str, ...] = ()
     module_parametrized: set[str] = field(default_factory=set)
@@ -677,6 +680,83 @@ def _merge_node_info(existing: _NodeInfo, incoming: _NodeInfo) -> _NodeInfo:
     return existing
 
 
+def _analyze_scope_bindings(
+    body: list[ast.stmt],
+) -> tuple[set[str], dict[str, _ImportBinding]]:
+    """Determine identifiers unconditionally bound at the end of `body` (outside compound blocks)."""
+    try_types = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+    match_type = getattr(ast, "Match", None)
+    compound_types: tuple[type[ast.AST], ...] = (
+        ast.If,
+        *try_types,
+        ast.With,
+        ast.AsyncWith,
+        ast.For,
+        ast.AsyncFor,
+        ast.While,
+        *((match_type,) if match_type is not None else ()),
+    )
+
+    def bound_names_in(stmt: ast.stmt) -> list[str]:
+        if isinstance(stmt, ast.Import):
+            return [alias.asname or alias.name.split(".", 1)[0] for alias in stmt.names]
+        if isinstance(stmt, ast.ImportFrom):
+            return [
+                alias.asname or alias.name for alias in stmt.names if alias.name != "*"
+            ]
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return [stmt.name]
+        if isinstance(stmt, ast.Assign):
+            return [target.id for target in stmt.targets if isinstance(target, ast.Name)]
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            return [stmt.target.id]
+        return []
+
+    last_kind: dict[str, str] = {}
+    last_import: dict[str, _ImportBinding] = {}
+    conditional_ids: set[str] = set()
+
+    for stmt in body:
+        if isinstance(stmt, compound_types):
+            nested, _ = _unwrap_compound_stmts([stmt])
+            for nstmt in nested:
+                conditional_ids.update(bound_names_in(nstmt))
+            continue
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                local = alias.asname or alias.name.split(".", 1)[0]
+                last_kind[local] = "import"
+                last_import[local] = _ImportBinding(
+                    module=alias.name,
+                    name=None,
+                    level=0,
+                    asname=alias.asname is not None,
+                )
+        elif isinstance(stmt, ast.ImportFrom):
+            mod = stmt.module or ""
+            for alias in stmt.names:
+                if alias.name != "*":
+                    local = alias.asname or alias.name
+                    last_kind[local] = "import"
+                    last_import[local] = _ImportBinding(
+                        module=mod,
+                        name=alias.name,
+                        level=stmt.level,
+                        asname=alias.asname is not None,
+                    )
+        else:
+            for name in bound_names_in(stmt):
+                last_kind[name] = "def"
+
+    uncond_defs = {k for k, v in last_kind.items() if v == "def" and k not in conditional_ids}
+    uncond_imports = {
+        k: last_import[k]
+        for k, v in last_kind.items()
+        if v == "import" and k not in conditional_ids
+    }
+    return uncond_defs, uncond_imports
+
+
 def _parse_python_test_file(root: Path, path: Path) -> _FileInfo:
     rel_path = path.relative_to(root).as_posix()
     try:
@@ -689,6 +769,7 @@ def _parse_python_test_file(root: Path, path: Path) -> _FileInfo:
         raise ConformanceError(f"invalid Python syntax in {rel_path}: {exc}") from exc
 
     finfo = _FileInfo(rel_path=rel_path)
+    finfo.unconditional_defs, finfo.unconditional_imports = _analyze_scope_bindings(tree.body)
     module_constants: dict[str, str] = {}
     top_marks: list[ast.AST] = []
     top_stmts, top_header_exprs = _unwrap_compound_stmts(tree.body)
@@ -827,7 +908,9 @@ def _parse_python_test_file(root: Path, path: Path) -> _FileInfo:
         )
         stored = store_node(node_key, ninfo)
         if is_fixture and not is_method:
-            finfo.fixtures_by_name[fixture_name] = node_key
+            bucket = finfo.fixtures_by_name.setdefault(fixture_name, [])
+            if node_key not in bucket:
+                bucket.append(node_key)
         return stored
 
     module_stmts: list[ast.AST] = list(top_header_exprs)
@@ -835,6 +918,7 @@ def _parse_python_test_file(root: Path, path: Path) -> _FileInfo:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             scan_callable(stmt, stmt.name, is_method=False)
         elif isinstance(stmt, ast.ClassDef):
+            cls_uncond_defs, _ = _analyze_scope_bindings(stmt.body)
             cls_body_stmts, cls_header_exprs = _unwrap_compound_stmts(stmt.body)
             cls_marks = list(stmt.decorator_list)
             for cstmt in cls_body_stmts:
@@ -875,6 +959,8 @@ def _parse_python_test_file(root: Path, path: Path) -> _FileInfo:
                     mkey = f"{stmt.name}.{cstmt.name}"
                     if cstmt.name not in methods:
                         methods.append(cstmt.name)
+                    if stmt.name in finfo.unconditional_defs and cstmt.name in cls_uncond_defs:
+                        finfo.unconditional_methods.add(mkey)
                     if cstmt.name in ("__init__", "__new__"):
                         finfo.class_has_init.add(stmt.name)
                     scan_callable(cstmt, mkey, is_method=True, class_parametrized=cls_param)
@@ -1168,19 +1254,48 @@ def verify_python_broker_bundles(root: Path) -> None:
 
     def imported_fixtures_in(
         holder_file: str,
-    ) -> tuple[dict[str, list[tuple[str, str]]], list[tuple[str, str]]]:
+        *,
+        exclude_local_names: frozenset[str] = frozenset(),
+    ) -> tuple[
+        dict[str, list[tuple[str, str] | str]],
+        set[str],
+        list[tuple[str, str] | str],
+    ]:
         finfo = files[holder_file]
-        by_name: dict[str, list[tuple[str, str]]] = {}
-        autouse_nodes: list[tuple[str, str]] = []
+        by_name: dict[str, list[tuple[str, str] | str]] = {}
+        unconditional_names: set[str] = set()
+        autouse_nodes: list[tuple[str, str] | str] = []
         for local_name, bindings in finfo.imports.items():
-            for binding in bindings:
+            if local_name in exclude_local_names or local_name in finfo.unconditional_defs:
+                continue
+            if local_name in finfo.unconditional_imports:
+                active_bindings = [finfo.unconditional_imports[local_name]]
+                is_uncond_import = True
+            else:
+                active_bindings = bindings
+                is_uncond_import = False
+            for binding in active_bindings:
                 if binding.name is None:
                     continue
                 target_file = resolve_module(holder_file, binding.module, binding.level)
                 if target_file is None:
+                    if (
+                        binding.module in ("conftest", "tests.conftest")
+                        and binding.name in WELL_KNOWN_BROKER_FIXTURES
+                    ):
+                        seed = f"fixture:{binding.name}"
+                        bucket = by_name.setdefault(local_name, [])
+                        if seed not in bucket:
+                            bucket.append(seed)
                     continue
-                for target in resolve_symbols_in_file(target_file, binding.name):
-                    if isinstance(target, tuple):
+                targets = resolve_symbols_in_file(target_file, binding.name)
+                for target in targets:
+                    if isinstance(target, str) and target.startswith("seed:"):
+                        seed = target.removeprefix("seed:")
+                        bucket = by_name.setdefault(local_name, [])
+                        if seed not in bucket:
+                            bucket.append(seed)
+                    elif isinstance(target, tuple):
                         tfile, tkey = target
                         tnode = files[tfile].nodes.get(tkey)
                         if tnode is not None and tnode.is_fixture:
@@ -1192,29 +1307,75 @@ def verify_python_broker_bundles(root: Path) -> None:
                             bucket = by_name.setdefault(registered, [])
                             if target not in bucket:
                                 bucket.append(target)
+                            if (
+                                is_uncond_import
+                                and len(targets) == 1
+                                and tkey in files[tfile].unconditional_defs
+                            ):
+                                unconditional_names.add(registered)
                             if tnode.autouse and target not in autouse_nodes:
                                 autouse_nodes.append(target)
         for star_mod, star_lvl in finfo.star_imports:
             target_mod = resolve_module(holder_file, star_mod, star_lvl)
             if target_mod is not None and target_mod in files:
                 tf = files[target_mod]
-                for fname, fkey in tf.fixtures_by_name.items():
-                    cand = (target_mod, fkey)
-                    bucket = by_name.setdefault(fname, [])
-                    if cand not in bucket:
-                        bucket.append(cand)
-                    if tf.nodes[fkey].autouse and cand not in autouse_nodes:
-                        autouse_nodes.append(cand)
-        return by_name, autouse_nodes
+                for fname, fkeys in tf.fixtures_by_name.items():
+                    if fname in exclude_local_names or fname in finfo.unconditional_defs:
+                        continue
+                    for fkey in fkeys:
+                        cand: tuple[str, str] = (target_mod, fkey)
+                        bucket = by_name.setdefault(fname, [])
+                        if cand not in bucket:
+                            bucket.append(cand)
+                        if tf.nodes[fkey].autouse and cand not in autouse_nodes:
+                            autouse_nodes.append(cand)
+        return by_name, unconditional_names, autouse_nodes
 
-    def resolve_fixture(
+    def module_fixtures_for(
+        holder_file: str,
+        fix_name: str,
+        *,
+        caller_node: tuple[str, str] | None,
+    ) -> tuple[list[tuple[str, str] | str], bool]:
+        finfo = files[holder_file]
+        exclude_local = (
+            frozenset({caller_node[1]})
+            if (
+                caller_node is not None
+                and caller_node[0] == holder_file
+                and "." not in caller_node[1]
+            )
+            else frozenset()
+        )
+        candidates: list[tuple[str, str] | str] = []
+        covered_uncond = False
+        for fkey in finfo.fixtures_by_name.get(fix_name, ()):
+            cand = (holder_file, fkey)
+            if cand == caller_node or fkey in finfo.unconditional_imports:
+                continue
+            candidates.append(cand)
+            if fkey in finfo.unconditional_defs:
+                covered_uncond = True
+        imp_by_name, imp_uncond, _ = imported_fixtures_in(
+            holder_file, exclude_local_names=exclude_local
+        )
+        imp_cands = [c for c in imp_by_name.get(fix_name, ()) if c != caller_node]
+        for cand in imp_cands:
+            if cand not in candidates:
+                candidates.append(cand)
+        if fix_name in imp_uncond and imp_cands:
+            covered_uncond = True
+        return candidates, covered_uncond
+
+    def resolve_fixtures(
         from_file: str,
         cls_name: str | None,
         fix_name: str,
         *,
         caller_node: tuple[str, str] | None = None,
-    ) -> tuple[str, str] | str | None:
+    ) -> list[tuple[str, str] | str]:
         finfo = files[from_file]
+        collected: list[tuple[str, str] | str] = []
         if cls_name is not None:
             cls_q = deque([(from_file, cls_name)])
             seen_c: set[tuple[str, str]] = set()
@@ -1232,48 +1393,57 @@ def verify_python_broker_bundles(root: Path) -> None:
                         and (mnode.fixture_name or mname) == fix_name
                         and (cf_name, mkey) != caller_node
                     ):
-                        return (cf_name, mkey)
+                        collected.append((cf_name, mkey))
+                        if mkey in cf_obj.unconditional_methods and all(
+                            bc in files[bf].unconditional_defs for bf, bc in seen_c
+                        ):
+                            return list(dict.fromkeys(collected))
                 for bname in cf_obj.classes.get(cn, ()):
                     for bt in resolve_symbols_in_file(cf_name, bname):
                         if isinstance(bt, tuple):
                             cls_q.append(bt)
-        if fix_name in finfo.fixtures_by_name:
-            cand = (from_file, finfo.fixtures_by_name[fix_name])
-            if cand != caller_node:
-                return cand
-        imp_by_name, _ = imported_fixtures_in(from_file)
-        for cand in imp_by_name.get(fix_name, ()):
-            if cand != caller_node:
-                return cand
-        for plugin_mod in finfo.pytest_plugins:
+
+        mod_cands, mod_uncond = module_fixtures_for(
+            from_file, fix_name, caller_node=caller_node
+        )
+        collected.extend(mod_cands)
+        if mod_uncond:
+            return list(dict.fromkeys(collected))
+
+        # In pytest, every ancestor conftest.py has directory specificity ahead of session-wide
+        # pytest_plugins.
+        ancestors = conftests_for(from_file)
+        for conf in ancestors:
+            conf_cands, conf_uncond = module_fixtures_for(
+                conf, fix_name, caller_node=caller_node
+            )
+            collected.extend(conf_cands)
+            if conf_uncond:
+                return list(dict.fromkeys(collected))
+
+        plugin_mods = list(
+            dict.fromkeys(
+                [
+                    *finfo.pytest_plugins,
+                    *(p for conf in ancestors for p in files[conf].pytest_plugins),
+                ]
+            )
+        )
+        plugin_uncond = False
+        for plugin_mod in plugin_mods:
             target_mod = module_to_file.get(plugin_mod)
-            if target_mod and target_mod in files and fix_name in files[target_mod].fixtures_by_name:
-                cand = (target_mod, files[target_mod].fixtures_by_name[fix_name])
-                if cand != caller_node:
-                    return cand
-        for conf in conftests_for(from_file):
-            cf = files[conf]
-            if fix_name in cf.fixtures_by_name:
-                cand = (conf, cf.fixtures_by_name[fix_name])
-                if cand != caller_node:
-                    return cand
-            conf_imp, _ = imported_fixtures_in(conf)
-            for cand in conf_imp.get(fix_name, ()):
-                if cand != caller_node:
-                    return cand
-            for plugin_mod in cf.pytest_plugins:
-                target_mod = module_to_file.get(plugin_mod)
-                if (
-                    target_mod
-                    and target_mod in files
-                    and fix_name in files[target_mod].fixtures_by_name
-                ):
-                    cand = (target_mod, files[target_mod].fixtures_by_name[fix_name])
-                    if cand != caller_node:
-                        return cand
+            if target_mod and target_mod in files:
+                plug_cands, plug_u = module_fixtures_for(
+                    target_mod, fix_name, caller_node=caller_node
+                )
+                collected.extend(plug_cands)
+                plugin_uncond = plugin_uncond or plug_u
+        if plugin_uncond:
+            return list(dict.fromkeys(collected))
+
         if fix_name in WELL_KNOWN_BROKER_FIXTURES:
-            return f"fixture:{fix_name}"
-        return None
+            collected.append(f"fixture:{fix_name}")
+        return list(dict.fromkeys(collected))
 
     reverse_edges: dict[tuple[str, str], list[tuple[str, str]]] = {}
     node_reason: dict[tuple[str, str], str] = {}
@@ -1373,8 +1543,7 @@ def verify_python_broker_bundles(root: Path) -> None:
                     add_edge(key, (rel_file, f"{obj_name}.{attr_name}"))
 
             for fix_name in (*ninfo.fixture_params, *ninfo.usefixtures):
-                fres = resolve_fixture(rel_file, cls_owner, fix_name, caller_node=key)
-                if fres is not None:
+                for fres in resolve_fixtures(rel_file, cls_owner, fix_name, caller_node=key):
                     add_edge(key, fres if isinstance(fres, tuple) else f"seed:{fres}")
 
     while bfs_queue:
@@ -1437,13 +1606,13 @@ def verify_python_broker_bundles(root: Path) -> None:
     violations: list[str] = []
     for rel_file in candidate_test_files:
         finfo = files[rel_file]
-        file_autouse: list[tuple[str, str]] = []
+        file_autouse: list[tuple[str, str] | str] = []
         for conf in conftests_for(rel_file):
             cf = files[conf]
             for nk, ni in cf.nodes.items():
                 if ni.is_fixture and ni.autouse:
                     file_autouse.append((conf, nk))
-            _, conf_imp_autouse = imported_fixtures_in(conf)
+            _, _, conf_imp_autouse = imported_fixtures_in(conf)
             file_autouse.extend(conf_imp_autouse)
             for plugin_mod in cf.pytest_plugins:
                 pmod = module_to_file.get(plugin_mod)
@@ -1454,7 +1623,7 @@ def verify_python_broker_bundles(root: Path) -> None:
         for nk, ni in finfo.nodes.items():
             if ni.is_fixture and ni.autouse and "." not in nk:
                 file_autouse.append((rel_file, nk))
-        _, file_imp_autouse = imported_fixtures_in(rel_file)
+        _, _, file_imp_autouse = imported_fixtures_in(rel_file)
         file_autouse.extend(file_imp_autouse)
         for plugin_mod in finfo.pytest_plugins:
             pmod = module_to_file.get(plugin_mod)
@@ -1464,7 +1633,9 @@ def verify_python_broker_bundles(root: Path) -> None:
                         file_autouse.append((pmod, nk))
 
         mod_extra_fixtures = [
-            resolve_fixture(rel_file, None, fx) for fx in finfo.module_usefixtures
+            fres
+            for fx in finfo.module_usefixtures
+            for fres in resolve_fixtures(rel_file, None, fx)
         ]
 
         test_items: list[
@@ -1481,11 +1652,13 @@ def verify_python_broker_bundles(root: Path) -> None:
                 roots: list[tuple[str, str] | str] = [
                     (rel_file, "<module>"),
                     (rel_file, nk),
-                    *file_autouse,
+                    *[
+                        fa if isinstance(fa, tuple) else f"seed:{fa}"
+                        for fa in file_autouse
+                    ],
                 ]
                 for fx in mod_extra_fixtures:
-                    if fx is not None:
-                        roots.append(fx if isinstance(fx, tuple) else f"seed:{fx}")
+                    roots.append(fx if isinstance(fx, tuple) else f"seed:{fx}")
                 test_items.append(
                     (
                         (nk,),
@@ -1501,10 +1674,16 @@ def verify_python_broker_bundles(root: Path) -> None:
                         tfile, tnk = target
                         tni = files[tfile].nodes.get(tnk)
                         if tni and not tni.is_fixture:
-                            roots = [(rel_file, "<module>"), target, *file_autouse]
+                            roots = [
+                                (rel_file, "<module>"),
+                                target,
+                                *[
+                                    fa if isinstance(fa, tuple) else f"seed:{fa}"
+                                    for fa in file_autouse
+                                ],
+                            ]
                             for fx in mod_extra_fixtures:
-                                if fx is not None:
-                                    roots.append(fx if isinstance(fx, tuple) else f"seed:{fx}")
+                                roots.append(fx if isinstance(fx, tuple) else f"seed:{fx}")
                             test_items.append(
                                 (
                                     (nk,),
@@ -1519,7 +1698,11 @@ def verify_python_broker_bundles(root: Path) -> None:
             if not cls_name.startswith("Test") or cls_name in finfo.class_has_init:
                 continue
             cls_node = finfo.nodes[cls_name]
-            cls_use = [resolve_fixture(rel_file, cls_name, fx) for fx in cls_node.usefixtures]
+            cls_use = [
+                fres
+                for fx in cls_node.usefixtures
+                for fres in resolve_fixtures(rel_file, cls_name, fx)
+            ]
             cls_autouse: list[tuple[str, str]] = []
             seen_methods: set[str] = set()
             cls_queue = deque([(rel_file, cls_name)])
@@ -1551,12 +1734,14 @@ def verify_python_broker_bundles(root: Path) -> None:
                     (rel_file, "<module>"),
                     (rel_file, cls_name),
                     (cfile, mkey),
-                    *file_autouse,
+                    *[
+                        fa if isinstance(fa, tuple) else f"seed:{fa}"
+                        for fa in file_autouse
+                    ],
                     *cls_autouse,
                 ]
                 for fx in (*mod_extra_fixtures, *cls_use):
-                    if fx is not None:
-                        roots.append(fx if isinstance(fx, tuple) else f"seed:{fx}")
+                    roots.append(fx if isinstance(fx, tuple) else f"seed:{fx}")
                 test_items.append(
                     (
                         (cls_name, mname),
