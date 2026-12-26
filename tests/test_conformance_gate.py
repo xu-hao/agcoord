@@ -514,3 +514,391 @@ def test_transitive_helpers_and_fixtures_without_broker_bundle_are_refused(
 
     assert completed.returncode == 1
     assert expected_item in completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("files", "expected_item"),
+    [
+        pytest.param(
+            {
+                "tests/test_override.py": """
+                    import pytest
+
+                    @pytest.fixture
+                    def coordinator(coordinator):
+                        return coordinator
+
+                    def test_module_same_name_fixture_override(coordinator):
+                        assert coordinator is not None
+                """,
+            },
+            "tests/test_override.py::test_module_same_name_fixture_override",
+            id="module-same-name-fixture-override",
+        ),
+        pytest.param(
+            {
+                "tests/test_override.py": """
+                    import pytest
+
+                    class TestWrappedFixture:
+                        @pytest.fixture
+                        def coordinator(self, coordinator):
+                            return coordinator
+
+                        def test_class_same_name_fixture_override(self, coordinator):
+                            assert coordinator is not None
+                """,
+            },
+            "tests/test_override.py::TestWrappedFixture.test_class_same_name_fixture_override",
+            id="class-same-name-fixture-override",
+        ),
+        pytest.param(
+            {
+                "tests/sub/conftest.py": """
+                    import pytest
+
+                    @pytest.fixture
+                    def coordinator(coordinator):
+                        return coordinator
+                """,
+                "tests/sub/test_nested.py": """
+                    def test_sub_conftest_same_name_override(coordinator):
+                        assert coordinator is not None
+                """,
+            },
+            "tests/sub/test_nested.py::test_sub_conftest_same_name_override",
+            id="sub-conftest-same-name-fixture-override",
+        ),
+    ],
+)
+def test_same_name_fixture_overrides_walk_outer_scopes_instead_of_self_looping(
+    tmp_path: Path,
+    files: dict[str, str],
+    expected_item: str,
+):
+    checkout = _write_checkout(tmp_path, files)
+
+    completed = _run("--root", str(checkout), "--broker-bundles-only")
+
+    assert completed.returncode == 1
+    assert expected_item in completed.stderr
+
+
+def test_same_name_fixture_shadowing_without_outer_request_is_not_flagged(tmp_path: Path):
+    checkout = _write_checkout(
+        tmp_path,
+        {
+            "tests/test_shadowed.py": """
+                import pytest
+
+                @pytest.fixture
+                def coordinator():
+                    return "pure-double"
+
+                def test_uses_pure_shadow(coordinator):
+                    assert coordinator == "pure-double"
+            """,
+        },
+    )
+
+    completed = _run("--root", str(checkout), "--broker-bundles-only")
+
+    assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("files", "should_pass", "expected_item"),
+    [
+        pytest.param(
+            {
+                "tests/test_aliased.py": """
+                    import tests.conftest as cf
+
+                    def test_aliased_conftest(tmp_path):
+                        cf.RunningCoordinator(tmp_path)
+                """,
+            },
+            False,
+            "tests/test_aliased.py::test_aliased_conftest",
+            id="aliased-tests-conftest",
+        ),
+        pytest.param(
+            {
+                "tests/sub/helper.py": """
+                    from conftest import native_broker_executable
+
+                    def boot():
+                        return native_broker_executable()
+                """,
+                "tests/test_aliased.py": """
+                    import tests.sub.helper as h
+
+                    def test_aliased_sub_helper():
+                        h.boot()
+                """,
+            },
+            False,
+            "tests/test_aliased.py::test_aliased_sub_helper",
+            id="aliased-dotted-sub-helper",
+        ),
+        pytest.param(
+            {
+                "tests/test_aliased.py": """
+                    import agcoord.queue as q
+
+                    def test_aliased_queue_client(tmp_path):
+                        q.CoordinatorClient(state_dir=tmp_path, autostart=False)
+                """,
+            },
+            False,
+            "tests/test_aliased.py::test_aliased_queue_client",
+            id="aliased-agcoord-queue-client",
+        ),
+        pytest.param(
+            {
+                "tests/test_unrelated_alias.py": """
+                    import agcoord.unrelated as u
+
+                    def test_unrelated_module_client_name():
+                        u.CoordinatorClient()
+                """,
+            },
+            True,
+            "",
+            id="aliased-unrelated-module-not-flagged",
+        ),
+    ],
+)
+def test_aliased_dotted_imports_resolve_exact_target_module(
+    tmp_path: Path,
+    files: dict[str, str],
+    should_pass: bool,
+    expected_item: str,
+):
+    checkout = _write_checkout(tmp_path, files)
+
+    completed = _run("--root", str(checkout), "--broker-bundles-only")
+
+    if should_pass:
+        assert completed.returncode == 0, completed.stderr
+    else:
+        assert completed.returncode == 1
+        assert expected_item in completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("extra_pyproject", "overrides_toml", "test_source", "should_pass", "expected_item"),
+    [
+        pytest.param(
+            "",
+            '"tests/test_marks.py" = { telescoped = false }',
+            """
+            import pytest
+
+            @pytest.mark.telescope(inputs=["pyproject.toml"])
+            def test_inner_inputs_marker_opts_into_scoping(coordinator):
+                assert coordinator is not None
+            """,
+            False,
+            "tests/test_marks.py::test_inner_inputs_marker_opts_into_scoping",
+            id="inner-inputs-overrides-file-telescoped-false",
+        ),
+        pytest.param(
+            "",
+            '"tests/test_marks.py" = { telescoped = false }',
+            """
+            import pytest
+
+            @pytest.mark.telescope(bundles=["repository"])
+            def test_inner_non_broker_bundle_opts_into_scoping(coordinator):
+                assert coordinator is not None
+            """,
+            False,
+            "tests/test_marks.py::test_inner_non_broker_bundle_opts_into_scoping",
+            id="inner-non-broker-bundle-overrides-file-telescoped-false",
+        ),
+        pytest.param(
+            """
+            [tool.pytest_telescope.dependency_graph]
+            default_scoped = false
+            """,
+            "",
+            """
+            import pytest
+
+            pytestmark = pytest.mark.telescope(inputs=["pyproject.toml"])
+
+            def test_module_scoping_marker_overrides_default_unscoped(coordinator):
+                assert coordinator is not None
+            """,
+            False,
+            "tests/test_marks.py::test_module_scoping_marker_overrides_default_unscoped",
+            id="module-scoping-marker-overrides-default-scoped-false",
+        ),
+        pytest.param(
+            "",
+            '"tests/test_marks.py" = { telescoped = false }',
+            """
+            import pytest
+
+            @pytest.mark.parametrize(
+                "mode",
+                [
+                    "host",
+                    pytest.param("scoped", marks=pytest.mark.telescope(telescoped=True)),
+                ],
+            )
+            def test_param_mark_opts_single_case_into_scoping(coordinator, mode):
+                assert coordinator is not None and mode
+            """,
+            False,
+            "tests/test_marks.py::test_param_mark_opts_single_case_into_scoping",
+            id="pytest-param-telescoped-true-inside-untelescoped-file",
+        ),
+        pytest.param(
+            "",
+            "",
+            """
+            import pytest
+
+            @pytest.mark.parametrize(
+                "mode",
+                [
+                    pytest.param("host", marks=pytest.mark.telescope(telescoped=False)),
+                    "still-scoped",
+                ],
+            )
+            def test_partial_param_opt_out_leaves_sibling_uncovered(coordinator, mode):
+                assert coordinator is not None and mode
+            """,
+            False,
+            "tests/test_marks.py::test_partial_param_opt_out_leaves_sibling_uncovered",
+            id="pytest-param-partial-telescoped-false",
+        ),
+        pytest.param(
+            "",
+            "",
+            """
+            import pytest
+
+            @pytest.mark.parametrize(
+                "mode",
+                [
+                    pytest.param("host", marks=pytest.mark.telescope(telescoped=False)),
+                    pytest.param("bundled", marks=pytest.mark.telescope(bundles=["broker"])),
+                ],
+            )
+            def test_all_param_cases_covered(coordinator, mode):
+                assert coordinator is not None and mode
+            """,
+            True,
+            "",
+            id="pytest-param-every-case-covered",
+        ),
+        pytest.param(
+            "",
+            '"tests/test_marks.py::<module>" = { bundles = ["broker"] }',
+            """
+            def test_invalid_module_override_key_does_not_cover(coordinator):
+                assert coordinator is not None
+            """,
+            False,
+            "tests/test_marks.py::test_invalid_module_override_key_does_not_cover",
+            id="module-override-key-ignored",
+        ),
+    ],
+)
+def test_telescope_marker_scoping_precedence_and_param_marks(
+    tmp_path: Path,
+    extra_pyproject: str,
+    overrides_toml: str,
+    test_source: str,
+    should_pass: bool,
+    expected_item: str,
+):
+    checkout = _write_checkout(
+        tmp_path,
+        {"tests/test_marks.py": test_source},
+        extra_pyproject=extra_pyproject,
+        overrides_toml=overrides_toml,
+    )
+
+    completed = _run("--root", str(checkout), "--broker-bundles-only")
+
+    if should_pass:
+        assert completed.returncode == 0, completed.stderr
+    else:
+        assert completed.returncode == 1
+        assert expected_item in completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("files", "expected_item"),
+    [
+        pytest.param(
+            {
+                "tests/test_compound.py": """
+                    import sys
+
+                    if sys.platform == "linux":
+                        from conftest import RunningCoordinator
+
+                        def test_inside_if_block(tmp_path):
+                            RunningCoordinator(tmp_path)
+                """,
+            },
+            "tests/test_compound.py::test_inside_if_block",
+            id="top-level-if-block",
+        ),
+        pytest.param(
+            {
+                "tests/broker_fallback.py": """
+                    from conftest import native_broker_executable
+
+                    def start_helper():
+                        return native_broker_executable()
+                """,
+                "tests/test_compound.py": """
+                    try:
+                        from missing_optional_helper import start_helper
+                    except ImportError:
+                        from broker_fallback import start_helper
+
+                    def test_try_except_import_fallback():
+                        start_helper()
+                """,
+            },
+            "tests/test_compound.py::test_try_except_import_fallback",
+            id="top-level-try-except-import",
+        ),
+        pytest.param(
+            {
+                "tests/test_compound.py": """
+                    import contextlib
+                    import pytest
+
+                    with contextlib.nullcontext():
+                        @pytest.fixture
+                        def wrapped_coord(coordinator):
+                            return coordinator
+
+                        def test_inside_with_block(wrapped_coord):
+                            assert wrapped_coord is not None
+                """,
+            },
+            "tests/test_compound.py::test_inside_with_block",
+            id="top-level-with-block",
+        ),
+    ],
+)
+def test_top_level_compound_blocks_unwrap_imports_fixtures_and_tests(
+    tmp_path: Path,
+    files: dict[str, str],
+    expected_item: str,
+):
+    checkout = _write_checkout(tmp_path, files)
+
+    completed = _run("--root", str(checkout), "--broker-bundles-only")
+
+    assert completed.returncode == 1
+    assert expected_item in completed.stderr
