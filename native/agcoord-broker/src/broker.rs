@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const OWNER_LOCK_STARTUP_RETRY: Duration = Duration::from_millis(250);
+const OWNER_LOCK_STARTUP_RETRY: Duration = crate::platform::OWNER_LOCK_RETRY;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const BATCH_LOG_RETRY_INTERVAL: Duration = Duration::from_secs(1);

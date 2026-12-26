@@ -25,7 +25,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from uuid import uuid4
 
 from .config import (
@@ -1795,12 +1795,13 @@ class CoordinatorClient:
             return refreshed
         return maintenance
 
-    def _ensure_readable_spool(self) -> bool:
+    def _ensure_readable_spool(self, *, deadline: float | None = None) -> bool:
         """Verify a live owner or readable maintenance spool in a single inspect call.
 
         Returns whether a broker owns the spool afterwards.
         """
-        deadline = time.monotonic() + self.connect_timeout
+        if deadline is None:
+            deadline = time.monotonic() + self.connect_timeout
         last_metadata_error: CoordinatorError | None = None
         owner: dict[str, Any] | None = None
         maintenance: dict[str, Any] | None = None
@@ -1839,6 +1840,24 @@ class CoordinatorClient:
         self._start_broker()
         self.ping()
         return True
+
+    def _read_from_readable_spool(
+        self,
+        operation: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run one read-only broker command, riding out an owner replacement mid-read."""
+        deadline = time.monotonic() + self.connect_timeout
+        while True:
+            self._ensure_readable_spool(deadline=deadline)
+            try:
+                return operation()
+            except CoordinatorError as exc:
+                retryable = _spool_starting(exc) or (
+                    self.autostart and exc.code == "broker-not-running"
+                )
+                if not retryable or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
 
     def _ensure_broker(
         self,
@@ -2657,11 +2676,13 @@ class CoordinatorClient:
             if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
                 raise CoordinatorError("limit must be a positive integer")
             arguments.extend(["--limit", str(limit)])
-        self._ensure_readable_spool()
-        result = self._native_invoke("snapshot", arguments)
-        if not isinstance(result, dict):
-            raise CoordinatorError("native broker returned an invalid snapshot")
-        return result
+        def read_snapshot() -> dict[str, Any]:
+            result = self._native_invoke("snapshot", arguments)
+            if not isinstance(result, dict):
+                raise CoordinatorError("native broker returned an invalid snapshot")
+            return result
+
+        return self._read_from_readable_spool(read_snapshot)
 
     def status(self, run_id: str) -> dict[str, Any]:
         return self._status(run_id, admitted_callback=False)
@@ -2686,8 +2707,7 @@ class CoordinatorClient:
             if not isinstance(result, dict) or result.get("run_id") != run_id:
                 raise CoordinatorError("native broker returned an invalid run status")
             return result
-        self._ensure_readable_spool()
-        return self._read_status(run_id)
+        return self._read_from_readable_spool(lambda: self._read_status(run_id))
 
     def _read_status(self, run_id: str) -> dict[str, Any]:
         result = self._native_invoke("status", ("--run-id", run_id))
@@ -3646,8 +3666,9 @@ class CoordinatorClient:
             raise CoordinatorError(
                 f"gate log limit must be between 1 and {MAX_LOG_BYTES}"
             )
-        self._ensure_readable_spool()
-        return self._invoke_log_page(run_id, offset=offset, limit=limit)
+        return self._read_from_readable_spool(
+            lambda: self._invoke_log_page(run_id, offset=offset, limit=limit)
+        )
 
     def iter_log_pages(
         self,

@@ -2,7 +2,7 @@ use crate::batch_wait;
 use crate::error::{AppError, Result};
 use crate::overflow::Pool;
 use crate::platform::{
-    OwnerLock, direct_child_of, is_descendant_process, live_owner_metadata,
+    OWNER_LOCK_RETRY, OwnerLock, direct_child_of, is_descendant_process, live_owner_metadata,
     prepare_private_directory, same_process, same_worker_process, sync_file,
 };
 use crate::resources::{
@@ -2088,11 +2088,18 @@ pub fn resume(state_dir: &Path, drain_id: &str) -> Result<Value> {
             "maintenance drain ID is invalid",
         ));
     }
-    let owner = match OwnerLock::acquire(state_dir) {
+    let mut owner = match OwnerLock::acquire(state_dir) {
         Ok(owner) => Some(owner),
         Err(error) if error.code == "broker-already-owned" => None,
         Err(error) => return Err(error),
     };
+    if owner.is_none() && live_owner_metadata(state_dir)?.is_none() {
+        owner = match OwnerLock::acquire_with_retry(state_dir, OWNER_LOCK_RETRY, None) {
+            Ok(owner) => Some(owner),
+            Err(error) if error.code == "broker-already-owned" => None,
+            Err(error) => return Err(error),
+        };
+    }
     let paths = Paths::new(state_dir).configured()?;
     let connection = connect(&paths)?;
     connection
@@ -9337,7 +9344,7 @@ pub fn migrate(state_dir: &Path) -> Result<Value> {
             "no coordinator database exists to migrate",
         ));
     }
-    let _owner = OwnerLock::acquire(state_dir)?;
+    let _owner = OwnerLock::acquire_with_retry(state_dir, OWNER_LOCK_RETRY, None)?;
     let connection = connect(&paths)?;
     let from_protocol = protocol(&connection)?;
     let source_maintenance = maintenance_record(&connection)?;
@@ -9460,7 +9467,7 @@ pub fn migrate(state_dir: &Path) -> Result<Value> {
 pub fn rollback(state_dir: &Path) -> Result<Value> {
     prepare_private_directory(state_dir)?;
     let paths = Paths::new(state_dir).configured()?;
-    let _owner = OwnerLock::acquire(state_dir)?;
+    let _owner = OwnerLock::acquire_with_retry(state_dir, OWNER_LOCK_RETRY, None)?;
     let connection = connect(&paths)?;
     let from_protocol = protocol(&connection)?;
     if from_protocol == 4 {

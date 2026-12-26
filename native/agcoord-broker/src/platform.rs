@@ -10,6 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const MAINTENANCE_IMPLEMENTATION: &str = "rust-native-maintenance";
+pub const OWNER_LOCK_RETRY: Duration = Duration::from_millis(250);
+const OWNER_LOCK_RETRY_POLL: Duration = Duration::from_millis(5);
 
 pub struct OwnerLock {
     file: File,
@@ -60,7 +62,7 @@ impl OwnerLock {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
                 if Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(5));
+                    thread::sleep(OWNER_LOCK_RETRY_POLL);
                     continue;
                 }
                 return Err(AppError::new(
@@ -136,11 +138,33 @@ impl Drop for OwnerLock {
     }
 }
 
+enum OwnerObservation {
+    Ready(Option<BTreeMap<String, String>>),
+    Handoff(AppError),
+}
+
 pub fn live_owner_metadata(state_dir: &Path) -> Result<Option<BTreeMap<String, String>>> {
+    let deadline = Instant::now() + OWNER_LOCK_RETRY;
+    loop {
+        match observe_live_owner_metadata(state_dir)? {
+            OwnerObservation::Ready(fields) => return Ok(fields),
+            OwnerObservation::Handoff(error) => {
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+                thread::sleep(OWNER_LOCK_RETRY_POLL);
+            }
+        }
+    }
+}
+
+fn observe_live_owner_metadata(state_dir: &Path) -> Result<OwnerObservation> {
     let path = state_dir.join("broker.lock");
-    let file = match OpenOptions::new().read(true).write(true).open(&path) {
+    let file = match File::open(&path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(OwnerObservation::Ready(None));
+        }
         Err(error) => {
             return Err(AppError::new(
                 "broker-owner-lock-unavailable",
@@ -148,13 +172,13 @@ pub fn live_owner_metadata(state_dir: &Path) -> Result<Option<BTreeMap<String, S
             ));
         }
     };
-    // SAFETY: flock receives a live descriptor; this function keeps it open until the lock
-    // probe and metadata read have finished.
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    // SAFETY: flock receives a live descriptor; shared probes never exclude concurrent
+    // read-only observers while still detecting any exclusive owner on `broker.lock`.
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
     if result == 0 {
-        // SAFETY: see the acquisition above; this releases only the probe lock.
+        // SAFETY: see the acquisition above; this releases only the shared probe lock.
         let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-        return Ok(None);
+        return Ok(OwnerObservation::Ready(None));
     }
     let error = std::io::Error::last_os_error();
     if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
@@ -163,12 +187,22 @@ pub fn live_owner_metadata(state_dir: &Path) -> Result<Option<BTreeMap<String, S
             format!("cannot probe broker ownership file: {error}"),
         ));
     }
-    let mut record = File::open(state_dir.join("broker.owner")).map_err(|error| {
-        AppError::new(
-            "broker-owner-metadata-invalid",
-            format!("live owner has no readable current-format record: {error}; drain legacy brokers with their matching client before upgrading"),
-        )
-    })?;
+    let mut record = match File::open(state_dir.join("broker.owner")) {
+        Ok(record) => record,
+        Err(error) => {
+            let refusal = AppError::new(
+                "broker-owner-metadata-invalid",
+                format!(
+                    "live owner has no readable current-format record: {error}; drain legacy brokers with their matching client before upgrading"
+                ),
+            );
+            return if error.kind() == std::io::ErrorKind::NotFound {
+                Ok(OwnerObservation::Handoff(refusal))
+            } else {
+                Err(refusal)
+            };
+        }
+    };
     let mut metadata = String::new();
     record.read_to_string(&mut metadata).map_err(|error| {
         AppError::new(
@@ -219,18 +253,20 @@ pub fn live_owner_metadata(state_dir: &Path) -> Result<Option<BTreeMap<String, S
             "live owner phase is missing",
         ));
     }
-    // Never attribute an earlier process's complete record to a new lock holder.
-    let token = process_start_token(pid).ok_or_else(|| {
-        AppError::new(
+    // Never attribute an earlier process's complete record to a new lock holder. Between
+    // exclusive `flock` acquisition and atomic `broker.owner` rename (or while an exiting
+    // holder's kernel descriptor table is closing), the previous record remains on disk briefly.
+    let Some(token) = process_start_token(pid) else {
+        return Ok(OwnerObservation::Handoff(AppError::new(
             "broker-owner-metadata-invalid",
             "owner lock record has no live process; retry ownership inspection",
-        )
-    })?;
+        )));
+    };
     if !same_process(pid, &token) || expected_token != &token {
-        return Err(AppError::new(
+        return Ok(OwnerObservation::Handoff(AppError::new(
             "broker-owner-metadata-invalid",
             "owner lock record belongs to an earlier process; retry ownership inspection",
-        ));
+        )));
     }
     if fields.get("implementation").map(String::as_str) == Some(MAINTENANCE_IMPLEMENTATION) {
         if fields.get("phase").map(String::as_str) != Some("maintenance")
@@ -242,9 +278,9 @@ pub fn live_owner_metadata(state_dir: &Path) -> Result<Option<BTreeMap<String, S
             ));
         }
         // The flock still excludes brokers, but no broker supervises runs under this holder.
-        return Ok(None);
+        return Ok(OwnerObservation::Ready(None));
     }
-    Ok(Some(fields))
+    Ok(OwnerObservation::Ready(Some(fields)))
 }
 
 pub fn prepare_private_directory(path: &Path) -> Result<()> {

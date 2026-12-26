@@ -555,24 +555,31 @@ fn validate_lock_file(lock: &File, state: &fs::Metadata) -> Result<()> {
 }
 
 fn lock_exclusively(lock: &File) -> Result<()> {
-    // SAFETY: lock owns a live descriptor and flock receives documented flags only.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    if error
-        .raw_os_error()
-        .is_some_and(|code| code == libc::EAGAIN || code == libc::EWOULDBLOCK)
-    {
+    let deadline = std::time::Instant::now() + crate::platform::OWNER_LOCK_RETRY;
+    loop {
+        // SAFETY: lock owns a live descriptor and flock receives documented flags only.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error
+            .raw_os_error()
+            .is_some_and(|code| code == libc::EAGAIN || code == libc::EWOULDBLOCK)
+        {
+            if std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+            return Err(refusal(
+                "host-drain-owner-live",
+                "a broker still owns the state directory; drain and stop it first",
+            ));
+        }
         return Err(refusal(
-            "host-drain-owner-live",
-            "a broker still owns the state directory; drain and stop it first",
+            "host-drain-state-invalid",
+            format!("cannot acquire the broker ownership lock: {error}"),
         ));
     }
-    Err(refusal(
-        "host-drain-state-invalid",
-        format!("cannot acquire the broker ownership lock: {error}"),
-    ))
 }
 
 fn existing_maintenance_lock(state_dir: &Path, state: &fs::Metadata) -> Result<Option<File>> {

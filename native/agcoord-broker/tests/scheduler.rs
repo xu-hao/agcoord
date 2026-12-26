@@ -2666,6 +2666,265 @@ fn broker_start_retries_a_transient_owner_lock_probe() {
 }
 
 #[test]
+fn read_only_commands_share_ownership_probes_without_false_owner_refusal() {
+    let temporary = TestDirectory::new("shared-owner-lock-probe");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    let submitted = submit_with_resources(
+        &state,
+        &Submission {
+            run_id: "check-1",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+        &[],
+    );
+    assert!(submitted.status.success());
+    wait_status(&state, "check-1", "passed");
+    let drained = json_output(&[
+        "drain",
+        "--state-dir",
+        state_argument(&state),
+        "--drain-id",
+        "drain-684000000001",
+        "--reason",
+        "concurrent read probe",
+    ]);
+    assert_eq!(drained["drain_id"], "drain-684000000001");
+    assert!(broker.terminate().success());
+
+    // Another concurrent read-only command holds a shared probe lock on `broker.lock` while
+    // `broker.owner` still records the exited broker's PID.
+    let probe = File::open(state.join("broker.lock")).unwrap();
+    // SAFETY: `probe` owns a live descriptor for the duration of this test block.
+    assert_eq!(
+        unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+        0
+    );
+
+    assert_eq!(status(&state, "check-1")["status"], "passed");
+    let maintenance = json_output(&["drain-status", "--state-dir", state_argument(&state)]);
+    assert!(maintenance["broker_pid"].is_null());
+    assert_eq!(maintenance["state"], "drained");
+    let inspected = json_output(&["inspect", "--state-dir", state_argument(&state)]);
+    assert!(inspected["owner"].is_null());
+    assert_eq!(inspected["maintenance"]["state"], "drained");
+    let listed = json_output(&["snapshot", "--state-dir", state_argument(&state)]);
+    assert!(listed["broker_pid"].is_null());
+
+    // SAFETY: releases the shared probe lock acquired on `probe` above.
+    assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) }, 0);
+}
+
+#[test]
+fn read_only_commands_ride_out_bounded_owner_publication_and_exit_handoff() {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+
+    let temporary = TestDirectory::new("owner-handoff-window");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    let submitted = submit_with_resources(
+        &state,
+        &Submission {
+            run_id: "check-1",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+        &[],
+    );
+    assert!(submitted.status.success());
+    wait_status(&state, "check-1", "passed");
+    json_output(&[
+        "drain",
+        "--state-dir",
+        state_argument(&state),
+        "--drain-id",
+        "drain-684000000002",
+        "--reason",
+        "owner handoff check",
+    ]);
+    assert!(broker.terminate().success());
+
+    let owner_path = state.join("broker.owner");
+    let dead_record = fs::read_to_string(&owner_path).unwrap();
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(state.join("broker.lock"))
+        .unwrap();
+
+    let run_across_handoff = |arguments: &[&str], on_stale_read: &dyn Fn()| -> Output {
+        // SAFETY: `inotify_init1` takes only documented flags and returns a new owned fd or -1.
+        let raw_watch = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        assert!(raw_watch >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `raw_watch` is a freshly created owned descriptor.
+        let mut watch_file = unsafe { File::from_raw_fd(raw_watch) };
+        let c_owner = CString::new(owner_path.to_str().unwrap()).unwrap();
+        // SAFETY: `watch_file` is open and `c_owner` is a NUL-terminated path string.
+        let descriptor = unsafe {
+            libc::inotify_add_watch(
+                watch_file.as_raw_fd(),
+                c_owner.as_ptr(),
+                libc::IN_CLOSE_NOWRITE,
+            )
+        };
+        assert!(descriptor >= 0, "{}", std::io::Error::last_os_error());
+
+        let mut child = Command::new(BROKER)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let read_pipe = |mut pipe: Box<dyn Read + Send>| {
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                pipe.read_to_end(&mut bytes).map(|_| bytes)
+            })
+        };
+        let stdout = read_pipe(Box::new(child.stdout.take().unwrap()));
+        let stderr = read_pipe(Box::new(child.stderr.take().unwrap()));
+
+        let mut poll_fd = libc::pollfd {
+            fd: watch_file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = i32::try_from(HANG_GUARD.as_millis()).unwrap();
+        // SAFETY: `poll_fd` points to one live stack `pollfd` for the duration of the call.
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+        assert!(ready > 0, "reader never inspected stale broker.owner");
+        let mut buffer = [0_u8; 256];
+        let _ = watch_file.read(&mut buffer).unwrap();
+
+        on_stale_read();
+
+        let deadline = Instant::now() + HANG_GUARD;
+        let exit = loop {
+            if let Some(exit) = child.try_wait().unwrap() {
+                break exit;
+            }
+            assert!(Instant::now() < deadline, "reader hung after handoff");
+            thread::sleep(Duration::from_millis(10));
+        };
+        Output {
+            status: exit,
+            stdout: stdout.join().unwrap().unwrap(),
+            stderr: stderr.join().unwrap().unwrap(),
+        }
+    };
+
+    // 1. Outgoing owner teardown: lock was still held when probed, `broker.owner` named the
+    //    exited process, and the kernel releases `broker.lock` immediately afterwards.
+    // SAFETY: `lock` owns a live descriptor for this test.
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let teardown_status = run_across_handoff(
+        &[
+            "status",
+            "--state-dir",
+            state_argument(&state),
+            "--run-id",
+            "check-1",
+        ],
+        &|| {
+            // SAFETY: releases the exclusive lock held on `lock` above.
+            assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+        },
+    );
+    assert!(
+        teardown_status.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&teardown_status.stdout),
+        String::from_utf8_lossy(&teardown_status.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&teardown_status.stdout).unwrap()["status"],
+        "passed"
+    );
+
+    // 2. Incoming replacement owner publication: `broker.lock` is acquired first while
+    //    `broker.owner` still names the dead predecessor, then atomic rename publishes the new
+    //    live starting owner record.
+    fs::write(&owner_path, &dead_record).unwrap();
+    // SAFETY: `lock` owns a live descriptor for this test.
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let own_pid = std::process::id();
+    let own_token = process_start_token(u64::from(own_pid));
+    let mut replacement_lines = Vec::new();
+    for line in dead_record.lines() {
+        if line.starts_with("pid=") {
+            replacement_lines.push(format!("pid={own_pid}"));
+        } else if line.starts_with("process_start_token=") {
+            replacement_lines.push(format!("process_start_token={own_token}"));
+        } else if line.starts_with("phase=") {
+            replacement_lines.push("phase=starting".to_owned());
+        } else {
+            replacement_lines.push(line.to_owned());
+        }
+    }
+    let replacement_record = format!("{}\n", replacement_lines.join("\n"));
+    let staged_owner = state.join(".broker.owner-test.tmp");
+    let replacement_inspect = run_across_handoff(
+        &[
+            "inspect",
+            "--state-dir",
+            state_argument(&state),
+            "--include-starting",
+        ],
+        &|| {
+            fs::write(&staged_owner, &replacement_record).unwrap();
+            fs::rename(&staged_owner, &owner_path).unwrap();
+        },
+    );
+    assert!(
+        replacement_inspect.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&replacement_inspect.stdout),
+        String::from_utf8_lossy(&replacement_inspect.stderr)
+    );
+    let inspected: Value = serde_json::from_slice(&replacement_inspect.stdout).unwrap();
+    assert_eq!(inspected["owner"]["pid"], json!(own_pid));
+    assert_eq!(inspected["owner"]["phase"], "starting");
+
+    // 3. Bounded end of retries: if an exclusive lock holder never publishes a live owner
+    //    record, inspection still fails closed with `broker-owner-metadata-invalid`.
+    fs::write(&owner_path, &dead_record).unwrap();
+    let wedged = run(&[
+        "inspect",
+        "--state-dir",
+        state_argument(&state),
+        "--include-starting",
+    ]);
+    assert!(!wedged.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&wedged.stderr).unwrap()["code"],
+        "broker-owner-metadata-invalid"
+    );
+    // SAFETY: releases the exclusive lock held on `lock` above.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+}
+
+#[test]
 fn replacement_adopts_a_live_worker_without_duplicate_execution() {
     let temporary = TestDirectory::new("adoption");
     let state = temporary.path().join("state");
