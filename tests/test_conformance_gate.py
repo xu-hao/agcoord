@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import textwrap
+import time
 
 import pytest
 
@@ -126,3 +128,389 @@ def test_conformance_validator_fails_closed_for_incomplete_contracts(
     assert completed.stdout == ""
     assert completed.stderr.startswith("conformance refused: ")
     assert message in completed.stderr
+
+
+BASE_PYPROJECT = """\
+[project]
+name = "agcoord"
+version = "0.0.0"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.pytest_telescope]
+env = ["AGCOORD_TEST_HOST_IDENTITY", "AGCOORD_TEST_NATIVE_BROKER"]
+
+[tool.pytest_telescope.suites.python]
+root = "."
+config = "pyproject.toml"
+test_roots = ["tests"]
+
+[tool.pytest_telescope.bundles.broker]
+inputs = ["target/python-suite/agcoord-broker"]
+
+[tool.pytest_telescope.bundles.repository]
+inputs = ["pyproject.toml"]
+"""
+
+STUB_CONFTEST = """\
+import os
+from pathlib import Path
+import pytest
+
+NATIVE_BROKER_ENV = "AGCOORD_TEST_NATIVE_BROKER"
+
+
+def caller_environment() -> dict[str, str]:
+    return dict(os.environ)
+
+
+def native_broker_executable() -> Path:
+    return Path(os.environ[NATIVE_BROKER_ENV])
+
+
+class RunningCoordinator:
+    def __init__(self, state_dir: Path) -> None:
+        self.state_dir = state_dir
+
+    def start(self) -> Path:
+        return native_broker_executable()
+
+
+@pytest.fixture
+def coordinator(tmp_path: Path):
+    return RunningCoordinator(tmp_path / "state")
+"""
+
+
+def _write_checkout(
+    tmp_path: Path,
+    files: dict[str, str],
+    *,
+    overrides_toml: str = "",
+    extra_pyproject: str = "",
+    include_conftest: bool = True,
+) -> Path:
+    root = tmp_path / "checkout"
+    root.mkdir()
+    pyproject = BASE_PYPROJECT
+    if extra_pyproject:
+        pyproject += "\n" + textwrap.dedent(extra_pyproject).lstrip()
+    if overrides_toml:
+        pyproject += (
+            "\n[tool.pytest_telescope.dependency_graph.overrides]\n"
+            + textwrap.dedent(overrides_toml).lstrip()
+        )
+    (root / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    if include_conftest and "tests/conftest.py" not in files:
+        (root / "tests").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "conftest.py").write_text(STUB_CONFTEST, encoding="utf-8")
+    for rel, content in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(content).lstrip(), encoding="utf-8")
+    return root
+
+
+def test_real_test_tree_passes_broker_bundle_check_under_one_second():
+    # Ensure the sandbox sees the repository's test modules rather than an empty tree.
+    assert len(list((ROOT / "tests").glob("test_*.py"))) >= 50
+    started = time.perf_counter()
+    completed = _run("--broker-bundles-only")
+    elapsed = time.perf_counter() - started
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "python broker bundle declarations passed"
+    assert completed.stderr == ""
+    assert elapsed < 1.0, f"broker bundle check took {elapsed:.3f}s (expected <1.0s)"
+
+
+def test_positive_broker_bundle_declarations_and_pure_helpers_pass(tmp_path: Path):
+    checkout = _write_checkout(
+        tmp_path,
+        {
+            "tests/broker_helpers.py": """
+                from conftest import RunningCoordinator, caller_environment
+
+                def pure_helper() -> dict[str, str]:
+                    return caller_environment()
+
+                def start_broker(state_dir):
+                    return RunningCoordinator(state_dir).start()
+            """,
+            "tests/test_declared_broker.py": """
+                import os
+                from agcoord.queue import CoordinatorClient
+                from conftest import NATIVE_BROKER_ENV, RunningCoordinator, native_broker_executable
+                from broker_helpers import start_broker
+
+                def test_via_fixture(coordinator):
+                    assert coordinator is not None
+
+                def test_via_helpers_and_client(tmp_path):
+                    assert native_broker_executable()
+                    assert start_broker(tmp_path)
+                    assert os.environ[NATIVE_BROKER_ENV]
+                    RunningCoordinator(tmp_path)
+                    CoordinatorClient(state_dir=tmp_path, autostart=False)
+            """,
+            "tests/test_inherited_bundle.py": """
+                def test_via_derived_bundle(coordinator):
+                    assert coordinator is not None
+            """,
+            "tests/test_pure_only.py": """
+                from agcoord import cli
+                from agcoord.queue import CoordinatorClient
+                from conftest import NATIVE_BROKER_ENV, caller_environment
+                from broker_helpers import pure_helper
+
+                def _typed_only(client: CoordinatorClient) -> dict[str, str]:
+                    env = pure_helper()
+                    env[NATIVE_BROKER_ENV] = "stand-in"
+                    return env
+
+                def test_pure_double(monkeypatch):
+                    class FakeClient:
+                        pass
+
+                    monkeypatch.setattr(cli, "CoordinatorClient", FakeClient)
+                    assert caller_environment() is not None
+            """,
+        },
+        extra_pyproject="""
+            [tool.pytest_telescope.bundles.broker-with-repo]
+            bundles = ["broker", "repository"]
+        """,
+        overrides_toml="""
+            "tests/test_declared_broker.py" = { bundles = ["repository", "broker"] }
+            "tests/test_inherited_bundle.py" = { bundles = ["broker-with-repo"] }
+            "tests/test_pure_only.py" = { bundles = ["repository"] }
+        """,
+    )
+
+    completed = _run("--root", str(checkout), "--broker-bundles-only")
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "python broker bundle declarations passed"
+
+
+@pytest.mark.parametrize(
+    ("test_source", "overrides_toml", "expected_fragment"),
+    [
+        pytest.param(
+            """
+            def test_requests_coordinator_fixture(coordinator):
+                assert coordinator is not None
+            """,
+            "",
+            "tests/test_missing.py::test_requests_coordinator_fixture",
+            id="coordinator-fixture",
+        ),
+        pytest.param(
+            """
+            from conftest import native_broker_executable
+
+            def test_calls_native_broker_executable():
+                native_broker_executable()
+            """,
+            '"tests/test_missing.py" = { bundles = ["repository"] }',
+            "tests/test_missing.py::test_calls_native_broker_executable",
+            id="wrong-bundle-only-repository",
+        ),
+        pytest.param(
+            """
+            def test_local_import_running_coordinator(tmp_path):
+                from conftest import RunningCoordinator
+
+                RunningCoordinator(tmp_path)
+            """,
+            "",
+            "tests/test_missing.py::test_local_import_running_coordinator",
+            id="function-local-running-coordinator",
+        ),
+        pytest.param(
+            """
+            from agcoord.queue import CoordinatorClient
+
+            def test_instantiates_coordinator_client(tmp_path):
+                CoordinatorClient(state_dir=tmp_path, autostart=False)
+            """,
+            "",
+            "instantiates CoordinatorClient",
+            id="coordinator-client-call",
+        ),
+        pytest.param(
+            """
+            import os
+
+            def test_reads_native_broker_env():
+                os.environ.get("AGCOORD_TEST_NATIVE_BROKER")
+            """,
+            "",
+            "reads AGCOORD_TEST_NATIVE_BROKER",
+            id="reads-broker-env",
+        ),
+    ],
+)
+def test_missing_broker_bundle_refuses_validation(
+    tmp_path: Path,
+    test_source: str,
+    overrides_toml: str,
+    expected_fragment: str,
+):
+    checkout = _write_checkout(
+        tmp_path,
+        {"tests/test_missing.py": test_source},
+        overrides_toml=overrides_toml,
+    )
+
+    completed = _run(
+        "--root",
+        str(checkout),
+        "--manifest",
+        str(MANIFEST),
+        "--validate-only",
+    )
+
+    assert completed.returncode == 1
+    assert completed.stdout == ""
+    assert completed.stderr.startswith("conformance refused: ")
+    assert 'bundles = ["broker"]' in completed.stderr
+    assert "telescoped = false" in completed.stderr
+    assert expected_fragment in completed.stderr
+
+
+def test_telescoped_false_allows_module_and_per_test_host_execution(tmp_path: Path):
+    checkout = _write_checkout(
+        tmp_path,
+        {
+            "tests/test_host_module.py": """
+                from conftest import RunningCoordinator
+
+                def test_runs_on_host(tmp_path):
+                    RunningCoordinator(tmp_path)
+            """,
+            "tests/test_mixed_module.py": """
+                from conftest import RunningCoordinator
+
+                def test_pure_case():
+                    assert 2 + 2 == 4
+
+                def test_single_host_case(tmp_path):
+                    RunningCoordinator(tmp_path)
+            """,
+        },
+        overrides_toml="""
+            "tests/test_host_module.py" = { telescoped = false }
+            "tests/test_mixed_module.py::test_single_host_case" = { telescoped = false }
+        """,
+    )
+
+    passed = _run("--root", str(checkout), "--broker-bundles-only")
+    assert passed.returncode == 0, passed.stderr
+
+    # Adding a second broker-using test to test_mixed_module.py without its own override or a
+    # module-level broker bundle must refuse naming that uncovered test.
+    mixed = checkout / "tests" / "test_mixed_module.py"
+    mixed.write_text(
+        mixed.read_text(encoding="utf-8")
+        + "\ndef test_uncovered_case(coordinator):\n    assert coordinator\n",
+        encoding="utf-8",
+    )
+
+    refused = _run("--root", str(checkout), "--broker-bundles-only")
+    assert refused.returncode == 1
+    assert "tests/test_mixed_module.py::test_uncovered_case" in refused.stderr
+
+
+@pytest.mark.parametrize(
+    ("extra_files", "test_source", "expected_item"),
+    [
+        pytest.param(
+            {
+                "tests/conftest.py": STUB_CONFTEST
+                + "\n@pytest.fixture\ndef workspace(coordinator):\n    return coordinator\n",
+            },
+            """
+            def test_transitive_conftest_fixture(workspace):
+                assert workspace is not None
+            """,
+            "tests/test_transitive.py::test_transitive_conftest_fixture",
+            id="transitive-conftest-fixture",
+        ),
+        pytest.param(
+            {
+                "tests/helper_layer_a.py": """
+                    from conftest import native_broker_executable
+
+                    def stage_binary():
+                        return native_broker_executable()
+                """,
+                "tests/helper_layer_b.py": """
+                    import helper_layer_a
+
+                    class Harness:
+                        def boot(self):
+                            return helper_layer_a.stage_binary()
+                """,
+            },
+            """
+            from helper_layer_b import Harness
+
+            def test_transitive_helper_class():
+                Harness().boot()
+            """,
+            "tests/test_transitive.py::test_transitive_helper_class",
+            id="two-hop-helper-module-and-class",
+        ),
+        pytest.param(
+            {
+                "tests/shared_fixtures.py": """
+                    import pytest
+                    from conftest import RunningCoordinator
+
+                    @pytest.fixture(name="live_spool")
+                    def _live_spool_fixture(tmp_path):
+                        return RunningCoordinator(tmp_path)
+                """,
+            },
+            """
+            from shared_fixtures import _live_spool_fixture  # noqa: F401
+
+            def test_imported_named_fixture(live_spool):
+                assert live_spool is not None
+            """,
+            "tests/test_transitive.py::test_imported_named_fixture",
+            id="imported-named-fixture",
+        ),
+        pytest.param(
+            {},
+            """
+            import pytest
+
+            @pytest.mark.usefixtures("coordinator")
+            class TestViaUsefixtures:
+                def test_method_inherits_class_usefixtures(self):
+                    assert True
+            """,
+            "tests/test_transitive.py::TestViaUsefixtures.test_method_inherits_class_usefixtures",
+            id="class-usefixtures",
+        ),
+    ],
+)
+def test_transitive_helpers_and_fixtures_without_broker_bundle_are_refused(
+    tmp_path: Path,
+    extra_files: dict[str, str],
+    test_source: str,
+    expected_item: str,
+):
+    checkout = _write_checkout(
+        tmp_path,
+        {**extra_files, "tests/test_transitive.py": test_source},
+    )
+
+    completed = _run("--root", str(checkout), "--broker-bundles-only")
+
+    assert completed.returncode == 1
+    assert expected_item in completed.stderr
