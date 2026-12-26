@@ -3409,6 +3409,10 @@ largest power of two $\le \min(Q, B)$ (leaving trailing requests queued for the 
    remaining unblamed members proceed in a fresh slice (`known_bad=False`). Missing, malformed,
    zero-match, or multi-member-match receipts fall back safely to deductive binary splitting.
 
+For the complete mathematical derivation, recency-weighted pure-Laplace failure-rate estimator,
+worked scenarios, and honest model limits, see
+[Adaptive land batching](adaptive_land_batching.md).
+
 #### One gate environment per batch
 
 A batch gate and every bisection slice run in the leader's worker, so a request joins a batch
