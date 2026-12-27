@@ -5,6 +5,19 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: `scripts/check-conformance` (including `--validate-only`, `--coverage-only`, and a
+  standalone `--broker-bundles-only` mode) and `scripts/run-python-suite` now verify via Python
+  `ast` in under a second—before compiling Rust or starting `pytest-telescope`—that every scoped
+  Python test referencing native-broker fixtures or helpers (`native_broker_executable`,
+  `RunningCoordinator`, `coordinator` / `broker` fixtures, `CoordinatorClient`, or
+  `AGCOORD_TEST_NATIVE_BROKER`, directly or through transitive helpers and fixtures) declares
+  `bundles = ["broker"]` or `telescoped = false` under
+  `[tool.pytest_telescope.dependency_graph.overrides]` in `pyproject.toml`. See
+  [The Python suite in the gate](docs/contributing.md#the-python-suite-in-the-gate) and
+  [Executable gate](docs/conformance.md#executable-gate).
+  #695 — Add a fast pre-land check for tests missing a pytest-telescope broker bundle in
+  `pyproject.toml`.
+
 - Fixed: overflow executors (`agc overflow-gcp-batch`, `agc overflow-gcp-run`, and
   `agc overflow-ssh`) no longer lose a `SIGTERM` or `SIGINT` stop signal when Python delivers it
   inside an object or stream finalizer (such as `subprocess.Popen.__del__` at the end of a `gcloud`
