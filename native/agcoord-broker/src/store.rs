@@ -3520,6 +3520,7 @@ pub fn public_run(
     position: Option<usize>,
     blockers: Vec<String>,
     placed: &BTreeMap<String, String>,
+    placement_shapes: &BTreeMap<String, String>,
     batch: Value,
     attempts: Option<&crate::preempt::Attempts>,
     scope: &crate::overflow::PlacementScope,
@@ -3576,6 +3577,7 @@ pub fn public_run(
         "position": position,
     });
     result["max_runtime"] = json!(run.max_runtime);
+    result["placement_shape"] = json!(placement_shapes.get(&run.run_id));
     result["output_age_seconds"] = Value::Null;
     result["claim_identity"] = claims["identity"].clone();
     result["submitted_resources"] = claims["submitted"].clone();
@@ -3805,6 +3807,14 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             .chain(&recent_owned)
             .map(|run| run.run_id.as_str()),
     )?;
+    let placement_shapes = crate::overflow::shapes_for(
+        &connection,
+        all_active
+            .iter()
+            .chain(&all_queued)
+            .chain(&recent_owned)
+            .map(|run| run.run_id.as_str()),
+    )?;
     let active: Vec<_> = all_active
         .iter()
         .filter(|run| matches_snapshot_filter(run, filter, &placed))
@@ -3898,6 +3908,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             None,
             Vec::new(),
             &placed,
+            &placement_shapes,
             batch,
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
@@ -3941,6 +3952,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
                 &overflow_clock,
             )?,
             &placed,
+            &placement_shapes,
             batch,
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
@@ -3962,6 +3974,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             None,
             Vec::new(),
             &placed,
+            &placement_shapes,
             batch,
             attempts.get(&run.run_id),
             &scopes[&run.run_id],
@@ -4081,6 +4094,7 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
     };
     let live_placed = crate::overflow::live_placements(connection)?;
     let placed = crate::overflow::placements_for(connection, [run.run_id.as_str()])?;
+    let placement_shapes = crate::overflow::shapes_for(connection, [run.run_id.as_str()])?;
     let batch_followers = active_batch_followers(connection)?;
     let attempts = crate::preempt::attempts_of(connection, &run.run_id)?;
     let hold = crate::preempt::live(connection)?.hold(&queued);
@@ -4115,6 +4129,7 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
             &overflow_clock,
         )?,
         &placed,
+        &placement_shapes,
         batch,
         Some(&attempts),
         &crate::overflow::placement_scopes(connection, [run.run_id.as_str()])?[&run.run_id],
@@ -5375,7 +5390,8 @@ fn validate_placement_claims(
 ) -> Result<()> {
     let (allowed_runtimes, required_capabilities) =
         crate::overflow::parse_placement_constraints(environment)?;
-    let mut permitted_runtimes = Vec::new();
+    let mut allowed_candidates = Vec::new();
+    let mut satisfiable = false;
     if allowed_runtimes
         .as_ref()
         .is_none_or(|allowed| allowed.contains(crate::overflow::LOCAL_RUNTIME))
@@ -5388,10 +5404,14 @@ fn validate_placement_claims(
         } else {
             owner.local_runtime.clone()
         };
-        permitted_runtimes.push((local_runtime, resources.clone()));
+        if local_runtime.satisfies(resources, &required_capabilities) {
+            satisfiable = true;
+        }
+        allowed_candidates.push((local_runtime.placement_pool(), resources.clone()));
     }
-    // A pool whose whole daily budget is smaller than the claim's worst-case reservation
-    // can never place it, so it does not count as a runtime that may hold the claim.
+    // A pool whose whole daily budget is smaller than every eligible shape's worst-case
+    // reservation can never place the claim, so it does not count as a runtime that may
+    // hold it.
     let mut budget_refusals = Vec::new();
     if overflow_candidate(kind, environment) {
         for pool in &owner.overflow_pools {
@@ -5399,7 +5419,6 @@ fn validate_placement_claims(
                 .as_ref()
                 .is_none_or(|allowed| allowed.contains(&pool.name))
             {
-                let runtime = pool.runtime();
                 let pool_resources = crate::overflow_memory::envelope(
                     resources,
                     submitted,
@@ -5413,69 +5432,33 @@ fn validate_placement_claims(
                             .to_owned()
                     },
                 );
-                match crate::overflow::budget_never_covers(pool, &pool_resources) {
-                    Some(refusal) => {
-                        if runtime.satisfies(&pool_resources, &required_capabilities) {
-                            budget_refusals.push(refusal);
-                        }
+                let placement_pool = pool.placement_pool();
+                if placement_pool.satisfies(&pool_resources, &required_capabilities) {
+                    match crate::overflow::budget_never_covers_for(
+                        pool,
+                        &pool_resources,
+                        &required_capabilities,
+                    ) {
+                        Some(refusal) => budget_refusals.push(refusal),
+                        None => satisfiable = true,
                     }
-                    None => permitted_runtimes.push((runtime, pool_resources)),
                 }
+                allowed_candidates.push((placement_pool, pool_resources));
             }
         }
     }
-    if !permitted_runtimes
-        .iter()
-        .any(|(runtime, claim)| runtime.satisfies(claim, &required_capabilities))
-    {
+    if !satisfiable {
         if !budget_refusals.is_empty() {
             return Err(AppError::new(
                 "broker-resource-unavailable",
                 budget_refusals.join("; "),
             ));
         }
-        for name in resources.keys() {
-            let resource_fits_any = permitted_runtimes.iter().any(|(runtime, claim)| {
-                let units = &claim[name];
-                runtime.capacities.get(name).is_some_and(|cap| units <= cap)
-                    && runtime
-                        .max_claim
-                        .get(name)
-                        .is_none_or(|limit| units <= limit)
-            });
-            if !resource_fits_any {
-                return Err(AppError::new(
-                    "broker-resource-unavailable",
-                    format!("resource {name} exceeds the live broker capacity"),
-                ));
-            }
-        }
-        for capability in &required_capabilities {
-            let cap_fits_any = permitted_runtimes
-                .iter()
-                .any(|(runtime, _)| runtime.capabilities.contains(capability));
-            if !cap_fits_any {
-                if local_image && capability == crate::overflow::BWRAP_CAPABILITY {
-                    return Err(AppError::new(
-                        "broker-resource-unavailable",
-                        "capability bwrap is unavailable for --local-image on the local runtime (enable host opt-in with 'agc host install --enable-local-image-bwrap' or 'agc host upgrade --enable-local-image-bwrap')",
-                    ));
-                }
-                if local_image && capability == crate::overflow::USERNS_CAPABILITY {
-                    return Err(AppError::new(
-                        "broker-resource-unavailable",
-                        "capability userns is unavailable for --local-image on the local runtime (--local-image never exposes raw userns)",
-                    ));
-                }
-                return Err(AppError::new(
-                    "broker-resource-unavailable",
-                    format!("capability {capability} is unavailable on every allowed runtime"),
-                ));
-            }
-        }
-        return Err(AppError::new(
-            "broker-resource-unavailable",
-            "no single allowed runtime satisfies the requested resources and capabilities together",
+        return Err(crate::placement::diagnose_unsatisfiable(
+            &allowed_candidates,
+            resources,
+            &required_capabilities,
+            local_image,
         ));
     }
     Ok(())
@@ -6870,6 +6853,7 @@ pub fn coordinator_sets(name: &str) -> bool {
                 | "AGCOORD_RUN_KIND"
                 | "AGCOORD_STATE_DIR"
                 | "AGCOORD_BATCH_ATTRIBUTION_FILE"
+                | crate::placement::PLACEMENT_SHAPE_ENV
                 | LAND_GATE_ENVIRONMENT_ENV
                 | "TMPDIR"
                 | "TMP"
@@ -8001,7 +7985,7 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
         true,
     )?;
     let live = load_live_runs(&connection)?;
-    let placements = crate::overflow::live_placements(&connection)?;
+    let placements = crate::overflow::live_placement_records(&connection)?;
     let local_images: BTreeSet<String> = crate::local_image::load_many(
         &connection,
         live.iter()
@@ -8013,17 +7997,17 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
     let leader_local_image =
         !placements.contains_key(&leader.run_id) && local_images.contains(&leader.run_id);
     let target_runtime = match placements.get(&leader.run_id) {
-        Some(pool_name) => owner
+        Some(record) => owner
             .overflow_pools
             .iter()
-            .find(|pool| &pool.name == pool_name)
-            .map(Pool::runtime)
+            .find(|pool| pool.name == record.pool)
+            .map(|pool| pool.runtime_for_shape(record.shape.as_deref()))
             .ok_or_else(|| {
                 AppError::new(
                     "broker-row-invalid",
                     format!(
-                        "running land leader {} is placed on unknown pool {pool_name}",
-                        leader.run_id
+                        "running land leader {} is placed on unknown pool {}",
+                        leader.run_id, record.pool
                     ),
                 )
             })?,

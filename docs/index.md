@@ -40,6 +40,9 @@ Canonical contracts, schemas, and architecture. Guides link here for exact rules
 - [Adaptive land batching](adaptive_land_batching.md) — group-testing objective, golden-ratio
   doubling curve, recency-weighted Laplace failure-rate estimator, worked scenarios, and model
   limits.
+- [Constrained-placement CSP](placement_csp.md) — unified quota-bucket and execution-shape
+  formulation, Filter/Score selection, discrete vs. continuous packing, worked scenarios, and
+  model limits.
 - [Maintenance command reference](reference.md) — drain, cancel, image, and upgrade options.
 - [Native broker architecture](native_broker.md) — executable scope, trust model, durable
   protocol, worker boundary, and compatibility.
@@ -88,6 +91,7 @@ troubleshooting
 
 coordinator
 adaptive_land_batching
+placement_csp
 reference
 native_broker
 native_host

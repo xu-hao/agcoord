@@ -9,6 +9,7 @@ mod local_image;
 mod overflow;
 mod overflow_memory;
 mod overflow_memory_code;
+mod placement;
 mod platform;
 mod preempt;
 mod project_quota;

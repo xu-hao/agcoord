@@ -24291,3 +24291,462 @@ fn a_land_does_not_pass_one_that_waits_for_more_than_its_worktree() {
     wait_status(&state, "land-a", "passed");
     assert!(broker.terminate().success());
 }
+
+#[test]
+fn csp_placement_selects_cheapest_discrete_shape_omits_shared_ram_and_falls_back_across_families() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let temporary = TestDirectory::new("csp-discrete-shapes");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let records = temporary.path().join("records");
+    fs::create_dir(&records).unwrap();
+    let executor = temporary.path().join("shape-executor");
+    fs::write(
+        &executor,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s:%s\\n' \"$AGCOORD_OVERFLOW_POOL\" \"$AGCOORD_PLACEMENT_SHAPE\" \
+             >'{records}'/\"$AGCOORD_RUN_ID\"\n\
+             while [ \"$1\" != -- ]; do shift; done\n\
+             shift\n\
+             exec \"$@\"\n",
+            records = records.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "batch",
+            "capacities": {
+                "cpu": 24,
+                "jobs": 4,
+                "family:c3d:cpu": 16,
+                "family:n2d:cpu": 16,
+            },
+            "shapes": [
+                {
+                    "name": "c3d-highcpu-8",
+                    "supply": {"cpu": 8, "memory": 16 * GIB},
+                    "consume": {"cpu": 8, "jobs": 1, "family:c3d:cpu": 8},
+                    "cost": 6.0,
+                },
+                {
+                    "name": "c3d-highcpu-16",
+                    "supply": {"cpu": 16, "memory": 32 * GIB},
+                    "consume": {"cpu": 16, "jobs": 1, "family:c3d:cpu": 16},
+                    "cost": 12.0,
+                },
+                {
+                    "name": "c3d-standard-8",
+                    "supply": {"cpu": 8, "memory": 32 * GIB},
+                    "consume": {"cpu": 8, "jobs": 1, "family:c3d:cpu": 8},
+                    "cost": 8.0,
+                },
+                {
+                    "name": "n2d-standard-8",
+                    "supply": {"cpu": 8, "memory": 32 * GIB},
+                    "consume": {"cpu": 8, "jobs": 1, "family:n2d:cpu": 8},
+                    "cost": 8.5,
+                },
+            ],
+            "executor": [executor.to_str().unwrap()],
+            "wait_threshold": 0,
+            "max_runtime": 3600,
+        }),
+    );
+
+    let path = |name: &str| temporary.path().join(name);
+    let _releases = ReleaseFiles(vec![path("rel-1"), path("rel-2"), path("rel-3")]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 2), ("cpu", 2)]);
+
+    // 1. 8 CPU / 24 GiB skips `c3d-highcpu-8` (16 GiB) and picks `c3d-standard-8` (cost 8.0)
+    //    over `n2d-standard-8` (cost 8.5) and `c3d-highcpu-16` (cost 12.0).
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-csp-1",
+            kind: "check",
+            repository: "repo-1",
+            checkout: &checkout,
+            command: blocking_command(&path("ent-1"), &path("rel-1"), None),
+            gate_run_id: None,
+        },
+        &[("cpu", 8), ("memory", 24 * GIB)],
+    );
+    wait_for(|| path("ent-1").exists());
+    assert_eq!(
+        fs::read_to_string(records.join("check-csp-1")).unwrap(),
+        "batch:c3d-standard-8\n"
+    );
+    let row1 = status(&state, "check-csp-1");
+    assert_eq!(row1["pool"], "batch");
+    assert_eq!(row1["placement_shape"], "c3d-standard-8");
+    let snap1 = snapshot(&state).unwrap();
+    assert_eq!(snap1["active"][0]["placement_shape"], "c3d-standard-8");
+    assert_eq!(
+        snap1["overflow_pools"][0]["allocations"],
+        json!({
+            "cpu": 8,
+            "family:c3d:cpu": 8,
+            "family:n2d:cpu": 0,
+            "jobs": 1,
+        })
+    );
+
+    // 2. 5 CPU / 24 GiB runs concurrently (no fake shared RAM cap across independent VMs)
+    //    and deducts the shape's full 8 vCPUs from `cpu` and `family:c3d:cpu`.
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-csp-2",
+            kind: "check",
+            repository: "repo-2",
+            checkout: &checkout,
+            command: blocking_command(&path("ent-2"), &path("rel-2"), None),
+            gate_run_id: None,
+        },
+        &[("cpu", 5), ("memory", 24 * GIB)],
+    );
+    wait_for(|| path("ent-2").exists());
+    assert_eq!(
+        fs::read_to_string(records.join("check-csp-2")).unwrap(),
+        "batch:c3d-standard-8\n"
+    );
+    assert_eq!(
+        snapshot(&state).unwrap()["overflow_pools"][0]["allocations"],
+        json!({
+            "cpu": 16,
+            "family:c3d:cpu": 16,
+            "family:n2d:cpu": 0,
+            "jobs": 2,
+        })
+    );
+
+    // 3. With `family:c3d:cpu` full (16/16), a third 8 CPU / 24 GiB job falls back to
+    //    `n2d-standard-8` (`family:n2d:cpu`).
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-csp-3",
+            kind: "check",
+            repository: "repo-3",
+            checkout: &checkout,
+            command: blocking_command(&path("ent-3"), &path("rel-3"), None),
+            gate_run_id: None,
+        },
+        &[("cpu", 8), ("memory", 24 * GIB)],
+    );
+    wait_for(|| path("ent-3").exists());
+    assert_eq!(
+        fs::read_to_string(records.join("check-csp-3")).unwrap(),
+        "batch:n2d-standard-8\n"
+    );
+    assert_eq!(
+        status(&state, "check-csp-3")["placement_shape"],
+        "n2d-standard-8"
+    );
+    assert_eq!(
+        snapshot(&state).unwrap()["overflow_pools"][0]["allocations"],
+        json!({
+            "cpu": 24,
+            "family:c3d:cpu": 16,
+            "family:n2d:cpu": 8,
+            "jobs": 3,
+        })
+    );
+
+    for rel in ["rel-1", "rel-2", "rel-3"] {
+        fs::write(path(rel), "go").unwrap();
+    }
+    for id in ["check-csp-1", "check-csp-2", "check-csp-3"] {
+        wait_status(&state, id, "passed");
+    }
+    let final_snap = snapshot(&state).unwrap();
+    assert_eq!(
+        final_snap["overflow_pools"][0]["allocations"],
+        json!({
+            "cpu": 0,
+            "family:c3d:cpu": 0,
+            "family:n2d:cpu": 0,
+            "jobs": 0,
+        })
+    );
+    assert_eq!(
+        status(&state, "check-csp-3")["placement_shape"],
+        "n2d-standard-8"
+    );
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn csp_placement_charges_provisioned_shape_vcpus_against_budget_and_refuses_unsatisfiable_claims() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let temporary = TestDirectory::new("csp-budget-and-refusal");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let go = temporary.path().join("go");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_reporting_executor(temporary.path(), &go, &attempts);
+
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "budgeted-batch",
+            "capacities": {
+                "cpu": 16,
+                "jobs": 4,
+                "family:c3d:cpu": 16,
+            },
+            "shapes": [
+                {
+                    "name": "c3d-standard-8",
+                    "supply": {"cpu": 8, "memory": 32 * GIB},
+                    "consume": {"cpu": 8, "jobs": 1, "family:c3d:cpu": 8},
+                    "cost": 8.0,
+                },
+                {
+                    "name": "c3d-standard-16",
+                    "supply": {"cpu": 16, "memory": 64 * GIB},
+                    "consume": {"cpu": 16, "jobs": 1, "family:c3d:cpu": 16},
+                    "cost": 16.0,
+                },
+            ],
+            "executor": [executor.to_str().unwrap()],
+            "wait_threshold": 0,
+            "max_start_wait": 900,
+            "max_runtime": 3600,
+            "budget": {"cpu_hours_per_day": 15.0},
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let _releases = ReleaseFiles(vec![
+        temporary.path().join("rel-first"),
+        temporary.path().join("rel-second"),
+    ]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 2), ("cpu", 1)]);
+
+    // 1. Statically unsatisfiable memory (> 64 GiB) is refused immediately.
+    let too_much_ram = submit_in_worktree(
+        &state,
+        &Submission {
+            run_id: "check-unsat-ram",
+            kind: "check",
+            repository: "repo-u1",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+        &[("cpu", 4), ("memory", 128 * GIB)],
+        &[("_AGCOORD_OVERFLOW", "1")],
+        None,
+    );
+    assert!(!too_much_ram.status.success());
+    let ram_err = String::from_utf8_lossy(&too_much_ram.stderr);
+    assert!(ram_err.contains("broker-resource-unavailable"), "{ram_err}");
+    assert!(ram_err.contains("memory="), "{ram_err}");
+
+    // 2. 12 CPU / 48 GiB rounds up to `c3d-standard-16` (16 vCPUs * 4500 s = 20 CPU-h > 15 CPU-h),
+    //    even though naive raw-claim `12 * 1.25 = 15.0` CPU-h would have fitted!
+    let upsized_over_budget = submit_in_worktree(
+        &state,
+        &Submission {
+            run_id: "check-unsat-budget",
+            kind: "check",
+            repository: "repo-u2",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+        &[("cpu", 12), ("memory", 48 * GIB)],
+        &[("_AGCOORD_OVERFLOW", "1")],
+        None,
+    );
+    assert!(!upsized_over_budget.status.success());
+    let budget_err = String::from_utf8_lossy(&upsized_over_budget.stderr);
+    assert!(
+        budget_err.contains("broker-resource-unavailable"),
+        "{budget_err}"
+    );
+    assert!(budget_err.contains("c3d-standard-16"), "{budget_err}");
+    assert!(budget_err.contains("20 CPU-hours"), "{budget_err}");
+
+    // 3. A 5-CPU / 24-GiB claim places on `c3d-standard-8` and reserves 8 * (900 + 3600) =
+    //    36,000 CPU-s (10.0 CPU-h), NOT 5 * 4500 = 22,500 CPU-s (6.25 CPU-h).
+    let ent_first = temporary.path().join("ent-first");
+    let rel_first = temporary.path().join("rel-first");
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-first",
+            kind: "check",
+            repository: "repo-b1",
+            checkout: &checkout,
+            command: blocking_command(&ent_first, &rel_first, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 5), ("memory", 24 * GIB)],
+    );
+    wait_for(|| line_count(&attempts) == 1);
+    let snap_placed = snapshot(&state).unwrap();
+    let reserved_hours = snap_placed["overflow_pools"][0]["budget"]["reserved_cpu_hours"]
+        .as_f64()
+        .unwrap();
+    assert!((reserved_hours - 10.0).abs() < 1e-6, "{reserved_hours}");
+
+    // Because 10.0 of 15.0 CPU-h are reserved, a second 5-CPU / 24-GiB job (needing another 10.0)
+    // waits on `budget:budgeted-batch` (whereas naive 6.25 + 6.25 = 12.5 <= 15.0 would have placed it!).
+    let ent_second = temporary.path().join("ent-second");
+    let rel_second = temporary.path().join("rel-second");
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-second",
+            kind: "check",
+            repository: "repo-b2",
+            checkout: &checkout,
+            command: blocking_command(&ent_second, &rel_second, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 5), ("memory", 24 * GIB)],
+    );
+    complete_a_broker_pass(&state, &checkout, "budget-hold");
+    let second_queued = status(&state, "check-second");
+    assert_eq!(second_queued["status"], "queued");
+    assert!(
+        second_queued["blocked_by"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("budget:budgeted-batch")),
+        "{second_queued}"
+    );
+
+    // Report `running` at +120 s: reservation lowers using 8 provisioned vCPUs.
+    set_overflow_clock(&state, 120);
+    fs::write(&go, "go").unwrap();
+    wait_for(|| ent_first.exists());
+    let stages = status(&state, "check-first")["overflow_stages"].clone();
+    let started_after = seconds_between(
+        stages["placed"].as_str().unwrap(),
+        stages["running"].as_str().unwrap(),
+    );
+    let lowered_seconds = snapshot(&state).unwrap()["overflow_pools"][0]["budget"]["used_cpu_hours"]
+        .as_f64()
+        .unwrap() * 3600.0;
+    assert!(
+        (8.0 * (started_after + 3600.0) - 0.1..=8.0 * (started_after + 1.0 + 3600.0) + 0.1)
+            .contains(&lowered_seconds),
+        "{lowered_seconds} vs started_after={started_after}"
+    );
+
+    // Settle `check-first` at +1800 s: charges 8 * (~1801 s) = ~4.0 CPU-h, leaving ~11.0 CPU-h,
+    // which immediately unblocks and places `check-second` (10.0 CPU-h reservation)!
+    set_overflow_clock(&state, 1800);
+    fs::write(&rel_first, "go").unwrap();
+    wait_status(&state, "check-first", "passed");
+    wait_for(|| ent_second.exists());
+    assert_eq!(
+        status(&state, "check-second")["placement_shape"],
+        "c3d-standard-8"
+    );
+    fs::write(&rel_second, "go").unwrap();
+    wait_status(&state, "check-second", "passed");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn omitted_shapes_pass_host_placement_shape_and_strip_forged_caller_shape_on_local() {
+    let temporary = TestDirectory::new("csp-host-compat");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let overflow_record = temporary.path().join("overflow-shape.txt");
+    let local_record = temporary.path().join("local-shape.txt");
+    let executor = temporary.path().join("compat-executor");
+    fs::write(
+        &executor,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s' \"$AGCOORD_PLACEMENT_SHAPE\" >'{record}'\n\
+             while [ \"$1\" != -- ]; do shift; done\n\
+             shift\n\
+             exec \"$@\"\n",
+            record = overflow_record.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "legacy-ssh",
+            "capacities": {"jobs": 2, "cpu": 8},
+            "max_claim": {"cpu": 4},
+            "executor": [executor.to_str().unwrap()],
+            "wait_threshold": 0,
+            "max_runtime": 600,
+        }),
+    );
+    let mut broker = RunningBroker::start(&state, &[("jobs", 2), ("cpu", 2)]);
+
+    // Local run strips caller-supplied AGCOORD_PLACEMENT_SHAPE and keeps placement_shape null.
+    assert_submitted(
+        &Submission {
+            run_id: "check-local-forged",
+            kind: "check",
+            repository: "repo-loc",
+            checkout: &checkout,
+            command: vec![],
+            gate_run_id: None,
+        },
+        submit_in_worktree(
+            &state,
+            &Submission {
+                run_id: "check-local-forged",
+                kind: "check",
+                repository: "repo-loc",
+                checkout: &checkout,
+                command: vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    format!(
+                        "printf '%s' \"${{AGCOORD_PLACEMENT_SHAPE:-unset}}\" >'{}'",
+                        local_record.display()
+                    ),
+                ],
+                gate_run_id: None,
+            },
+            &[("cpu", 1)],
+            &[("AGCOORD_PLACEMENT_SHAPE", "forged-shape")],
+            None,
+        ),
+    );
+    let local_done = wait_status(&state, "check-local-forged", "passed");
+    assert_eq!(local_done["pool"], Value::Null);
+    assert_eq!(local_done["placement_shape"], Value::Null);
+    assert_eq!(fs::read_to_string(&local_record).unwrap(), "unset");
+
+    // Legacy pool without `shapes` synthesizes `"host"`, sets AGCOORD_PLACEMENT_SHAPE=host,
+    // and exposes `"placement_shape": "host"`.
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-legacy-host",
+            kind: "check",
+            repository: "repo-ov",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+        &[("cpu", 4)],
+    );
+    let ov_done = wait_status(&state, "check-legacy-host", "passed");
+    assert_eq!(ov_done["pool"], "legacy-ssh");
+    assert_eq!(ov_done["placement_shape"], "host");
+    assert_eq!(fs::read_to_string(&overflow_record).unwrap(), "host");
+    assert!(broker.terminate().success());
+}
