@@ -5,6 +5,16 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.22.0 — 2026-12-27
+
+- **Upgrade:** crossing from 0.21.x to 0.22.0 crosses a release line, so upgrade the Python
+  client and the host's broker together: a 0.21 client refuses a 0.22.0 broker, and a 0.22.0
+  client refuses a 0.21 broker. Drain the running 0.21 broker with the installed 0.21 client
+  (`agc drain`) until `drained`, upgrade the Python client to `agcoord==0.22.0`, then run
+  `agc host upgrade --download`, which keeps the host's nested Bubblewrap setting. Existing
+  spools upgrade in place when the 0.22.0 broker first starts. See
+  [upgrading across release lines](docs/native_host.md#upgrading-across-release-lines).
+
 - Fixed: local-image `bwrap` land batching (`claim-batch`) and `agc land --reuse-full`
   (`reuse-gate` and `batch-reuse-gate`) no longer read capability and placement constraints
   from `runs.environment_json` after the broker scrubs `environment_json` to `'{}'` when a run
