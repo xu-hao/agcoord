@@ -20,6 +20,19 @@ versioning; dates use ISO 8601.
   and [constrained-placement CSP](docs/placement_csp.md).
   #706 — Wire GCP Batch executor and config helper to broker-selected discrete VM shapes.
 
+- Fixed: concurrent read-only broker commands (`status`, `inspect`, `snapshot`, `wait`, and
+  `drain-status`, as well as `agc list`, `agc show`, and `agc log`) no longer fail transiently with
+  `broker-owner-metadata-invalid` (`owner lock record has no live process; retry ownership
+  inspection`) when probing an unowned spool at the same time or across an owner startup,
+  replacement, or exit handoff. Read-only ownership probes now take a shared non-blocking `flock`
+  on `broker.lock` so readers never masquerade as exclusive owners to one another, retry the
+  bounded 250-millisecond window between exclusive lock acquisition or teardown and atomic
+  `broker.owner` publication before failing closed, and re-run client preflight inspection within
+  the connection timeout if a replacement owner starts mid-read. See
+  [Process topology](docs/native_broker.md#process-topology) and
+  [Startup ownership wait](docs/native_host.md#startup-ownership-wait).
+  #684 — Concurrent reader test flakes on transient `broker-owner-metadata-invalid`.
+
 - Added: unify local and overflow scheduling under one provider-neutral constrained-placement
   model (`native/agcoord-broker/src/placement.rs`). Each `overflow_pools` entry in `config.json`
   may now declare arbitrary named quota buckets in `capacities` (such as `family:c3d:cpu`) and

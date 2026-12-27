@@ -60,10 +60,14 @@ Ordinary commands and inspection refuse startup with `broker-starting`; clients 
 it explicitly request the starting identity (`inspect --include-starting`) and validate it
 before retrying. See the [host startup ownership wait](native_host.md#startup-ownership-wait).
 
-Native startup retries acquisition for at most 250 milliseconds so a short ownership probe
-cannot make the selected broker abandon startup. A lock held through that bounded interval is
-still a live-owner conflict and returns `broker-already-owned`; the retry never permits two
-owners or weakens the exclusive lock.
+Native startup and maintenance lock acquisition retry `LOCK_EX` for at most 250 milliseconds so
+a short ownership probe cannot make the selected broker abandon startup. A lock held through that
+bounded interval is still a live-owner conflict and returns `broker-already-owned`; the retry
+never permits two owners or weakens the exclusive lock. Ownership probes use a non-blocking
+shared `flock` (`LOCK_SH | LOCK_NB`) so concurrent read-only commands never block or masquerade
+as exclusive owners to one another, and retry the bounded 250-millisecond handoff window between
+an exclusive lock transition and atomic `broker.owner` publication before failing closed with
+`broker-owner-metadata-invalid`.
 
 ### Why the durable spool remains the client protocol, and the optional owner socket
 
