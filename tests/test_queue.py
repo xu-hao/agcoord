@@ -64,6 +64,8 @@ ROW_KEYS = {
     "resource_contract",
     "resource_receipt",
     "blocked_by",
+    "blocked_by_options",
+    "reservation",
     "allowed_runtimes",
     "required_capabilities",
     "pool",

@@ -1078,6 +1078,7 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
         "land_max_batch_size",
         "stop_grace",
         "preempt_after",
+        "reserve_after",
         "max_runtime",
         "native_broker",
         "overflow_pools",
@@ -1227,16 +1228,10 @@ fn database_timeout(paths: &Paths) -> Result<Duration> {
             "stop_grace must be a finite number of seconds from 0 to 2147483.647",
         ));
     }
-    if let Some(value) = object.get("preempt_after")
-        && value
-            .as_f64()
-            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0 && *seconds <= 2_147_483.647)
-            .is_none()
-    {
-        return Err(AppError::new(
-            "broker-config-invalid",
-            "preempt_after must be a finite number of seconds from 0 to 2147483.647",
-        ));
+    for name in ["preempt_after", "reserve_after"] {
+        if let Some(value) = object.get(name) {
+            parse_wait_seconds(name, value)?;
+        }
     }
     crate::runtime_limit::parse_defaults(object.get(crate::runtime_limit::COLUMN))?;
     crate::overflow::parse_capabilities_field(object.get("capabilities"), "broker configuration")?;
@@ -1344,7 +1339,29 @@ pub fn configured_stop_grace(paths: &Paths) -> Result<Duration> {
 /// it last entered the queue, before it may preempt later checks. Defaults to 300 seconds,
 /// independent of overflow pool `wait_threshold`.
 pub fn configured_preempt_after(paths: &Paths) -> Result<Duration> {
-    let default = crate::preempt::default_after();
+    configured_wait(paths, "preempt_after", crate::preempt::default_after())
+}
+
+/// How long a queued row that may overflow waits, counted from when it last entered the
+/// queue, before it may reserve capacity in one pool.  Defaults to 900 seconds.
+pub fn configured_reserve_after(paths: &Paths) -> Result<Duration> {
+    configured_wait(paths, "reserve_after", crate::reservation::DEFAULT_AFTER)
+}
+
+fn parse_wait_seconds(name: &str, value: &Value) -> Result<Duration> {
+    value
+        .as_f64()
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0 && *seconds <= 2_147_483.647)
+        .map(Duration::from_secs_f64)
+        .ok_or_else(|| {
+            AppError::new(
+                "broker-config-invalid",
+                format!("{name} must be a finite number of seconds from 0 to 2147483.647"),
+            )
+        })
+}
+
+fn configured_wait(paths: &Paths, name: &str, default: Duration) -> Result<Duration> {
     let path = paths.state_dir.join("config.json");
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -1362,19 +1379,9 @@ pub fn configured_preempt_after(paths: &Paths) -> Result<Duration> {
             "broker configuration is not valid JSON",
         )
     })?;
-    let Some(value) = document.get("preempt_after") else {
-        return Ok(default);
-    };
-    let seconds = value
-        .as_f64()
-        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0 && *seconds <= 2_147_483.647)
-        .ok_or_else(|| {
-            AppError::new(
-                "broker-config-invalid",
-                "preempt_after must be a finite number of seconds from 0 to 2147483.647",
-            )
-        })?;
-    Ok(Duration::from_secs_f64(seconds))
+    document
+        .get(name)
+        .map_or(Ok(default), |value| parse_wait_seconds(name, value))
 }
 
 /// How long a passed `full` receipt may authorize a land gate; zero disables reuse.
@@ -2841,6 +2848,8 @@ pub struct LiveSchedulerState {
     pub preemption: crate::preempt::Live,
     /// What the preemption that is still stopping its victims holds back.
     pub hold: Option<crate::preempt::Hold>,
+    /// The overflow capacity the previous pass reserved for a row that is still queued.
+    pub reservation: Option<crate::reservation::Reservation>,
     /// Whether a guarded recovery limits which queued rows may start.
     pub recovery: bool,
 }
@@ -3049,6 +3058,7 @@ pub fn load_live_scheduler_state(connection: &Connection) -> Result<LiveSchedule
         )?;
         let preemption = crate::preempt::live(connection)?;
         let hold = preemption.hold(&queued);
+        let reservation = crate::reservation::load(connection, &queued)?;
         Ok(LiveSchedulerState {
             active,
             queued,
@@ -3058,6 +3068,7 @@ pub fn load_live_scheduler_state(connection: &Connection) -> Result<LiveSchedule
             local_images,
             preemption,
             hold,
+            reservation,
             recovery,
         })
     })();
@@ -3164,9 +3175,9 @@ pub(crate) fn overflow_constraints(
     crate::overflow::parse_placement_constraints(&run.environment).ok()
 }
 
-/// `backoff:<pool>` and `budget:<pool>` for each pool that has room for this row now but
-/// keeps it out due to an active capacity backoff or its remaining daily budget, given the
-/// row's local blockers.
+/// `backoff:<pool>`, `budget:<pool>`, and `reservation:<pool>:<run>` for each pool that has
+/// room for this row now but keeps it out due to an active capacity backoff, its remaining
+/// daily budget, or what it reserves for a row ahead, given the row's local blockers.
 #[allow(clippy::too_many_arguments)]
 pub fn overflow_blockers(
     connection: &Connection,
@@ -3177,6 +3188,7 @@ pub fn overflow_blockers(
     placed: &BTreeMap<String, String>,
     excluded: &BTreeSet<String>,
     now: &str,
+    reservation: Option<&crate::reservation::Reservation>,
 ) -> Result<Vec<String>> {
     let Some((allowed_runtimes, required_capabilities)) = overflow_constraints(run, local_reasons)
     else {
@@ -3186,6 +3198,7 @@ pub fn overflow_blockers(
     let mut reasons = Vec::new();
     for pool in pools {
         let resources = crate::overflow_memory::for_pool(connection, run, pool)?;
+        let reservation = reservation.filter(|reservation| reservation.restricts(run, pool));
         match crate::overflow::pool_offer(
             connection,
             pool,
@@ -3197,6 +3210,7 @@ pub fn overflow_blockers(
             active,
             placed,
             now,
+            reservation,
         )? {
             crate::overflow::PoolOffer::Excluded => {
                 reasons.push(format!("excluded-pool:{}", pool.name))
@@ -3207,15 +3221,114 @@ pub fn overflow_blockers(
             crate::overflow::PoolOffer::BudgetShort => {
                 reasons.push(format!("budget:{}", pool.name))
             }
+            crate::overflow::PoolOffer::Reserved => {
+                if let Some(reservation) = reservation {
+                    reasons.push(format!("reservation:{}:{}", pool.name, reservation.run_id));
+                }
+            }
             crate::overflow::PoolOffer::Unavailable | crate::overflow::PoolOffer::Places => {}
         }
     }
     Ok(reasons)
 }
 
+/// What a queued row reports about its wait.
+struct Waiting {
+    blocked_by: Vec<String>,
+    options: Vec<Value>,
+    reservation: Value,
+}
+
+impl Waiting {
+    fn record(self, row: &mut Value) {
+        row["blocked_by_options"] = json!(self.options);
+        row["reservation"] = self.reservation;
+    }
+}
+
+/// The ways a queued row could start, an OR of ANDs: one entry for each runtime that could
+/// ever run it, naming the closest shape there and everything that must clear first.  The
+/// row may start as soon as one entry misses nothing.  A repository or gate-tree blocker
+/// holds everywhere, so every entry repeats it.
+#[allow(clippy::too_many_arguments)]
+fn blocked_options(
+    connection: &Connection,
+    run: &RunRecord,
+    local_reasons: &[String],
+    local_runtime: &crate::overflow::Runtime,
+    local_images: &LocalImageState,
+    pools: &[Pool],
+    pool_states: &BTreeMap<String, crate::overflow::PoolState>,
+    excluded: &BTreeSet<String>,
+    reservation: Option<&crate::reservation::Reservation>,
+) -> Result<Vec<Value>> {
+    let Ok((allowed_runtimes, required_capabilities)) =
+        crate::overflow::parse_placement_constraints(&run.environment)
+    else {
+        return Ok(Vec::new());
+    };
+    let allowed = |name: &str| {
+        allowed_runtimes
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(name))
+    };
+    let option = |pool: &str, shape: &str, missing: Vec<String>| json!({"pool": pool, "shape": shape, "missing": missing});
+    let mut options = Vec::new();
+    let local_capabilities = if local_images.is_local_image(&run.run_id) {
+        &local_images.capabilities
+    } else {
+        &local_runtime.capabilities
+    };
+    if allowed(crate::overflow::LOCAL_RUNTIME)
+        && local_runtime.satisfies(&run.resources, &BTreeSet::new())
+        && required_capabilities.is_subset(local_capabilities)
+    {
+        options.push(option(
+            crate::overflow::LOCAL_RUNTIME,
+            crate::placement::HOST_SHAPE,
+            local_reasons
+                .iter()
+                .map(|reason| {
+                    reason
+                        .strip_prefix("resource:")
+                        .unwrap_or(reason)
+                        .to_owned()
+                })
+                .collect(),
+        ));
+    }
+    if pools.is_empty() || !overflow_candidate(&run.kind, &run.environment) {
+        return Ok(options);
+    }
+    let lane: Vec<String> = local_reasons
+        .iter()
+        .filter(|reason| reason.starts_with("repository:") || reason.starts_with("gate-tree:"))
+        .cloned()
+        .collect();
+    let waited = crate::overflow::waited(connection, &run.created_at)?;
+    for pool in pools {
+        if !allowed(&pool.name) || excluded.contains(&pool.name) {
+            continue;
+        }
+        let resources = crate::overflow_memory::for_pool(connection, run, pool)?;
+        if let Some((shape, missing)) = pool_states[&pool.name].closest_shape(
+            pool,
+            &resources,
+            &required_capabilities,
+            waited,
+            reservation.filter(|reservation| reservation.restricts(run, pool)),
+        ) {
+            let missing = lane.iter().cloned().chain(missing).collect();
+            options.push(option(&pool.name, &shape.name, missing));
+        }
+    }
+    Ok(options)
+}
+
 /// Everything that keeps a queued row from starting now, here or in a pool: its local
-/// blockers and, when it may overflow, each pool whose capacity backoff or remaining daily
-/// budget keeps it from being placed there.
+/// blockers and, when it may overflow, each pool whose capacity backoff, remaining daily
+/// budget, or reservation for an earlier row keeps it from being placed there; and the same
+/// wait as one option for each runtime.
 #[allow(clippy::too_many_arguments)]
 fn reported_blockers(
     connection: &Connection,
@@ -3231,7 +3344,9 @@ fn reported_blockers(
     hold: Option<&crate::preempt::Hold>,
     exclusions: &BTreeMap<String, BTreeSet<String>>,
     now: &str,
-) -> Result<Vec<String>> {
+    pool_states: &BTreeMap<String, crate::overflow::PoolState>,
+    reservation: Option<&crate::reservation::Reservation>,
+) -> Result<Waiting> {
     let mut reasons = local_blockers(
         run,
         active,
@@ -3244,6 +3359,18 @@ fn reported_blockers(
         hold,
     );
     let none = BTreeSet::new();
+    let excluded = exclusions.get(&run.run_id).unwrap_or(&none);
+    let options = blocked_options(
+        connection,
+        run,
+        &reasons,
+        local_runtime,
+        local_images,
+        pools,
+        pool_states,
+        excluded,
+        reservation,
+    )?;
     let overflow = overflow_blockers(
         connection,
         run,
@@ -3251,11 +3378,18 @@ fn reported_blockers(
         pools,
         active,
         placed,
-        exclusions.get(&run.run_id).unwrap_or(&none),
+        excluded,
         now,
+        reservation,
     )?;
     reasons.extend(overflow);
-    Ok(reasons)
+    Ok(Waiting {
+        blocked_by: reasons,
+        options,
+        reservation: reservation
+            .filter(|reservation| reservation.run_id == run.run_id)
+            .map_or(Value::Null, crate::reservation::Reservation::public),
+    })
 }
 
 /// Everything that keeps a queued row from starting on this machine right now, against local
@@ -3584,6 +3718,8 @@ pub fn public_run(
         "log_bytes": log_bytes(paths, &run.run_id),
         "position": position,
     });
+    result["blocked_by_options"] = json!([]);
+    result["reservation"] = Value::Null;
     result["max_runtime"] = json!(run.max_runtime);
     result["placement_shape"] = json!(placement_shapes.get(&run.run_id));
     result["output_age_seconds"] = Value::Null;
@@ -3937,28 +4073,38 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
     }
     let local_used = local_allocations(&all_active, &live_placed, &batch_followers);
     let exclusions = crate::overflow::exclusions(&connection)?;
+    let pool_states = crate::overflow::PoolState::load_all(
+        &connection,
+        &overflow_pools,
+        &all_active,
+        &overflow_clock,
+    )?;
+    let reservation = crate::reservation::load(&connection, &all_queued)?;
     let mut queued_public = Vec::with_capacity(queued.len());
     for (index, run) in queued.iter().enumerate() {
         let batch = batch_for_run_cached(&connection, run, &mut batch_cache)?;
+        let mut waiting = reported_blockers(
+            &connection,
+            run,
+            &all_active,
+            &all_queued,
+            &local_runtime,
+            &overflow_pools,
+            &local_used,
+            &live_placed,
+            &batch_followers,
+            &local_images,
+            hold.as_ref(),
+            &exclusions,
+            &overflow_clock,
+            &pool_states,
+            reservation.as_ref(),
+        )?;
         let mut row = public_run(
             paths,
             run,
             Some(index + 1),
-            reported_blockers(
-                &connection,
-                run,
-                &all_active,
-                &all_queued,
-                &local_runtime,
-                &overflow_pools,
-                &local_used,
-                &live_placed,
-                &batch_followers,
-                &local_images,
-                hold.as_ref(),
-                &exclusions,
-                &overflow_clock,
-            )?,
+            std::mem::take(&mut waiting.blocked_by),
             &placed,
             &placement_shapes,
             batch,
@@ -3967,6 +4113,7 @@ pub fn snapshot(paths: &Paths, filter: &SnapshotFilter) -> Result<Value> {
             crate::claims::decision(&connection, run)?,
             local_images.records.get(&run.run_id),
         );
+        waiting.record(&mut row);
         row["memory_learning"] =
             crate::overflow_memory::row_state(&connection, &row, &overflow_pools)?;
         row["overflow_stages"] = crate::overflow::stages_of(&connection, run)?;
@@ -4117,25 +4264,35 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
             .chain(std::iter::once(run.run_id.as_str())),
     )?
     .with_capabilities(local_image_capabilities);
+    let pool_states = crate::overflow::PoolState::load_all(
+        connection,
+        &overflow_pools,
+        &active,
+        &overflow_clock,
+    )?;
+    let reservation = crate::reservation::load(connection, &queued)?;
+    let mut waiting = reported_blockers(
+        connection,
+        &run,
+        &active,
+        &queued,
+        &local_runtime,
+        &overflow_pools,
+        &local_allocations(&active, &live_placed, &batch_followers),
+        &live_placed,
+        &batch_followers,
+        &local_images,
+        hold.as_ref(),
+        &crate::overflow::exclusions(connection)?,
+        &overflow_clock,
+        &pool_states,
+        reservation.as_ref(),
+    )?;
     let mut result = public_run(
         paths,
         &run,
         position,
-        reported_blockers(
-            connection,
-            &run,
-            &active,
-            &queued,
-            &local_runtime,
-            &overflow_pools,
-            &local_allocations(&active, &live_placed, &batch_followers),
-            &live_placed,
-            &batch_followers,
-            &local_images,
-            hold.as_ref(),
-            &crate::overflow::exclusions(connection)?,
-            &overflow_clock,
-        )?,
+        std::mem::take(&mut waiting.blocked_by),
         &placed,
         &placement_shapes,
         batch,
@@ -4144,6 +4301,9 @@ fn status_in_transaction(paths: &Paths, connection: &Connection, run_id: &str) -
         crate::claims::decision(connection, &run)?,
         local_images.records.get(&run.run_id),
     );
+    if run.status == "queued" {
+        waiting.record(&mut result);
+    }
     result["memory_learning"] =
         crate::overflow_memory::row_state(connection, &result, &overflow_pools)?;
     result["not_batched"] = batch_wait::reason(connection, &run)?;

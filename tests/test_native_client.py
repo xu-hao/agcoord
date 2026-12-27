@@ -141,6 +141,13 @@ def test_native_broker_configuration_is_strict_and_defaults_to_host_package():
         with pytest.raises(BrokerConfigError, match="preempt_after"):
             parse_broker_config(json.dumps({"preempt_after": invalid}))
 
+    assert parse_broker_config(json.dumps({})).reserve_after is None
+    assert parse_broker_config(json.dumps({"reserve_after": 0})).reserve_after == 0
+    assert parse_broker_config(json.dumps({"reserve_after": 900})).reserve_after == 900
+    for invalid in (-1, "900", True, float("inf")):
+        with pytest.raises(BrokerConfigError, match="reserve_after"):
+            parse_broker_config(json.dumps({"reserve_after": invalid}))
+
     assert parse_broker_config(json.dumps({})).max_runtime == {}
     limits = {"run": 1, "gate": 2_147_483_647}
     assert parse_broker_config(json.dumps({"max_runtime": limits})).max_runtime == limits

@@ -78,7 +78,7 @@ are ceilings: the broker can learn smaller effective claims from receipts, using
 claim that no allowed runtime can hold, is refused at submission.
 
 Jobs are admitted *first fit* in submission order: whatever fits starts, and nothing is held
-back for a job that does not fit yet. An operator can move one queued job to the front with
+back on this machine for a job that does not fit yet. An operator can move one queued job to the front with
 [`agc promote`](coordinator.md#promoting-a-queued-run). A large job can therefore keep waiting while other,
 smaller ones keep fitting. To shorten that wait, the first job in queue order that lacks only capacity may
 *preempt* running checks behind it in queue order once it has been queued for `preempt_after` since it last entered the
@@ -87,7 +87,8 @@ Lower-priority checks are stopped first—unpromoted before later-promoted, and 
 and requeued at their original place, and their callers keep waiting for the final attempt. A
 full, a land, a merge, a job in an overflow pool, a check submitted with `--no-preempt`, a check that was already
 preempted twice, and any check promoted ahead of the starving job are never stopped, so a job whose shortage only such work could free may wait
-indefinitely while that work keeps starting.
+indefinitely while that work keeps starting. In overflow pools nothing is preempted; instead one pool is
+[reserved](coordinator.md#reserving-one-pool-for-a-starving-job) for the first job that was promoted or has waited `reserve_after`.
 Exact rules: [first-fit admission and preemption](coordinator.md#first-fit-admission-and-preemption).
 
 An *overflow pool* is extra capacity somewhere else: another machine you own, or one a cloud

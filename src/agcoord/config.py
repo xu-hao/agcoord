@@ -38,6 +38,7 @@ _CONFIG_KEYS = frozenset(
         "land_max_batch_size",
         "stop_grace",
         "preempt_after",
+        "reserve_after",
         "max_runtime",
         "native_broker",
         "overflow_pools",
@@ -74,6 +75,7 @@ class BrokerConfig:
     capabilities: tuple[str, ...] = ()
     land_max_batch_size: int | None = DEFAULT_LAND_MAX_BATCH_SIZE
     preempt_after: float | None = None
+    reserve_after: float | None = None
     #: The host's default runtime limits in seconds, by `agcoord.toml` section.
     max_runtime: Mapping[str, int] = field(default_factory=dict)
 
@@ -138,6 +140,7 @@ def parse_broker_config(
     land_max_batch_size = _land_max_batch_size(document, source=source)
     stop_grace = _stop_grace(document, source=source)
     preempt_after = _preempt_after(document, source=source)
+    reserve_after = _nonnegative_seconds(document, "reserve_after", source=source)
     max_runtime = _max_runtime(document, source=source)
     native_broker = _native_broker_section(document, source=source)
     overflow_pools = _overflow_pools_section(document, source=source)
@@ -161,6 +164,7 @@ def parse_broker_config(
         capabilities=capabilities,
         land_max_batch_size=land_max_batch_size,
         preempt_after=preempt_after,
+        reserve_after=reserve_after,
         max_runtime=max_runtime,
     )
 

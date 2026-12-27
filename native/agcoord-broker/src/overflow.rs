@@ -8,6 +8,7 @@
 
 use crate::error::{AppError, Result};
 use crate::placement::{ExecutionShape, HOST_SHAPE, PlacementPool, compare_shape_rank};
+use crate::reservation::Reservation;
 use crate::resources::{initial_receipt, name_valid};
 use crate::store::{RunRecord, map_database_error, now};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1504,6 +1505,25 @@ impl Pool {
             .is_some()
     }
 
+    /// Every shape, by its configured order, that could take `(resources,
+    /// required_capabilities)` on an idle pool with a whole budget day left.
+    pub fn eligible_shapes(
+        &self,
+        resources: &BTreeMap<String, u64>,
+        required_capabilities: &BTreeSet<String>,
+    ) -> Vec<(usize, &ExecutionShape)> {
+        self.placement_pool()
+            .eligible_shapes(resources, required_capabilities)
+            .into_iter()
+            .map(|(order, _)| (order, &self.shapes[order]))
+            .filter(|(_, shape)| {
+                self.budget.as_ref().is_none_or(|budget| {
+                    self.shape_reservation(shape, resources) <= budget.cpu_seconds
+                })
+            })
+            .collect()
+    }
+
     /// The lowest-cost statically eligible shape whose worst-case reservation fits a whole
     /// budget day on this pool, if any.
     pub fn preferred_eligible_shape(
@@ -2226,6 +2246,7 @@ pub fn pool_offer_selection(
     active: &[RunRecord],
     _placed: &BTreeMap<String, String>,
     now: &str,
+    reservation: Option<&Reservation>,
 ) -> Result<PoolOfferSelection> {
     if allowed_runtimes.is_some_and(|allowed| !allowed.contains(&pool.name))
         || !pool.satisfies(resources, required_capabilities)
@@ -2263,30 +2284,332 @@ pub fn pool_offer_selection(
     if opens_in > 0.0 {
         return Ok(PoolOfferSelection::unavailable(Some(opens_in)));
     }
-    if let Some(budget) = &pool.budget {
-        let used_budget = budget_used(connection, pool)?;
-        if let Some((idx, shape)) = feasible.into_iter().find(|(_, shape)| {
-            used_budget.saturating_add(pool.shape_reservation(shape, resources))
-                <= budget.cpu_seconds
-        }) {
-            Ok(PoolOfferSelection {
-                offer: PoolOffer::Places,
-                shape: Some((idx, shape.clone())),
-                retry_in: None,
+    let budget_used = match &pool.budget {
+        Some(_) => budget_used(connection, pool)?,
+        None => 0,
+    };
+    let affordable: Vec<_> = feasible
+        .into_iter()
+        .filter(|(_, shape)| {
+            pool.budget.as_ref().is_none_or(|budget| {
+                budget_used.saturating_add(pool.shape_reservation(shape, resources))
+                    <= budget.cpu_seconds
             })
-        } else {
-            Ok(PoolOfferSelection {
-                offer: PoolOffer::BudgetShort,
-                shape: None,
-                retry_in: Some(budget_rollover_in(connection, pool)?),
-            })
-        }
-    } else {
-        let (idx, shape) = feasible[0];
-        Ok(PoolOfferSelection {
+        })
+        .collect();
+    if affordable.is_empty() {
+        return Ok(PoolOfferSelection {
+            offer: PoolOffer::BudgetShort,
+            shape: None,
+            retry_in: Some(budget_rollover_in(connection, pool)?),
+        });
+    }
+    let unreserved = affordable.into_iter().find(|(_, shape)| {
+        !reserved_against(reservation, pool, shape, resources, &pool_used, budget_used)
+    });
+    Ok(match unreserved {
+        Some((order, shape)) => PoolOfferSelection {
             offer: PoolOffer::Places,
-            shape: Some((idx, shape.clone())),
+            shape: Some((order, shape.clone())),
             retry_in: None,
+        },
+        None => PoolOfferSelection {
+            offer: PoolOffer::Reserved,
+            shape: None,
+            retry_in: None,
+        },
+    })
+}
+
+/// Whether placing `resources` on `shape` would take what `reservation` holds on `pool`.
+/// The caller passes only a reservation that restricts the row there.
+fn reserved_against(
+    reservation: Option<&Reservation>,
+    pool: &Pool,
+    shape: &ExecutionShape,
+    resources: &BTreeMap<String, u64>,
+    used: &BTreeMap<String, u64>,
+    budget_used: u64,
+) -> bool {
+    reservation.is_some_and(|reservation| {
+        reservation.conflicts(
+            &shape.consume_for(resources, &pool.capacities),
+            used,
+            &pool.capacities,
+        ) || pool.budget.as_ref().is_some_and(|budget| {
+            reservation.conflicts_with_budget(
+                pool.shape_reservation(shape, resources),
+                budget_used,
+                budget.cpu_seconds,
+            )
+        })
+    })
+}
+
+/// What decides placement on one pool at one instant, read once for all queued rows.
+pub struct PoolState {
+    pub used: BTreeMap<String, u64>,
+    budget_used: u64,
+    /// Seconds left of a capacity backoff in force.
+    backing_off: Option<f64>,
+    /// As `unavailable_wait`: zero when the pool accepts work.
+    opens_in: Option<f64>,
+    /// Seconds until the budget day rolls over, on a pool with a budget.
+    rollover_in: Option<f64>,
+    /// Each running placement's worst-case remaining seconds and bucket deductions, the
+    /// first to end first.
+    releases: Vec<(f64, BTreeMap<String, u64>)>,
+}
+
+impl PoolState {
+    pub fn load(
+        connection: &Connection,
+        pool: &Pool,
+        active: &[RunRecord],
+        records: &BTreeMap<String, PlacementRecord>,
+        now: &str,
+    ) -> Result<Self> {
+        let used = pool_allocations_from_records(active, records, &pool.name);
+        let mut releases = Vec::new();
+        for run in active {
+            let Some(record) = records
+                .get(&run.run_id)
+                .filter(|record| record.pool == pool.name)
+            else {
+                continue;
+            };
+            // Until the command is reported running, its start wait may still pass in full.
+            let remaining: f64 = connection
+                .query_row(
+                    "SELECT CASE WHEN running_at IS NULL
+                                 THEN ?3 + ?4 - (julianday(?2) - julianday(placed_at)) * 86400.0
+                                 ELSE ?4 - (julianday(?2) - julianday(running_at)) * 86400.0
+                            END
+                     FROM overflow_placements WHERE run_id = ?1",
+                    params![
+                        run.run_id,
+                        now,
+                        pool.max_start_wait as f64,
+                        pool.max_runtime as f64
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(map_database_error)?;
+            let consume = record.consume.as_ref().unwrap_or(&run.resources).clone();
+            releases.push((remaining.max(0.0), consume));
+        }
+        releases.sort_by(|(left, _), (right, _)| left.total_cmp(right));
+        Ok(Self {
+            budget_used: match &pool.budget {
+                Some(_) => budget_used(connection, pool)?,
+                None => 0,
+            },
+            backing_off: capacity_backoff_remaining(connection, &pool.name, now)?,
+            opens_in: unavailable_wait(connection, pool, &used)?,
+            rollover_in: match &pool.budget {
+                Some(_) => Some(budget_rollover_in(connection, pool)?),
+                None => None,
+            },
+            releases,
+            used,
+        })
+    }
+
+    /// An open pool without a budget whose running placements end as `releases` says.
+    #[cfg(test)]
+    pub fn with_releases(releases: &[(f64, BTreeMap<String, u64>)]) -> Self {
+        let mut used = BTreeMap::new();
+        for (bucket, units) in releases.iter().flat_map(|(_, released)| released) {
+            *used.entry(bucket.clone()).or_insert(0) += units;
+        }
+        Self {
+            used,
+            budget_used: 0,
+            backing_off: None,
+            opens_in: Some(0.0),
+            rollover_in: None,
+            releases: releases.to_vec(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn backing_off(mut self) -> Self {
+        self.backing_off = Some(60.0);
+        self
+    }
+
+    /// The states of `pools`, by pool name.
+    pub fn load_all(
+        connection: &Connection,
+        pools: &[Pool],
+        active: &[RunRecord],
+        now: &str,
+    ) -> Result<BTreeMap<String, Self>> {
+        if pools.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let records = live_placement_records(connection)?;
+        pools
+            .iter()
+            .map(|pool| {
+                Ok((
+                    pool.name.clone(),
+                    Self::load(connection, pool, active, &records, now)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Whether the pool accepts new placements, capacity aside.
+    pub fn open(&self) -> bool {
+        self.backing_off.is_none() && self.opens_in == Some(0.0)
+    }
+
+    /// The earliest moment, in seconds, at which time alone could open the pool or renew its
+    /// budget.
+    pub fn changes_in(&self) -> Option<f64> {
+        [
+            self.backing_off,
+            self.opens_in.filter(|seconds| *seconds > 0.0),
+            self.rollover_in,
+        ]
+        .into_iter()
+        .flatten()
+        .min_by(f64::total_cmp)
+    }
+
+    /// Whether what is left of today's budget covers the worst case of `shape`.
+    pub fn budget_covers(
+        &self,
+        pool: &Pool,
+        shape: &ExecutionShape,
+        resources: &BTreeMap<String, u64>,
+    ) -> bool {
+        pool.budget.as_ref().is_none_or(|budget| {
+            self.budget_used
+                .saturating_add(pool.shape_reservation(shape, resources))
+                <= budget.cpu_seconds
+        })
+    }
+
+    /// Worst-case seconds until `consume` fits, when running placements end at their bounds
+    /// and nothing new is placed; `None` when it does not fit even then.
+    pub fn drains_in(
+        &self,
+        consume: &BTreeMap<String, u64>,
+        capacities: &BTreeMap<String, u64>,
+    ) -> Option<f64> {
+        let mut used = self.used.clone();
+        let fits = |used: &BTreeMap<String, u64>| {
+            consume.iter().all(|(bucket, units)| {
+                used.get(bucket)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(*units)
+                    <= capacities.get(bucket).copied().unwrap_or(0)
+            })
+        };
+        if fits(&used) {
+            return Some(0.0);
+        }
+        for (seconds, released) in &self.releases {
+            for (bucket, units) in released {
+                if let Some(held) = used.get_mut(bucket) {
+                    *held = held.saturating_sub(*units);
+                }
+            }
+            if fits(&used) {
+                return Some(*seconds);
+            }
+        }
+        None
+    }
+
+    /// The shape of `pool` closest to taking this row, with everything that must clear
+    /// before it can: bucket names, then `budget`, `reservation:<run>`, `wait-threshold`,
+    /// `capacity-backoff`, and `pool-unavailable`.  Closest means the fewest of these, then
+    /// the smallest total shortage relative to capacity, then Score order.  `None` when no
+    /// shape could ever take the row.
+    pub fn closest_shape<'a>(
+        &self,
+        pool: &'a Pool,
+        resources: &BTreeMap<String, u64>,
+        required_capabilities: &BTreeSet<String>,
+        waited: f64,
+        reservation: Option<&Reservation>,
+    ) -> Option<(&'a ExecutionShape, Vec<String>)> {
+        let excess = |used: u64, units: u64, capacity: u64| {
+            used.saturating_add(units).saturating_sub(capacity) as f64 / capacity.max(1) as f64
+        };
+        let mut best: Option<(usize, f64, usize, &ExecutionShape, Vec<String>)> = None;
+        for (order, shape) in pool.eligible_shapes(resources, required_capabilities) {
+            let mut missing = Vec::new();
+            let mut shortage = 0.0;
+            for (bucket, units) in shape.consume_for(resources, &pool.capacities) {
+                let used = self.used.get(&bucket).copied().unwrap_or(0);
+                let short = excess(used, units, pool.capacities[&bucket]);
+                if short > 0.0 {
+                    shortage += short;
+                    missing.push(bucket);
+                }
+            }
+            if let Some(budget) = &pool.budget {
+                let short = excess(
+                    self.budget_used,
+                    pool.shape_reservation(shape, resources),
+                    budget.cpu_seconds,
+                );
+                if short > 0.0 {
+                    shortage += short;
+                    missing.push("budget".to_owned());
+                }
+            }
+            if let Some(reservation) = reservation
+                && reserved_against(
+                    Some(reservation),
+                    pool,
+                    shape,
+                    resources,
+                    &self.used,
+                    self.budget_used,
+                )
+            {
+                missing.push(format!("reservation:{}", reservation.run_id));
+            }
+            let closer =
+                best.as_ref()
+                    .is_none_or(|(count, best_shortage, best_order, best_shape, _)| {
+                        missing
+                            .len()
+                            .cmp(count)
+                            .then_with(|| shortage.total_cmp(best_shortage))
+                            .then_with(|| {
+                                compare_shape_rank(
+                                    shape.cost,
+                                    0,
+                                    order,
+                                    best_shape.cost,
+                                    0,
+                                    *best_order,
+                                )
+                            })
+                            .is_lt()
+                    });
+            if closer {
+                best = Some((missing.len(), shortage, order, shape, missing));
+            }
+        }
+        best.map(|(_, _, _, shape, mut missing)| {
+            if waited < pool.wait_threshold as f64 {
+                missing.push("wait-threshold".to_owned());
+            }
+            if self.backing_off.is_some() {
+                missing.push("capacity-backoff".to_owned());
+            }
+            if self.opens_in != Some(0.0) {
+                missing.push("pool-unavailable".to_owned());
+            }
+            (shape, missing)
         })
     }
 }
@@ -2308,6 +2631,7 @@ pub fn pool_offer_wait(
     active: &[RunRecord],
     placed: &BTreeMap<String, String>,
     now: &str,
+    reservation: Option<&Reservation>,
 ) -> Result<(PoolOffer, Option<f64>)> {
     let selection = pool_offer_selection(
         connection,
@@ -2320,6 +2644,7 @@ pub fn pool_offer_wait(
         active,
         placed,
         now,
+        reservation,
     )?;
     Ok((selection.offer, selection.retry_in))
 }
@@ -2339,6 +2664,8 @@ pub enum PoolOffer {
     BackingOff,
     /// The pool would place the row now but for its remaining daily budget.
     BudgetShort,
+    /// The pool would place the row now, but for what a row ahead of it has reserved there.
+    Reserved,
     /// The pool places the row now.
     Places,
 }
@@ -2357,6 +2684,7 @@ pub fn pool_offer(
     active: &[RunRecord],
     placed: &BTreeMap<String, String>,
     now: &str,
+    reservation: Option<&Reservation>,
 ) -> Result<PoolOffer> {
     Ok(pool_offer_wait(
         connection,
@@ -2369,6 +2697,7 @@ pub fn pool_offer(
         active,
         placed,
         now,
+        reservation,
     )?
     .0)
 }

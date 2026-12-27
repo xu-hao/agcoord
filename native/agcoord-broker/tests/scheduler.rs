@@ -3501,6 +3501,8 @@ fn native_owner_refuses_invalid_sections_in_the_shared_broker_config() {
         r#"{"cgroup_io":{"paths":["relative"]}}"#,
         r#"{"preempt_after":-1}"#,
         r#"{"preempt_after":"120"}"#,
+        r#"{"reserve_after":-1}"#,
+        r#"{"reserve_after":"900"}"#,
         r#"{"land_max_batch_size":0}"#,
         r#"{"land_max_batch_size":-1}"#,
         r#"{"land_max_batch_size":"unlimited"}"#,
@@ -25007,6 +25009,382 @@ fn omitted_shapes_pass_host_placement_shape_and_strip_forged_caller_shape_on_loc
     assert_eq!(ov_done["pool"], "legacy-ssh");
     assert_eq!(ov_done["placement_shape"], "host");
     assert_eq!(fs::read_to_string(&overflow_record).unwrap(), "host");
+    assert!(broker.terminate().success());
+}
+
+/// A test-owned state directory whose overflow pools hold every job until it is released.
+struct PoolFixture {
+    temporary: TestDirectory,
+    state: PathBuf,
+    checkout: PathBuf,
+}
+
+impl PoolFixture {
+    fn new(label: &str, reserve_after: Option<f64>, pools: Vec<Value>) -> Self {
+        let temporary = TestDirectory::new(label);
+        let state = temporary.path().join("state");
+        let checkout = temporary.path().join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let executor = write_overflow_executor(temporary.path());
+        let pools: Vec<Value> = pools
+            .into_iter()
+            .map(|mut pool| {
+                pool["executor"] = json!([executor]);
+                pool
+            })
+            .collect();
+        let mut document = json!({"overflow_pools": pools});
+        if let Some(seconds) = reserve_after {
+            document["reserve_after"] = json!(seconds);
+        }
+        write_broker_config(&state, document);
+        Self {
+            temporary,
+            state,
+            checkout,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.temporary.path().join(name)
+    }
+
+    fn releases(&self, runs: &[&str]) -> ReleaseFiles {
+        ReleaseFiles(
+            runs.iter()
+                .map(|run| self.path(&format!("{run}-release")))
+                .collect(),
+        )
+    }
+
+    /// Submit a check of its own repository that runs only in `pools`, or anywhere.
+    fn submit(&self, run_id: &str, cpu: u64, pools: Option<&str>) {
+        let submission = Submission {
+            run_id,
+            kind: "check",
+            repository: &format!("repo-{run_id}"),
+            checkout: &self.checkout,
+            command: blocking_command(
+                &self.path(&format!("{run_id}-entered")),
+                &self.path(&format!("{run_id}-release")),
+                None,
+            ),
+            gate_run_id: None,
+        };
+        let mut environment = vec![("_AGCOORD_OVERFLOW", "1")];
+        environment.extend(pools.map(|pools| ("_AGCOORD_RUNTIMES", pools)));
+        assert_submitted(
+            &submission,
+            submit_in_worktree(
+                &self.state,
+                &submission,
+                &[("cpu", cpu)],
+                &environment,
+                None,
+            ),
+        );
+    }
+
+    fn runs_in(&self, run_id: &str, pool: &str) {
+        wait_for(|| self.path(&format!("{run_id}-entered")).exists());
+        assert_eq!(status(&self.state, run_id)["pool"], pool);
+    }
+
+    fn release(&self, run_id: &str) {
+        fs::write(self.path(&format!("{run_id}-release")), "go").unwrap();
+        wait_status(&self.state, run_id, "passed");
+    }
+
+    fn cancel(&self, run_id: &str) {
+        let output = Command::new(BROKER)
+            .args(["cancel", "--state-dir", self.state.to_str().unwrap()])
+            .args(["--run-id", run_id])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        wait_status(&self.state, run_id, "cancelled");
+    }
+
+    fn pass(&self, name: &str) {
+        complete_a_broker_pass(&self.state, &self.checkout, name);
+    }
+
+    fn queued_row(&self, run_id: &str) -> Value {
+        let shown = status(&self.state, run_id);
+        assert_eq!(shown["status"], "queued", "{shown}");
+        let listed = snapshot(&self.state).unwrap();
+        let row = listed["queued"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["run_id"] == run_id)
+            .unwrap();
+        for field in ["blocked_by", "blocked_by_options", "reservation"] {
+            assert_eq!(row[field], shown[field], "{field}");
+        }
+        shown
+    }
+}
+
+fn host_pool(name: &str, cpu: u64, max_runtime: u64) -> Value {
+    json!({
+        "name": name,
+        "capacities": {"cpu": cpu, "jobs": 8},
+        "wait_threshold": 0,
+        "max_start_wait": 60,
+        "max_runtime": max_runtime,
+    })
+}
+
+#[test]
+fn a_promoted_row_reserves_one_draining_pool_and_later_rows_backfill_the_others() {
+    let fixture = PoolFixture::new(
+        "single-target-reservation",
+        None,
+        vec![host_pool("slow", 8, 7200), host_pool("fast", 8, 600)],
+    );
+    let _releases = fixture.releases(&["slow-1", "fast-1", "wide", "small-1", "small-2"]);
+    let mut broker = RunningBroker::start(&fixture.state, &[("jobs", 2), ("cpu", 2)]);
+    fixture.submit("slow-1", 4, Some("[\"slow\"]"));
+    fixture.submit("fast-1", 4, Some("[\"fast\"]"));
+    fixture.runs_in("slow-1", "slow");
+    fixture.runs_in("fast-1", "fast");
+
+    // Both pools lack four CPUs for the wide row.  It has only just been queued, so it holds
+    // nothing until an operator promotes it.
+    fixture.submit("wide", 8, None);
+    fixture.pass("before-promotion");
+    let wide = fixture.queued_row("wide");
+    assert_eq!(wide["reservation"], Value::Null);
+    assert_eq!(
+        wide["blocked_by_options"],
+        json!([
+            {"pool": "slow", "shape": "host", "missing": ["cpu"]},
+            {"pool": "fast", "shape": "host", "missing": ["cpu"]},
+        ])
+    );
+    promote(&fixture.state, "wide");
+    // `fast` ends its running job within 660 seconds, `slow` only within 7260.
+    let pinned = json!({"pool": "fast", "shape": "host"});
+    wait_for(|| status(&fixture.state, "wide")["reservation"] == pinned);
+
+    // A small row that may use only the reserved pool waits, although four CPUs are free.
+    fixture.submit("small-1", 4, Some("[\"fast\"]"));
+    fixture.pass("held");
+    let held = fixture.queued_row("small-1");
+    assert_eq!(
+        held["blocked_by"],
+        json!(["runtime:local", "resource:cpu", "reservation:fast:wide"])
+    );
+    assert_eq!(
+        held["blocked_by_options"],
+        json!([{"pool": "fast", "shape": "host", "missing": ["reservation:wide"]}])
+    );
+    assert_eq!(held["reservation"], Value::Null);
+    // The other pool, which the wide row could use as well, stays open to later rows, and so
+    // does this machine, where the pass above ran.
+    fixture.submit("small-2", 4, None);
+    fixture.runs_in("small-2", "slow");
+    assert_eq!(fixture.queued_row("wide")["reservation"], pinned);
+
+    // What drains goes to the wide row, and the row it held back goes after it.
+    fixture.release("fast-1");
+    fixture.runs_in("wide", "fast");
+    fixture.pass("after-start");
+    assert_eq!(
+        fixture.queued_row("small-1")["blocked_by_options"],
+        json!([{"pool": "fast", "shape": "host", "missing": ["cpu"]}])
+    );
+    let running = status(&fixture.state, "wide");
+    assert_eq!(running["reservation"], Value::Null);
+    assert_eq!(running["blocked_by_options"], json!([]));
+    fixture.release("wide");
+    fixture.runs_in("small-1", "fast");
+    for run_id in ["small-1", "small-2", "slow-1"] {
+        fixture.release(run_id);
+    }
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_row_reserves_only_after_reserve_after_and_cancelling_it_frees_the_pool() {
+    for reserve_after in [None, Some(1.0)] {
+        let fixture = PoolFixture::new(
+            &format!("reserve-after-{}", reserve_after.is_some()),
+            reserve_after,
+            vec![host_pool("cloud", 8, 600)],
+        );
+        let _releases = fixture.releases(&["first", "wide", "small-1", "small-2"]);
+        let mut broker = RunningBroker::start(&fixture.state, &[("jobs", 2), ("cpu", 2)]);
+        fixture.submit("first", 4, None);
+        fixture.runs_in("first", "cloud");
+        fixture.submit("wide", 8, None);
+        if reserve_after.is_some() {
+            wait_for(|| {
+                status(&fixture.state, "wide")["reservation"]
+                    == json!({"pool": "cloud", "shape": "host"})
+            });
+        }
+        fixture.submit("small-1", 4, None);
+        if reserve_after.is_none() {
+            // By default a row holds nothing back for its first 900 seconds.
+            fixture.runs_in("small-1", "cloud");
+            assert_eq!(fixture.queued_row("wide")["reservation"], Value::Null);
+        } else {
+            fixture.pass("aged");
+            assert_eq!(
+                fixture.queued_row("small-1")["blocked_by"],
+                json!(["resource:cpu", "reservation:cloud:wide"])
+            );
+            // Only the oldest aged row holds a reservation.
+            thread::sleep(Duration::from_millis(1100));
+            fixture.pass("both-aged");
+            assert_eq!(fixture.queued_row("small-1")["reservation"], Value::Null);
+            fixture.cancel("wide");
+            fixture.runs_in("small-1", "cloud");
+        }
+        if reserve_after.is_none() {
+            fixture.cancel("wide");
+        }
+        fixture.release("first");
+        fixture.release("small-1");
+        assert!(broker.terminate().success());
+    }
+}
+
+#[test]
+fn a_reservation_leaves_other_shapes_and_the_unneeded_budget_of_its_pool_open() {
+    let shape = |family: &str, cpu: u64, cost: f64| {
+        json!({
+            "name": format!("{family}-{cpu}"),
+            "supply": {"cpu": cpu},
+            "consume": {"cpu": cpu, "jobs": 1, format!("family:{family}:cpu"): cpu},
+            "cost": cost,
+        })
+    };
+    // Each vCPU reserves 60 + 3540 = 3600 seconds, one CPU-hour.
+    let fixture = PoolFixture::new(
+        "reservation-shapes",
+        Some(0.0),
+        vec![json!({
+            "name": "batch",
+            "capacities": {
+                "cpu": 32, "jobs": 8, "family:c3d:cpu": 16, "family:n2d:cpu": 8,
+            },
+            "shapes": [
+                shape("c3d", 16, 16.0), shape("c3d", 4, 4.0), shape("n2d", 4, 4.5),
+            ],
+            "wait_threshold": 0,
+            "max_start_wait": 60,
+            "max_runtime": 3540,
+            "budget": {"cpu_hours_per_day": 26.0},
+        })],
+    );
+    let _releases = fixture.releases(&["first", "wide", "small-1", "small-2"]);
+    let mut broker = RunningBroker::start(&fixture.state, &[("jobs", 2), ("cpu", 2)]);
+    fixture.submit("first", 4, None);
+    fixture.runs_in("first", "batch");
+    assert_eq!(status(&fixture.state, "first")["placement_shape"], "c3d-4");
+    // 4 + 16 vCPUs exceed the family's 16.
+    fixture.submit("wide", 16, None);
+    wait_for(|| {
+        status(&fixture.state, "wide")["reservation"] == json!({"pool": "batch", "shape": "c3d-16"})
+    });
+    assert_eq!(
+        fixture.queued_row("wide")["blocked_by_options"],
+        json!([{"pool": "batch", "shape": "c3d-16", "missing": ["family:c3d:cpu"]}])
+    );
+    // The cheaper c3d-4 has free vCPUs but they are reserved, so the row takes n2d-4.
+    fixture.submit("small-1", 4, None);
+    fixture.runs_in("small-1", "batch");
+    assert_eq!(
+        status(&fixture.state, "small-1")["placement_shape"],
+        "n2d-4"
+    );
+    // Eight of 26 CPU-hours are used and 16 reserved, so another four would leave the wide
+    // row short of budget, although n2d has four vCPUs left.
+    fixture.submit("small-2", 4, None);
+    fixture.pass("budget");
+    let held = fixture.queued_row("small-2");
+    assert_eq!(
+        held["blocked_by"],
+        json!(["resource:cpu", "reservation:batch:wide"])
+    );
+    assert_eq!(
+        held["blocked_by_options"],
+        json!([{"pool": "batch", "shape": "c3d-4", "missing": ["reservation:wide"]}])
+    );
+    fixture.release("first");
+    fixture.runs_in("wide", "batch");
+    for run_id in ["wide", "small-1"] {
+        fixture.release(run_id);
+    }
+    fixture.runs_in("small-2", "batch");
+    fixture.release("small-2");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn blocked_by_options_name_the_closest_shape_of_every_runtime_that_could_run_a_row() {
+    let gated = |name: &str, cpu: u64, wait_threshold: u64| {
+        let mut pool = host_pool(name, cpu, 600);
+        pool["wait_threshold"] = json!(wait_threshold);
+        pool
+    };
+    let mut families = host_pool("families", 24, 600);
+    families["capacities"]["family:a:cpu"] = json!(4);
+    families["capacities"]["family:b:cpu"] = json!(4);
+    let shape = |family: &str, extra: u64, cost: f64| {
+        json!({
+            "name": family,
+            "supply": {"cpu": 4},
+            "consume": {"cpu": 4 + extra, "jobs": 1, format!("family:{family}:cpu"): 4},
+            "cost": cost,
+        })
+    };
+    // After one job on `a`, that shape lacks its family; after one on `b` too, `b` lacks its
+    // family and 20 more CPUs of the 24.
+    families["shapes"] = json!([shape("a", 0, 1.0), shape("b", 16, 2.0)]);
+    let fixture = PoolFixture::new(
+        "dnf-options",
+        None,
+        vec![families, gated("later", 4, 3600), gated("tiny", 3, 0)],
+    );
+    let _releases = fixture.releases(&["held", "on-a", "on-b", "waiting"]);
+    let mut broker = RunningBroker::start(&fixture.state, &[("jobs", 4), ("cpu", 4)]);
+    submit_check(
+        &fixture.state,
+        &fixture.checkout,
+        "held",
+        "repo-held",
+        blocking_command(
+            &fixture.path("held-entered"),
+            &fixture.path("held-release"),
+            None,
+        ),
+        &[("cpu", 3)],
+    );
+    wait_for(|| fixture.path("held-entered").exists());
+    for run_id in ["on-a", "on-b"] {
+        fixture.submit(run_id, 4, Some("[\"families\"]"));
+        fixture.runs_in(run_id, "families");
+    }
+    fixture.submit("waiting", 4, None);
+    fixture.pass("options");
+    let row = fixture.queued_row("waiting");
+    // The flat summary for earlier readers is unchanged; `tiny` can never run the row.
+    assert_eq!(row["blocked_by"], json!(["resource:cpu"]));
+    assert_eq!(
+        row["blocked_by_options"],
+        json!([
+            {"pool": "local", "shape": "host", "missing": ["cpu"]},
+            {"pool": "families", "shape": "a", "missing": ["cpu", "family:a:cpu"]},
+            {"pool": "later", "shape": "host", "missing": ["wait-threshold"]},
+        ])
+    );
+    for run_id in ["on-a", "waiting", "on-b", "held"] {
+        fixture.release(run_id);
+    }
     assert!(broker.terminate().success());
 }
 
