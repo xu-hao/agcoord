@@ -3368,15 +3368,11 @@ pub fn request_bound_stop(
 /// matched against `pool.configured_shapes`.  When the pool declares `shapes` and
 /// `shape_name` names an entry there, the placement's recorded `shape`, `consume_json`
 /// (from `shape.consume_for`), and worst-case `cpu_seconds` budget reservation
-/// (`pool.shape_reservation`, using `MAX(cpu_seconds, new_reservation)` so a fallback to a
-/// smaller shape never erases time already spent on a larger shape while a fallback to a
-/// larger shape reserves the full provisioned vCPUs) are updated in place.  When the pool
-/// omits `shapes`, or `shape_name` is not in the pool's declared `shapes` catalog (for
-/// example an unlisted emergency fallback machine), the placement keeps its existing
-/// `consume_json` and `cpu_seconds` reservation unchanged while recording `shape_name` only
-/// if it matches `"host"` on a synthesized pool; unknown shape names on a discrete pool
-/// update `shape` for visibility while keeping the already-reserved `consume_json` and
-/// `cpu_seconds` so accounting never drops to zero.
+/// (`pool.shape_reservation`, since the previous unstarted candidate never ran) are
+/// updated in place.  When `pool.configured_shapes` is `None` (a pool that omitted
+/// `shapes` and uses synthesized `"host"`), reconciliation is a no-op; on a discrete pool,
+/// an unlisted fallback shape name updates `shape` for visibility while keeping the
+/// already-reserved `consume_json` and `cpu_seconds` so accounting never drops to zero.
 fn reconcile_live_placement_shape(
     connection: &Connection,
     run: &RunRecord,
