@@ -72,7 +72,12 @@ from agcoord.overflow_gcp_key import (
     create_main,
     passed_environment,
 )
-from agcoord.overflow_gcp_machines import MACHINE_FAMILIES, MIB, smallest_shape
+from agcoord.overflow_gcp_machines import (
+    MACHINE_FAMILIES,
+    MIB,
+    catalog_shapes,
+    smallest_shape,
+)
 from agcoord.overflow_image import (
     BuildContextError,
     EXIT_BUILD_CONTEXT_FAILED,
@@ -80,6 +85,7 @@ from agcoord.overflow_image import (
     EXIT_NO_VERDICT,
     EXIT_RUNTIME_EXCEEDED,
     ExecutorError,
+    HOST_PLACEMENT_SHAPE,
     Placement,
     PlacementRefused,
     Stopped,
@@ -200,25 +206,56 @@ def machine_label(machine_type: str | None) -> str:
     return machine_type or "Batch's own choice of machine type"
 
 
+SHAPES_COMMAND = "shapes"
+_SHAPES_BYTES = re.compile(r"(\d+)\s*(|k|kb|kib|m|mb|mib|g|gb|gib|t|tb|tib)", re.IGNORECASE)
+_SHAPES_BYTES_SCALE = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}
+
+
+def broker_placement_machine(placed: Placement) -> str | None:
+    """Return the concrete Compute Engine machine type in ``placed.placement_shape``, if any.
+
+    The broker sets ``AGCOORD_PLACEMENT_SHAPE=host`` on pools that omit ``shapes``; that
+    synthesized pass-through name is not a Compute Engine machine type and is ignored here.
+    Any other non-empty value must be a valid Compute Engine machine type name.
+    """
+    selected = placed.placement_shape
+    if not selected or selected == HOST_PLACEMENT_SHAPE:
+        return None
+    if not MACHINE_TYPE.fullmatch(selected):
+        raise PlacementRefused(
+            f"AGCOORD_PLACEMENT_SHAPE {selected!r} is not a Compute Engine machine type name, "
+            "such as c3d-standard-8"
+        )
+    return selected
+
+
 def machine_candidates(
     specs: Sequence[tuple[str, str]],
     fallback_auto: bool,
     placed: Placement,
 ) -> list[str | None]:
-    """Return the machine types to try for this job, in the operator's order.
+    """Return the machine types to try for this job, in priority order.
+
+    When the broker selected a discrete placement shape (``AGCOORD_PLACEMENT_SHAPE`` other
+    than ``"host"``), that concrete machine type is tried first before any configured
+    ``--machine-type`` or ``--machine-family`` fallbacks.
 
     ``specs`` holds ``("type", NAME)`` and ``("family", FAMILY)`` in the order they were
     given.  A family stands for its smallest machine type that holds the job's CPU and
     memory claims, and one with no machine type that large is left out.  A machine type
     named twice is tried once.  ``None`` leaves the choice to Batch: it is the only
-    candidate when nothing was named, and the last one with ``fallback_auto``.
+    candidate when nothing was named (and no discrete shape was selected by the broker),
+    and the last one with ``fallback_auto``.
     """
-    if not specs:
+    broker_machine = broker_placement_machine(placed)
+    if not specs and broker_machine is None:
         return [None]
     cpus = placed.machine_cpus()
     memory = placed.machine_memory()
     claim = f"{cpus or 1} CPUs and {-(-(memory or 0) // MIB)} MiB of memory"
     candidates: list[str | None] = []
+    if broker_machine is not None:
+        candidates.append(broker_machine)
     for kind, name in specs:
         if kind == "family":
             shape = smallest_shape(name, cpus, memory)
@@ -739,6 +776,86 @@ def _fallback_wait(text: str) -> float:
     return seconds
 
 
+def _positive_cpu_limit(text: str) -> int:
+    value = text.strip()
+    if not value.isdigit() or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a positive whole CPU count")
+    return int(value)
+
+
+def _positive_memory_limit(text: str) -> int:
+    match = _SHAPES_BYTES.fullmatch(text.strip())
+    if match is None:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a byte count with an optional K, M, G, or T suffix"
+        )
+    amount = int(match.group(1)) * _SHAPES_BYTES_SCALE[match.group(2)[:1].lower()]
+    if amount < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} must be a positive byte count")
+    return amount
+
+
+def _shapes_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"agc overflow-gcp-batch {SHAPES_COMMAND}",
+        description=(
+            "Emit a ready-to-merge provider-neutral shapes JSON array for config.json "
+            "overflow_pools from one or more Compute Engine machine families or series."
+        ),
+    )
+    parser.add_argument(
+        "--machine-family",
+        action=_MachineFamily,
+        dest="machines",
+        required=True,
+        metavar="FAMILY",
+        help="Compute Engine machine family (such as c3d-standard) or series (such as c3d); "
+        "repeat to include multiple families in preference order",
+    )
+    parser.add_argument(
+        "--spot",
+        action="store_true",
+        help="score shapes using Spot relative vCPU and memory weights",
+    )
+    parser.add_argument(
+        "--max-cpu",
+        type=_positive_cpu_limit,
+        default=None,
+        metavar="CPUS",
+        help="exclude shapes with more than CPUS vCPUs",
+    )
+    parser.add_argument(
+        "--max-memory",
+        type=_positive_memory_limit,
+        default=None,
+        metavar="SIZE",
+        help="exclude shapes with more than SIZE bytes of memory (accepts K, M, G, or T suffix)",
+    )
+    return parser
+
+
+def shapes_main(arguments: Sequence[str]) -> int:
+    """Run ``agc overflow-gcp-batch shapes`` and write the JSON array to stdout."""
+    parser = _shapes_parser()
+    args = parser.parse_args(arguments)
+    families = [name for _kind, name in (args.machines or ())]
+    generated = catalog_shapes(
+        families,
+        spot=args.spot,
+        max_cpu=args.max_cpu,
+        max_memory=args.max_memory,
+    )
+    if not generated:
+        print(
+            f"agc overflow-gcp-batch {SHAPES_COMMAND}: error: no machine shapes in "
+            f"{', '.join(families)} fit the requested --max-cpu / --max-memory bounds",
+            file=sys.stderr,
+        )
+        return 2
+    print(json.dumps(generated, indent=2))
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agc overflow-gcp-batch",
@@ -747,6 +864,8 @@ def _parser() -> argparse.ArgumentParser:
             "machine that exists only for that run."
         ),
         epilog=(
+            "To emit a discrete shapes JSON catalog for config.json, run "
+            f"agc overflow-gcp-batch {SHAPES_COMMAND} --help. "
             "To create this workstation's result-cache client key, run "
             f"agc overflow-gcp-batch {CREATE_COMMAND} --help. To create a key for the "
             "service account a pool acts as, run "
@@ -841,6 +960,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(arguments: Sequence[str] | None = None) -> int:
     selected = list(sys.argv[1:] if arguments is None else arguments)
+    if selected[:1] == [SHAPES_COMMAND]:
+        return shapes_main(selected[1:])
     if selected[:1] == [CREATE_COMMAND]:
         return create_main("overflow-gcp-batch", selected[1:])
     if selected[:1] == [CREATE_EXECUTOR_KEY_COMMAND]:
@@ -960,7 +1081,18 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 return index
 
         trying = submit_from(0)
-        stages.submitted()
+        initial_shape = broker_placement_machine(placed)
+
+        def active_fallback_shape() -> str | None:
+            """Return the concrete launched shape when fallback changed the broker's shape."""
+            chosen = candidates[trying]
+            if chosen is None:
+                return None
+            if initial_shape is not None and chosen != initial_shape:
+                return chosen
+            return None
+
+        stages.submitted(shape=active_fallback_shape())
         # Batch pulls the job's image from the registry, so its local copy can go.
         images.tidy()
 
@@ -1025,9 +1157,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
 
         def note_state(observed: str) -> None:
             nonlocal started, preparation_ready, relayed_on_poll
-            stages.submitted()
+            fallback_shape = active_fallback_shape()
+            stages.submitted(shape=fallback_shape)
             if observed == "SCHEDULED":
-                stages.once("scheduled")
+                stages.once("scheduled", shape=fallback_shape)
             if measured and observed == "RUNNING" and preparation_ready is None:
                 try:
                     preparation_ready = job.observed_preparation()
@@ -1042,7 +1175,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             if observed in {"RUNNING", "SUCCEEDED"} and (not measured or preparation_ready is True):
                 started = True
                 try:
-                    stages.running()
+                    stages.running(shape=fallback_shape)
                 except ExecutorLostContact:
                     # A finished job still has output to drain, so its refusal waits for
                     # the report that settle makes.
@@ -1083,7 +1216,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 started = True
             if getattr(job, "runtime_exceeded", False):
                 return
-            stages.running()
+            stages.running(shape=active_fallback_shape())
             if not stages.running_accepted:
                 raise ExecutorLostContact(
                     "the broker did not accept that the job is running, "
@@ -1259,6 +1392,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 )
             except NextMachine:
                 trying = submit_from(trying + 1)
+                stages.submitted(shape=active_fallback_shape())
                 preparation_ready = None if measured else True
                 live_relay_failing = False
                 relayed_on_poll = False

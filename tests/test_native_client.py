@@ -650,12 +650,16 @@ def test_overflow_stages_use_the_managed_host_broker_selector(managed_host_callb
 
     messages: list[str] = []
     assert report_stage("running", messages.append)
+    assert report_stage("submitted", messages.append, shape="n2d-standard-8")
     assert messages == []
     assert [command for command, _arguments in calls] == [
         "inspect", "overflow-stage", "inspect", "overflow-stage",
         "inspect", "overflow-stage", "inspect", "overflow-stage",
-        "inspect", "overflow-stage",
+        "inspect", "overflow-stage", "inspect", "overflow-stage",
     ]
+    last_command, last_args = calls[-1]
+    assert last_command == "overflow-stage"
+    assert ("--shape", "n2d-standard-8") in zip(last_args[::2], last_args[1::2], strict=True)
 
 
 def test_overflow_stage_does_not_start_a_missing_broker(
