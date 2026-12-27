@@ -17,6 +17,68 @@ versioning; dates use ISO 8601.
   #688 — Test `test_stopping_the_executor_before_the_batch_job_runs_reports_not_started` flakes on
   10s subprocess timeout.
 
+- Fixed: concurrent read-only broker commands (`status`, `inspect`, `snapshot`, `wait`, and
+  `drain-status`, as well as `agc list`, `agc show`, and `agc log`) no longer fail transiently with
+  `broker-owner-metadata-invalid` (`owner lock record has no live process; retry ownership
+  inspection`) when probing an unowned spool at the same time or across an owner startup,
+  replacement, or exit handoff. Read-only ownership probes now take a shared non-blocking `flock`
+  on `broker.lock` so readers never masquerade as exclusive owners to one another, retry the
+  bounded 250-millisecond window between exclusive lock acquisition or teardown and atomic
+  `broker.owner` publication before failing closed, and re-run client preflight inspection within
+  the connection timeout if a replacement owner starts mid-read. See
+  [Process topology](docs/native_broker.md#process-topology) and
+  [Startup ownership wait](docs/native_host.md#startup-ownership-wait).
+  #684 — Concurrent reader test flakes on transient `broker-owner-metadata-invalid`.
+
+- Added: unify local and overflow scheduling under one provider-neutral constrained-placement
+  model (`native/agcoord-broker/src/placement.rs`). Each `overflow_pools` entry in `config.json`
+  may now declare arbitrary named quota buckets in `capacities` (such as `family:c3d:cpu`) and
+  an optional `shapes` array of execution shapes `{"name", "supply", "consume", "cost",
+  "capabilities"?}`, decoupling per-job resource ceilings (`supply`) from pool-wide quota
+  deductions (`consume`) so VM-per-job and discrete container pools neither require artificial
+  cross-VM memory ceilings nor under-count rounded VM sizes. When `shapes` is omitted, the
+  broker synthesizes a continuous pass-through `"host"` shape bounded by `capacities` and
+  `max_claim`, keeping existing configurations backward compatible. Placed runs deduct the
+  chosen shape's `consume` vector from pool buckets, charge `consume.cpu` (provisioned vCPUs)
+  against `budget.cpu_hours_per_day` across reservation, `running`-stage lowering, and
+  settlement, refuse statically unsatisfiable claims immediately with the unmatched demand,
+  record `placement_shape` on placed rows in `agc --json show` and `agc --json list` (and in
+  `agc show` and the TUI detail modal), and pass `AGCOORD_PLACEMENT_SHAPE=<name>` to placed
+  executors. See [constrained-placement CSP](docs/placement_csp.md) and
+  [overflow pools](docs/coordinator.md#overflow-pools).
+  #704 — Add provider-neutral CSP placement engine, discrete pool shapes, and placement
+  technical report.
+
+- Fixed: `agcoord-broker host-recover-hold` (used by `agc host recover`) no longer fails transiently
+  with `host-recovery-invalid: missing process group` or `host-recovery-worker-live` (`ESRCH`) when
+  a process in `/proc` exits or detaches its kernel signal and process-group state (`pgrp = -1` in
+  `/proc/<pid>/stat`, or `ESRCH` after reap) while worker-absence inspection scans `/proc`. Live or
+  unreadable worker and process-group entries, and malformed `/proc/<pid>/stat` records, still fail
+  closed. See
+  [Guarded recovery when the outgoing broker cannot drain](docs/native_host.md#guarded-recovery-when-the-outgoing-broker-cannot-drain).
+  #686 — Rust test `recovery_preserves_queued_work_and_guards_admission_across_restarts` flakes with
+  missing process group.
+
+- Documentation: added a dedicated technical report on adaptive land batching covering the
+  group-testing objective and latency tradeoffs, the Sobel-Groll / Hwang / Ungar golden-ratio
+  doubling curve, the recency-weighted pure-Laplace failure-rate estimator, worked recovery and
+  flake scenarios, and operational model limits. See
+  [Adaptive land batching](docs/adaptive_land_batching.md) and
+  [batching and bisecting queued lands](docs/coordinator.md#batching-and-bisecting-queued-lands).
+  #707 — Add educational technical report for adaptive land batching in
+  `docs/adaptive_land_batching.md`.
+
+## 0.21.1 — 2026-12-26
+
+- **Upgrade:** 0.21.1 stays on the 0.21 release line: a 0.21.1 client works with a 0.21.0 broker,
+  and a 0.21.0 client with a 0.21.1 broker. On a 0.21.0 host, upgrade the Python client to
+  `agcoord==0.21.1` with the installer it came from and run `agc host upgrade --download` to pick
+  up the broker's adaptive land batching changes; see
+  [upgrading within a release line](docs/native_host.md#upgrading-within-a-release-line). On a
+  0.20.x host, drain first with the installed 0.20 client (`agc drain`), upgrade the client, then
+  run `agc host upgrade --download`; see
+  [upgrading across release lines](docs/native_host.md#upgrading-across-release-lines).
+
 - Fixed: old gate failures no longer pin adaptive land batching to `B = 1` or `B = 2`. The
   failure-rate estimate now halves a failure's weight every 8 gate-bearing lands instead of
   counting each of the last 4096 in full, so a repository recovers from an outage within tens of

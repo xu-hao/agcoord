@@ -1345,7 +1345,8 @@ class _BatchRunner:
         base_env = {
             k: v
             for k, v in self.host_preflight_environment.items()
-            if k != BATCH_ATTRIBUTION_FILE_ENV and not k.startswith("AGCOORD_OVERFLOW_")
+            if k not in {BATCH_ATTRIBUTION_FILE_ENV, "AGCOORD_PLACEMENT_SHAPE"}
+            and not k.startswith("AGCOORD_OVERFLOW_")
         }
         attr_tmpdir = (
             tempfile.TemporaryDirectory(prefix="agcoord-host-preflight-attr-")
@@ -2371,7 +2372,7 @@ def main(argv: list[str] | None = None) -> int:
             {
                 key: value
                 for key, value in os.environ.items()
-                if key != BATCH_ATTRIBUTION_FILE_ENV
+                if key not in {BATCH_ATTRIBUTION_FILE_ENV, "AGCOORD_PLACEMENT_SHAPE"}
                 and not key.startswith("AGCOORD_OVERFLOW_")
             }
         )

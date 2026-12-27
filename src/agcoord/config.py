@@ -191,6 +191,137 @@ def _capabilities_list(
     return tuple(sorted(seen))
 
 
+def _positive_pool_int(
+    value: Any,
+    *,
+    source: str | os.PathLike[str],
+    subject: str,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_LAND_MAX_BATCH_SIZE:
+        raise BrokerConfigError(
+            f"broker configuration {source} {subject} must be a positive 64-bit integer"
+        )
+    return value
+
+
+def _validate_pool_shapes(
+    pool: Mapping[str, Any],
+    *,
+    source: str | os.PathLike[str],
+) -> None:
+    shapes = pool.get("shapes")
+    if shapes is None:
+        return
+    pool_name = pool.get("name", "<unnamed>")
+    max_claim = pool.get("max_claim")
+    if isinstance(max_claim, Mapping) and len(max_claim) > 0:
+        raise BrokerConfigError(
+            f"broker configuration {source} overflow pool {pool_name!r} cannot combine max_claim with shapes"
+        )
+    if not isinstance(shapes, list) or not shapes:
+        raise BrokerConfigError(
+            f"broker configuration {source} overflow pool {pool_name!r} shapes must be a non-empty list"
+        )
+    capacities = pool.get("capacities")
+    if not isinstance(capacities, Mapping) or not capacities:
+        raise BrokerConfigError(
+            f"broker configuration {source} overflow pool {pool_name!r} requires a non-empty capacities object"
+        )
+    for bucket, units in capacities.items():
+        if not isinstance(bucket, str) or _CAPABILITY_NAME.fullmatch(bucket) is None:
+            raise BrokerConfigError(
+                f"broker configuration {source} overflow pool {pool_name!r} capacity bucket {bucket!r} is invalid"
+            )
+        _positive_pool_int(
+            units,
+            source=source,
+            subject=f"overflow pool {pool_name!r} capacity {bucket!r}",
+        )
+    seen_names: set[str] = set()
+    allowed_shape_keys = {"name", "supply", "consume", "cost", "capabilities"}
+    for shape in shapes:
+        if not isinstance(shape, Mapping):
+            raise BrokerConfigError(
+                f"broker configuration {source} overflow pool {pool_name!r} shape entry must be an object"
+            )
+        unknown = sorted(set(shape) - allowed_shape_keys)
+        if unknown:
+            raise BrokerConfigError(
+                f"broker configuration {source} overflow pool {pool_name!r} shape has unknown keys: "
+                + ", ".join(unknown)
+            )
+        name = shape.get("name")
+        if not isinstance(name, str) or _CAPABILITY_NAME.fullmatch(name) is None:
+            raise BrokerConfigError(
+                f"broker configuration {source} overflow pool {pool_name!r} shape name {name!r} is invalid"
+            )
+        if name in seen_names:
+            raise BrokerConfigError(
+                f"broker configuration {source} overflow pool {pool_name!r} shape {name!r} is configured twice"
+            )
+        seen_names.add(name)
+        supply = shape.get("supply")
+        if not isinstance(supply, Mapping) or not supply:
+            raise BrokerConfigError(
+                f"broker configuration {source} overflow pool {pool_name!r} shape {name!r} requires a non-empty supply object"
+            )
+        for resource, units in supply.items():
+            if not isinstance(resource, str) or _CAPABILITY_NAME.fullmatch(resource) is None:
+                raise BrokerConfigError(
+                    f"broker configuration {source} overflow pool {pool_name!r} shape {name!r} supply {resource!r} is invalid"
+                )
+            _positive_pool_int(
+                units,
+                source=source,
+                subject=f"overflow pool {pool_name!r} shape {name!r} supply {resource!r}",
+            )
+        consume = shape.get("consume")
+        if consume == "pass-through":
+            for resource in supply:
+                if resource not in capacities:
+                    raise BrokerConfigError(
+                        f"broker configuration {source} overflow pool {pool_name!r} shape {name!r} "
+                        f"pass-through supply {resource!r} references unknown capacity bucket"
+                    )
+        elif isinstance(consume, Mapping) and consume:
+            for bucket, units in consume.items():
+                if not isinstance(bucket, str) or _CAPABILITY_NAME.fullmatch(bucket) is None:
+                    raise BrokerConfigError(
+                        f"broker configuration {source} overflow pool {pool_name!r} shape {name!r} consume bucket {bucket!r} is invalid"
+                    )
+                if bucket not in capacities:
+                    raise BrokerConfigError(
+                        f"broker configuration {source} overflow pool {pool_name!r} shape {name!r} "
+                        f"consume references unknown capacity bucket {bucket!r}"
+                    )
+                _positive_pool_int(
+                    units,
+                    source=source,
+                    subject=f"overflow pool {pool_name!r} shape {name!r} consume {bucket!r}",
+                )
+        else:
+            raise BrokerConfigError(
+                f"broker configuration {source} overflow pool {pool_name!r} shape {name!r} "
+                f"consume must be a non-empty bucket object or 'pass-through'"
+            )
+        cost = shape.get("cost")
+        if (
+            isinstance(cost, bool)
+            or not isinstance(cost, (int, float))
+            or not math.isfinite(float(cost))
+            or float(cost) < 0.0
+        ):
+            raise BrokerConfigError(
+                f"broker configuration {source} overflow pool {pool_name!r} shape {name!r} "
+                f"cost must be a finite non-negative number"
+            )
+        _capabilities_list(
+            shape.get("capabilities"),
+            source=source,
+            subject=f"overflow pool {pool_name!r} shape {name!r} capabilities",
+        )
+
+
 def _overflow_pools_section(
     document: Mapping[str, Any],
     *,
@@ -218,6 +349,7 @@ def _overflow_pools_section(
             source=source,
             subject="overflow pool capabilities",
         )
+        _validate_pool_shapes(pool, source=source)
     return tuple(pools)
 
 

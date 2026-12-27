@@ -9,7 +9,9 @@ running a real job is a benchmark, not a test.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -17,23 +19,61 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
+from typing import Iterator
 
 import pytest
 
 import agcoord
 
 
+@contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    with open(path.with_name(f".{path.name}.lock"), "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    temporary = path.with_name(
+        f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+
+
 FAKE_GCLOUD = """\
 #!{python}
-import json, os, sys, time
+from contextlib import contextmanager
+import fcntl, json, os, sys, time
 from pathlib import Path
 
 state = Path(os.environ["FAKE_STATE"])
 argv = sys.argv[1:]
 stdin = sys.stdin.read() if "--config=-" in argv else ""
-with open(state / "gcloud.log", "a", encoding="utf-8") as log:
-    log.write(json.dumps({{"argv": argv, "stdin": stdin}}) + "\\n")
+
+
+@contextmanager
+def locked(path):
+    with open(path.with_name(f".{{path.name}}.lock"), "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def write_atomic(path, text):
+    temporary = path.with_name(f"{{path.name}}.{{os.getpid()}}.tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+
+
+def append_line(path, line):
+    with locked(path):
+        existing = path.read_text(encoding="utf-8") if path.exists() else ""
+        write_atomic(path, f"{{existing}}{{line}}\\n")
+
+
+append_line(state / "gcloud.log", json.dumps({{"argv": argv, "stdin": stdin}}))
 # The jobs that exist, one file each, and the image tags in the registry.
 jobs = state / "jobs"
 jobs.mkdir(exist_ok=True)
@@ -43,10 +83,11 @@ registry = state / "registry.json"
 def next_of(name, default):
     # Answer from a list the test wrote; the last answer repeats.
     path = state / (name + ".json")
-    answers = json.loads(path.read_text()) if path.exists() else default
-    if len(answers) > 1:
-        path.write_text(json.dumps(answers[1:]))
-    return answers[0]
+    with locked(path):
+        answers = json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+        if len(answers) > 1:
+            write_atomic(path, json.dumps(answers[1:]))
+        return answers[0]
 
 
 PROGRESS = {progress!r}
@@ -64,8 +105,7 @@ def refuse(message):
 
 
 def ask_for_job(name):
-    with open(state / "job-names.log", "a", encoding="utf-8") as log:
-        log.write(name + "\\n")
+    append_line(state / "job-names.log", name)
 
 
 def asked_for():
@@ -96,15 +136,17 @@ def package(reference):
     return reference.split("@", 1)[0] if "@" in reference else reference.rsplit(":", 1)[0]
 
 
-if (state / "gcloud-fails").exists() and (state / "gcloud-fails").read_text() in argv:
+if (state / "gcloud-fails").exists() and (state / "gcloud-fails").read_text(encoding="utf-8") in argv:
     fail()
 flaky = state / "gcloud-fails-times.json"
 if flaky.exists():
-    plan = json.loads(flaky.read_text())
-    if plan["times"] > 0 and plan["match"] in argv:
-        plan["times"] -= 1
-        flaky.write_text(json.dumps(plan))
-        fail()
+    with locked(flaky):
+        if flaky.exists():
+            plan = json.loads(flaky.read_text(encoding="utf-8"))
+            if plan["times"] > 0 and plan["match"] in argv:
+                plan["times"] -= 1
+                write_atomic(flaky, json.dumps(plan))
+                fail()
 
 
 # Like the real gcloud, report progress on standard error even with --quiet.
@@ -142,7 +184,9 @@ def simulate_submitted_command(cmd, *, project, log_name_base, chunk_lines):
         )
         batches.append(list(seen))
     batches.append([])
-    (state / "logs.json").write_text(json.dumps(batches))
+    logs_path = state / "logs.json"
+    with locked(logs_path):
+        write_atomic(logs_path, json.dumps(batches))
     return proc.returncode, len(chunks)
 
 
@@ -167,23 +211,25 @@ elif argv[:2] == ["logging", "read"]:
     query = argv[2] if len(argv) > 2 else ""
     rules_path = state / "logging-failures.json"
     if rules_path.exists():
-        rules = json.loads(rules_path.read_text())
-        for rule in rules:
-            if rule["times"] > 0:
-                kind = rule.get("kind", "any")
-                is_prep = 'labels."agcoord-preparation"' in query or 'jsonPayload.agcoord_preparation:*' in query
-                is_mem = 'jsonPayload.agcoord_memory:*' in query
-                is_output = not is_prep and not is_mem
-                matches = (
-                    kind == "any"
-                    or (kind == "output" and is_output)
-                    or (kind == "preparation" and is_prep)
-                    or (kind == "memory" and is_mem)
-                )
-                if matches and rule.get("contains", "") in query:
-                    rule["times"] -= 1
-                    rules_path.write_text(json.dumps(rules))
-                    refuse(rule.get("error", "fake logging read failure"))
+        with locked(rules_path):
+            if rules_path.exists():
+                rules = json.loads(rules_path.read_text(encoding="utf-8"))
+                for rule in rules:
+                    if rule["times"] > 0:
+                        kind = rule.get("kind", "any")
+                        is_prep = 'labels."agcoord-preparation"' in query or 'jsonPayload.agcoord_preparation:*' in query
+                        is_mem = 'jsonPayload.agcoord_memory:*' in query
+                        is_output = not is_prep and not is_mem
+                        matches = (
+                            kind == "any"
+                            or (kind == "output" and is_output)
+                            or (kind == "preparation" and is_prep)
+                            or (kind == "memory" and is_mem)
+                        )
+                        if matches and rule.get("contains", "") in query:
+                            rule["times"] -= 1
+                            write_atomic(rules_path, json.dumps(rules))
+                            refuse(rule.get("error", "fake logging read failure"))
     if 'labels."agcoord-preparation"' in query or 'jsonPayload.agcoord_preparation:*' in query:
         doc = json.loads((state / "job.json").read_text())
         token = doc["taskGroups"][0]["taskSpec"]["runnables"][-1]["labels"]["agcoord-reading"]
@@ -247,7 +293,7 @@ elif argv[:4] == ["iam", "service-accounts", "keys", "create"]:
     key_id = next_of("key-ids", ["0123456789abcdef0123456789abcdef01234567"])
     mask = os.umask(0)
     os.umask(mask)
-    (state / "keys-create-umask").write_text(oct(mask))
+    write_atomic(state / "keys-create-umask", oct(mask))
     with open(argv[4], "w", encoding="utf-8") as key:
         json.dump(
             {{
@@ -266,30 +312,28 @@ elif argv[:4] == ["iam", "service-accounts", "keys", "create"]:
 # --- Artifact Registry: deleting an image by tag deletes it only with its only tag, unless
 # --delete-tags also takes every other tag of that image, as the real gcloud documents.
 elif argv[:4] == ["artifacts", "docker", "images", "delete"]:
-    current = tags()
-    reference = argv[4]
-    digest = reference.split("@", 1)[1] if "@" in reference else current.get(reference)
-    if digest is None:
-        refuse(f"NOT_FOUND: image {{reference}} does not exist")
-    holders = [
-        tag for tag, value in current.items()
-        if value == digest and package(tag) == package(reference)
-    ]
-    if "--delete-tags" not in argv and set(holders) - {{reference}}:
-        refuse(f"FAILED_PRECONDITION: image {{reference}} has other tags")
-    for tag in holders:
-        del current[tag]
-    temporary = registry.with_suffix(f".{{os.getpid()}}.tmp")
-    temporary.write_text(json.dumps(current))
-    temporary.replace(registry)
+    with locked(registry):
+        current = tags()
+        reference = argv[4]
+        digest = reference.split("@", 1)[1] if "@" in reference else current.get(reference)
+        if digest is None:
+            refuse(f"NOT_FOUND: image {{reference}} does not exist")
+        holders = [
+            tag for tag, value in current.items()
+            if value == digest and package(tag) == package(reference)
+        ]
+        if "--delete-tags" not in argv and set(holders) - {{reference}}:
+            refuse(f"FAILED_PRECONDITION: image {{reference}} has other tags")
+        for tag in holders:
+            del current[tag]
+        write_atomic(registry, json.dumps(current))
 elif argv[:4] == ["artifacts", "docker", "tags", "delete"]:
-    current = tags()
-    if argv[4] not in current:
-        refuse(f"NOT_FOUND: tag {{argv[4]}} does not exist")
-    del current[argv[4]]
-    temporary = registry.with_suffix(f".{{os.getpid()}}.tmp")
-    temporary.write_text(json.dumps(current))
-    temporary.replace(registry)
+    with locked(registry):
+        current = tags()
+        if argv[4] not in current:
+            refuse(f"NOT_FOUND: tag {{argv[4]}} does not exist")
+        del current[argv[4]]
+        write_atomic(registry, json.dumps(current))
 
 # --- Batch
 elif verb == ["batch", "jobs", "submit"]:
@@ -300,9 +344,9 @@ elif verb == ["batch", "jobs", "submit"]:
     if refusal:
         refuse(refusal)
     (jobs / argv[3]).touch()
-    (state / "job.json").write_text(stdin)
+    write_atomic(state / "job.json", stdin)
     if (state / "simulate-chunked-logs.json").exists():
-        cfg = json.loads((state / "simulate-chunked-logs.json").read_text())
+        cfg = json.loads((state / "simulate-chunked-logs.json").read_text(encoding="utf-8"))
         job_doc = json.loads(stdin)
         container = next(r["container"] for r in job_doc["taskGroups"][0]["taskSpec"]["runnables"] if "container" in r)
         cmd = [container["entrypoint"], *container["commands"]]
@@ -312,10 +356,13 @@ elif verb == ["batch", "jobs", "submit"]:
             log_name_base="batch",
             chunk_lines=cfg["chunk_lines"],
         )
-        (state / "exit-code").write_text(str(rc))
-        (state / "states.json").write_text(
-            json.dumps(["RUNNING"] * max(2, chunk_count) + ["SUCCEEDED" if rc == 0 else "FAILED"])
-        )
+        write_atomic(state / "exit-code", str(rc))
+        states_path = state / "states.json"
+        with locked(states_path):
+            write_atomic(
+                states_path,
+                json.dumps(["RUNNING"] * max(2, chunk_count) + ["SUCCEEDED" if rc == 0 else "FAILED"]),
+            )
     # Each job the provider creates has an identity of its own.
     uid = f"job-uid-{{len(asked_for())}}"
     print(json.dumps({{"uid": uid, "createTime": "2026-11-11T00:00:00Z"}}))
@@ -368,10 +415,11 @@ elif verb == ["batch", "jobs", "delete"]:
 # --- Cloud Run jobs
 elif verb == ["run", "jobs", "replace"]:
     # The definition is a file that exists only while this command runs.
-    (state / "job.json").write_text(Path(argv[3]).read_text())
-    (state / "job-file").write_text(argv[3])
+    definition = Path(argv[3]).read_text(encoding="utf-8")
+    write_atomic(state / "job.json", definition)
+    write_atomic(state / "job-file", argv[3])
     # Replacing creates the job, or changes the one that has its name.
-    name = json.loads(Path(argv[3]).read_text())["metadata"]["name"]
+    name = json.loads(definition)["metadata"]["name"]
     ask_for_job(name)
     (jobs / name).touch()
 elif verb == ["run", "jobs", "delete"]:
@@ -399,10 +447,13 @@ elif verb == ["run", "jobs", "execute"]:
             log_name_base="run",
             chunk_lines=cfg["chunk_lines"],
         )
-        (state / "task-result.json").write_text(json.dumps({{"exitCode": rc}}))
-        (state / "states.json").write_text(
-            json.dumps(["RUNNING"] * max(2, chunk_count) + ["SUCCEEDED" if rc == 0 else "FAILED"])
-        )
+        write_atomic(state / "task-result.json", json.dumps({{"exitCode": rc}}))
+        states_path = state / "states.json"
+        with locked(states_path):
+            write_atomic(
+                states_path,
+                json.dumps(["RUNNING"] * max(2, chunk_count) + ["SUCCEEDED" if rc == 0 else "FAILED"]),
+            )
     metadata = {{"name": argv[3] + "-x7k2p", "creationTimestamp": "2026-11-11T00:00:00Z"}}
     print(json.dumps({{"metadata": metadata, "status": {{}}}}))
 elif argv[:4] == ["run", "jobs", "executions", "describe"]:
@@ -438,19 +489,46 @@ elif argv[:5] == ["run", "jobs", "executions", "tasks", "list"]:
 
 FAKE_DOCKER = """\
 #!{python}
+from contextlib import contextmanager
 import fcntl, json, os, re, sys, time
 from pathlib import Path
 
 state = Path(os.environ["FAKE_STATE"])
 argv = sys.argv[1:]
+
+
+@contextmanager
+def locked(path):
+    with open(path.with_name(f".{{path.name}}.lock"), "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def write_atomic(path, text):
+    temporary = path.with_name(f"{{path.name}}.{{os.getpid()}}.tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+
+
+def write_bytes_atomic(path, data):
+    temporary = path.with_name(f"{{path.name}}.{{os.getpid()}}.tmp")
+    temporary.write_bytes(data)
+    temporary.replace(path)
+
+
+def append_line(path, line):
+    with locked(path):
+        existing = path.read_text(encoding="utf-8") if path.exists() else ""
+        write_atomic(path, f"{{existing}}{{line}}\\n")
+
+
 record = {{"argv": argv, "config": os.environ.get("DOCKER_CONFIG")}}
 if argv[0] == "login":
     record["token"] = sys.stdin.read()
     record["config_is_private_directory"] = (
         os.path.isdir(record["config"]) and oct(os.stat(record["config"]).st_mode)[-3:] == "700"
     )
-with open(state / "docker.log", "a", encoding="utf-8") as log:
-    log.write(json.dumps(record) + "\\n")
+append_line(state / "docker.log", json.dumps(record))
 
 
 # The daemon's image store: each tag and the ID of the image it names.  Its build cache:
@@ -467,11 +545,10 @@ class Daemon:
 
     def load(self, name, default):
         path = state / name
-        return json.loads(path.read_text()) if path.exists() else default
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
 
     def store(self, name, value):
-        (state / (name + ".tmp")).write_text(json.dumps(value))
-        (state / (name + ".tmp")).replace(state / name)
+        write_atomic(state / name, json.dumps(value))
 
 
 def built(tag, image):
@@ -502,7 +579,7 @@ if argv[0] == "login":
         sys.stderr.write("Error response from daemon: login denied for this account\\n")
         raise SystemExit(1)
 if argv[0] == "build" and argv[-1] == "-":
-    (state / "context.tar").write_bytes(sys.stdin.buffer.read())
+    write_bytes_atomic(state / "context.tar", sys.stdin.buffer.read())
     built(argv[argv.index("-t") + 1], "cd" * 32)
     print("sha256:" + "cd" * 32)
 elif argv[0] == "build":
@@ -579,11 +656,10 @@ elif argv[0] == "push":
     # Identical sources build identical images, so every push is the image above, whatever
     # its tag, as one image held under several tags in the registry.
     registry = state / "registry.json"
-    tags = json.loads(registry.read_text()) if registry.exists() else {{}}
-    tags[argv[-1]] = "sha256:" + "12" * 32
-    temporary = registry.with_suffix(f".{{os.getpid()}}.tmp")
-    temporary.write_text(json.dumps(tags))
-    temporary.replace(registry)
+    with locked(registry):
+        tags = json.loads(registry.read_text(encoding="utf-8")) if registry.exists() else {{}}
+        tags[argv[-1]] = "sha256:" + "12" * 32
+        write_atomic(registry, json.dumps(tags))
 """
 
 PROJECT = "example-project"
@@ -687,9 +763,17 @@ class Cloud:
     def _git(self, *arguments: str) -> None:
         subprocess.run(["git", "-C", str(self.repository), *arguments], check=True)
 
+    @contextmanager
+    def _daemon_lock(self) -> Iterator[None]:
+        with open(self.state / "daemon.lock", "a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
     def answer(self, name: str, answers: list[object]) -> None:
         """Make the fake ``gcloud`` give these answers in turn; the last one repeats."""
-        self.state.joinpath(f"{name}.json").write_text(json.dumps(answers))
+        path = self.state / f"{name}.json"
+        with _locked(path):
+            _write_text_atomic(path, json.dumps(answers))
 
     def answer_for_job(
         self,
@@ -751,15 +835,16 @@ class Cloud:
 
     def simulate_chunked_logs(self, *, chunk_lines: int = 10) -> None:
         """Run the submitted container command and deliver its logs in out-of-order chunks."""
-        self.state.joinpath("simulate-chunked-logs.json").write_text(
-            json.dumps({"project": PROJECT, "chunk_lines": chunk_lines})
+        _write_text_atomic(
+            self.state / "simulate-chunked-logs.json",
+            json.dumps({"project": PROJECT, "chunk_lines": chunk_lines}),
         )
 
     def fail_times(self, match: str, times: int) -> None:
         """Make the next ``times`` ``gcloud`` calls that contain ``match`` fail."""
-        self.state.joinpath("gcloud-fails-times.json").write_text(
-            json.dumps({"match": match, "times": times})
-        )
+        path = self.state / "gcloud-fails-times.json"
+        with _locked(path):
+            _write_text_atomic(path, json.dumps({"match": match, "times": times}))
 
     def fail_logging_reads(
         self,
@@ -771,9 +856,10 @@ class Cloud:
     ) -> None:
         """Make matching ``gcloud logging read`` calls fail ``times`` times."""
         path = self.state / "logging-failures.json"
-        rules = json.loads(path.read_text()) if path.exists() else []
-        rules.append({"kind": kind, "times": times, "contains": contains, "error": error})
-        path.write_text(json.dumps(rules))
+        with _locked(path):
+            rules = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+            rules.append({"kind": kind, "times": times, "contains": contains, "error": error})
+            _write_text_atomic(path, json.dumps(rules))
 
     def stop_signal_leaves_waits_uninterrupted(self) -> None:
         """From the ``submitted`` report on, let a SIGTERM leave the executor's waits running.
@@ -878,9 +964,13 @@ class Cloud:
 
     def fill_build_cache(self, sizes: list[int]) -> None:
         """Put entries of these sizes in the build cache, oldest first."""
-        self.state.joinpath("build-cache.json").write_text(
-            json.dumps([{"id": f"earlier-{index}", "size": size} for index, size in enumerate(sizes)])
-        )
+        with self._daemon_lock():
+            _write_text_atomic(
+                self.state / "build-cache.json",
+                json.dumps(
+                    [{"id": f"earlier-{index}", "size": size} for index, size in enumerate(sizes)]
+                ),
+            )
 
     def fail_build_cache_trims(self) -> None:
         """Make every later trim of the build cache fail."""
@@ -888,29 +978,33 @@ class Cloud:
 
     def change_toolchain(self, image_id: str) -> None:
         """Make the next toolchain builds produce the image with this 64-digit ID."""
-        self.state.joinpath("toolchain-id").write_text(image_id)
+        _write_text_atomic(self.state / "toolchain-id", image_id)
 
     def refuse_removal(self, *prefixes: str) -> None:
         """Make the container tool fail to remove tags that start with one of ``prefixes``.
 
         The failures go on until :meth:`allow_removal`.
         """
-        self.state.joinpath("rmi-fails.json").write_text(json.dumps(list(prefixes)))
+        with self._daemon_lock():
+            _write_text_atomic(self.state / "rmi-fails.json", json.dumps(list(prefixes)))
 
     def allow_removal(self) -> None:
-        self.state.joinpath("rmi-fails.json").unlink(missing_ok=True)
+        with self._daemon_lock():
+            self.state.joinpath("rmi-fails.json").unlink(missing_ok=True)
 
     def run_container_from(self, tag: str) -> None:
         """Start a container from the image ``tag`` names, which it keeps in use."""
-        images = json.loads(self.state.joinpath("images.json").read_text())
-        self.state.joinpath("containers.json").write_text(json.dumps([images[tag]]))
+        with self._daemon_lock():
+            images = json.loads(self.state.joinpath("images.json").read_text(encoding="utf-8"))
+            _write_text_atomic(self.state / "containers.json", json.dumps([images[tag]]))
 
     def remove_containers(self) -> None:
-        self.state.joinpath("containers.json").unlink(missing_ok=True)
+        with self._daemon_lock():
+            self.state.joinpath("containers.json").unlink(missing_ok=True)
 
     def provider_answers_state_checks_after(self, seconds: float) -> None:
         """Make every later check of the job's state take this long to be answered."""
-        self.state.joinpath("describe-delay").write_text(str(seconds))
+        _write_text_atomic(self.state / "describe-delay", str(seconds))
 
     def repeat_the_stop_before_it_is_ignored(self) -> None:
         """Make the broker's next stop signal arrive just as the executor accepts the first.

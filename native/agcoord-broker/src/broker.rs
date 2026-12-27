@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const OWNER_LOCK_STARTUP_RETRY: Duration = Duration::from_millis(250);
+const OWNER_LOCK_STARTUP_RETRY: Duration = crate::platform::OWNER_LOCK_RETRY;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const BATCH_LOG_RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -203,8 +203,9 @@ impl Broker {
         &self,
         connection: &Connection,
         run: &RunRecord,
-        pool: Option<&Pool>,
+        placement: Option<(&Pool, &crate::placement::ExecutionShape)>,
     ) -> Result<Vec<String>> {
+        let pool = placement.map(|(pool, _)| pool);
         let is_local_image =
             pool.is_none() && crate::local_image::load(connection, &run.run_id)?.is_some();
         let submitted = match pool {
@@ -338,7 +339,7 @@ impl Broker {
         if is_local_image {
             command.push("--local-image".to_owned());
         }
-        let target_runtime = pool.map_or_else(
+        let target_runtime = placement.map_or_else(
             || {
                 if is_local_image {
                     overflow::Runtime::local(
@@ -349,7 +350,7 @@ impl Broker {
                     self.local_runtime.clone()
                 }
             },
-            Pool::runtime,
+            |(pool, shape)| pool.runtime_for_shape(Some(&shape.name)),
         );
         let (max_batch_size, candidates, screened) =
             select_land_batch_candidates(&self.paths, connection, run, &target_runtime)?;
@@ -1046,10 +1047,10 @@ impl Broker {
                 Some(next) => Some((next, None)),
                 None => self
                     .next_overflow(&connection, &state, &used, hold.as_ref(), &mut wake)?
-                    .map(|(next, pool)| (next, Some(pool))),
+                    .map(|(next, pool, shape)| (next, Some((pool, shape)))),
             };
             drop(connection);
-            let Some((next, pool)) = selected else {
+            let Some((next, placement)) = selected else {
                 let Some(plan) = plan else {
                     return Ok(wake);
                 };
@@ -1058,7 +1059,7 @@ impl Broker {
                 }
                 return Ok(wake);
             };
-            self.start_worker(&next, pool.as_ref())?;
+            self.start_worker(&next, placement.as_ref().map(|(pool, shape)| (pool, shape)))?;
         }
     }
 
@@ -1220,7 +1221,7 @@ impl Broker {
         used: &BTreeMap<String, u64>,
         hold: Option<&preempt::Hold>,
         wake: &mut Wake,
-    ) -> Result<Option<(RunRecord, Pool)>> {
+    ) -> Result<Option<(RunRecord, Pool, crate::placement::ExecutionShape)>> {
         if self.overflow_pools.is_empty() {
             return Ok(None);
         }
@@ -1246,12 +1247,13 @@ impl Broker {
             };
             let waited = overflow::waited(connection, &run.created_at)?;
             let excluded = exclusions.get(&run.run_id).unwrap_or(&none_excluded);
-            for pool in &self.overflow_pools {
+            let mut best: Option<(usize, usize, &Pool, crate::placement::ExecutionShape)> = None;
+            for (pool_priority, pool) in self.overflow_pools.iter().enumerate() {
                 if let Some(seconds) = crate::overflow_memory::retry_in(connection, pool, &clock)? {
                     wake.after(seconds);
                 }
                 let resources = crate::overflow_memory::for_pool(connection, run, pool)?;
-                let (offer, retry_in) = overflow::pool_offer_wait(
+                let selection = overflow::pool_offer_selection(
                     connection,
                     pool,
                     &resources,
@@ -1263,12 +1265,32 @@ impl Broker {
                     &state.placed,
                     &clock,
                 )?;
-                if offer == overflow::PoolOffer::Places {
-                    return Ok(Some((run.clone(), pool.clone())));
+                if selection.offer == overflow::PoolOffer::Places
+                    && let Some((shape_order, shape)) = selection.shape
+                {
+                    let replace = match &best {
+                        None => true,
+                        Some((best_pool_prio, best_shape_ord, _, best_shape)) => {
+                            crate::placement::compare_shape_rank(
+                                shape.cost,
+                                pool_priority,
+                                shape_order,
+                                best_shape.cost,
+                                *best_pool_prio,
+                                *best_shape_ord,
+                            ) == std::cmp::Ordering::Less
+                        }
+                    };
+                    if replace {
+                        best = Some((pool_priority, shape_order, pool, shape));
+                    }
                 }
-                if let Some(seconds) = retry_in {
+                if let Some(seconds) = selection.retry_in {
                     wake.after(seconds);
                 }
+            }
+            if let Some((_, _, pool, shape)) = best {
+                return Ok(Some((run.clone(), pool.clone(), shape)));
             }
         }
         Ok(None)
@@ -3249,7 +3271,12 @@ impl Broker {
         Self::save_resource_records(connection, &refreshed, &receipt, &state)
     }
 
-    fn start_worker(&mut self, queued: &RunRecord, pool: Option<&Pool>) -> Result<()> {
+    fn start_worker(
+        &mut self,
+        queued: &RunRecord,
+        placement: Option<(&Pool, &crate::placement::ExecutionShape)>,
+    ) -> Result<()> {
+        let pool = placement.map(|(pool, _)| pool);
         let connection = connect(&self.paths)?;
         connection
             .execute_batch("BEGIN IMMEDIATE")
@@ -3288,13 +3315,13 @@ impl Broker {
             )
             .map_err(map_database_error)?;
         crate::claims::retain(&connection, &current)?;
-        if let Some(pool) = pool {
+        if let Some((pool, shape)) = placement {
             // The placement and its budget reservation commit with the admission.
             let log_offset =
                 std::fs::metadata(self.paths.logs.join(format!("{}.log", current.run_id)))
                     .map_or(0, |meta| meta.len());
             let placed_at = overflow::clock(&connection, &self.paths.state_dir)?;
-            overflow::place(&connection, &current, pool, log_offset, &placed_at)?;
+            overflow::place(&connection, &current, pool, shape, log_offset, &placed_at)?;
             crate::overflow_memory::begin(&connection, &current, pool, &self.paths)?;
         } else {
             // A local check that may still be preempted keeps its submitted environment,
@@ -3306,13 +3333,18 @@ impl Broker {
             .map_err(map_database_error)?;
         self.crash("admission-commit");
 
-        if let Err(error) = self.start_worker_post_admission(&queued.run_id, pool) {
+        if let Err(error) = self.start_worker_post_admission(&queued.run_id, placement) {
             return self.recover_aborted_start(&queued.run_id, error);
         }
         Ok(())
     }
 
-    fn start_worker_post_admission(&mut self, run_id: &str, pool: Option<&Pool>) -> Result<()> {
+    fn start_worker_post_admission(
+        &mut self,
+        run_id: &str,
+        placement: Option<(&Pool, &crate::placement::ExecutionShape)>,
+    ) -> Result<()> {
+        let pool = placement.map(|(pool, _)| pool);
         let connection = connect(&self.paths)?;
         let current = load_run(&connection, run_id)?;
         if current.cancel_requested {
@@ -3456,7 +3488,9 @@ impl Broker {
         }
         let coordinator_environment = |mut environment: BTreeMap<String, String>| {
             environment.retain(|name, _value| {
-                !name.starts_with("_AGCOORD_") && !name.starts_with("AGCOORD_OVERFLOW_")
+                !name.starts_with("_AGCOORD_")
+                    && !name.starts_with("AGCOORD_OVERFLOW_")
+                    && name != crate::placement::PLACEMENT_SHAPE_ENV
             });
             environment.remove(LAND_GATE_ENVIRONMENT_ENV);
             if pool.is_none() {
@@ -3479,8 +3513,12 @@ impl Broker {
                 "AGCOORD_STATE_DIR".to_owned(),
                 self.paths.state_dir.to_string_lossy().into_owned(),
             );
-            if let Some(pool) = pool {
+            if let Some((pool, shape)) = placement {
                 environment.insert("AGCOORD_OVERFLOW_POOL".to_owned(), pool.name.clone());
+                environment.insert(
+                    crate::placement::PLACEMENT_SHAPE_ENV.to_owned(),
+                    shape.name.clone(),
+                );
                 environment.extend(memory_environment.clone());
                 environment.insert(
                     "AGCOORD_OVERFLOW_MAX_RUNTIME".to_owned(),
@@ -3558,7 +3596,7 @@ impl Broker {
             record_land_host_preflight_command(&connection, &current.run_id, &preflight)?;
         }
         crate::local_image::reset_attempt(&connection, &current.run_id)?;
-        let worker_command = self.worker_command(&connection, &current, pool)?;
+        let worker_command = self.worker_command(&connection, &current, placement)?;
         let mut pending = match PendingWorker::spawn(
             &worker_command,
             &environment,

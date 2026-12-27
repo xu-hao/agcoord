@@ -25,7 +25,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from uuid import uuid4
 
 from .config import (
@@ -101,6 +101,8 @@ GATE_ENVIRONMENT_ENV = "_AGCOORD_GATE_ENVIRONMENT"
 LOCAL_IMAGE_ENVIRONMENT_ENV = "_AGCOORD_LOCAL_IMAGE_ENVIRONMENT"
 #: The complete environment the broker hands a land worker for a declared gate.
 LAND_GATE_ENVIRONMENT_ENV = "AGCOORD_LAND_GATE_ENVIRONMENT"
+#: The chosen execution shape name the broker passes to a placed overflow executor.
+PLACEMENT_SHAPE_ENV = "AGCOORD_PLACEMENT_SHAPE"
 _GATE_ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 #: Variables AGCoord sets for every job, which a submitter's value can never reach.
 _COORDINATOR_SET_NAMES = frozenset(
@@ -110,6 +112,7 @@ _COORDINATOR_SET_NAMES = frozenset(
         STATE_DIR_ENV,
         BATCH_ATTRIBUTION_FILE_ENV,
         LAND_GATE_ENVIRONMENT_ENV,
+        PLACEMENT_SHAPE_ENV,
         "TMPDIR",
         "TMP",
         "TEMP",
@@ -937,15 +940,85 @@ def _local_fits_resources(
     return all(units <= capacities.get(name, 0) for name, units in selected.items())
 
 
+def _shape_effective_capabilities(
+    pool: Mapping[str, Any],
+    shape: Mapping[str, Any],
+) -> set[str]:
+    caps = set(pool.get("capabilities", ())) | set(shape.get("capabilities", ()))
+    if USERNS_CAPABILITY in caps:
+        caps.add(BWRAP_CAPABILITY)
+    return caps
+
+
+def _shape_fits_resources(
+    selected: Mapping[str, int],
+    pool: Mapping[str, Any],
+    shape: Mapping[str, Any],
+) -> bool:
+    supply = shape.get("supply") or {}
+    consume = shape.get("consume")
+    is_fixed = isinstance(consume, Mapping)
+    for name, units in selected.items():
+        limit = supply.get(name)
+        if limit is None and name == "jobs" and is_fixed:
+            limit = 1
+        if limit is None or units > limit:
+            return False
+    capacities = pool["capacities"]
+    if consume == "pass-through":
+        consumed = dict(selected)
+        if "jobs" in capacities:
+            consumed.setdefault("jobs", 1)
+    elif isinstance(consume, Mapping):
+        consumed = consume
+    else:
+        return False
+    return all(
+        amount <= capacities.get(bucket, 0)
+        for bucket, amount in consumed.items()
+    )
+
+
 def _pool_fits_resources(
     selected: Mapping[str, int],
     pool: Mapping[str, Any],
 ) -> bool:
+    shapes = pool.get("shapes")
+    if shapes:
+        return any(_shape_fits_resources(selected, pool, shape) for shape in shapes)
     return all(
         units <= pool["capacities"].get(name, 0)
-        and units <= pool.get("max_claim", {}).get(name, units)
+        and units <= (pool.get("max_claim") or {}).get(name, units)
         for name, units in selected.items()
     )
+
+
+def _pool_satisfies(
+    selected: Mapping[str, int],
+    pool: Mapping[str, Any],
+    required_caps: Sequence[str],
+) -> bool:
+    shapes = pool.get("shapes")
+    if shapes:
+        return any(
+            _shape_fits_resources(selected, pool, shape)
+            and all(cap in _shape_effective_capabilities(pool, shape) for cap in required_caps)
+            for shape in shapes
+        )
+    pool_caps = set(pool.get("capabilities", ()))
+    return _pool_fits_resources(selected, pool) and all(
+        cap in pool_caps for cap in required_caps
+    )
+
+
+def _pool_offers_capability(pool: Mapping[str, Any], cap: str) -> bool:
+    shapes = pool.get("shapes")
+    if shapes:
+        return any(
+            cap in _shape_effective_capabilities(pool, shape)
+            for shape in shapes
+        )
+    return cap in set(pool.get("capabilities", ()))
 
 
 class TmpfsClaimError(CoordinatorError):
@@ -1073,15 +1146,14 @@ def _validate_resources(
     ):
         return selected
     if any(
-        _pool_fits_resources(placement, pool)
-        and all(cap in set(pool.get("capabilities", ())) for cap in required_caps)
+        _pool_satisfies(placement, pool, required_caps)
         for pool in allowed_pools
     ):
         return selected
 
     for cap in required_caps:
         available = (local_allowed and cap in local_cap_set) or any(
-            cap in set(pool.get("capabilities", ())) for pool in allowed_pools
+            _pool_offers_capability(pool, cap) for pool in allowed_pools
         )
         if not available:
             if local_image and cap == BWRAP_CAPABILITY:
@@ -1109,27 +1181,28 @@ def _validate_resources(
             f"capabilities ({', '.join(required_caps)})"
         )
 
-    if local_allowed:
-        for name, units in selected.items():
+    if local_allowed and not allowed_pools:
+        for name, units in placement.items():
             if name not in capacities:
                 raise CoordinatorError(
                     f"resource {name!r} has no configured machine capacity"
                 )
             if units > capacities[name]:
                 raise CoordinatorError(
-                    f"resource {name!r} requests {units}, above capacity {capacities[name]}"
+                    f"resource {name!r} requests {selected[name]}, above capacity {capacities[name]}"
                 )
-    for name, units in selected.items():
-        if not any(
-            units <= pool["capacities"].get(name, 0)
-            and units <= pool.get("max_claim", {}).get(name, units)
+    for name, units in placement.items():
+        fits_local = local_allowed and _local_fits_resources({name: units}, capacities)
+        if not fits_local and not any(
+            _pool_fits_resources({name: units}, pool)
             for pool in allowed_pools
         ):
             raise CoordinatorError(
-                f"resource {name!r} requests {units}, above capacity of every selected runtime"
+                f"resource {name!r} requests {selected[name]}, above capacity of every selected runtime"
             )
     raise CoordinatorError(
-        "no single allowed runtime satisfies the requested resources"
+        "no single allowed runtime or execution shape has capacity for the requested resources "
+        f"({', '.join(f'{k}={v}' for k, v in sorted(selected.items()))})"
     )
 
 
@@ -1185,21 +1258,60 @@ def _owner_overflow_pools(raw: str | None) -> list[dict[str, Any]]:
         privileged = pool.get("privileged", False)
         if not isinstance(privileged, bool):
             raise ValueError("overflow pool privileged flag must be boolean")
-        selected.append(
-            {
-                **pool,
-                "capacities": _positive_mapping(
-                    pool.get("capacities"),
-                    subject="overflow pool capacity",
-                    include_job=False,
-                ),
-                "privileged": privileged,
-                "capabilities": _owner_capability_names(
-                    pool.get("capabilities"),
-                    implied_userns=privileged,
-                ),
-            }
-        )
+        raw_shapes = pool.get("shapes")
+        parsed_shapes: list[dict[str, Any]] | None = None
+        if raw_shapes is not None:
+            if not isinstance(raw_shapes, list) or not raw_shapes:
+                raise ValueError("overflow pool shapes must be a non-empty list")
+            parsed_shapes = []
+            for shape in raw_shapes:
+                if (
+                    not isinstance(shape, dict)
+                    or not isinstance(shape.get("name"), str)
+                    or _RESOURCE_NAME.fullmatch(shape["name"]) is None
+                ):
+                    raise ValueError("overflow pool shape is invalid")
+                raw_consume = shape.get("consume")
+                consume: str | dict[str, int]
+                if raw_consume == "pass-through":
+                    consume = "pass-through"
+                else:
+                    consume = _positive_mapping(
+                        raw_consume,
+                        subject="overflow pool shape consume",
+                        include_job=False,
+                    )
+                parsed_shapes.append(
+                    {
+                        "name": shape["name"],
+                        "supply": _positive_mapping(
+                            shape.get("supply"),
+                            subject="overflow pool shape supply",
+                            include_job=False,
+                        ),
+                        "consume": consume,
+                        "cost": float(shape["cost"]),
+                        "capabilities": _owner_capability_names(
+                            shape.get("capabilities")
+                        ),
+                    }
+                )
+        entry: dict[str, Any] = {
+            **pool,
+            "capacities": _positive_mapping(
+                pool.get("capacities"),
+                subject="overflow pool capacity",
+                include_job=False,
+            ),
+            "privileged": privileged,
+            "capabilities": _owner_capability_names(
+                pool.get("capabilities"),
+                implied_userns=privileged,
+            ),
+        }
+        if parsed_shapes is not None:
+            entry["shapes"] = parsed_shapes
+        selected.append(entry)
     return selected
 
 
@@ -1795,12 +1907,13 @@ class CoordinatorClient:
             return refreshed
         return maintenance
 
-    def _ensure_readable_spool(self) -> bool:
+    def _ensure_readable_spool(self, *, deadline: float | None = None) -> bool:
         """Verify a live owner or readable maintenance spool in a single inspect call.
 
         Returns whether a broker owns the spool afterwards.
         """
-        deadline = time.monotonic() + self.connect_timeout
+        if deadline is None:
+            deadline = time.monotonic() + self.connect_timeout
         last_metadata_error: CoordinatorError | None = None
         owner: dict[str, Any] | None = None
         maintenance: dict[str, Any] | None = None
@@ -1839,6 +1952,24 @@ class CoordinatorClient:
         self._start_broker()
         self.ping()
         return True
+
+    def _read_from_readable_spool(
+        self,
+        operation: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run one read-only broker command, riding out an owner replacement mid-read."""
+        deadline = time.monotonic() + self.connect_timeout
+        while True:
+            self._ensure_readable_spool(deadline=deadline)
+            try:
+                return operation()
+            except CoordinatorError as exc:
+                retryable = _spool_starting(exc) or (
+                    self.autostart and exc.code == "broker-not-running"
+                )
+                if not retryable or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
 
     def _ensure_broker(
         self,
@@ -2657,11 +2788,13 @@ class CoordinatorClient:
             if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
                 raise CoordinatorError("limit must be a positive integer")
             arguments.extend(["--limit", str(limit)])
-        self._ensure_readable_spool()
-        result = self._native_invoke("snapshot", arguments)
-        if not isinstance(result, dict):
-            raise CoordinatorError("native broker returned an invalid snapshot")
-        return result
+        def read_snapshot() -> dict[str, Any]:
+            result = self._native_invoke("snapshot", arguments)
+            if not isinstance(result, dict):
+                raise CoordinatorError("native broker returned an invalid snapshot")
+            return result
+
+        return self._read_from_readable_spool(read_snapshot)
 
     def status(self, run_id: str) -> dict[str, Any]:
         return self._status(run_id, admitted_callback=False)
@@ -2686,8 +2819,7 @@ class CoordinatorClient:
             if not isinstance(result, dict) or result.get("run_id") != run_id:
                 raise CoordinatorError("native broker returned an invalid run status")
             return result
-        self._ensure_readable_spool()
-        return self._read_status(run_id)
+        return self._read_from_readable_spool(lambda: self._read_status(run_id))
 
     def _read_status(self, run_id: str) -> dict[str, Any]:
         result = self._native_invoke("status", ("--run-id", run_id))
@@ -3646,8 +3778,9 @@ class CoordinatorClient:
             raise CoordinatorError(
                 f"gate log limit must be between 1 and {MAX_LOG_BYTES}"
             )
-        self._ensure_readable_spool()
-        return self._invoke_log_page(run_id, offset=offset, limit=limit)
+        return self._read_from_readable_spool(
+            lambda: self._invoke_log_page(run_id, offset=offset, limit=limit)
+        )
 
     def iter_log_pages(
         self,
