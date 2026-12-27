@@ -762,6 +762,7 @@ pub struct ChildLeaseRequest {
 pub struct OverflowStageRequest {
     pub run_id: String,
     pub stage: String,
+    pub shape: Option<String>,
     pub exit_status: Option<i64>,
     pub owner_pid: u32,
     pub owner_start_token: String,
@@ -4634,6 +4635,12 @@ pub fn report_overflow_stage(paths: &Paths, request: &OverflowStageRequest) -> R
     let pool = verified_overflow_executor(&connection, &owner, &run, request)?;
     let now = crate::overflow::clock(&connection, &paths.state_dir)?;
     let at = if request.stage == "command-finished" {
+        if request.shape.is_some() {
+            return Err(AppError::new(
+                "broker-overflow-stage-invalid",
+                "shape cannot be changed on command-finished",
+            ));
+        }
         crate::overflow_memory::record_finished(&connection, &run, &pool, request, &now)?
     } else {
         if request.exit_status.is_some() {
@@ -4642,7 +4649,14 @@ pub fn report_overflow_stage(paths: &Paths, request: &OverflowStageRequest) -> R
                 "exit status requires command-finished",
             ));
         }
-        crate::overflow::record_stage(&connection, &run, &pool, &request.stage, &now)?
+        crate::overflow::record_stage_with_shape(
+            &connection,
+            &run,
+            &pool,
+            &request.stage,
+            request.shape.as_deref(),
+            &now,
+        )?
     };
     connection
         .execute_batch("COMMIT")

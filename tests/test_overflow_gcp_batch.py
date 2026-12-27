@@ -770,11 +770,20 @@ class StageRecorder:
 
     def __init__(self, refuse_running: int = 0) -> None:
         self.reports: list[str] = []
+        self.shaped_reports: list[tuple[str, str | None]] = []
         self.refuse_running = refuse_running
         self.running_accepted = False
 
-    def __call__(self, stage: str, say, *, exit_status: int | None = None) -> bool:
+    def __call__(
+        self,
+        stage: str,
+        say,
+        *,
+        exit_status: int | None = None,
+        shape: str | None = None,
+    ) -> bool:
         self.reports.append(stage)
+        self.shaped_reports.append((stage, shape))
         if stage == "running" and self.refuse_running > 0:
             self.refuse_running -= 1
             say(f"cannot report stage {stage} to the broker: refused")
@@ -2958,3 +2967,287 @@ def test_batch_drains_a_finished_job_when_the_broker_refuses_running(
     assert "the broker did not accept that the job is running" in captured.err
     assert "command-finished" not in recorder.reports
     cloud.wait_for_gcloud("batch", "jobs", "delete")
+
+
+# --- Broker CSP placement shape handoff, fallback reconciliation, and `shapes` helper (#706)
+
+
+def test_broker_placement_shape_is_tried_first_and_host_pass_through_is_ignored(cloud: Cloud):
+    from agcoord.overflow_gcp_batch import machine_candidates
+    from agcoord.overflow_image import PlacementRefused, placement
+
+    def placed_shape(shape_env: str | None, **resources: int):
+        merged = {"jobs": 1, "cpu": 8, "memory": 24 * GIB, **resources}
+        contract = {
+            name: {
+                "backend": None,
+                "kind": "generic",
+                "mode": "admission-only",
+                "unit": "admission-unit",
+            }
+            for name in merged
+        }
+        overrides = {
+            "AGCOORD_OVERFLOW_RESOURCES": json.dumps(merged),
+            "AGCOORD_OVERFLOW_CONTRACT": json.dumps(contract),
+        }
+        if shape_env is not None:
+            overrides["AGCOORD_PLACEMENT_SHAPE"] = shape_env
+        return placement(cloud.environment(**overrides))
+
+    specs = [
+        ("family", "n2d"),
+        ("family", "c3d"),
+        ("type", "e2-standard-8"),
+    ]
+    # Concrete broker-selected shape comes first ahead of configured fallback families,
+    # and duplicate entries produced by `--machine-family` are deduplicated.
+    assert machine_candidates(specs, False, placed_shape("c3d-standard-8")) == [
+        "c3d-standard-8",
+        "n2d-standard-8",
+        "e2-standard-8",
+    ]
+    # Without `--machine-family` / `--machine-type`, a concrete broker shape still launches
+    # that exact machine type rather than Batch's generic auto choice.
+    assert machine_candidates([], False, placed_shape("c3d-standard-8")) == ["c3d-standard-8"]
+    # Synthesized continuous pass-through `"host"` leaves legacy machine candidate selection intact.
+    assert machine_candidates(specs, False, placed_shape("host")) == [
+        "n2d-standard-8",
+        "c3d-standard-8",
+        "e2-standard-8",
+    ]
+    assert machine_candidates([], False, placed_shape("host")) == [None]
+
+    # Malformed non-host placement shape fails closed before building or submitting.
+    with pytest.raises(PlacementRefused, match="AGCOORD_PLACEMENT_SHAPE"):
+        machine_candidates([], False, placed_shape("not_a_machine_type"))
+
+
+def test_placement_shape_launches_primary_without_fallback_shape_override(cloud: Cloud):
+    completed = cloud.run(
+        "true",
+        options=("--spot", "--machine-family=n2d", "--machine-family=c3d"),
+        AGCOORD_PLACEMENT_SHAPE="c3d-standard-4",
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert machine_types(cloud) == ["c3d-standard-4"]
+    assert not (cloud.state / "stage-shapes.log").exists()
+
+
+def test_fallback_from_broker_placement_shape_reports_launched_shape_to_broker(
+    cloud: Cloud,
+):
+    # Primary broker-selected shape hits stockout while QUEUED; executor cancels it after
+    # confirming never-started and launches fallback `n2d-highcpu-4`.
+    cloud.answer_for_job(0, states=["QUEUED"], events=[[STOCKOUT]])
+    cloud.answer_for_job(
+        1,
+        states=["QUEUED", "SCHEDULED", "RUNNING", "SUCCEEDED"],
+        logs=[[entry("a1", "ran on fallback")], []],
+    )
+
+    completed = cloud.run(
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        options=("--spot", "--machine-family=c3d", "--machine-family=n2d"),
+        AGCOORD_PLACEMENT_SHAPE="c3d-highcpu-4",
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "ran on fallback\n"
+    assert machine_types(cloud) == ["c3d-highcpu-4", "n2d-highcpu-4"]
+    shape_reports = (cloud.state / "stage-shapes.log").read_text(encoding="utf-8").splitlines()
+    assert "submitted:n2d-highcpu-4" in shape_reports
+
+
+def test_refused_primary_submission_falls_back_and_reconciles_launched_shape_even_when_submitted_retried(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+):
+    from agcoord import overflow_gcp_batch as batch
+
+    cloud.refuse_submissions(
+        "RESOURCE_EXHAUSTED: ZONE_RESOURCE_POOL_EXHAUSTED for c3d-highcpu-4",
+        None,
+    )
+    cloud.answer("states", ["SCHEDULED", "RUNNING", "SUCCEEDED"])
+
+    shaped: list[tuple[str, str | None]] = []
+    refuse_first_submitted = True
+
+    def recording_report(
+        stage: str,
+        say,
+        *,
+        exit_status: int | None = None,
+        shape: str | None = None,
+    ) -> bool:
+        nonlocal refuse_first_submitted
+        shaped.append((stage, shape))
+        if stage == "submitted" and refuse_first_submitted:
+            refuse_first_submitted = False
+            say("simulated transient submitted refusal")
+            return False
+        return True
+
+    monkeypatch.setattr(batch, "report_stage", recording_report)
+    monkeypatch.setenv("AGCOORD_PLACEMENT_SHAPE", "c3d-highcpu-4")
+
+    rc = cloud.run_in_process(
+        monkeypatch,
+        batch,
+        "true",
+        options=("--machine-family=c3d", "--machine-family=n2d"),
+    )
+
+    assert rc == 0
+    assert machine_types(cloud) == ["c3d-highcpu-4", "n2d-highcpu-4"]
+    # First `submitted` failed transiently; `scheduled` (or retried `submitted`) carries
+    # `n2d-highcpu-4`, and once accepted `running` needs no duplicate shape override.
+    assert ("submitted", "n2d-highcpu-4") in shaped
+    accepted_shapes = [shape for _stage, shape in shaped if shape is not None]
+    assert accepted_shapes[0] == "n2d-highcpu-4"
+
+
+def test_shapes_subcommand_emits_valid_provider_neutral_catalog_ready_for_broker_config():
+    from agcoord.config import parse_broker_config
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "agcoord",
+            "overflow-gcp-batch",
+            "shapes",
+            "--machine-family=c3d",
+            "--machine-family=n2d-standard",
+            "--spot",
+            "--max-cpu=16",
+            "--max-memory=64G",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    shapes = json.loads(completed.stdout)
+    assert isinstance(shapes, list) and len(shapes) > 0
+    names = [entry["name"] for entry in shapes]
+    # Exact deduplication and bounded sizes (`<= 16` vCPUs, `<= 64 GiB` RAM):
+    # `c3d-highmem-16` (128 GiB) and 30+ vCPU `c3d` shapes are excluded.
+    assert names == [
+        "c3d-highcpu-4",
+        "c3d-standard-4",
+        "c3d-highmem-4",
+        "c3d-highcpu-8",
+        "c3d-standard-8",
+        "c3d-highmem-8",
+        "c3d-highcpu-16",
+        "c3d-standard-16",
+        "n2d-standard-2",
+        "n2d-standard-4",
+        "n2d-standard-8",
+        "n2d-standard-16",
+    ]
+    by_name = {entry["name"]: entry for entry in shapes}
+    assert by_name["c3d-standard-8"]["supply"] == {"cpu": 8, "memory": 32 * GIB}
+    assert by_name["c3d-standard-8"]["consume"] == {
+        "cpu": 8,
+        "family:c3d:cpu": 8,
+        "jobs": 1,
+    }
+    assert by_name["n2d-standard-8"]["consume"] == {
+        "cpu": 8,
+        "family:n2d:cpu": 8,
+        "jobs": 1,
+    }
+    # Relative cost ordering within a vCPU tier: highcpu < standard < highmem.
+    assert (
+        by_name["c3d-highcpu-8"]["cost"]
+        < by_name["c3d-standard-8"]["cost"]
+        < by_name["c3d-highmem-8"]["cost"]
+    )
+    # Spot catalog costs strictly less than standard catalog for the same shape.
+    standard_run = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "agcoord",
+            "overflow-gcp-batch",
+            "shapes",
+            "--machine-family=c3d-standard",
+            "--max-cpu=8",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert standard_run.returncode == 0, standard_run.stderr
+    standard_by_name = {entry["name"]: entry for entry in json.loads(standard_run.stdout)}
+    assert by_name["c3d-standard-8"]["cost"] < standard_by_name["c3d-standard-8"]["cost"]
+
+    # Ready to merge directly into `config.json` and pass strict `parse_broker_config`.
+    broker_doc = {
+        "capacities": {"jobs": 2, "cpu": 4},
+        "overflow_pools": [
+            {
+                "name": "gcp-batch",
+                "capacities": {
+                    "jobs": 8,
+                    "cpu": 32,
+                    "family:c3d:cpu": 16,
+                    "family:n2d:cpu": 16,
+                },
+                "shapes": shapes,
+                "executor": [
+                    "agc",
+                    "overflow-gcp-batch",
+                    "--project",
+                    PROJECT,
+                    "--region",
+                    "us-central1",
+                    "--registry",
+                    REGISTRY,
+                    "--spot",
+                    "--machine-family",
+                    "c3d",
+                    "--machine-family",
+                    "n2d-standard",
+                ],
+                "max_runtime": 3600,
+            }
+        ],
+    }
+    parsed = parse_broker_config(json.dumps(broker_doc))
+    assert len(parsed.overflow_pools[0]["shapes"]) == len(shapes)
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_message"),
+    [
+        ((), "--machine-family"),
+        (("--machine-family=unknown",), "unknown machine family"),
+        (("--machine-family=c3d", "--max-cpu=0"), "positive whole CPU count"),
+        (("--machine-family=c3d", "--max-memory=invalid"), "byte count"),
+        (
+            ("--machine-family=c3d", "--max-cpu=2"),
+            "no machine shapes in c3d fit the requested --max-cpu / --max-memory bounds",
+        ),
+    ],
+)
+def test_shapes_subcommand_refuses_invalid_or_empty_filters(
+    argv: tuple[str, ...], expected_message: str
+):
+    completed = subprocess.run(
+        [sys.executable, "-m", "agcoord", "overflow-gcp-batch", "shapes", *argv],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert completed.returncode == 2
+    assert expected_message in completed.stderr
+    assert completed.stdout == ""

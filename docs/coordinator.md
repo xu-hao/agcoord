@@ -1731,6 +1731,18 @@ Two further choices sit between those:
 - Repeating `--machine-type` and `--machine-family`, in any mix, lists machine types to try in
   the order given. `--fallback-auto` adds Batch's own choice after them, and needs at least one
   of the two options before it.
+- When the pool declares discrete `shapes` for the [constrained-placement CSP](placement_csp.md)
+  (generated with `agc overflow-gcp-batch shapes`), the broker passes
+  `AGCOORD_PLACEMENT_SHAPE=<name>` (`"host"` when `shapes` is omitted). Whenever
+  `AGCOORD_PLACEMENT_SHAPE` names a concrete machine type (anything other than `"host"`), the
+  executor tries that broker-selected machine type **first**, ahead of any `--machine-type` or
+  `--machine-family` fallbacks, deduplicating repeated names. If fallback launches a different
+  concrete machine type before the command runs, the executor reports the launched shape on its
+  stage callback (`CoordinatorClient.report_overflow_stage(..., shape=<launched>)` /
+  `agcoord-broker overflow-stage --shape <launched>`), and the broker reconciles
+  `placement_shape`, the pool's active bucket allocations (`consume`), and
+  `budget.cpu_hours_per_day` reservations and final settlement against the pool's declared
+  `shapes` catalog (refusing any shape change after `running` is recorded).
 
 The families are `e2`, `n2`, `n2d`, `n4`, `c2d`, `c3`, `c3d`, `c4`, and `c4d`, each as
 `-highcpu`, `-standard`, and `-highmem`, and `t2d-standard` and `t2a-standard`. Two of them

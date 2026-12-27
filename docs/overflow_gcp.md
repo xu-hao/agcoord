@@ -767,6 +767,87 @@ boot only from Hyperdisk volumes, while the executor leaves the boot disk to Bat
 [Machine types and fallback](coordinator.md#gcp-batch-machine-types-and-fallback) lists the
 families, the reasons for a fallback, and why the command still runs once.
 
+#### Discrete VM shape catalogs for CSP placement (`agc overflow-gcp-batch shapes`)
+
+Because each Batch job runs on its own ephemeral VM rather than sharing one host's RAM, an
+aggregate `capacities.memory` sum across VMs is an artificial ceiling, while rounding a job's
+claims up to a predefined VM size consumes the whole VM's vCPUs in Compute Engine quotas and
+billing. Configure discrete `shapes` and per-family CPU quota buckets on the Batch pool so the
+[constrained-placement CSP](placement_csp.md) models each VM size directly—without hand-typing
+machine catalogs:
+
+```bash
+agc overflow-gcp-batch shapes \
+  --machine-family c3d \
+  --machine-family n2d-standard \
+  --spot \
+  --max-cpu 16 \
+  --max-memory 64G
+```
+
+`shapes` prints a provider-neutral JSON array ready to paste into the pool's `"shapes"` key in
+`config.json` (remember to omit `"max_claim"` when `"shapes"` is present, since each shape's
+`"supply"` defines its per-job resource ceiling, and add any `tmpfs` / `tmpfs_inodes` supplies
+if your repository claims enforced container scratch). Each shape entry maps:
+
+- `"supply"` to `{"cpu": <vcpus>, "memory": <bytes>}`;
+- `"consume"` to `{"cpu": <vcpus>, "family:<series>:cpu": <vcpus>, "jobs": 1}` (no cross-VM
+  memory deduction); and
+- `"cost"` to a deterministic relative selection weight (favoring `highcpu` < `standard` <
+  `highmem` at a given vCPU count, smaller vCPU sizes over larger ones, and `--spot` discounts
+  when `--spot` is passed).
+
+Declare every `family:<series>:cpu` bucket referenced by `"consume"` in the pool's
+`"capacities"` using that project's [granted family quotas](#scale-batch-quotas-manually):
+
+```json
+{
+  "name": "cloud",
+  "capacities": {
+    "jobs": 8,
+    "cpu": 32,
+    "family:c3d:cpu": 16,
+    "family:n2d:cpu": 16
+  },
+  "shapes": [
+    {
+      "name": "c3d-standard-8",
+      "supply": {"cpu": 8, "memory": 34359738368},
+      "consume": {"cpu": 8, "family:c3d:cpu": 8, "jobs": 1},
+      "cost": 3.2
+    },
+    {
+      "name": "n2d-standard-8",
+      "supply": {"cpu": 8, "memory": 34359738368},
+      "consume": {"cpu": 8, "family:n2d:cpu": 8, "jobs": 1},
+      "cost": 2.72
+    }
+  ],
+  "executor": [
+    "agc", "overflow-gcp-batch",
+    "--project", "my-overflow-project",
+    "--region", "us-central1",
+    "--registry", "us-central1-docker.pkg.dev/my-overflow-project/agcoord-overflow",
+    "--service-account", "agcoord-overflow-runner@my-overflow-project.iam.gserviceaccount.com",
+    "--spot",
+    "--machine-family", "c3d",
+    "--machine-family", "n2d-standard"
+  ],
+  "wait_threshold": 300,
+  "max_runtime": 3600,
+  "budget": {"cpu_hours_per_day": 100}
+}
+```
+
+When the broker places a job on a discrete shape, it passes `AGCOORD_PLACEMENT_SHAPE=<name>` to
+`agc overflow-gcp-batch`. The executor tries that exact machine type first, ahead of the
+`--machine-family` / `--machine-type` fallbacks listed on its command line. If a zone stockout
+or external family-quota shortage forces the executor to cancel the unstarted primary job and
+launch a fallback machine type instead, the executor reports the actual launched shape back on
+its stage callback (`--shape <launched>`) so the broker reconciles `placement_shape`, active
+`family:<series>:cpu` and `cpu` bucket allocations, and `budget.cpu_hours_per_day` reservations
+and final settlement to the VM that actually ran.
+
 ### Cloud Run
 
 ```json

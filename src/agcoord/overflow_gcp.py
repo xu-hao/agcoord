@@ -535,6 +535,10 @@ class StageReports:
     broker uses to treat a start-wait timeout as a capacity shortage rather than a pre-start
     failure, so it is sent only once the provider has accepted the job, and a refused or
     failed report is sent again at each later observation, up to ``attempts`` reports.
+    When an executor falls back to a different machine shape before the command runs,
+    passing ``shape`` on ``submitted``, ``scheduled``, and ``running`` reconciles the
+    broker's recorded placement shape, bucket deductions, and budget reservation (retrying
+    ``submitted`` whenever the active fallback shape changes).
     ``running`` starts the broker's runtime bound, so it is retried the same way, and after
     ``attempts`` failures the job ends without a verdict rather than run on until the start
     wait stops it.  A job that finishes before any ``running`` report is accepted ends
@@ -543,7 +547,7 @@ class StageReports:
 
     def __init__(
         self,
-        report: Callable[[str, Callable[[str], None]], bool],
+        report: Callable[..., bool],
         say: Callable[[str], None],
         attempts: int,
     ) -> None:
@@ -554,25 +558,41 @@ class StageReports:
         self._running_failures = 0
         self._submitted_reports = 0
         self._submitted_accepted = False
+        self._accepted_shape: str | None = None
         self.running_accepted = False
 
-    def once(self, stage: str) -> None:
+    def _call_report(self, stage: str, *, shape: str | None = None) -> bool:
+        if shape is not None:
+            return self._report(stage, self._say, shape=shape)
+        return self._report(stage, self._say)
+
+    def once(self, stage: str, *, shape: str | None = None) -> None:
         if stage not in self._sent:
             self._sent.add(stage)
-            self._report(stage, self._say)
+            if self._call_report(stage, shape=shape) and shape is not None:
+                self._accepted_shape = shape
 
-    def submitted(self) -> None:
-        """Report ``submitted`` until it is accepted, at most ``attempts`` times."""
+    def submitted(self, *, shape: str | None = None) -> None:
+        """Report ``submitted`` until it is accepted (and re-send if ``shape`` changed)."""
+        if shape is not None and shape != self._accepted_shape and self._submitted_accepted:
+            self._submitted_accepted = False
+            self._submitted_reports = 0
         if self._submitted_accepted or self._submitted_reports >= self._attempts:
             return
         self._submitted_reports += 1
-        self._submitted_accepted = self._report("submitted", self._say)
+        if self._call_report("submitted", shape=shape):
+            self._submitted_accepted = True
+            if shape is not None:
+                self._accepted_shape = shape
 
-    def running(self) -> None:
+    def running(self, *, shape: str | None = None) -> None:
         if self.running_accepted:
             return
-        if self._report("running", self._say):
+        effective_shape = shape if (shape is not None and shape != self._accepted_shape) else None
+        if self._call_report("running", shape=effective_shape):
             self.running_accepted = True
+            if effective_shape is not None:
+                self._accepted_shape = effective_shape
             return
         self._running_failures += 1
         if self._running_failures >= self._attempts:

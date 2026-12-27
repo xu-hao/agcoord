@@ -3210,11 +3210,20 @@ class CoordinatorClient:
             raise CoordinatorError("native broker returned an invalid child lease list")
         return result
 
-    def report_overflow_stage(self, stage: str, *, exit_status: int | None = None) -> str | None:
+    def report_overflow_stage(
+        self,
+        stage: str,
+        *,
+        exit_status: int | None = None,
+        shape: str | None = None,
+    ) -> str | None:
         """Report that the placed job this overflow executor carries reached ``stage``.
 
         ``stage`` is ``image-pushed``, ``submitted``, ``scheduled``, ``running``, or
         ``command-finished``.  The broker counts the pool's runtime bound from ``running``.
+        When ``shape`` is provided on a pre-finish stage, the broker reconciles the
+        placement's recorded execution shape, bucket deductions, and budget reservation
+        against the pool's declared ``shapes`` catalog.
         An executor whose provider finished the job may also report ``command-finished``
         with ``exit_status``, before it drains the job's remaining output and any optional
         telemetry: that work then has the broker's four-minute collection grace
@@ -3240,6 +3249,7 @@ class CoordinatorClient:
                 run_id,
                 "--stage",
                 stage,
+                *(("--shape", shape) if shape is not None else ()),
                 "--owner-pid",
                 str(owner_pid),
                 "--owner-start-token",

@@ -41,12 +41,15 @@ def _handle_sigterm_off_the_main_thread():
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 
 
-def _accept(stage, say, *, exit_status=None):
+def _accept(stage, say, *, exit_status=None, shape=None):
     state = os.environ["FAKE_STATE"]
     if stage == "submitted" and os.path.exists(os.path.join(state, "stop-signal-off-main-thread")):
         _handle_sigterm_off_the_main_thread()
     with open(os.path.join(state, "stages.log"), "a", encoding="utf-8") as log:
         log.write(stage + "\n")
+    if shape is not None:
+        with open(os.path.join(state, "stage-shapes.log"), "a", encoding="utf-8") as shapes_log:
+            shapes_log.write(f"{stage}:{shape}\n")
     return True
 
 

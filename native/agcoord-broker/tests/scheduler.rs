@@ -24750,3 +24750,166 @@ fn omitted_shapes_pass_host_placement_shape_and_strip_forged_caller_shape_on_loc
     assert_eq!(fs::read_to_string(&overflow_record).unwrap(), "host");
     assert!(broker.terminate().success());
 }
+
+#[test]
+fn csp_placement_reconciles_fallback_shape_buckets_and_budget_on_stage_report() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let temporary = TestDirectory::new("csp-fallback-reconcile");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let submitted_gate = temporary.path().join("submitted-gate");
+    let running_gate = temporary.path().join("running-gate");
+    let executor = temporary.path().join("fallback-executor");
+    fs::write(
+        &executor,
+        format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)\n\
+             report() {{ '{broker}' overflow-stage --state-dir \"$AGCOORD_STATE_DIR\" \
+                 --run-id \"$AGCOORD_RUN_ID\" --owner-pid $$ --owner-start-token \"$token\" \"$@\" >/dev/null; }}\n\
+             report --stage image-pushed\n\
+             while [ ! -e '{submitted_gate}' ]; do {test_alive} || exit 123; sleep 0.02; done\n\
+             # Simulate stockout on primary `c3d-standard-8` and fallback launch on `n2d-standard-16`.\n\
+             report --stage submitted --shape n2d-standard-16\n\
+             while [ ! -e '{running_gate}' ]; do {test_alive} || exit 123; sleep 0.02; done\n\
+             report --stage running\n\
+             while [ \"$1\" != -- ]; do shift; done\n\
+             shift\n\
+             exec \"$@\"\n",
+            broker = BROKER,
+            submitted_gate = submitted_gate.display(),
+            running_gate = running_gate.display(),
+            test_alive = shell_test_alive(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "batch",
+            "capacities": {
+                "cpu": 32,
+                "jobs": 4,
+                "family:c3d:cpu": 16,
+                "family:n2d:cpu": 16,
+            },
+            "shapes": [
+                {
+                    "name": "c3d-standard-8",
+                    "supply": {"cpu": 8, "memory": 32 * GIB},
+                    "consume": {"cpu": 8, "jobs": 1, "family:c3d:cpu": 8},
+                    "cost": 8.0,
+                },
+                {
+                    "name": "n2d-standard-8",
+                    "supply": {"cpu": 8, "memory": 32 * GIB},
+                    "consume": {"cpu": 8, "jobs": 1, "family:n2d:cpu": 8},
+                    "cost": 8.5,
+                },
+                {
+                    "name": "n2d-standard-16",
+                    "supply": {"cpu": 16, "memory": 64 * GIB},
+                    "consume": {"cpu": 16, "jobs": 1, "family:n2d:cpu": 16},
+                    "cost": 17.0,
+                },
+            ],
+            "executor": [executor.to_str().unwrap()],
+            "wait_threshold": 0,
+            "max_start_wait": 900,
+            "max_runtime": 3600,
+            "budget": {"cpu_hours_per_day": 30.0},
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let ent = temporary.path().join("ent");
+    let rel = temporary.path().join("rel");
+    let _releases = ReleaseFiles(vec![rel.clone()]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 2), ("cpu", 1)]);
+
+    // 1. Broker initially selects `c3d-standard-8` (8 vCPUs -> 10.0 CPU-h reserved, `family:c3d:cpu = 8`).
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-reconcile",
+            kind: "check",
+            repository: "repo-rec",
+            checkout: &checkout,
+            command: blocking_command(&ent, &rel, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 5), ("memory", 24 * GIB)],
+    );
+    wait_for(|| status(&state, "check-reconcile")["overflow_stages"]["image_pushed"].is_string());
+    let snap_before = snapshot(&state).unwrap();
+    assert_eq!(
+        snap_before["active"][0]["placement_shape"],
+        "c3d-standard-8"
+    );
+    assert_eq!(
+        snap_before["overflow_pools"][0]["allocations"],
+        json!({
+            "cpu": 8,
+            "family:c3d:cpu": 8,
+            "family:n2d:cpu": 0,
+            "jobs": 1,
+        })
+    );
+    assert!(
+        (snap_before["overflow_pools"][0]["budget"]["reserved_cpu_hours"]
+            .as_f64()
+            .unwrap()
+            - 10.0)
+            .abs()
+            < 1e-6
+    );
+
+    // 2. Executor reports fallback launch on `n2d-standard-16`: broker frees `family:c3d:cpu`,
+    //    deducts `family:n2d:cpu = 16` and `cpu = 16`, updates `placement_shape`, and raises
+    //    budget reservation to 16 * 4500 s = 20.0 CPU-hours.
+    fs::write(&submitted_gate, "go").unwrap();
+    wait_for(|| status(&state, "check-reconcile")["overflow_stages"]["submitted"].is_string());
+    let snap_after_fb = snapshot(&state).unwrap();
+    assert_eq!(
+        snap_after_fb["active"][0]["placement_shape"],
+        "n2d-standard-16"
+    );
+    assert_eq!(
+        snap_after_fb["overflow_pools"][0]["allocations"],
+        json!({
+            "cpu": 16,
+            "family:c3d:cpu": 0,
+            "family:n2d:cpu": 16,
+            "jobs": 1,
+        })
+    );
+    assert!(
+        (snap_after_fb["overflow_pools"][0]["budget"]["reserved_cpu_hours"]
+            .as_f64()
+            .unwrap()
+            - 20.0)
+            .abs()
+            < 1e-6
+    );
+
+    // 3. Running at +120 s and settling at +1800 s charge 16 vCPUs (~8.0 CPU-h), not 8 or 5.
+    set_overflow_clock(&state, 120);
+    fs::write(&running_gate, "go").unwrap();
+    wait_for(|| ent.exists());
+    set_overflow_clock(&state, 1800);
+    fs::write(&rel, "go").unwrap();
+    let done = wait_status(&state, "check-reconcile", "passed");
+    assert_eq!(done["placement_shape"], "n2d-standard-16");
+    let final_snap = snapshot(&state).unwrap();
+    let settled_hours = final_snap["overflow_pools"][0]["budget"]["used_cpu_hours"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (16.0 * 1800.0 / 3600.0 - 0.1..=16.0 * 1810.0 / 3600.0 + 0.1).contains(&settled_hours),
+        "expected ~8.0 CPU-h for 16 vCPUs over 1800 s, got {settled_hours}"
+    );
+    assert!(broker.terminate().success());
+}

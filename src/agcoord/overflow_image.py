@@ -46,12 +46,21 @@ EXIT_NO_VERDICT = 125
 EXIT_RUNTIME_EXCEEDED = 124
 
 
-def report_stage(stage: str, say: Callable[[str], None], *, exit_status: int | None = None) -> bool:
+def report_stage(
+    stage: str,
+    say: Callable[[str], None],
+    *,
+    exit_status: int | None = None,
+    shape: str | None = None,
+) -> bool:
     """Tell the broker that the placed job reached ``stage``, and say whether it accepted.
 
     The broker counts the pool's runtime bound from ``running`` and shows every stage's
-    time in ``agc show``.  A report that cannot be delivered is written to the job's log
-    and returns False; the caller decides whether to report again.
+    time in ``agc show``.  When ``shape`` is provided on a pre-finish stage, the broker
+    reconciles the placement's recorded execution shape, bucket deductions, and budget
+    reservation against the pool's declared ``shapes`` catalog.  A report that cannot be
+    delivered is written to the job's log and returns False; the caller decides whether to
+    report again.
     """
     from agcoord.queue import STATE_DIR_ENV, CoordinatorClient, CoordinatorError
 
@@ -59,8 +68,13 @@ def report_stage(stage: str, say: Callable[[str], None], *, exit_status: int | N
     if not state_dir:
         say(f"cannot report stage {stage} to the broker: {STATE_DIR_ENV} is not set")
         return False
+    kwargs: dict[str, object] = {}
+    if exit_status is not None:
+        kwargs["exit_status"] = exit_status
+    if shape is not None:
+        kwargs["shape"] = shape
     try:
-        CoordinatorClient(state_dir=state_dir, autostart=False).report_overflow_stage(stage, **({"exit_status": exit_status} if exit_status is not None else {}))
+        CoordinatorClient(state_dir=state_dir, autostart=False).report_overflow_stage(stage, **kwargs)
     except (CoordinatorError, OSError) as error:
         say(f"cannot report stage {stage} to the broker: {error}")
         return False
@@ -819,6 +833,10 @@ OVERFLOW_PRIVILEGED_ENV = "AGCOORD_OVERFLOW_PRIVILEGED"
 OVERFLOW_HEAD_ENV = "AGCOORD_OVERFLOW_HEAD"
 #: The declared gate environment of a placed full or land gate: a JSON list of names.
 OVERFLOW_GATE_ENVIRONMENT_ENV = "AGCOORD_OVERFLOW_GATE_ENVIRONMENT"
+#: The execution shape chosen by the broker's CSP placement engine (`"host"` when synthesized).
+PLACEMENT_SHAPE_ENV = "AGCOORD_PLACEMENT_SHAPE"
+#: The synthesized continuous pass-through shape name when `shapes` is omitted on a pool.
+HOST_PLACEMENT_SHAPE = "host"
 
 
 def exact_head_from_environment(environment: Mapping[str, str]) -> str | bool:
@@ -840,6 +858,7 @@ class Placement:
     limits: ContainerLimits
     privileged: bool = False
     exact_head: str | bool = False
+    placement_shape: str | None = None
 
     def machine_cpus(self) -> int | None:
         """CPUs a machine created for this job needs.
@@ -880,6 +899,7 @@ def placement(
         or raw_privileged not in {"", "0", "1"}
     ):
         raise PlacementRefused("the broker's overflow placement is invalid")
+    raw_shape = environment.get(PLACEMENT_SHAPE_ENV, "").strip()
     return Placement(
         run_id=run_id,
         max_runtime=max_runtime,
@@ -888,6 +908,7 @@ def placement(
         limits=container_limits(resources, contract, target),
         privileged=raw_privileged == "1",
         exact_head=exact_head_from_environment(environment),
+        placement_shape=raw_shape or None,
     )
 
 

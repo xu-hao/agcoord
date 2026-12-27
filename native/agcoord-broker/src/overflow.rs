@@ -3361,19 +3361,122 @@ pub fn request_bound_stop(
     Ok(changed > 0)
 }
 
+/// Reconcile a live placement's execution shape when the executor falls back to another
+/// machine shape before the command starts.
+///
+/// The broker remains completely provider-neutral: `shape_name` is an opaque identifier
+/// matched against `pool.configured_shapes`.  When the pool declares `shapes` and
+/// `shape_name` names an entry there, the placement's recorded `shape`, `consume_json`
+/// (from `shape.consume_for`), and worst-case `cpu_seconds` budget reservation
+/// (`pool.shape_reservation`, using `MAX(cpu_seconds, new_reservation)` so a fallback to a
+/// smaller shape never erases time already spent on a larger shape while a fallback to a
+/// larger shape reserves the full provisioned vCPUs) are updated in place.  When the pool
+/// omits `shapes`, or `shape_name` is not in the pool's declared `shapes` catalog (for
+/// example an unlisted emergency fallback machine), the placement keeps its existing
+/// `consume_json` and `cpu_seconds` reservation unchanged while recording `shape_name` only
+/// if it matches `"host"` on a synthesized pool; unknown shape names on a discrete pool
+/// update `shape` for visibility while keeping the already-reserved `consume_json` and
+/// `cpu_seconds` so accounting never drops to zero.
+fn reconcile_live_placement_shape(
+    connection: &Connection,
+    run: &RunRecord,
+    pool: &Pool,
+    shape_name: &str,
+) -> Result<()> {
+    if !name_valid(shape_name) {
+        return Err(AppError::new(
+            "broker-overflow-stage-invalid",
+            format!("overflow placement shape {shape_name} is invalid"),
+        ));
+    }
+    if !has_shape_columns(connection)? {
+        return Ok(());
+    }
+    let live_state: Option<(Option<String>, bool)> = connection
+        .query_row(
+            "SELECT shape, running_at IS NOT NULL
+               FROM overflow_placements WHERE run_id = ?1 AND settled = 0",
+            params![run.run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(map_database_error)?;
+    let Some((current_shape, already_running)) = live_state else {
+        return Ok(());
+    };
+    if current_shape.as_deref() == Some(shape_name) {
+        return Ok(());
+    }
+    if already_running {
+        return Err(AppError::new(
+            "broker-overflow-stage-invalid",
+            format!(
+                "cannot change placement shape of {} after running was recorded",
+                run.run_id
+            ),
+        ));
+    }
+    if let Some(configured) = &pool.configured_shapes {
+        if let Some(catalog_shape) = configured.iter().find(|entry| entry.name == shape_name) {
+            let consume = catalog_shape.consume_for(&run.resources, &pool.capacities);
+            let consume_json = serde_json::to_string(&consume).map_err(|error| {
+                AppError::new(
+                    "broker-row-invalid",
+                    format!("cannot encode reconciled placement consumption vector: {error}"),
+                )
+            })?;
+            let new_reservation = pool
+                .shape_reservation(catalog_shape, &run.resources)
+                .min(i64::MAX as u64) as i64;
+            connection
+                .execute(
+                    "UPDATE overflow_placements
+                        SET shape = ?2,
+                            consume_json = ?3,
+                            cpu_seconds = ?4
+                      WHERE run_id = ?1 AND settled = 0 AND running_at IS NULL",
+                    params![
+                        run.run_id,
+                        catalog_shape.name,
+                        consume_json,
+                        new_reservation
+                    ],
+                )
+                .map_err(map_database_error)?;
+        } else {
+            // An unlisted fallback shape (for example `--machine-type` or `--fallback-auto`
+            // outside the pool's declared `shapes` catalog) updates the visible shape name
+            // while preserving the placed shape's bucket and budget reservation.
+            connection
+                .execute(
+                    "UPDATE overflow_placements
+                        SET shape = ?2
+                      WHERE run_id = ?1 AND settled = 0 AND running_at IS NULL",
+                    params![run.run_id, shape_name],
+                )
+                .map_err(map_database_error)?;
+        }
+    }
+    Ok(())
+}
+
 /// Record that a placed run's executor reached `stage`, at `now` unless an earlier report
-/// of that stage was recorded, and return the recorded time.  The caller has proven that
-/// the report comes from the run's admitted worker tree while the run is running.
+/// of that stage was recorded, optionally reconciling the launched `shape` against the
+/// pool's declared `shapes` catalog before `running` is recorded, and return the recorded
+/// time.  The caller has proven that the report comes from the run's admitted worker tree
+/// while the run is running.
 ///
 /// A report that arrives after the bound then in force (the start wait before `running`,
 /// the runtime after it) is refused, so a late report never extends a run.  Recording
-/// `running` also lowers the run's budget reservation to what it can still use: its
-/// claimed CPUs from placement to the report plus the whole runtime.
-pub fn record_stage(
+/// `running` also recalculates the run's budget reservation from the reconciled shape's
+/// provisioned CPUs (`consume.cpu`) for the time from placement to `running` plus
+/// `max_runtime`.
+pub fn record_stage_with_shape(
     connection: &Connection,
     run: &RunRecord,
     pool: &Pool,
     stage: &str,
+    shape: Option<&str>,
     now: &str,
 ) -> Result<Option<String>> {
     let Some((_, column)) = STAGES.iter().find(|(name, _)| *name == stage) else {
@@ -3385,6 +3488,12 @@ pub fn record_stage(
             ),
         ));
     };
+    if stage == "image-pushed" && shape.is_some() {
+        return Err(AppError::new(
+            "broker-overflow-stage-invalid",
+            "shape cannot be reported on image-pushed before submission",
+        ));
+    }
     if let Some(bound) = bound_exceeded(connection, &run.run_id, pool, now)? {
         return Err(AppError::new(
             "broker-overflow-stage-late",
@@ -3394,6 +3503,12 @@ pub fn record_stage(
             ),
         ));
     }
+    let reconciled_shape = if let Some(shape_name) = shape {
+        reconcile_live_placement_shape(connection, run, pool, shape_name)?;
+        true
+    } else {
+        false
+    };
     connection
         .execute(
             &format!(
@@ -3405,15 +3520,26 @@ pub fn record_stage(
         .map_err(map_database_error)?;
     if stage == "running" {
         let cpus = provisioned_cpus_of_live_placement(connection, run)?;
+        let update_sql = if reconciled_shape {
+            // When `running` itself reconciles to a larger fallback shape, recompute the
+            // running-stage reservation directly from the reconciled shape's `cpus` instead
+            // of clamping against an earlier smaller shape's initial `cpu_seconds`.
+            "UPDATE overflow_placements
+             SET cpu_seconds = ?2 * (CAST((julianday(running_at) - julianday(placed_at)) * 86400.0
+                                          AS INTEGER) + 1 + ?3)
+             WHERE run_id = ?1 AND settled = 0 AND running_at IS NOT NULL"
+        } else {
+            "UPDATE overflow_placements
+             SET cpu_seconds = MIN(
+                 cpu_seconds,
+                 ?2 * (CAST((julianday(running_at) - julianday(placed_at)) * 86400.0
+                            AS INTEGER) + 1 + ?3)
+             )
+             WHERE run_id = ?1 AND settled = 0 AND running_at IS NOT NULL"
+        };
         connection
             .execute(
-                "UPDATE overflow_placements
-                 SET cpu_seconds = MIN(
-                     cpu_seconds,
-                     ?2 * (CAST((julianday(running_at) - julianday(placed_at)) * 86400.0
-                                AS INTEGER) + 1 + ?3)
-                 )
-                 WHERE run_id = ?1 AND settled = 0 AND running_at IS NOT NULL",
+                update_sql,
                 params![
                     run.run_id,
                     cpus.min(i64::MAX as u64) as i64,
@@ -3439,6 +3565,17 @@ pub fn record_stage(
         .optional()
         .map(Option::flatten)
         .map_err(map_database_error)
+}
+
+#[cfg(test)]
+pub fn record_stage(
+    connection: &Connection,
+    run: &RunRecord,
+    pool: &Pool,
+    stage: &str,
+    now: &str,
+) -> Result<Option<String>> {
+    record_stage_with_shape(connection, run, pool, stage, None, now)
 }
 
 /// The stage times of a run's current or latest placement, or null when it was never
@@ -3968,6 +4105,7 @@ mod tests {
         let request = crate::store::OverflowStageRequest {
             run_id: "check-old".to_owned(),
             stage: "command-finished".to_owned(),
+            shape: None,
             exit_status: Some(7),
             owner_pid: pid,
             owner_start_token: crate::platform::process_start_token(pid).unwrap(),
@@ -4429,5 +4567,161 @@ mod tests {
         land.kind = "land".to_owned();
         land.gate_exit_status = Some(BUILD_CONTEXT_FAILED_EXIT);
         assert!(executor_build_context_failed(&connection, &land, -1).unwrap());
+    }
+
+    #[test]
+    fn fallback_shape_report_reconciles_catalog_buckets_and_budget_and_rejects_post_running_change()
+    {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let connection = Connection::open_in_memory().unwrap();
+        ensure_schema(&connection).unwrap();
+        let pool = parse_pools(Some(&json!([
+            {
+                "name": "batch",
+                "capacities": {
+                    "cpu": 32,
+                    "jobs": 4,
+                    "family:c3d:cpu": 16,
+                    "family:n2d:cpu": 16,
+                },
+                "shapes": [
+                    {
+                        "name": "c3d-standard-8",
+                        "supply": {"cpu": 8, "memory": 32 * GIB},
+                        "consume": {"cpu": 8, "jobs": 1, "family:c3d:cpu": 8},
+                        "cost": 8.0,
+                    },
+                    {
+                        "name": "n2d-standard-8",
+                        "supply": {"cpu": 8, "memory": 32 * GIB},
+                        "consume": {"cpu": 8, "jobs": 1, "family:n2d:cpu": 8},
+                        "cost": 8.5,
+                    },
+                    {
+                        "name": "n2d-standard-16",
+                        "supply": {"cpu": 16, "memory": 64 * GIB},
+                        "consume": {"cpu": 16, "jobs": 1, "family:n2d:cpu": 16},
+                        "cost": 17.0,
+                    },
+                ],
+                "executor": ["agc", "overflow-gcp-batch"],
+                "max_start_wait": 900,
+                "max_runtime": 3600,
+                "budget": {"cpu_hours_per_day": 100.0},
+            }
+        ])))
+        .unwrap()
+        .remove(0);
+
+        let mut run = placed_run("check-fb", 5);
+        run.resources.insert("memory".to_owned(), 24 * GIB);
+        place(
+            &connection,
+            &run,
+            &pool,
+            &pool.shapes[0],
+            0,
+            "2026-12-01T10:00:00.000Z",
+        )
+        .unwrap();
+
+        // Shape cannot be reported on `image-pushed` before submission.
+        assert_eq!(
+            record_stage_with_shape(
+                &connection,
+                &run,
+                &pool,
+                "image-pushed",
+                Some("n2d-standard-8"),
+                "2026-12-01T10:00:10.000Z",
+            )
+            .unwrap_err()
+            .code,
+            "broker-overflow-stage-invalid"
+        );
+
+        // Executor falls back from `c3d-standard-8` to `n2d-standard-16` on `submitted`.
+        record_stage_with_shape(
+            &connection,
+            &run,
+            &pool,
+            "submitted",
+            Some("n2d-standard-16"),
+            "2026-12-01T10:00:20.000Z",
+        )
+        .unwrap();
+
+        let records = live_placement_records(&connection).unwrap();
+        assert_eq!(
+            records["check-fb"].shape.as_deref(),
+            Some("n2d-standard-16")
+        );
+        assert_eq!(
+            records["check-fb"].consume,
+            Some(BTreeMap::from([
+                ("cpu".to_owned(), 16),
+                ("family:n2d:cpu".to_owned(), 16),
+                ("jobs".to_owned(), 1),
+            ]))
+        );
+        let reserved_after_fb: i64 = connection
+            .query_row(
+                "SELECT cpu_seconds FROM overflow_placements WHERE run_id = 'check-fb'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reserved_after_fb, 16 * (900 + 3600));
+
+        // Recording `running` at +120 s lowers reservation using the reconciled 16 vCPUs.
+        record_stage_with_shape(
+            &connection,
+            &run,
+            &pool,
+            "running",
+            None,
+            "2026-12-01T10:02:00.000Z",
+        )
+        .unwrap();
+        let reserved_running: i64 = connection
+            .query_row(
+                "SELECT cpu_seconds FROM overflow_placements WHERE run_id = 'check-fb'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            (16 * (120 + 3600)..=16 * (121 + 3600)).contains(&reserved_running),
+            "{reserved_running}"
+        );
+
+        // Once `running` is recorded, attempting to switch shape to another shape fails closed.
+        assert_eq!(
+            record_stage_with_shape(
+                &connection,
+                &run,
+                &pool,
+                "scheduled",
+                Some("n2d-standard-8"),
+                "2026-12-01T10:02:10.000Z",
+            )
+            .unwrap_err()
+            .code,
+            "broker-overflow-stage-invalid"
+        );
+
+        // Settling at +1800 s charges 16 * (~1801 s) CPU-seconds.
+        settle(&connection, &run, true, "2026-12-01T10:30:00.000Z").unwrap();
+        let settled_charge: i64 = connection
+            .query_row(
+                "SELECT cpu_seconds FROM overflow_placements WHERE run_id = 'check-fb' AND settled = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            (16 * 1800..=16 * 1801).contains(&settled_charge),
+            "{settled_charge}"
+        );
     }
 }

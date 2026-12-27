@@ -5,6 +5,21 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Added: wire `agc overflow-gcp-batch` and a new `agc overflow-gcp-batch shapes` helper to
+  broker-selected discrete VM shapes (`AGCOORD_PLACEMENT_SHAPE`). When the broker selects a
+  concrete placement shape (anything other than synthesized `"host"`), `agc overflow-gcp-batch`
+  tries that machine type first before any configured `--machine-family` / `--machine-type`
+  fallbacks, and when pre-start fallback launches a different machine type, reports the actual
+  launched shape back through the `overflow-stage` callback (`--shape`, `report_overflow_stage(...,
+  shape=...)`) so the provider-neutral Rust broker reconciles `placement_shape`, pool bucket
+  allocations (`consume`), and `budget.cpu_hours_per_day` reservations and settlement against
+  the pool's declared `shapes` catalog. `agc overflow-gcp-batch shapes` emits a ready-to-merge
+  provider-neutral `shapes` JSON array for `config.json` from `--machine-family`, `--spot`,
+  `--max-cpu`, and `--max-memory` flags. See
+  [discrete VM shape catalogs](docs/overflow_gcp.md#discrete-vm-shape-catalogs-for-csp-placement-agc-overflow-gcp-batch-shapes)
+  and [constrained-placement CSP](docs/placement_csp.md).
+  #706 — Wire GCP Batch executor and config helper to broker-selected discrete VM shapes.
+
 - Added: unify local and overflow scheduling under one provider-neutral constrained-placement
   model (`native/agcoord-broker/src/placement.rs`). Each `overflow_pools` entry in `config.json`
   may now declare arbitrary named quota buckets in `capacities` (such as `family:c3d:cpu`) and
