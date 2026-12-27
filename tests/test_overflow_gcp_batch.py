@@ -419,6 +419,46 @@ def test_a_stop_signal_that_leaves_the_wait_between_polls_running_still_ends_it(
         process.communicate()
 
 
+def test_a_stop_signal_delivered_in_subprocess_finalizer_still_reports_not_started(cloud: Cloud):
+    cloud.deliver_stop_in_subprocess_finalizer()
+    cloud.answer("states", ["QUEUED"])
+    process = cloud.start("sleep", "600")
+    try:
+        cloud.wait_for_gcloud("logging", "read")
+        assert process.poll() is None
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 123
+        stderr = process.stderr.read()
+        assert "stopped before the Batch job started" in stderr
+        assert "Traceback" not in stderr
+        assert "Exception ignored" not in stderr
+        assert cloud.wait_for_gcloud("batch", "jobs", "delete")[3] == job_path(cloud)
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
+    finally:
+        cloud.reap(process)
+
+
+def test_a_stop_signal_that_leaves_an_in_flight_gcloud_wait_running_still_ends_it(cloud: Cloud):
+    cloud.stop_signal_leaves_waits_uninterrupted()
+    cloud.hold_logging_reads()
+    cloud.answer("states", ["QUEUED"])
+    process = cloud.start("sleep", "600")
+    try:
+        cloud.wait_until_logging_read_held(process)
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 123
+        assert "stopped before the Batch job started" in process.stderr.read()
+        assert cloud.wait_for_gcloud("batch", "jobs", "delete")[3] == job_path(cloud)
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")
+    finally:
+        cloud.release_logging_reads()
+        cloud.reap(process)
+
+
 def test_stopping_fails_closed_when_final_prestart_state_check_fails(cloud: Cloud):
     cloud.fail_times("describe", 5)
     process = cloud.start("sleep", "600", options=("--poll-interval=60",))

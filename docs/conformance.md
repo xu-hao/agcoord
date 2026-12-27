@@ -78,11 +78,13 @@ Run the canonical checker from a dependency-complete checkout:
 
 ```bash
 ./scripts/check-conformance --validate-only
+./scripts/check-conformance --broker-bundles-only
 ./scripts/check-conformance --coverage-only
 ./scripts/check-conformance
 ```
 
-Validation is a fast strict JSON/schema check. Coverage mode asks Cargo to list the named native
+Validation is a fast strict JSON/schema and Python broker-bundle AST check (`--broker-bundles-only`
+runs the AST check by itself). Coverage mode also asks Cargo to list the named native
 tests and refuses any missing selector. The default mode builds the development broker with the
 declared Rust build jobs, then runs the complete Python suite with `scripts/run-python-suite` and
 the Rust workspace suites; CI and the tag workflow use this mode, so a native artifact cannot be

@@ -20,6 +20,31 @@ versioning; dates use ISO 8601.
   and [constrained-placement CSP](docs/placement_csp.md).
   #706 — Wire GCP Batch executor and config helper to broker-selected discrete VM shapes.
 
+- New: `scripts/check-conformance` (including `--validate-only`, `--coverage-only`, and a
+  standalone `--broker-bundles-only` mode) and `scripts/run-python-suite` now verify via Python
+  `ast` in under a second—before compiling Rust or starting `pytest-telescope`—that every scoped
+  Python test referencing native-broker fixtures or helpers (`native_broker_executable`,
+  `RunningCoordinator`, `coordinator` / `broker` fixtures, `CoordinatorClient`, or
+  `AGCOORD_TEST_NATIVE_BROKER`, directly or through transitive helpers and fixtures) declares
+  `bundles = ["broker"]` or `telescoped = false` under
+  `[tool.pytest_telescope.dependency_graph.overrides]` in `pyproject.toml`. See
+  [The Python suite in the gate](docs/contributing.md#the-python-suite-in-the-gate) and
+  [Executable gate](docs/conformance.md#executable-gate).
+  #695 — Add a fast pre-land check for tests missing a pytest-telescope broker bundle in
+  `pyproject.toml`.
+
+- Fixed: overflow executors (`agc overflow-gcp-batch`, `agc overflow-gcp-run`, and
+  `agc overflow-ssh`) no longer lose a `SIGTERM` or `SIGINT` stop signal when Python delivers it
+  inside an object or stream finalizer (such as `subprocess.Popen.__del__` at the end of a `gcloud`
+  or container-tool call) or a generic `except Exception:` cleanup block, nor wait out an in-flight
+  `gcloud` call whose pipe wait began just after the signal check. Stop requests now stay latched
+  until `ignore_stop_signals()` acknowledges them in the executor's stop handler, suppress spurious
+  unraisable finalizer tracebacks in the job log, and wake in-flight `gcloud` subprocess waits via
+  the stop wakeup pipe so pre-start stops hand off cleanup and exit `123` within the broker's stop
+  grace. See [stop budget](docs/coordinator.md#stop-budget).
+  #688 — Test `test_stopping_the_executor_before_the_batch_job_runs_reports_not_started` flakes on
+  10s subprocess timeout.
+
 - Fixed: concurrent read-only broker commands (`status`, `inspect`, `snapshot`, `wait`, and
   `drain-status`, as well as `agc list`, `agc show`, and `agc log`) no longer fail transiently with
   `broker-owner-metadata-invalid` (`owner lock record has no live process; retry ownership

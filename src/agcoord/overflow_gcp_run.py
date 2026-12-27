@@ -420,8 +420,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     images: LocalImages | None = None
     job: RunJob | None = None
     started = False
-    stops = stop_on_signals()
     try:
+        stops = stop_on_signals()
         command = command_line(args.command)
         placed = placement(os.environ, CLOUD_RUN)
         if args.privileged or placed.privileged:

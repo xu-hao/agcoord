@@ -16,7 +16,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
+import importlib.machinery
 import importlib.metadata
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -374,7 +376,25 @@ def explain_failures(python: Path, environment: dict[str, str], result: dict[str
     _run([str(python), "-m", "pytest", "-q", "-n", "0", *(selectors or files)], environment)
 
 
+def verify_broker_bundles() -> None:
+    """Refuse the suite before building Rust when a scoped test omits the `broker` bundle."""
+    checker_path = ROOT / "scripts" / "check-conformance"
+    loader = importlib.machinery.SourceFileLoader("agcoord_check_conformance", str(checker_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None and spec.loader is not None
+    checker = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = checker
+    try:
+        spec.loader.exec_module(checker)
+        checker.verify_python_broker_bundles(ROOT)
+    except checker.ConformanceError as exc:
+        raise SuiteError(str(exc)) from exc
+    finally:
+        sys.modules.pop(spec.name, None)
+
+
 def run_suite(arguments: argparse.Namespace) -> int:
+    verify_broker_bundles()
     build_broker(arguments.build_jobs)
     python = build_environment()
     environment = {

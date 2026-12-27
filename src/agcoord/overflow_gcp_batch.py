@@ -982,8 +982,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     cancel_reason: str | None = None
     declared = overflow_memory.protocol()
     measured = False
-    stops = stop_on_signals()
     try:
+        stops = stop_on_signals()
         overflow_memory.clear()
         overflow_memory.record_preparation(False)
         command = command_line(args.command)

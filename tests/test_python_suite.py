@@ -114,6 +114,7 @@ class SmallCheckout:
             ignore=shutil.ignore_patterns("__pycache__"),
         )
         (self.root / "scripts").mkdir()
+        shutil.copy2(ROOT / "scripts" / "check-conformance", self.root / "scripts")
         shutil.copy2(ROOT / "scripts" / "run-python-suite", self.root / "scripts")
         self.program("cargo", CARGO)
         self.program("strip", STRIP)
@@ -333,6 +334,23 @@ def test_a_broker_that_does_not_build_refuses_the_suite(checkout: SmallCheckout)
 
     assert completed.returncode == 1
     assert "python suite refused: cargo could not build" in completed.stdout
+    assert not checkout.report.exists()
+
+
+def test_an_undeclared_broker_test_refuses_the_suite_before_building_the_broker(
+    checkout: SmallCheckout,
+) -> None:
+    marker = checkout.root / "cargo-ran"
+    checkout.program("cargo", f"#!/bin/sh\ntouch {str(marker)!r}\nexit 101\n")
+    checkout.write("tests/test_missing_bundle.py", BROKER)
+
+    completed = checkout.run()
+
+    assert completed.returncode == 1
+    assert "python suite refused:" in completed.stdout
+    assert 'bundles = ["broker"]' in completed.stdout
+    assert "tests/test_missing_bundle.py::test_broker" in completed.stdout
+    assert not marker.exists()
     assert not checkout.report.exists()
 
 

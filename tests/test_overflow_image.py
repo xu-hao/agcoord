@@ -196,6 +196,147 @@ def test_only_a_stop_ends_an_executor_wait_before_its_time():
     ]
 
 
+_SWALLOWED_STOP = textwrap.dedent(
+    """
+    import io, json, signal, sys, threading
+
+    from agcoord.overflow_image import (
+        Stopped,
+        ignore_stop_signals,
+        run_interruptibly,
+        stop_on_signals,
+    )
+
+    # Case 1: generic `except Exception:` cleanup blocks must never swallow a stop.
+    stops = stop_on_signals()
+    caught_by_exception = False
+    stopped_past_exception = False
+    try:
+        try:
+            signal.raise_signal(signal.SIGTERM)
+        except Exception:
+            caught_by_exception = True
+    except Stopped:
+        ignore_stop_signals()
+        stopped_past_exception = True
+
+    # Case 2: a stop signal delivered inside a Python `__del__` finalizer (such as
+    # `subprocess.Popen.__del__`) is swallowed by CPython's finalizer boundary, yet the next
+    # wait must still raise `Stopped` at once without needing a second signal and without
+    # writing an ignored-exception traceback to stderr.
+    stops = stop_on_signals()
+
+    class Finalized:
+        def __del__(self):
+            signal.raise_signal(signal.SIGTERM)
+
+    item = Finalized()
+    del item
+    stopped_after_py_del = False
+    try:
+        stops.sleep(600)
+    except Stopped:
+        ignore_stop_signals()
+        stopped_after_py_del = True
+
+    # Case 3: a stop signal delivered inside an `io.TextIOWrapper` C finalizer (which clears
+    # exceptions silently without `sys.unraisablehook`) must likewise raise `Stopped` on the
+    # next wait.
+    stops = stop_on_signals()
+
+    class SignallingBuffer(io.BytesIO):
+        def close(self):
+            signal.raise_signal(signal.SIGTERM)
+            super().close()
+
+    wrapper = io.TextIOWrapper(SignallingBuffer())
+    del wrapper
+    stopped_after_c_io_finalize = False
+    try:
+        stops.sleep(600)
+    except Stopped:
+        ignore_stop_signals()
+        stopped_after_c_io_finalize = True
+
+    # Case 4: `run_interruptibly` streams stdin/stdout/stderr accurately and wakes at once
+    # when a stop signal arrives on another thread while the child process is blocked.
+    stops = stop_on_signals()
+    payload = "line-" * 16000 + "\\n"
+    echoed = run_interruptibly(
+        [
+            sys.executable,
+            "-c",
+            "import sys; data = sys.stdin.read(); sys.stdout.write(data); sys.stderr.write('ok\\\\n')",
+        ],
+        stdin=payload,
+        timeout=10,
+    )
+    round_trip_ok = (echoed.returncode == 0 and echoed.stdout == payload and echoed.stderr == "ok\\n")
+
+    child_ready = threading.Event()
+    parked = threading.Event()
+    receiver_id = []
+
+    def receiver():
+        receiver_id.append(threading.get_ident())
+        parked.set()
+        threading.Event().wait()
+
+    threading.Thread(target=receiver, daemon=True).start()
+    parked.wait()
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+
+    def send_off_main():
+        child_ready.wait()
+        signal.pthread_kill(receiver_id[0], signal.SIGTERM)
+
+    threading.Thread(target=send_off_main, daemon=True).start()
+    interrupted_child = False
+    try:
+        child_ready.set()
+        run_interruptibly([sys.executable, "-c", "import time; time.sleep(60)"], timeout=15)
+    except Stopped:
+        ignore_stop_signals()
+        interrupted_child = True
+
+    print(
+        json.dumps(
+            {
+                "caught_by_exception": caught_by_exception,
+                "stopped_past_exception": stopped_past_exception,
+                "stopped_after_py_del": stopped_after_py_del,
+                "stopped_after_c_io_finalize": stopped_after_c_io_finalize,
+                "round_trip_ok": round_trip_ok,
+                "interrupted_child": interrupted_child,
+            }
+        )
+    )
+    """
+)
+
+
+def test_a_stop_delivered_in_a_finalizer_or_exception_handler_still_stops_the_executor():
+    completed = subprocess.run(
+        [sys.executable, "-c", _SWALLOWED_STOP],
+        env={**os.environ, "PYTHONPATH": str(Path(agcoord.__file__).resolve().parents[1])},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "Traceback" not in completed.stderr
+    assert "Exception ignored" not in completed.stderr
+    assert json.loads(completed.stdout) == {
+        "caught_by_exception": False,
+        "stopped_past_exception": True,
+        "stopped_after_py_del": True,
+        "stopped_after_c_io_finalize": True,
+        "round_trip_ok": True,
+        "interrupted_child": True,
+    }
+
+
 def test_load_repository_config_validates_read_only_rootfs_strictly(tmp_path: Path):
     repo = tmp_path / "repo"
     (repo / ".agcoord").mkdir(parents=True)

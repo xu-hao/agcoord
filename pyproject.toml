@@ -190,7 +190,7 @@ inputs = [
 "tests/test_broker_stop_cleanup.py" = { bundles = ["broker"] }
 "tests/test_check_docs.py" = { bundles = ["repository"] }
 "tests/test_cli.py" = { bundles = ["broker"] }
-"tests/test_conformance_gate.py" = { bundles = ["repository"] }
+"tests/test_conformance_gate.py" = { bundles = ["repository"], inputs = ["tests"] }
 "tests/test_distribution.py" = { bundles = ["repository"] }
 "tests/test_executor_key.py" = { bundles = ["overflow-stand-in"] }
 "tests/test_gate_environment.py" = { bundles = ["broker"] }

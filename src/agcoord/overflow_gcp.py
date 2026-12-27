@@ -28,9 +28,14 @@ from agcoord.overflow_image import (
     ExecutorError,
     RepositoryOverflow,
     build_job_image,
+    check_for_stop,
     hand_off,
+    run_interruptibly,
 )
 from agcoord.overflow_local_images import LocalImages
+
+
+_STDLIB_SUBPROCESS_RUN = subprocess.run
 
 
 #: The package names under which images are pushed.  The cleanup policies of the
@@ -149,20 +154,32 @@ class Gcloud:
         there is kept out of it unless the command fails, when it explains the failure.
         ``umask``, when given, is the file-creation mask ``gcloud`` runs with.
         """
+        check_for_stop()
         try:
-            completed = subprocess.run(
-                self.command(*arguments),
-                input=stdin,
-                stdin=None if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                umask=-1 if umask is None else umask,
-                timeout=timeout,
-            )
+            if subprocess.run is _STDLIB_SUBPROCESS_RUN:
+                completed = run_interruptibly(
+                    self.command(*arguments),
+                    stdin=stdin,
+                    umask=umask,
+                    timeout=timeout,
+                )
+            else:
+                completed = subprocess.run(
+                    self.command(*arguments),
+                    input=stdin,
+                    stdin=None if stdin is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    umask=-1 if umask is None else umask,
+                    timeout=timeout,
+                )
+                check_for_stop()
         except FileNotFoundError as exc:
+            check_for_stop()
             raise ExecutorError("gcloud is not installed on this machine") from exc
         except subprocess.TimeoutExpired as exc:
+            check_for_stop()
             raise ExecutorError(
                 f"gcloud {' '.join(arguments[:3])} timed out after {timeout}s"
             ) from exc
@@ -848,6 +865,7 @@ class Registry:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
+            check_for_stop()
             if login.returncode != 0:
                 detail = " ".join(login.stderr.split())
                 raise ExecutorError(
@@ -857,9 +875,13 @@ class Registry:
             # unencrypted, which is advice about an operator's lasting configuration; here
             # the token is short-lived and its directory is removed after the push.
             yield environment
+        check_for_stop()
 
     def tag(self, source: str, target: str) -> None:
-        if subprocess.run([self.tool, "tag", source, target]).returncode != 0:
+        check_for_stop()
+        returncode = subprocess.run([self.tool, "tag", source, target]).returncode
+        check_for_stop()
+        if returncode != 0:
             raise ExecutorError(f"cannot tag {target}")
 
     def push(self, image: str, environment: dict[str, str]) -> str:
@@ -868,11 +890,13 @@ class Registry:
         The reference names the pushed content by digest when the tool reports one, so
         the job runs exactly the image built for it.
         """
+        check_for_stop()
         pushed = subprocess.run(
             [self.tool, "push", "--quiet", image],
             env=environment,
             stdout=subprocess.DEVNULL,
         )
+        check_for_stop()
         if pushed.returncode != 0:
             raise ExecutorError(f"cannot push {image}")
         inspected = subprocess.run(
@@ -880,6 +904,7 @@ class Registry:
             stdout=subprocess.PIPE,
             text=True,
         )
+        check_for_stop()
         repository = image.rsplit(":", 1)[0]
         try:
             digests = json.loads(inspected.stdout or "[]") or []
