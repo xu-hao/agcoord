@@ -1,7 +1,7 @@
 # Constrained-placement CSP for local and overflow pools
 
 This report explains the provider-neutral constrained-placement mechanism in
-`agcoord-broker` (`native/agcoord-broker/src/placement.rs` and `overflow.rs`): what it
+`agcoord-broker` (`native/agcoord-broker/src/placement.rs`, `overflow.rs`, and `reservation.rs`): what it
 optimizes, what it trades away, how one mathematical model covers shared physical hosts and
 discrete cloud machines alike, how to trace a placement decision by hand, and where the
 model reaches its limits. For configuration syntax and operational procedures, see
@@ -34,6 +34,12 @@ and breaking ties deterministically by `(pool_priority, shape_order)`.
    Charging the full `8` vCPUs trades away sub-VM packing in exchange for isolated per-VM
    memory (zero artificial cross-VM RAM ceiling) and exact alignment with what the cloud
    provider actually bills and counts against quota.
+
+3. **Idle pool capacity vs. a bounded wait for wide jobs:** first fit alone lets small jobs keep
+   a wide one out of every pool for ever. Once a job was promoted or has waited
+   `reserve_after` (default `900` s), one pool stops giving later jobs the units it needs. In
+   the [worked example](#a-promoted-job-reserves-one-draining-pool) that idles up to `4` of
+   `8` CPUs in one pool for up to `660` s, and nothing in any other pool.
 
 **Assumptions** (Section 5 returns to each one and names its safeguard):
 
@@ -71,6 +77,12 @@ engineering meaning and a concrete numeric example.
 | Filter/Score placement | Two-stage scheduler pass (as in Borg and Kubernetes): `Filter` removes infeasible `(pool, shape)` pairs; `Score` orders survivors | `Filter` drops `16 GiB` `c3d-highcpu-8`; `Score` picks `c3d-standard-8` (`8.0`) over `c3d-highcpu-16` (`12.0`) |
 | Static unsatisfiability vs. dynamic blocking | No configured `(pool, shape)` can *ever* hold `(r, Q_req)` (refuse at once) vs. an eligible shape is temporarily full (wait in queue) | `memory = 128 GiB` > max `64 GiB` refuses immediately; `family:c3d:cpu` at `16/16` queues or falls back |
 
+| Disjunctive normal form (DNF, an "OR of ANDs") | A condition written as alternatives, each a list of things that must all hold | Start when (`east` has `cpu`) OR (`west` has `cpu` AND `jobs`): `2` options, the shorter one missing `1` bucket |
+| Work-conserving scheduling, backfill | Capacity never idles while some waiting job fits it; a later small job may fill what an earlier wide job cannot use | `4` of `8` CPUs free: a later `4`-CPU job starts although an earlier `8`-CPU job waits |
+| Starvation | Waiting without any bound because others keep going first | `4`-CPU jobs overlapping for ever keep an `8`-CPU job out of an `8`-CPU pool |
+| Reservation (pin) | Units of one `(pool, shape)` that later jobs may not take, held for one waiting job | `8` of `8` CPUs of pool `fast` held for `wide` |
+| Drain time (`D`) | Worst-case seconds until a shape's units are free if nothing new starts | One job with `60` s start wait and `600` s runtime ahead: `D = 660` s |
+
 Keep one symbol per quantity throughout:
 
 ```text
@@ -87,6 +99,8 @@ S_wait     Pool max_start_wait in whole seconds (placement until running stage)
 R_max      Pool max_runtime in whole seconds (running stage until completion)
 B_p        Pool daily budget in CPU-seconds (3600 * budget.cpu_hours_per_day)
 B_used     CPU-seconds already settled or reserved in pool p's current budget day
+A          reserve_after in seconds (how long an unpromoted job waits before it may reserve)
+D(p, s)    Worst-case seconds until u(s, r) fits in pool p if nothing new is placed there
 ```
 
 ## 3. Step-by-step derivation
@@ -264,6 +278,97 @@ Because every synthesized `"host"` shape has `cost = 0.0` and `shape_order = 0`,
 `rank(p, "host") = (0.0, pool_priority(p), 0)`, which reduces identically to first-fit
 selection in configured `overflow_pools` order with raw-claim deductions.
 
+### Waiting is an OR of ANDs
+
+A job waits while no `(pool, shape)` can take it. Negating "some shape has every bucket free"
+gives the exact waiting condition, in disjunctive normal form:
+
+```text
+runnable(J)  <=>  exists (p, s) eligible for J:  missing(p, s) = {}
+
+missing(p, s) = { k : U_p[k] + u(s, r)[k] > C_p[k] }
+                + "budget"             if B_used + reserve_placed(p, s, r) > B_p
+                + "reservation:<run>"  if a reservation for an earlier job covers those units
+                + "wait-threshold"     if J has not waited p.wait_threshold yet
+                + "capacity-backoff", "pool-unavailable"   while p accepts no placements
+                + the repository or gate-tree blockers of J, which hold in every pool
+```
+
+A flat list cannot express this. If `east` lacks `cpu` and `west` lacks `jobs`, the list
+`[cpu, jobs]` reads as "both must clear", although either one is enough.
+
+Listing every shape would be exact but long: `4` pools with `12` shapes each make `48`
+entries. `blocked_by_options` therefore has one entry for each pool, its **closest** shape: the
+fewest missing items, then the smallest total shortage relative to capacity
+(`sum (U + u - C) / C` over the short buckets and the budget), then Score order. No other
+shape of that pool misses fewer items, so the pool can take the job now exactly when its entry
+misses nothing. "Closest" counts items. It does not predict time: one long-held bucket can take
+longer to clear than two that are about to.
+
+`local` is listed as shape `host` when it could ever run the job. Its entry holds the job's
+local blockers with the `resource:` prefix removed. A pool that can never run the job, or that
+the job is excluded from after a failure there, has no entry.
+
+### One reservation, on one pool
+
+First fit is work-conserving, so an earlier wide job can starve. Smallest case: a pool of `8`
+CPUs, one `4`-CPU job running, and an `8`-CPU job waiting. Whenever a `4`-CPU job arrives before
+the running one ends, it takes the free half, so there is never a moment with `8` free.
+
+**Why not reserve everywhere the wide job could run?** With two such pools, holding both would
+idle `4 + 4 = 8` CPUs for a job that will use one pool, and with `n` pools it would idle all of
+them. The scheduler therefore keeps at most **one** reservation, for one job, on one
+`(pool, shape)`.
+
+**Who gets it.** The first job in queue order that satisfies all of these:
+
+- it may overflow, and was promoted or has been queued for `A` seconds since it last entered
+  the queue;
+- it lacks only capacity: a job that waits for its repository or worktree could not use the
+  units, and one that waits only for a preemption or an image preparation here starts shortly;
+- no preemption is already freeing local capacity for it, which would make a second claim;
+- it cannot be placed right now.
+
+**Where.** Among pools it may use now (threshold passed, not excluded, available, not backing
+off, enough budget left), sort the running placements by when they must end and release them one
+by one until `u(s, r)` fits. The time of the last release needed is the drain time:
+
+```text
+ends_in(j) = S_wait + R_max - elapsed since placement    (before "running" is reported)
+             R_max - elapsed since "running"             (after)
+
+D(p, s)    = smallest t such that  U_p[k] - sum_{j: ends_in(j) <= t} u_j[k] + u(s, r)[k] <= C_p[k]
+             for every bucket k
+
+target     = argmin (D(p, s), s.cost, pool_priority(p), shape_order(p, s))
+```
+
+Leaving `S_wait` out would promise too early: a job placed but not yet running can still use its
+whole start wait, so a `600` s runtime behind a `60` s start wait ends after at most `660` s.
+
+**What it holds.** A job behind the holder `H` in queue order may take shape `s'` in the pinned
+pool only if `H` still fits beside it. It is refused when, for some bucket both consume,
+
+```text
+U_p[k] + u_H[k] + u(s', r')[k] > C_p[k]      or      B_used + reserve_H + reserve' > B_p
+```
+
+Checking only buckets that **both** consume keeps the rest of the pool open: a job in another VM
+family still starts while total CPUs suffice. Without the budget term, small jobs could spend
+the CPU-hours the holder needs and leave it with free units it cannot pay for. Jobs ahead of the
+holder are never held back.
+
+**Why it is pinned.** Recomputing `argmin` on every pass could move the reservation each time a
+job starts elsewhere, giving away units that had already drained. The target stays until the
+holder starts or leaves the queue, a job ahead of it qualifies, or the pool stops being usable
+for it. The pin is stored in the spool, so a replacement broker keeps it and `agc show` reads
+the same one. It is a protection, not an assignment: the holder starts in whichever place fits
+it first.
+
+**Not on this machine.** `local` capacity is never reserved. There a starving job
+[preempts](coordinator.md#first-fit-admission-and-preemption) later checks instead, and the
+[starvation gap](coordinator.md#the-starvation-gap) behind work that cannot be stopped remains.
+
 ### Specializations across execution backends
 
 One provider-neutral solver in `placement.rs` expresses every target without cloud-specific
@@ -339,6 +444,72 @@ and recovers when a `c3d` VM exits:
 | `3` running (`J1, J2` on `c3d`; `J3` on `n2d`) | `16 / 16` | `8 / 16` | `24 / 32` | Places on `n2d-standard-8` (`cost = 8.5`) |
 | `J1` finishes — **recovery** (`1` good completion frees `8` `c3d` vCPUs) | `8 / 16` | `8 / 16` | `16 / 32` | **Recovers** immediately to `c3d-standard-8` (`cost = 8.0`) |
 
+### A promoted job reserves one draining pool
+
+Pools `slow` (`max_runtime = 7200` s) and `fast` (`max_runtime = 600` s) each have `8` CPUs and a
+`60` s start wait. One `4`-CPU job has just been placed in each, and `local` has `2` CPUs.
+
+| Event | `slow` CPUs | `fast` CPUs | Decision |
+| --- | --- | --- | --- |
+| `wide` (`8` CPUs) arrives | `4 / 8` | `4 / 8` | Waits. Options: `slow` misses `cpu`; `fast` misses `cpu`. No reservation: it has not waited `900` s |
+| `wide` is promoted | `4 / 8` | `4 / 8` | `D(slow) = 60 + 7200 = 7260` s, `D(fast) = 60 + 600 = 660` s: pins `fast/host` |
+| `small-1` (`4` CPUs, only `fast` allowed) arrives | `4 / 8` | `4 / 8` | Waits: `4 + 8 + 4 = 16 > 8`. Its one option misses `reservation:wide` |
+| `small-2` (`4` CPUs, any pool) arrives | `8 / 8` | `4 / 8` | Backfills `slow`, although `wide` could have used `slow` too |
+| The first `fast` job ends | `8 / 8` | `8 / 8` | `wide` starts in `fast`; the reservation ends |
+| `wide` ends | `8 / 8` | `4 / 8` | `small-1` starts in `fast` |
+
+Without the reservation `small-1` would have taken the free half of `fast`, and `wide` would
+have waited for both halves of some pool to be free at once, with no bound.
+
+### Choosing the target across shapes
+
+A `(8 CPU, 24 GiB)` job waits for `c3d` (`16` vCPUs) or `n2d` (`8` vCPUs) in two pools:
+
+| Pool | Running placements, by when they must end | `D(c3d)` | `D(n2d)` |
+| --- | --- | --- | --- |
+| `east` | `8` c3d at `1800` s, `8` c3d at `2000` s, `8` n2d at `2400` s | `1800` s | `2400` s |
+| `west` | `8` n2d at `600` s, `16` c3d at `3000` s | `3000` s | **`600` s** |
+
+The pin goes to `west/n2d-standard-8`, although `c3d` is cheaper (`8.0 < 8.5`): cost only breaks
+ties between equal drain times. If `east` later turns out to drain in `10` s, the pin stays in
+`west`, and the job starts in `east` if that fits first. If `west` enters capacity backoff, the
+pin moves to `east`.
+
+### Other shapes and the budget beside a reservation
+
+One pool has `32` CPUs, `16` c3d vCPUs, `8` n2d vCPUs, and a budget of `26` CPU-hours. Each vCPU
+reserves `60 + 3540 = 3600` s, one CPU-hour. A `4`-vCPU c3d job runs, and a `16`-vCPU c3d job
+holds the reservation.
+
+| Later job | c3d check | n2d check | Budget check | Result |
+| --- | --- | --- | --- | --- |
+| First `4`-CPU job | `4 + 16 + 4 = 24 > 16`: held | `0 + 4 <= 8` | `4 + 16 + 4 = 24 <= 26` | Starts on `n2d-4` instead of the cheaper `c3d-4` |
+| Second `4`-CPU job | held | `4 + 4 <= 8` | `8 + 16 + 4 = 28 > 26` | Waits with `reservation:batch:wide` |
+
+### Reading `blocked_by_options`
+
+`local` has `1` of `4` CPUs free. Pool `families` runs one job on shape `a` (`4` CPUs) and one on
+`b` (`20` CPUs), which fills its `24` CPUs and both `4`-vCPU families. Pool `later` is idle with
+`wait_threshold = 3600`. A `4`-CPU job reports:
+
+```json
+{
+  "blocked_by": ["resource:cpu"],
+  "blocked_by_options": [
+    {"pool": "local", "shape": "host", "missing": ["cpu"]},
+    {"pool": "families", "shape": "a", "missing": ["cpu", "family:a:cpu"]},
+    {"pool": "later", "shape": "host", "missing": ["wait-threshold"]}
+  ]
+}
+```
+
+`families` names `a`, not `b`: both miss two buckets, but `a` is short by
+`4/24 + 4/4 = 1.17` and `b` by `20/24 + 4/4 = 1.83`. `agc show` condenses the three options to
+`shortest local/host needs cpu (3 options)`. When every option misses an item, that item is
+named once: two full pools give
+`every option needs cpu; shortest east/host needs nothing else (2 options)`. Shared items are
+matched by name, so `cpu` there means that each pool is short of its own CPUs.
+
 ### Serverless discrete container tiers (`overflow-gcp-run`)
 
 On a serverless container pool with regional buckets `C = {cpu: 16, memory: 64 GiB, jobs: 8}`
@@ -367,6 +538,9 @@ a placement reports `running`.
 | Split vector mismatch: `(16 CPU, 64 GiB)` across shapes `(16 CPU, 16 GiB)` and `(8 CPU, 64 GiB)` | Each dimension fits *some* shape, yet no *single* shape supplies both together | Refuses at submission naming the combined demand vector `(cpu=16, jobs=1, memory=68719476736)` |
 | Upsized shape exceeds whole daily budget: `(12 CPU, 48 GiB)` on `15.0` CPU-h pool | Only `c3d-standard-16` fits, reserving `16 * 4500 s = 20.0` CPU-h `> 15.0` CPU-h (even though raw `12 * 1.25 = 15.0` CPU-h looks sufficient) | Refuses at submission naming `shape c3d-standard-16 reserves 20 CPU-hours` |
 | `local` is idle and satisfies `(r, Q_req)` | Sending the job to an overflow pool would pay remote startup latency and cloud budget needlessly | Runs on `local` (`pool = null`, `placement_shape = null`, `AGCOORD_PLACEMENT_SHAPE` unset) |
+| A wide job has waited less than `reserve_after` and was not promoted | Idling units for every short wait would waste most of a busy pool | Reserves nothing; later jobs backfill every pool |
+| The aged job waits for its worktree, or no usable pool could ever take it | It could not use the units it would hold | Is passed over; the next qualifying job may hold the reservation |
+| A second job also qualifies | Two reservations could freeze two pools | Holds nothing until the first job starts or leaves the queue |
 | Active repository `land` barrier or unelapsed `wait_threshold` | Overflowing around a same-worktree `land` barrier would violate repository isolation | Keeps the job queued locally; `overflow_constraints` returns `None` until non-capacity blockers clear |
 | Incompatible `land` batch follower requiring capability `gpu` when leader was placed on `c3d-standard-8` (no `gpu`) | Running the follower's gate inside the leader's already-placed `c3d-standard-8` shape would violate `Q_req` | `Pool::runtime_for_shape` scopes batching to `c3d-standard-8` and excludes the follower (`resource envelope differs`) |
 
@@ -389,14 +563,24 @@ wrong when reality breaks each assumption and which mechanism bounds the blast r
 | 1. Shared buckets have non-linear contention (for example host page-cache or I/O thrash on `local` / SSH below nominal `C_k`) | Admitted jobs slow down or hit host-wide memory pressure even though `sum u_k <= C_k` | Local cgroup-v2 hard enforcement (`memory.max`, `cpu.max`, `io.max`), `OOMScoreAdjust` separation (`host-oom` vs `memory-oom`), and per-run `max_runtime` (default `3600` s check, `10800` s gate) |
 | 2. A job fits `r <= supply(s)` on paper, yet learned claims underestimated its true memory peak | Job hits container OOM inside the chosen smaller shape | `claims::retry` records the peak, discards the reduced learned envelope, and requeues the job at most **once** at its full submitted ceiling (selecting a larger shape on retry) |
 | 3. External cloud workloads or zone stockouts drain provider quota not visible in `C_p` | Placed executor submits a VM shape that stays `QUEUED` or is rejected before start | `max_start_wait` (default `900` s) stops unstarted placements; post-`submitted` timeouts trigger pool `capacity_backoff` (`probe_after = 300` s doubling to `1800` s max); pre-`submitted` exit `123` excludes that pool for the run (`MAX_UNSTARTED_RETURNS = 3`) and trips the pool breaker after `failure_threshold = 3` failures |
-| 4. Greedy online selection lets small jobs ahead or behind delay a wide job, or claim an asymmetric shape slot | A wide job can wait while smaller backfilling jobs cycle through shared buckets | Local starving rows preempt younger checks after `preempt_after` (default `300` s, or `0` s when promoted via `agc promote <run-id>` or `land`). Cross-pool single-target anti-starvation reservations are tracked separately so head jobs never freeze unrelated pools |
+| 4. Greedy online selection lets small jobs ahead or behind delay a wide job, or claim an asymmetric shape slot | A wide job can wait while smaller backfilling jobs cycle through shared buckets | Local starving rows preempt younger checks after `preempt_after` (default `300` s, or `0` s when promoted via `agc promote <run-id>` or `land`). In overflow pools the first job promoted or queued for `reserve_after` (default `900` s) pins one `(pool, shape)`, so later jobs can delay it there by at most the drain time at the pin, while older jobs may still go first. At most one pool is affected |
 | 5. Candidate VM families run at different clock speeds while `cost(s)` reflects only hourly price | A shape with `5%` lower hourly price that runs `25%` slower costs `19%` more total dollars and wall time | Nothing inside `placement.rs` measures per-family speed automatically; operators can set `cost(s) = hourly_price / relative_speed`, and `max_runtime` bounds total wall time on any slow family |
+
+The reservation adds limits of its own:
+
+| Limit | Consequence | Bound |
+| --- | --- | --- |
+| Drain times are worst cases, not forecasts | A pool whose jobs usually end early may look slower than it is, and the pin may not be on the pool that really drains first | The holder still starts wherever it fits first |
+| No runtime-aware backfill: a later job is held even if it would end before the pool drains | Units idle in the pinned pool, in the first example `4` CPUs for up to `660` s | One pool, for at most the drain time; raise `reserve_after` to reserve less often |
+| One reservation at a time | A second wide job in another pool stays unprotected | Its turn comes when the first starts; nothing bounds the total for a long line of wide jobs |
+| Only pools with enough budget left are candidates | A job kept out only by the budget reserves nothing today | It is first in queue order when the budget day rolls over |
+| Local capacity is never reserved | A job that can run only here may wait without bound behind work that is never preempted | None; see the [starvation gap](coordinator.md#the-starvation-gap) |
 
 ## 6. Verification
 
 Every table, shape selection, bucket deduction, and budget reservation/settlement figure in
 this report is exercised against the Rust implementation by the unit tests in
-`native/agcoord-broker/src/placement.rs` and the end-to-end scheduler tests in
+`native/agcoord-broker/src/placement.rs` and `reservation.rs` and the end-to-end scheduler tests in
 `native/agcoord-broker/tests/scheduler.rs`. Recompute and verify them through the coordinator
 with:
 
@@ -405,8 +589,9 @@ agc run \
   --label "verify CSP placement unit and scheduler tests" \
   --resource cpu=4 \
   --resource memory=8589934592 \
-  -- sh -c 'cargo test --locked -p agcoord-broker --bin agcoord-broker placement::tests -- --test-threads=1 \
-    && cargo test --locked -p agcoord-broker --test scheduler csp_placement_ -- --test-threads=1 \
+  -- sh -c 'cargo test --locked -p agcoord-broker --bin agcoord-broker -- placement::tests reservation::tests --test-threads=1 \
+    && cargo test --locked -p agcoord-broker --test scheduler -- csp_placement_ reserves_one_draining_pool reserves_only_after \
+      a_reservation_leaves blocked_by_options --test-threads=1 \
     && cargo test --locked -p agcoord-broker --test scheduler omitted_shapes_pass_host_placement_shape -- --test-threads=1'
 ```
 

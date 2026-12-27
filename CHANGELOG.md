@@ -24,6 +24,23 @@ versioning; dates use ISO 8601.
   #704 — Add provider-neutral CSP placement engine, discrete pool shapes, and placement
   technical report.
 
+- Added: queued rows report `blocked_by_options` in `agc --json show` and `agc --json list`, one
+  `{"pool", "shape", "missing"}` entry for each runtime that could run the job, naming its closest
+  shape and everything that must clear there; the job starts when any one entry clears. `agc show`
+  and `agc tui` condense it to what every option needs and the shortest way to a start.
+  `blocked_by` keeps its form. See
+  [first-fit admission](docs/coordinator.md#first-fit-admission-and-preemption).
+- Added: small jobs can no longer keep a wide job out of overflow pools indefinitely. The first
+  queued job that was promoted, or has waited the new `config.json` setting `reserve_after`
+  (default `900` seconds), and lacks only capacity reserves one `(pool, shape)`, the one whose
+  running work must end first. Later jobs may not take what it needs there and report
+  `reservation:<pool>:<run>`, while every other pool and this machine stay open to them. The
+  holder's row shows the target in `reservation`. Local capacity is still never reserved. See
+  [reserving one pool for a starving job](docs/coordinator.md#reserving-one-pool-for-a-starving-job)
+  and the [technical report](docs/placement_csp.md#one-reservation-on-one-pool).
+  #705 — Add DNF `blocked_by_options` reporting and single-target anti-starvation reservations for
+  CSP placement.
+
 - Fixed: `agcoord-broker host-recover-hold` (used by `agc host recover`) no longer fails transiently
   with `host-recovery-invalid: missing process group` or `host-recovery-worker-live` (`ESRCH`) when
   a process in `/proc` exits or detaches its kernel signal and process-group state (`pgrp = -1` in

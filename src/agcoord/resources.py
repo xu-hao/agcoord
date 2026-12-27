@@ -652,6 +652,40 @@ def placement_summary(row: Mapping[str, object]) -> str:
     return f"{where} · needs: {', '.join(required)}" if required else where
 
 
+def waiting_summary(row: Mapping[str, object]) -> str | None:
+    """Say in one line what would start a queued row that has a choice of runtimes.
+
+    ``blocked_by_options`` is an OR of ANDs. What every option misses is named once, then the
+    option that misses the fewest other things. A row whose only option is this machine has
+    nothing to add to its ``blocked_by``.
+    """
+    options = row.get("blocked_by_options") or []
+    if not options or [option["pool"] for option in options] == ["local"]:
+        return None
+    parts = []
+    shared = []
+    if len(options) > 1:
+        shared = [
+            name
+            for name in options[0]["missing"]
+            if all(name in option["missing"] for option in options[1:])
+        ]
+    if shared:
+        parts.append(f"every option needs {', '.join(shared)}")
+    shortest = min(options, key=lambda option: len(option["missing"]))
+    rest = [name for name in shortest["missing"] if name not in shared]
+    needs = ", ".join(rest) or ("nothing else" if shared else "nothing")
+    parts.append(f"shortest {shortest['pool']}/{shortest['shape']} needs {needs}")
+    count = f"{len(options)} options" if len(options) > 1 else "1 option"
+    return f"{'; '.join(parts)} ({count})"
+
+
+def reservation_summary(row: Mapping[str, object]) -> str | None:
+    """Name the pool and shape whose capacity is reserved for a queued row, if any."""
+    reservation = row.get("reservation")
+    return f"{reservation['pool']}/{reservation['shape']}" if reservation else None
+
+
 def resource_enforcement_summary(receipt: Mapping[str, object]) -> str:
     """Return one stable operator label derived from a strict durable receipt."""
     events = receipt.get("events", [])

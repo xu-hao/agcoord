@@ -52,8 +52,10 @@ from .repo_config import REFUSED_CODE, RepoConfig, load_repo_config
 from .resources import (
     ResourceContractError,
     placement_summary,
+    reservation_summary,
     resource_enforcement_summary,
     validate_resource_bindings,
+    waiting_summary,
 )
 
 #: Overflow executors: subcommand -> (module with ``main``, help text).  The broker starts
@@ -244,6 +246,11 @@ def _format_run_show(row: dict) -> str:
         f"Blocked by: {blockers}",
         f"May run on: {placement_summary(row)}",
     ]
+    after_blockers = lines.index(f"Blocked by: {blockers}") + 1
+    if reserved := reservation_summary(row):
+        lines.insert(after_blockers, f"Reserved: {reserved}")
+    if options := waiting_summary(row):
+        lines.insert(after_blockers, f"Options: {options}")
     learning = row.get("memory_learning") or {}
     if learning.get("state") in {"cooldown", "incident"}:
         lines.append(f"Memory learning: unavailable, because {learning['reason']} · {learning['state']} · retry at {learning['retry_at']}")

@@ -14,6 +14,7 @@ mod platform;
 mod preempt;
 mod project_quota;
 mod recovery;
+mod reservation;
 mod resources;
 mod runtime_limit;
 mod socket;

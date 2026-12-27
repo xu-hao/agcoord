@@ -231,7 +231,7 @@ its ordinary admitted profile.
 The client and broker share `config.json` in the state directory.
 It holds at most `capacities`, `capabilities`, `bindings`, `cgroup_root`, `cgroup_io`,
 `database_timeout`, `land_gate_reuse_max_age`, `land_max_batch_size`, `stop_grace`,
-`preempt_after`, `max_runtime`, `native_broker`, and `overflow_pools`; invalid JSON, a top-level
+`preempt_after`, `reserve_after`, `max_runtime`, `native_broker`, and `overflow_pools`; invalid JSON, a top-level
 value that is not an object,
 an unknown key, a section that is not an object, or an empty `cgroup_root` is refused when the
 client or broker loads its configuration. When present, `cgroup_io` contains exactly one
@@ -267,6 +267,10 @@ first queued job in queue order that lacks only local capacity waits, counted fr
 entered the queue, before it may [preempt lower-priority checks](#first-fit-admission-and-preemption);
 it defaults to `300` seconds, independent of any overflow pool's `wait_threshold`. A `land` and
 any [promoted](#promoting-a-queued-run) run do not wait for it.
+`reserve_after` is a finite number of seconds from `0` to `2147483.647`, defaults to `900`, and is
+how long a job that may overflow waits, counted from when it last entered the queue, before it may
+[reserve capacity in one overflow pool](#reserving-one-pool-for-a-starving-job); a promoted run does
+not wait for it. An older client or broker refuses a `config.json` that sets this key.
 `max_runtime` holds the host's default [time limits](#maximum-runtime-on-this-machine) for jobs
 that run on this machine. An
 absent file uses `/usr/libexec/agcoord/agcoord-broker`, requires its release trust policy, and
@@ -425,7 +429,8 @@ needs, and each resource it claims fits beside the claims that are already runni
 job—waiting for a land, for its worktree, or for capacity—never holds back a later job that
 fits; only lands keep submission order among themselves and behind earlier same-worktree work,
 except that a land [passes one that waits only for its own worktree](#lands-and-busy-worktrees).
-No capacity is reserved for a waiting job. Thus an eight-CPU host can overlap requests for six
+No capacity of this machine is reserved for a waiting job
+([one overflow pool](#reserving-one-pool-for-a-starving-job) may be). Thus an eight-CPU host can overlap requests for six
 and two CPUs, or four requests for two CPUs, without a preselected “two jobs at four CPUs each”
 partition, and a job that is short of one resource leaves the others in use by later jobs.
 `jobs` remains an independent concurrency ceiling and does not replace CPU, memory,
@@ -434,18 +439,43 @@ temporary-storage, or disk claims. A queued job reports what blocks it in `block
 exclusion from this machine, `resource:<name>` for each claimed resource that is short,
 `backoff:<pool>` for each [overflow pool](#overflow-pools) that has room for it but is in
 [capacity backoff](#capacity-backoff), `budget:<pool>` for each pool whose remaining daily
-budget alone keeps it from being placed there, and `excluded-pool:<pool>` for each pool its
+budget alone keeps it from being placed there, `reservation:<pool>:<run>` for a pool whose free
+capacity is [reserved](#reserving-one-pool-for-a-starving-job) for an earlier job, and `excluded-pool:<pool>` for each pool its
 runtime selector allows that it may no longer be placed on because a placement there
 [failed before start](#overflow-pools).
 These blockers appear in `agc list --json`, `agc show`, and the TUI's selection and detail
 views.
+
+`blocked_by` is a flat summary. `blocked_by_options` says exactly what would start the job: a list
+with one `{"pool", "shape", "missing"}` object for each runtime that could ever run it, `local`
+first and then the pools in configured order. The job may start as soon as **any one** entry misses
+nothing; within an entry **everything** in `missing` must clear. `shape` is the runtime's closest
+[execution shape](#overflow-pools) (`host` for `local`). `missing` holds the names of short resources
+or quota buckets, and these conditions:
+
+| Entry in `missing` | What must clear |
+| --- | --- |
+| a bucket name, such as `cpu` or `family:c3d:cpu` | Running work must release units of it. |
+| `budget` | The pool's daily budget must have room for the shape's worst case. |
+| `reservation:<run>` | That earlier job must start, or leave the queue. |
+| `wait-threshold` | The job must have waited the pool's `wait_threshold`. |
+| `capacity-backoff`, `pool-unavailable` | The pool must accept placements again. |
+| `repository:*`, `gate-tree:*` | As in `blocked_by`; every entry repeats them. |
+| `preemption:<run>`, `local-image-prepare:<run>` | As in `blocked_by`; only under `local`. |
+
+A pool the job is excluded from has no entry. `agc show` (`Options:`) and the TUI condense the list
+for a job that has a pool among its options: first what every option needs, then the option with
+the fewest other needs, for example
+`every option needs cpu; shortest batch/c3d-standard-8 needs family:c3d:cpu (2 options)`. The
+[technical report](placement_csp.md#waiting-is-an-or-of-ands) derives the form and defines
+“closest”.
 
 The broker observes running jobs on every tick, but walks the queue again only when that could
 start, place, or preempt something: after any committed change to the spool from any process (a
 submission, a cancellation, a job ending or being requeued, a child CPU lease, a pool's state, a
 recovery), after the broker delivers a preemption stop, and when a time threshold that the
 last pass found pending comes due (`preempt_after`, an overflow pool's `wait_threshold` or
-`probe_after` cooldown, its budget day rollover, or a preemption's stop bound). Those thresholds
+`probe_after` cooldown, its budget day rollover, `reserve_after`, or a preemption's stop bound). Those thresholds
 are measured on the wall clock, so the broker also walks the queue at least once a minute: a
 threshold that came due while the machine was suspended acts within a minute of its resuming.
 A pass that started nothing is otherwise not repeated, so an idle broker costs the same however
@@ -577,7 +607,8 @@ placement in an [overflow pool](#overflow-pools), a repository's lane, the candi
   branch's gate tree, and capacity, and reports them in `blocked_by`. Once its non-capacity
   blockers clear, it goes before the queued runs behind it, and an older queued land in the same
   lane waits for it.
-- Capacity is never reserved or held back for it (pure preemption only). While it does not fit,
+- Capacity of this machine is never reserved or held back for it (pure preemption only); if it may
+  overflow, it may at once [reserve one pool](#reserving-one-pool-for-a-starving-job). While it does not fit,
   other runs that fit still start, except under the temporary preemption hold while its chosen
   victims are stopping.
 - Once its non-capacity blockers have cleared and it lacks only local capacity, a promoted run
@@ -641,7 +672,8 @@ example, on a host with four CPUs, a check—or a promoted land—that claims al
 long as two-CPU `full` jobs from other repositories keep overlapping one another, because one of
 them always holds two CPUs and none of them is ever stopped. AGCoord accepts this gap rather than
 idling capacity for a job that cannot start yet; such a job starts once that work stops arriving,
-or earlier in an [overflow pool](#overflow-pools) when its submitter allowed overflow.
+or earlier in an [overflow pool](#overflow-pools) when its submitter allowed overflow, where
+[a reservation](#reserving-one-pool-for-a-starving-job) protects it.
 
 ### Resource bindings and enforcement
 
@@ -955,6 +987,32 @@ force, an eligible queued job that the pool has room for reports `backoff:<pool>
 `AGCoord: overflow pool <name> backing off until <timestamp> — no machine arrived within its
 start wait (<n> in a row)` banner line, and `agc tui` shows `backing off until <timestamp>` for
 the pool in its status bar.
+
+#### Reserving one pool for a starving job
+
+Placement is first fit in pools too, so small jobs could keep a wide one out of all of them. The
+broker therefore holds at most one reservation at a time, in one pool:
+
+- **Holder.** The first job in queue order that may overflow, was
+  [promoted](#promoting-a-queued-run) or has been queued for `reserve_after` seconds (default `900`,
+  counted from when it last entered the queue), lacks only capacity, cannot be placed now, and is
+  not already being served by a [preemption](#first-fit-admission-and-preemption) here.
+- **Target.** One `(pool, shape)` it may use now: among pools whose `wait_threshold` has passed, that
+  accept placements, and whose remaining budget covers the shape, the one whose running work frees
+  enough units first if each job uses its whole start wait and runtime. Ties go to the lower `cost`,
+  then configured order.
+- **Effect.** A job behind the holder in queue order is not placed on that pool if the holder would
+  then no longer fit in the pool's buckets or budget, and reports `reservation:<pool>:<run>`. It may
+  still use other shapes or units that leave room, every other pool, and this machine. Jobs ahead of
+  the holder are not restricted.
+- **End.** The target does not move while it stays usable. The reservation ends when the holder starts
+  anywhere or leaves the queue, and passes on when a job ahead of the holder qualifies.
+
+The holder's row shows it as `reservation`, `{"pool", "shape"}` (null on every other row), and
+`agc show` and the TUI as `Reserved: <pool>/<shape>`. The broker keeps it in the spool, so it survives
+a restart. A high `reserve_after`, up to `2147483.647`, in effect limits reservations to promoted runs.
+See the [technical report](placement_csp.md#one-reservation-on-one-pool) for the reasoning, worked
+examples, and limits.
 
 A `land` keeps its local worker for preflight
 and publication, and only its gate command goes through the executor. The claim is held by the
@@ -2691,6 +2749,7 @@ Each row contains exactly:
 run_id · sequence · status · kind · label · agent
 repository_id · repository · worktree_id · checkout · branch · head_sha
 barrier · resources · resource_contract · resource_receipt · blocked_by
+blocked_by_options · reservation
 allowed_runtimes · required_capabilities · pool · placement_shape
 overflow_stages · attempts · preempted_by
 gate_run_id · publication · failure_reason · phase · gate_exit_status
@@ -2717,7 +2776,11 @@ private spool state and never enter the public row;
 (`preemption:<run_id>`), local runtime or capability exclusions (`runtime:local`,
 `capability:<name>`), overflow pools whose remaining daily budget alone refuses the row
 (`budget:<pool>`), and overflow pools the row is excluded from after a pre-start failure there
-(`excluded-pool:<pool>`) currently preventing admission. `allowed_runtimes` and
+(`excluded-pool:<pool>`) currently preventing admission, and an overflow pool reserved for an
+earlier row (`reservation:<pool>:<run_id>`). `blocked_by_options` lists
+[each way the row could start](#first-fit-admission-and-preemption), and is empty for a row that is
+not queued. `reservation` is the `{pool, shape}`
+[reserved for the row](#reserving-one-pool-for-a-starving-job), or null. `allowed_runtimes` and
 `required_capabilities` say where the job may run, as the broker resolved its submission; they
 never change afterwards and every row carries both. `allowed_runtimes` is null for a job that
 allowed overflow and selected no runtime, which may run on any runtime that fits; it is exactly

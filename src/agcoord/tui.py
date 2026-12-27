@@ -22,7 +22,12 @@ from .queue import (
     preparation_stage,
 )
 from .claims import format_claims
-from .resources import placement_summary, resource_enforcement_summary
+from .resources import (
+    placement_summary,
+    reservation_summary,
+    resource_enforcement_summary,
+    waiting_summary,
+)
 from . import frame
 
 try:
@@ -931,6 +936,10 @@ def _detail(row: dict | None) -> str:
     resources = ", ".join(f"{name}={units}" for name, units in row["resources"].items())
     enforcement = resource_enforcement_summary(row["resource_receipt"])
     blockers = ", ".join(row["blocked_by"]) or "—"
+    if options := waiting_summary(row):
+        blockers += f" · options: {options}"
+    if reserved := reservation_summary(row):
+        blockers += f" · reserved: {reserved}"
     pool = _pool_label(row)
     stage = preparation_stage(row)
     pool += f" · stage: {stage}" if stage is not None else ""
@@ -986,6 +995,10 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
         if row.get("local_image")
         else ""
     )
+    options = waiting_summary(row)
+    options_line = f"Options: {options}\n" if options else ""
+    reserved = reservation_summary(row)
+    reserved_line = f"Reserved: {reserved}\n" if reserved else ""
     quiet = quiet_notice(row)
     limit = _runtime_limit(row)
     limit = f"Max runtime: {limit}\n" if limit else ""
@@ -1007,6 +1020,8 @@ def _modal_detail(row: dict, *, now: datetime | None = None) -> str:
         f"Resource contract: {json.dumps(row['resource_contract'], sort_keys=True)}\n"
         f"Resource receipt: {json.dumps(row['resource_receipt'], sort_keys=True)}\n"
         f"Blocked by: {', '.join(row['blocked_by']) or '—'}\n"
+        f"{options_line}"
+        f"{reserved_line}"
         f"{not_batched}"
         f"May run on: {placement_summary(row)}\n"
         f"Label: {row['label']}\n"

@@ -5,20 +5,23 @@ use crate::platform::{
     GroupMember, OwnerLock, group_members, process_group_exists, same_worker_process,
     signal_process_group, worker_identity_conflicts,
 };
+use crate::reservation::Reservation;
 use crate::store::{
     GateEnvironmentMode, HOST_PREFLIGHT_FAILED, LAND_GATE_ENVIRONMENT_ENV, LiveSchedulerState,
     OVERFLOW_GATE_ENVIRONMENT_ENV, Paths, RunRecord, configured_preempt_after,
-    configured_stop_grace, connect, has_running_work_to_stop, initialize_native, load_live_runs,
-    load_live_scheduler_state, load_run, load_running_state, load_runs, local_allocations,
-    local_blockers, local_image_declared_names, maintain_child_cpu_leases, maintenance_record,
-    map_database_error, mark_maintenance_drained, narrow_gate_environment, now,
-    parse_gate_environment, parse_land_options, parse_local_image_environment,
-    publication_failure_reason, reconcile_batch_on_leader_exit, record_gate_environment,
-    record_land_host_preflight_command, retry_pending_batch_logs, select_land_batch_candidates,
-    starving_row, validate_child_cpu_leases, within_busy_bound,
+    configured_reserve_after, configured_stop_grace, connect, has_running_work_to_stop,
+    initialize_native, load_live_runs, load_live_scheduler_state, load_run, load_running_state,
+    load_runs, local_allocations, local_blockers, local_image_declared_names,
+    maintain_child_cpu_leases, maintenance_record, map_database_error, mark_maintenance_drained,
+    narrow_gate_environment, now, parse_gate_environment, parse_land_options,
+    parse_local_image_environment, publication_failure_reason, reconcile_batch_on_leader_exit,
+    record_gate_environment, record_land_host_preflight_command, retry_pending_batch_logs,
+    select_land_batch_candidates, starving_row, validate_child_cpu_leases, within_busy_bound,
 };
 use crate::worker::{NativeWorker, PendingWorker, WorkerFault, WorkerSetup};
-use crate::{cgroup, overflow, preempt, project_quota, resources, runtime_limit, socket};
+use crate::{
+    cgroup, overflow, preempt, project_quota, reservation, resources, runtime_limit, socket,
+};
 use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
@@ -114,6 +117,9 @@ pub struct Broker {
     /// How long the oldest starving row waits, from when it last entered the queue, before
     /// it may preempt later checks.
     preempt_after: Duration,
+    /// How long a row that was not promoted waits, from when it last entered the queue,
+    /// before it may reserve capacity in one overflow pool.
+    reserve_after: Duration,
     idle_since: Option<Instant>,
 }
 
@@ -694,6 +700,7 @@ impl Broker {
         })?;
         let stop_grace = configured_stop_grace(&paths)?;
         let preempt_after = configured_preempt_after(&paths)?;
+        let reserve_after = configured_reserve_after(&paths)?;
         let socket = socket::SocketListener::bind(&paths.state_dir)?;
         Self::stop_if_requested(options.stop_after.as_deref(), "socket-bind");
         owner.publish(&format!(
@@ -728,6 +735,7 @@ impl Broker {
             cleanup_grace: cleanup_grace(managed_host, options.cleanup_grace),
             cleanup_cgroup,
             preempt_after,
+            reserve_after,
             idle_since: None,
         })
     }
@@ -1041,12 +1049,21 @@ impl Broker {
                 .hold
                 .clone()
                 .or_else(|| plan.as_ref().map(|plan| preempt::Hold::of(&plan.starving)));
+            let reservation =
+                self.pin_reservation(&connection, &state, &used, hold.as_ref(), &mut wake)?;
             // This machine is always preferred, then a pool: a row preempts only when
             // nothing more can be admitted or placed in this pass.
             let selected = match self.next_admissible(&state, &used, hold.as_ref()) {
                 Some(next) => Some((next, None)),
                 None => self
-                    .next_overflow(&connection, &state, &used, hold.as_ref(), &mut wake)?
+                    .next_overflow(
+                        &connection,
+                        &state,
+                        &used,
+                        hold.as_ref(),
+                        reservation.as_ref(),
+                        &mut wake,
+                    )?
                     .map(|(next, pool, shape)| (next, Some((pool, shape)))),
             };
             drop(connection);
@@ -1207,19 +1224,140 @@ impl Broker {
         self.crash("finish-log");
     }
 
+    /// Decide which waiting row holds the one reservation in an overflow pool, and record it.
+    ///
+    /// It belongs to the first row in queue order that was promoted or has waited
+    /// `reserve_after`, lacks only capacity, cannot be placed now, and has a pool that would
+    /// take it once running placements end.  A row that a preemption is already serving here
+    /// needs none.
+    fn pin_reservation(
+        &self,
+        connection: &Connection,
+        state: &LiveSchedulerState,
+        used: &BTreeMap<String, u64>,
+        hold: Option<&preempt::Hold>,
+        wake: &mut Wake,
+    ) -> Result<Option<Reservation>> {
+        let selected = self.select_reservation(connection, state, used, hold, wake)?;
+        reservation::store(connection, selected.as_ref())?;
+        Ok(selected)
+    }
+
+    fn select_reservation(
+        &self,
+        connection: &Connection,
+        state: &LiveSchedulerState,
+        used: &BTreeMap<String, u64>,
+        hold: Option<&preempt::Hold>,
+        wake: &mut Wake,
+    ) -> Result<Option<Reservation>> {
+        if self.overflow_pools.is_empty() {
+            return Ok(None);
+        }
+        let mut shared = None;
+        for run in &state.queued {
+            if !crate::store::overflow_candidate(&run.kind, &run.environment)
+                || hold.is_some_and(|hold| hold.run_id == run.run_id)
+            {
+                continue;
+            }
+            if run.promoted_seq.is_none() {
+                let queued = overflow::waited(connection, state.preemption.queued_since(run))?;
+                let threshold = self.reserve_after.as_secs_f64();
+                if queued < threshold {
+                    wake.after(threshold - queued);
+                    continue;
+                }
+            }
+            let blockers = local_blockers(
+                run,
+                &state.active,
+                &state.queued,
+                &self.local_runtime,
+                used,
+                &state.placed,
+                &state.batch_followers,
+                &state.local_images,
+                hold,
+            );
+            // A preemption or an image being prepared here ends by itself within moments.
+            if blockers.iter().all(|reason| {
+                reason.starts_with("preemption:") || reason.starts_with("local-image-prepare:")
+            }) {
+                continue;
+            }
+            let Some((allowed_runtimes, required_capabilities)) =
+                crate::store::overflow_constraints(run, &blockers)
+            else {
+                continue;
+            };
+            if shared.is_none() {
+                let clock = overflow::clock(connection, &self.paths.state_dir)?;
+                shared = Some((
+                    overflow::PoolState::load_all(
+                        connection,
+                        &self.overflow_pools,
+                        &state.active,
+                        &clock,
+                    )?,
+                    overflow::exclusions(connection)?,
+                ));
+            }
+            let (pool_states, exclusions) = shared.as_ref().unwrap();
+            let waited = overflow::waited(connection, &run.created_at)?;
+            let mut candidates = Vec::new();
+            for pool in &self.overflow_pools {
+                if allowed_runtimes
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(&pool.name))
+                    || exclusions
+                        .get(&run.run_id)
+                        .is_some_and(|excluded| excluded.contains(&pool.name))
+                {
+                    continue;
+                }
+                let pool_state = &pool_states[&pool.name];
+                if let Some(seconds) = pool_state.changes_in() {
+                    wake.after(seconds);
+                }
+                let threshold = pool.wait_threshold as f64;
+                if waited < threshold {
+                    wake.after(threshold - waited);
+                    continue;
+                }
+                candidates.push(reservation::Candidate {
+                    pool,
+                    state: pool_state,
+                    demand: crate::overflow_memory::for_pool(connection, run, pool)?,
+                });
+            }
+            if let reservation::Target::Pin(selected) = reservation::choose(
+                run,
+                &candidates,
+                &required_capabilities,
+                state.reservation.as_ref(),
+            ) {
+                return Ok(Some(selected));
+            }
+        }
+        Ok(None)
+    }
+
     /// Choose the earliest queued row that may leave this machine, with the first
     /// configured pool that can take it now.
     ///
     /// A row qualifies only when its submitter allowed overflow, nothing but this machine's
     /// capacity or an in-flight preemption blocks it and it has waited at least the pool's
     /// threshold. The pool must have room for the claim and, when it has a budget, enough
-    /// of today's allowance left for the claim's worst case.
+    /// of today's allowance left for the claim's worst case, beside what is reserved there
+    /// for a row ahead.
     fn next_overflow(
         &self,
         connection: &Connection,
         state: &LiveSchedulerState,
         used: &BTreeMap<String, u64>,
         hold: Option<&preempt::Hold>,
+        reservation: Option<&Reservation>,
         wake: &mut Wake,
     ) -> Result<Option<(RunRecord, Pool, crate::placement::ExecutionShape)>> {
         if self.overflow_pools.is_empty() {
@@ -1264,6 +1402,7 @@ impl Broker {
                     &state.active,
                     &state.placed,
                     &clock,
+                    reservation.filter(|reservation| reservation.restricts(run, pool)),
                 )?;
                 if selection.offer == overflow::PoolOffer::Places
                     && let Some((shape_order, shape)) = selection.shape
