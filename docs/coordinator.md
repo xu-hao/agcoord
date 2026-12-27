@@ -3718,7 +3718,8 @@ verdict the durable record already holds. A candidate must satisfy every one of:
 - matching execution mode and image content ID: a native land never reuses a local-image
   `full` receipt, a local-image land never reuses a native `full` receipt, and a local-image
   land resolves the image content ID of the tree being gated and requires the `full` receipt's
-  recorded `local_image_id` to match it exactly;
+  recorded `local_image_id` and `bwrap` capability mode (`required_capabilities`) to match it
+  exactly;
 - `finished_at` no older than `land_gate_reuse_max_age`.
 
 On a hit the row moves to `gating` with gate exit status `0`, its `gate_run_id` names the receipt,

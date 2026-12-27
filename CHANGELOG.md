@@ -5,6 +5,22 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: local-image `bwrap` land batching (`claim-batch`) and `agc land --reuse-full`
+  (`reuse-gate` and `batch-reuse-gate`) no longer read capability and placement constraints
+  from `runs.environment_json` after the broker scrubs `environment_json` to `'{}'` when a run
+  starts or completes. Batch selection, post-start batch claiming, and gate-verdict reuse now
+  read durable persisted `PlacementScope` records (`run_placement_scopes`) recorded at
+  submission, so a `bwrap` local-image land leader claims compatible `bwrap` followers instead
+  of rejecting them with `execution mode differs (local-image bwrap)` (while continuing to
+  reject non-`bwrap` followers), `claim-batch` omits scrubbed leader `environment_options`
+  rather than synthesizing default flags from `{}`, and `--reuse-full` reuses completed
+  `bwrap` local-image `full` receipts while refusing mismatched `bwrap` vs. non-`bwrap`
+  receipts. See [batching and bisecting queued lands](docs/coordinator.md#batching-and-bisecting-queued-lands),
+  [reusing a full receipt as the land gate](docs/coordinator.md#reusing-a-full-receipt-as-the-land-gate),
+  and [implemented scheduler and state boundary](docs/native_broker.md#implemented-scheduler-and-state-boundary).
+  #720 — Fix local-image bwrap batching and reuse-full broken by reading scrubbed
+  `environment_json`.
+
 - Added: wire `agc overflow-gcp-batch` and a new `agc overflow-gcp-batch shapes` helper to
   broker-selected discrete VM shapes (`AGCOORD_PLACEMENT_SHAPE`). When the broker selects a
   concrete placement shape (anything other than synthesized `"host"`), `agc overflow-gcp-batch`

@@ -443,6 +443,30 @@ impl PlacementScope {
         })
     }
 
+    /// Whether this scope permits execution on `runtime_name`.
+    pub fn allows_runtime(&self, runtime_name: &str) -> bool {
+        self.allowed_runtimes
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|name| name == runtime_name))
+    }
+
+    /// Whether this scope requires `capability`.
+    pub fn requires_capability(&self, capability: &str) -> bool {
+        self.required_capabilities
+            .iter()
+            .any(|required| required == capability)
+    }
+
+    /// Whether this scope requires [`BWRAP_CAPABILITY`].
+    pub fn requires_bwrap(&self) -> bool {
+        self.requires_capability(BWRAP_CAPABILITY)
+    }
+
+    /// Required capabilities as a set for runtime satisfaction checks.
+    pub fn required_capability_set(&self) -> BTreeSet<String> {
+        self.required_capabilities.iter().cloned().collect()
+    }
+
     fn record(&self, connection: &Connection, run_id: &str) -> Result<()> {
         connection
             .execute(

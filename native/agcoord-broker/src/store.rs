@@ -7398,11 +7398,6 @@ fn resource_envelope_compatible(candidate: &RunRecord, leader: &RunRecord) -> bo
         .all(|(name, value)| leader_contract.get(name) == Some(value))
 }
 
-fn run_requires_bwrap(environment: &BTreeMap<String, String>) -> bool {
-    crate::overflow::parse_placement_constraints(environment)
-        .is_ok_and(|(_, caps)| caps.contains(crate::overflow::BWRAP_CAPABILITY))
-}
-
 struct BatchSelectionContext<'a> {
     leader: &'a RunRecord,
     /// `None` when the leader's digest is unknown, which makes no candidate eligible.
@@ -7411,6 +7406,7 @@ struct BatchSelectionContext<'a> {
     mode: GateEnvironmentMode<'a>,
     local_images: BTreeSet<String>,
     leader_requires_bwrap: bool,
+    scopes: BTreeMap<String, crate::overflow::PlacementScope>,
     leader_command: Vec<String>,
     same_active: Vec<&'a RunRecord>,
     repo_queued: Vec<&'a RunRecord>,
@@ -7418,12 +7414,15 @@ struct BatchSelectionContext<'a> {
 }
 
 impl<'a> BatchSelectionContext<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn from_live(
         leader: &'a RunRecord,
         live: &'a [RunRecord],
         target_runtime: &'a crate::overflow::Runtime,
         leader_gate_environment: Option<String>,
         leader_host_preflight: Option<Vec<String>>,
+        leader_requires_bwrap: bool,
+        scopes: BTreeMap<String, crate::overflow::PlacementScope>,
         mode: GateEnvironmentMode<'a>,
         local_images: BTreeSet<String>,
     ) -> Self {
@@ -7433,7 +7432,8 @@ impl<'a> BatchSelectionContext<'a> {
             leader_host_preflight,
             mode,
             local_images,
-            leader_requires_bwrap: run_requires_bwrap(&leader.environment),
+            leader_requires_bwrap,
+            scopes,
             leader_command: normalize_gate_command(&leader.command),
             same_active: live
                 .iter()
@@ -7456,9 +7456,7 @@ impl<'a> BatchSelectionContext<'a> {
     ) -> Option<String> {
         let on_overflow_pool = matches!(self.mode, GateEnvironmentMode::OverflowPool);
         let leader_local_image = matches!(self.mode, GateEnvironmentMode::LocalImage);
-        let Ok((allowed_runtimes, required_capabilities)) =
-            crate::overflow::parse_placement_constraints(&candidate.environment)
-        else {
+        let Some(candidate_scope) = self.scopes.get(&candidate.run_id) else {
             return Some(batch_wait::RESOURCES.to_owned());
         };
         if candidate.run_id == self.leader.run_id
@@ -7476,10 +7474,7 @@ impl<'a> BatchSelectionContext<'a> {
         {
             return Some("execution mode differs (local image vs native)".to_owned());
         }
-        if leader_local_image
-            && required_capabilities.contains(crate::overflow::BWRAP_CAPABILITY)
-                != self.leader_requires_bwrap
-        {
+        if leader_local_image && candidate_scope.requires_bwrap() != self.leader_requires_bwrap {
             return Some("execution mode differs (local-image bwrap)".to_owned());
         }
         if normalize_gate_command(&candidate.command) != self.leader_command {
@@ -7495,11 +7490,9 @@ impl<'a> BatchSelectionContext<'a> {
         if candidate_host_preflight != self.leader_host_preflight {
             return Some("host preflight command differs".to_owned());
         }
+        let required_capabilities = candidate_scope.required_capability_set();
         if !resource_envelope_compatible(candidate, self.leader)
-            || (on_overflow_pool && !overflow_candidate(&candidate.kind, &candidate.environment))
-            || allowed_runtimes
-                .as_ref()
-                .is_some_and(|allowed| !allowed.contains(&self.target_runtime.name))
+            || !candidate_scope.allows_runtime(&self.target_runtime.name)
             || !self
                 .target_runtime
                 .satisfies(&candidate.resources, &required_capabilities)
@@ -7539,18 +7532,33 @@ impl<'a> BatchSelectionContext<'a> {
     }
 }
 
-fn member_descriptor(run: &RunRecord, is_leader: bool) -> Result<Value> {
-    let options = parse_land_options(&run.environment)?;
+fn leader_member_descriptor(leader: &RunRecord) -> Value {
+    json!({
+        "run_id": leader.run_id,
+        "sequence": leader.sequence,
+        "branch": leader.branch,
+        "head_sha": leader.head_sha,
+        "worktree_id": leader.worktree_id,
+        "publication_adapter": leader.publication_adapter,
+        "publication_request": leader.publication_request,
+        "gate_run_id": leader.gate_run_id,
+        "is_leader": true,
+        "environment_options": Value::Null,
+    })
+}
+
+fn follower_member_descriptor(candidate: &RunRecord) -> Result<Value> {
+    let options = parse_land_options(&candidate.environment)?;
     Ok(json!({
-        "run_id": run.run_id,
-        "sequence": run.sequence,
-        "branch": run.branch,
-        "head_sha": run.head_sha,
-        "worktree_id": run.worktree_id,
-        "publication_adapter": run.publication_adapter,
-        "publication_request": run.publication_request,
-        "gate_run_id": run.gate_run_id,
-        "is_leader": is_leader,
+        "run_id": candidate.run_id,
+        "sequence": candidate.sequence,
+        "branch": candidate.branch,
+        "head_sha": candidate.head_sha,
+        "worktree_id": candidate.worktree_id,
+        "publication_adapter": candidate.publication_adapter,
+        "publication_request": candidate.publication_request,
+        "gate_run_id": candidate.gate_run_id,
+        "is_leader": false,
         "environment_options": {
             "target_sync": options.target_sync,
             "reuse_full": options.reuse_full,
@@ -7575,6 +7583,13 @@ pub fn select_land_batch_candidates(
     )?
     .into_keys()
     .collect();
+    let scopes = crate::overflow::placement_scopes(
+        connection,
+        live.iter()
+            .map(|run| run.run_id.as_str())
+            .chain(std::iter::once(leader.run_id.as_str())),
+    )?;
+    let leader_requires_bwrap = scopes[&leader.run_id].requires_bwrap();
     let mode = if target_runtime.name != crate::overflow::LOCAL_RUNTIME {
         GateEnvironmentMode::OverflowPool
     } else if local_images.contains(&leader.run_id) {
@@ -7593,6 +7608,8 @@ pub fn select_land_batch_candidates(
         target_runtime,
         Some(gate_environment_digest(&leader_key)),
         leader_host_preflight,
+        leader_requires_bwrap,
+        scopes,
         mode,
         local_images,
     );
@@ -7620,7 +7637,7 @@ pub fn select_land_batch_candidates(
         if rejection.is_none() {
             seen_branches.insert(candidate.branch.clone());
             seen_requests.push(candidate.publication_request.clone());
-            selected.push(member_descriptor(candidate, false)?);
+            selected.push(follower_member_descriptor(candidate)?);
         }
     }
     let demand = u64::try_from(selected.len()).map_or(u64::MAX, |count| count.saturating_add(1));
@@ -8245,12 +8262,21 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
     } else {
         GateEnvironmentMode::NativeLocal(gate_path.as_deref().unwrap())
     };
+    let scopes = crate::overflow::placement_scopes(
+        &connection,
+        live.iter()
+            .map(|run| run.run_id.as_str())
+            .chain(std::iter::once(leader.run_id.as_str())),
+    )?;
+    let leader_requires_bwrap = scopes[&leader.run_id].requires_bwrap();
     let context = BatchSelectionContext::from_live(
         &leader,
         &live,
         &target_runtime,
         recorded_gate_environment(&connection, &leader.run_id)?,
         recorded_land_host_preflight_command(&connection, &leader.run_id)?,
+        leader_requires_bwrap,
+        scopes,
         mode,
         local_images,
     );
@@ -8278,7 +8304,7 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
     let mut seen_branches = BTreeSet::new();
     seen_branches.insert(leader.branch.clone());
     let mut seen_requests = vec![leader.publication_request.clone()];
-    let mut members = vec![member_descriptor(&leader, true)?];
+    let mut members = vec![leader_member_descriptor(&leader)];
     let mut eligible_candidates = Vec::new();
     let leader_checkout_str = leader.checkout.to_string_lossy().into_owned();
     let max_followers =
@@ -8315,7 +8341,7 @@ pub fn claim_batch(paths: &Paths, request: &BatchClaimRequest) -> Result<Value> 
             .map_err(map_database_error)?;
         seen_branches.insert(candidate.branch.clone());
         seen_requests.push(candidate.publication_request.clone());
-        members.push(member_descriptor(candidate, false)?);
+        members.push(follower_member_descriptor(candidate)?);
         eligible_candidates.push((candidate, orig_checkout, orig_env));
     }
 
@@ -8679,18 +8705,25 @@ fn try_reuse_gate_for_run(
         .collect::<std::result::Result<_, _>>()
         .map_err(map_database_error)?;
     let gating_requires_bwrap = if gating_local_image {
-        let gating_run = if gating_run_id == run.run_id {
-            run.clone()
-        } else {
-            load_run(connection, &gating_run_id)?
-        };
-        let gating_bwrap = run_requires_bwrap(&gating_run.environment);
-        if gating_bwrap != run_requires_bwrap(&run.environment) {
+        let scopes = crate::overflow::placement_scopes(
+            connection,
+            [gating_run_id.as_str(), run.run_id.as_str()],
+        )?;
+        let gating_bwrap = scopes[&gating_run_id].requires_bwrap();
+        if gating_bwrap != scopes[&run.run_id].requires_bwrap() {
             return Ok(json!({"reused": false, "run_id": Value::Null, "reason": "no-receipt"}));
         }
         gating_bwrap
     } else {
         false
+    };
+    let candidate_scopes = if gating_local_image {
+        crate::overflow::placement_scopes(
+            connection,
+            candidates.iter().map(|(cand_id, _)| cand_id.as_str()),
+        )?
+    } else {
+        BTreeMap::new()
     };
     let mut matched = None;
     for (cand_id, finished_at) in candidates {
@@ -8698,17 +8731,12 @@ fn try_reuse_gate_for_run(
             crate::overflow::placements_for(connection, [cand_id.as_str()])?.contains_key(&cand_id);
         let cand_local = crate::local_image::load(connection, &cand_id)?;
         let ok = if gating_local_image {
-            if cand_placed
-                || !cand_local.is_some_and(|record| {
+            !cand_placed
+                && cand_local.is_some_and(|record| {
                     record.stage.as_deref() == Some("enter")
                         && record.image_id.as_deref() == image_id
                 })
-            {
-                false
-            } else {
-                let cand_run = load_run(connection, &cand_id)?;
-                run_requires_bwrap(&cand_run.environment) == gating_requires_bwrap
-            }
+                && candidate_scopes[&cand_id].requires_bwrap() == gating_requires_bwrap
         } else {
             cand_placed || cand_local.is_none()
         };
@@ -10988,14 +11016,37 @@ mod tests {
                 .unwrap();
         assert!(no_optin_selected.is_empty());
 
-        // (d) `--reuse-full` must match whether the full and land both require `bwrap`.
+        // (d) `--reuse-full` and post-start batch verification must consult durable
+        // placement scopes after `runs.environment_json` is scrubbed to `{}` on start/finish.
+        connection
+            .execute(
+                "UPDATE runs SET environment_json = '{}' WHERE run_id = 'land-bwrap-1'",
+                [],
+            )
+            .unwrap();
+        let scrubbed_bwrap_leader = load_run(&connection, "land-bwrap-1").unwrap();
+        assert!(scrubbed_bwrap_leader.environment.is_empty());
+        let (_, scrubbed_bwrap_selected, _) = select_land_batch_candidates(
+            &paths,
+            &connection,
+            &scrubbed_bwrap_leader,
+            &rt_with_bwrap,
+        )
+        .unwrap();
+        let scrubbed_bwrap_ids: Vec<&str> = scrubbed_bwrap_selected
+            .iter()
+            .map(|entry| entry["run_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(scrubbed_bwrap_ids, vec!["land-bwrap-2"]);
+
         let insert_passed_full = |run_id: &str, env_map: &BTreeMap<String, String>| {
             insert_via_submit(run_id, "full", "wt-reuse", "feat/reuse", None, env_map);
             connection
                 .execute(
                     "UPDATE runs
                      SET status = 'passed', phase = 'complete',
-                         finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                         finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                         environment_json = '{}'
                      WHERE run_id = ?1",
                     params![run_id],
                 )
@@ -11025,13 +11076,16 @@ mod tests {
         );
         connection
             .execute(
-                "UPDATE runs SET status = 'running', phase = 'preflight' WHERE run_id = 'land-reuse-bwrap'",
+                "UPDATE runs
+                 SET status = 'running', phase = 'preflight', environment_json = '{}'
+                 WHERE run_id = 'land-reuse-bwrap'",
                 [],
             )
             .unwrap();
         let reuse_bwrap_run = load_run(&connection, "land-reuse-bwrap").unwrap();
+        assert!(reuse_bwrap_run.environment.is_empty());
 
-        // Plain full receipt must NOT be reused for a bwrap land.
+        // Plain full receipt (scrubbed) must NOT be reused for a bwrap land (scrubbed).
         let miss_plain_to_bwrap = try_reuse_gate_for_run(
             &paths,
             &connection,
@@ -11042,7 +11096,7 @@ mod tests {
         .unwrap();
         assert_eq!(miss_plain_to_bwrap["reused"], json!(false));
 
-        // Bwrap full receipt MUST be reused for a bwrap land, and NOT for a plain land.
+        // Bwrap full receipt (scrubbed) MUST be reused for a bwrap land (scrubbed), and NOT for a plain land.
         insert_passed_full("full-bwrap", &bwrap_env);
         let hit_bwrap = try_reuse_gate_for_run(
             &paths,
@@ -11055,7 +11109,7 @@ mod tests {
         assert_eq!(hit_bwrap["reused"], json!(true));
         assert_eq!(hit_bwrap["run_id"], json!("full-bwrap"));
 
-        // Plain land rejects full-bwrap and selects older matching full-plain instead.
+        // Plain land (scrubbed) rejects newer scrubbed full-bwrap and selects older matching full-plain instead.
         insert_via_submit(
             "land-reuse-plain",
             "land",
@@ -11066,11 +11120,14 @@ mod tests {
         );
         connection
             .execute(
-                "UPDATE runs SET status = 'running', phase = 'preflight' WHERE run_id = 'land-reuse-plain'",
+                "UPDATE runs
+                 SET status = 'running', phase = 'preflight', environment_json = '{}'
+                 WHERE run_id = 'land-reuse-plain'",
                 [],
             )
             .unwrap();
         let reuse_plain_run = load_run(&connection, "land-reuse-plain").unwrap();
+        assert!(reuse_plain_run.environment.is_empty());
         let hit_plain = try_reuse_gate_for_run(
             &paths,
             &connection,
