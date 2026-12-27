@@ -2012,6 +2012,20 @@ pub(crate) fn dispatch_command(
     }
 }
 
+fn parse_host_recover_hold(arguments: &[String]) -> Result<(PathBuf, PathBuf, Option<PathBuf>)> {
+    let (rest, probe) = take_option(arguments, "--probe")?;
+    let mut proc_fixture = None;
+    let rest = if cfg!(debug_assertions) && rest.iter().any(|argument| argument == "--proc-fixture")
+    {
+        let (remaining, value) = take_option(&rest, "--proc-fixture")?;
+        proc_fixture = Some(PathBuf::from(value));
+        remaining
+    } else {
+        rest
+    };
+    Ok((parse_state_only(&rest)?, PathBuf::from(probe), proc_fixture))
+}
+
 fn run_command(arguments: &[String]) -> Result<()> {
     match arguments {
         [argument] if argument == "--version" || argument == "-V" => {
@@ -2028,8 +2042,8 @@ fn run_command(arguments: &[String]) -> Result<()> {
         }
         [command] if command == "host-client-preflight" => emit_json(&host::client_preflight()?),
         [command, rest @ ..] if command == "host-recover-hold" => {
-            let (rest, probe) = take_option(rest, "--probe")?;
-            host::recover_hold(&parse_state_only(&rest)?, PathBuf::from(probe).as_path())
+            let (state_dir, probe, proc_fixture) = parse_host_recover_hold(rest)?;
+            host::recover_hold(&state_dir, &probe, proc_fixture.as_deref())
         }
         [command, rest @ ..] if command == "host-drain-hold" => {
             host::drain_hold(&parse_state_only(rest)?)

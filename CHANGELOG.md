@@ -24,6 +24,36 @@ versioning; dates use ISO 8601.
   #704 — Add provider-neutral CSP placement engine, discrete pool shapes, and placement
   technical report.
 
+- Fixed: `agcoord-broker host-recover-hold` (used by `agc host recover`) no longer fails transiently
+  with `host-recovery-invalid: missing process group` or `host-recovery-worker-live` (`ESRCH`) when
+  a process in `/proc` exits or detaches its kernel signal and process-group state (`pgrp = -1` in
+  `/proc/<pid>/stat`, or `ESRCH` after reap) while worker-absence inspection scans `/proc`. Live or
+  unreadable worker and process-group entries, and malformed `/proc/<pid>/stat` records, still fail
+  closed. See
+  [Guarded recovery when the outgoing broker cannot drain](docs/native_host.md#guarded-recovery-when-the-outgoing-broker-cannot-drain).
+  #686 — Rust test `recovery_preserves_queued_work_and_guards_admission_across_restarts` flakes with
+  missing process group.
+
+- Documentation: added a dedicated technical report on adaptive land batching covering the
+  group-testing objective and latency tradeoffs, the Sobel-Groll / Hwang / Ungar golden-ratio
+  doubling curve, the recency-weighted pure-Laplace failure-rate estimator, worked recovery and
+  flake scenarios, and operational model limits. See
+  [Adaptive land batching](docs/adaptive_land_batching.md) and
+  [batching and bisecting queued lands](docs/coordinator.md#batching-and-bisecting-queued-lands).
+  #707 — Add educational technical report for adaptive land batching in
+  `docs/adaptive_land_batching.md`.
+
+## 0.21.1 — 2026-12-26
+
+- **Upgrade:** 0.21.1 stays on the 0.21 release line: a 0.21.1 client works with a 0.21.0 broker,
+  and a 0.21.0 client with a 0.21.1 broker. On a 0.21.0 host, upgrade the Python client to
+  `agcoord==0.21.1` with the installer it came from and run `agc host upgrade --download` to pick
+  up the broker's adaptive land batching changes; see
+  [upgrading within a release line](docs/native_host.md#upgrading-within-a-release-line). On a
+  0.20.x host, drain first with the installed 0.20 client (`agc drain`), upgrade the client, then
+  run `agc host upgrade --download`; see
+  [upgrading across release lines](docs/native_host.md#upgrading-across-release-lines).
+
 - Fixed: old gate failures no longer pin adaptive land batching to `B = 1` or `B = 2`. The
   failure-rate estimate now halves a failure's weight every 8 gate-bearing lands instead of
   counting each of the last 4096 in full, so a repository recovers from an outage within tens of
