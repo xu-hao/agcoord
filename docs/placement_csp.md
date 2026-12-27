@@ -519,16 +519,80 @@ on a `2`-vCPU container (whose tier caps memory at `4 GiB`). `Filter` eliminates
 and `tier-4c-8g`; `Score` selects `tier-4c-16g` (`cost = 4.5`) and deducts
 `{cpu: 4, memory: 16 GiB, jobs: 1}` from the shared regional quota.
 
-### Repeated stockout noise and non-flapping stability
+### Repeated stockout noise, executor fallback reconciliation, and non-flapping stability
 
 Because `cost(s)`, `pool_priority`, and `shape_order` are static configuration constants and
-bucket counts change only on discrete placement and completion commits, `Score` never
-oscillates or flaps on steady workloads. When a cloud zone suffers external stockouts (the
-provider accepts `submitted` jobs, then fails to supply a VM within `max_start_wait`), the
-broker requeues the job at its original sequence without charging CPU-seconds or burning its
-`3` pre-start returns, and places the pool into exponential `capacity_backoff` (`300` s,
-`600` s, `1200` s, capped at `1800` s), routing waiting jobs to the next feasible pool until
-a placement reports `running`.
+bucket counts change only on discrete placement, pre-`running` fallback reconciliation, and
+completion commits, `Score` never oscillates or flaps on steady workloads.
+
+Operators generate discrete GCP Batch shape catalogs without hand-typing machine sizes via
+`agc overflow-gcp-batch shapes`, which reads `overflow_gcp_machines.py` and emits provider-neutral
+`{"name", "supply", "consume", "cost"}` objects while keeping `agcoord-broker` free of
+cloud-specific logic:
+
+```bash
+agc overflow-gcp-batch shapes \
+  --machine-family c3d-standard \
+  --machine-family n2d-standard \
+  --spot \
+  --max-cpu 16 \
+  --max-memory 64G
+```
+
+For example, the `8`-vCPU and `16`-vCPU Spot shapes emitted by that command are:
+
+```json
+[
+  {
+    "name": "c3d-standard-8",
+    "supply": {"cpu": 8, "memory": 34359738368},
+    "consume": {"cpu": 8, "family:c3d:cpu": 8, "jobs": 1},
+    "cost": 3.2
+  },
+  {
+    "name": "c3d-standard-16",
+    "supply": {"cpu": 16, "memory": 68719476736},
+    "consume": {"cpu": 16, "family:c3d:cpu": 16, "jobs": 1},
+    "cost": 6.4
+  },
+  {
+    "name": "n2d-standard-8",
+    "supply": {"cpu": 8, "memory": 34359738368},
+    "consume": {"cpu": 8, "family:n2d:cpu": 8, "jobs": 1},
+    "cost": 2.72
+  },
+  {
+    "name": "n2d-standard-16",
+    "supply": {"cpu": 16, "memory": 68719476736},
+    "consume": {"cpu": 16, "family:n2d:cpu": 16, "jobs": 1},
+    "cost": 5.44
+  }
+]
+```
+
+When the broker places a `(5 CPU, 24 GiB)` job onto `c3d-standard-8` (`max_start_wait = 900` s,
+`max_runtime = 3600` s, `budget.cpu_hours_per_day = 30.0`), it passes
+`AGCOORD_PLACEMENT_SHAPE=c3d-standard-8` to `agc overflow-gcp-batch`, which tries
+`c3d-standard-8` first ahead of any configured `--machine-family` / `--machine-type` fallbacks.
+If an external zone stockout prevents `c3d-standard-8` (and `n2d-standard-8`) from starting and
+the executor cancels the unstarted job and launches `n2d-standard-16` instead, the executor
+reports `--stage submitted --shape n2d-standard-16`, and the broker reconciles buckets and
+budget by opaque shape name against the pool's declared `shapes` catalog:
+
+| Lifecycle step | Recorded `placement_shape` | Pool `allocations` | Provisioned `v` | Budget reservation / settled charge |
+| --- | --- | --- | --- | --- |
+| Initial placement (`t = 0` s) | `c3d-standard-8` | `cpu: 8, family:c3d:cpu: 8, family:n2d:cpu: 0, jobs: 1` | `8` vCPUs | `8 * (900 + 3600) = 36,000` CPU-s (`10.0` CPU-h reserved) |
+| Fallback `submitted --shape n2d-standard-16` | `n2d-standard-16` | `cpu: 16, family:c3d:cpu: 0, family:n2d:cpu: 16, jobs: 1` | `16` vCPUs | `16 * (900 + 3600) = 72,000` CPU-s (`20.0` CPU-h reserved) |
+| `running` report (`t = 120` s) | `n2d-standard-16` | `cpu: 16, family:c3d:cpu: 0, family:n2d:cpu: 16, jobs: 1` | `16` vCPUs | `16 * (121 + 3600) = 59,536` CPU-s (`16.538` CPU-h reserved) |
+| Terminal settlement (`t = 1800` s) | `n2d-standard-16` | `cpu: 0, family:c3d:cpu: 0, family:n2d:cpu: 0, jobs: 0` | `16` vCPUs | `16 * 1801 = 28,816` CPU-s (`8.004` CPU-h settled) |
+
+Once `running` has been recorded, the placement shape is frozen (`broker-overflow-stage-invalid`
+on any post-`running` shape change). When a cloud zone suffers complete stockouts across every
+configured candidate (the provider accepts `submitted` jobs, then fails to supply a VM within
+`max_start_wait`), the broker requeues the job at its original sequence without charging
+CPU-seconds or burning its `3` pre-start returns, and places the pool into exponential
+`capacity_backoff` (`300` s, `600` s, `1200` s, capped at `1800` s), routing waiting jobs to
+the next feasible pool until a placement reports `running`.
 
 ### When the mechanism must NOT place or queue
 
@@ -572,27 +636,29 @@ The reservation adds limits of its own:
 | --- | --- | --- |
 | Drain times are worst cases, not forecasts | A pool whose jobs usually end early may look slower than it is, and the pin may not be on the pool that really drains first | The holder still starts wherever it fits first |
 | No runtime-aware backfill: a later job is held even if it would end before the pool drains | Units idle in the pinned pool, in the first example `4` CPUs for up to `660` s | One pool, for at most the drain time; raise `reserve_after` to reserve less often |
+| A job placed before the pin may still fall back to a larger or different VM shape before it runs | Its new shape can take units the holder waits for, so the wait can exceed the drain time computed at the pin | Only jobs already placed there can do this, and each is still bounded by its start wait and `max_runtime`; later jobs stay held |
 | One reservation at a time | A second wide job in another pool stays unprotected | Its turn comes when the first starts; nothing bounds the total for a long line of wide jobs |
 | Only pools with enough budget left are candidates | A job kept out only by the budget reserves nothing today | It is first in queue order when the budget day rolls over |
 | Local capacity is never reserved | A job that can run only here may wait without bound behind work that is never preempted | None; see the [starvation gap](coordinator.md#the-starvation-gap) |
 
 ## 6. Verification
 
-Every table, shape selection, bucket deduction, and budget reservation/settlement figure in
-this report is exercised against the Rust implementation by the unit tests in
-`native/agcoord-broker/src/placement.rs` and `reservation.rs` and the end-to-end scheduler tests in
-`native/agcoord-broker/tests/scheduler.rs`. Recompute and verify them through the coordinator
-with:
+Every table, shape selection, bucket deduction, fallback reconciliation, catalog generation,
+and budget reservation/settlement figure in this report is exercised against the Rust and Python
+implementations by `native/agcoord-broker/src/placement.rs`, `reservation.rs`, and `overflow.rs`,
+`native/agcoord-broker/tests/scheduler.rs`, and `tests/test_overflow_gcp_batch.py`. Recompute and
+verify them through the coordinator with:
 
 ```bash
 agc run \
-  --label "verify CSP placement unit and scheduler tests" \
+  --label "verify CSP placement unit, scheduler, and GCP Batch shape tests" \
   --resource cpu=4 \
   --resource memory=8589934592 \
-  -- sh -c 'cargo test --locked -p agcoord-broker --bin agcoord-broker -- placement::tests reservation::tests --test-threads=1 \
+  -- sh -c 'cargo test --locked -p agcoord-broker --bin agcoord-broker -- placement::tests reservation::tests \
+      fallback_shape_report_reconciles --test-threads=1 \
     && cargo test --locked -p agcoord-broker --test scheduler -- csp_placement_ reserves_one_draining_pool reserves_only_after \
-      a_reservation_leaves blocked_by_options --test-threads=1 \
-    && cargo test --locked -p agcoord-broker --test scheduler omitted_shapes_pass_host_placement_shape -- --test-threads=1'
+      a_reservation_leaves blocked_by_options omitted_shapes_pass_host_placement_shape --test-threads=1 \
+    && python -m pytest -q tests/test_overflow_gcp_batch.py -k "placement_shape or shapes_subcommand"'
 ```
 
 And build the documentation site with warnings treated as errors:

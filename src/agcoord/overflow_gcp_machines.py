@@ -142,3 +142,94 @@ def smallest_shape(family: str, cpus: int | None, memory: int | None) -> Machine
         if shape.vcpus >= needed_cpus and shape.memory_mib >= needed_mib:
             return shape
     return None
+
+
+GIB = 1024 * 1024 * 1024
+
+#: Relative per-vCPU selection cost multiplier by Compute Engine series and provisioning
+#: model (`(standard, spot)`), normalized so standard `e2` = 1.00/vCPU (and `c3d` = 1.00/vCPU
+#: on standard compute-optimized general tiers with realistic relative tier ordering).
+_SERIES_VCPU_COST: dict[str, tuple[float, float]] = {
+    "e2": (0.80, 0.24),
+    "t2d": (0.85, 0.26),
+    "t2a": (0.78, 0.24),
+    "n2d": (0.86, 0.26),
+    "n2": (0.98, 0.30),
+    "n4": (0.95, 0.33),
+    "c2d": (0.92, 0.28),
+    "c3d": (1.00, 0.32),
+    "c3": (1.08, 0.35),
+    "c4d": (1.12, 0.40),
+    "c4": (1.18, 0.42),
+}
+
+#: Relative per-GiB selection cost multiplier `(standard, spot)` so `highcpu` < `standard`
+#: < `highmem` at equal vCPU count while keeping costs smooth, positive, and finite.
+_GIB_COST: tuple[float, float] = (0.0625, 0.02)
+
+
+def shape_series(shape_name: str) -> str:
+    """Return the Compute Engine machine series prefix (such as ``c3d``) of ``shape_name``."""
+    return shape_name.split("-", 1)[0]
+
+
+def shape_relative_cost(shape: MachineShape, *, spot: bool = False) -> float:
+    """Return a deterministic relative selection cost for ``shape``.
+
+    Combines series vCPU weight and memory GiB weight so ``highcpu`` < ``standard`` <
+    ``highmem`` within a series, larger vCPU counts cost proportionally more, and Spot
+    shapes reflect preemptible discounts.
+    """
+    series = shape_series(shape.name)
+    vcpu_rates = _SERIES_VCPU_COST.get(series, (1.0, 0.33))
+    vcpu_rate = vcpu_rates[1] if spot else vcpu_rates[0]
+    gib_rate = _GIB_COST[1] if spot else _GIB_COST[0]
+    memory_gib = shape.memory_mib / 1024.0
+    return round(shape.vcpus * vcpu_rate + memory_gib * gib_rate, 4)
+
+
+def catalog_shapes(
+    families: tuple[str, ...] | list[str],
+    *,
+    spot: bool = False,
+    max_cpu: int | None = None,
+    max_memory: int | None = None,
+) -> list[dict[str, object]]:
+    """Build a provider-neutral ``shapes`` catalog for ``config.json`` from ``families``.
+
+    Preserves the operator's ``--machine-family`` preference order across families while
+    ordering shapes within each family from smallest to largest and deduplicating repeated
+    shapes (for example when a family and its enclosing series are both passed).  Each
+    entry maps to ``{"name", "supply", "consume", "cost"}`` with ``supply`` in vCPUs and
+    bytes, ``consume`` charging ``cpu``, ``jobs = 1``, and ``family:<series>:cpu``, and
+    ``cost`` computed by :func:`shape_relative_cost`.
+    """
+    seen: set[str] = set()
+    entries: list[dict[str, object]] = []
+    for family in families:
+        for shape in MACHINE_FAMILIES[family]:
+            if shape.name in seen:
+                continue
+            memory_bytes = shape.memory_mib * MIB
+            if max_cpu is not None and shape.vcpus > max_cpu:
+                continue
+            if max_memory is not None and memory_bytes > max_memory:
+                continue
+            seen.add(shape.name)
+            series = shape_series(shape.name)
+            entries.append(
+                {
+                    "name": shape.name,
+                    "supply": {
+                        "cpu": shape.vcpus,
+                        "memory": memory_bytes,
+                    },
+                    "consume": {
+                        "cpu": shape.vcpus,
+                        f"family:{series}:cpu": shape.vcpus,
+                        "jobs": 1,
+                    },
+                    "cost": shape_relative_cost(shape, spot=spot),
+                }
+            )
+    return entries

@@ -28,9 +28,14 @@ from agcoord.overflow_image import (
     ExecutorError,
     RepositoryOverflow,
     build_job_image,
+    check_for_stop,
     hand_off,
+    run_interruptibly,
 )
 from agcoord.overflow_local_images import LocalImages
+
+
+_STDLIB_SUBPROCESS_RUN = subprocess.run
 
 
 #: The package names under which images are pushed.  The cleanup policies of the
@@ -149,20 +154,32 @@ class Gcloud:
         there is kept out of it unless the command fails, when it explains the failure.
         ``umask``, when given, is the file-creation mask ``gcloud`` runs with.
         """
+        check_for_stop()
         try:
-            completed = subprocess.run(
-                self.command(*arguments),
-                input=stdin,
-                stdin=None if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                umask=-1 if umask is None else umask,
-                timeout=timeout,
-            )
+            if subprocess.run is _STDLIB_SUBPROCESS_RUN:
+                completed = run_interruptibly(
+                    self.command(*arguments),
+                    stdin=stdin,
+                    umask=umask,
+                    timeout=timeout,
+                )
+            else:
+                completed = subprocess.run(
+                    self.command(*arguments),
+                    input=stdin,
+                    stdin=None if stdin is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    umask=-1 if umask is None else umask,
+                    timeout=timeout,
+                )
+                check_for_stop()
         except FileNotFoundError as exc:
+            check_for_stop()
             raise ExecutorError("gcloud is not installed on this machine") from exc
         except subprocess.TimeoutExpired as exc:
+            check_for_stop()
             raise ExecutorError(
                 f"gcloud {' '.join(arguments[:3])} timed out after {timeout}s"
             ) from exc
@@ -535,6 +552,10 @@ class StageReports:
     broker uses to treat a start-wait timeout as a capacity shortage rather than a pre-start
     failure, so it is sent only once the provider has accepted the job, and a refused or
     failed report is sent again at each later observation, up to ``attempts`` reports.
+    When an executor falls back to a different machine shape before the command runs,
+    passing ``shape`` on ``submitted``, ``scheduled``, and ``running`` reconciles the
+    broker's recorded placement shape, bucket deductions, and budget reservation (retrying
+    ``submitted`` whenever the active fallback shape changes).
     ``running`` starts the broker's runtime bound, so it is retried the same way, and after
     ``attempts`` failures the job ends without a verdict rather than run on until the start
     wait stops it.  A job that finishes before any ``running`` report is accepted ends
@@ -543,7 +564,7 @@ class StageReports:
 
     def __init__(
         self,
-        report: Callable[[str, Callable[[str], None]], bool],
+        report: Callable[..., bool],
         say: Callable[[str], None],
         attempts: int,
     ) -> None:
@@ -554,25 +575,41 @@ class StageReports:
         self._running_failures = 0
         self._submitted_reports = 0
         self._submitted_accepted = False
+        self._accepted_shape: str | None = None
         self.running_accepted = False
 
-    def once(self, stage: str) -> None:
+    def _call_report(self, stage: str, *, shape: str | None = None) -> bool:
+        if shape is not None:
+            return self._report(stage, self._say, shape=shape)
+        return self._report(stage, self._say)
+
+    def once(self, stage: str, *, shape: str | None = None) -> None:
         if stage not in self._sent:
             self._sent.add(stage)
-            self._report(stage, self._say)
+            if self._call_report(stage, shape=shape) and shape is not None:
+                self._accepted_shape = shape
 
-    def submitted(self) -> None:
-        """Report ``submitted`` until it is accepted, at most ``attempts`` times."""
+    def submitted(self, *, shape: str | None = None) -> None:
+        """Report ``submitted`` until it is accepted (and re-send if ``shape`` changed)."""
+        if shape is not None and shape != self._accepted_shape and self._submitted_accepted:
+            self._submitted_accepted = False
+            self._submitted_reports = 0
         if self._submitted_accepted or self._submitted_reports >= self._attempts:
             return
         self._submitted_reports += 1
-        self._submitted_accepted = self._report("submitted", self._say)
+        if self._call_report("submitted", shape=shape):
+            self._submitted_accepted = True
+            if shape is not None:
+                self._accepted_shape = shape
 
-    def running(self) -> None:
+    def running(self, *, shape: str | None = None) -> None:
         if self.running_accepted:
             return
-        if self._report("running", self._say):
+        effective_shape = shape if (shape is not None and shape != self._accepted_shape) else None
+        if self._call_report("running", shape=effective_shape):
             self.running_accepted = True
+            if effective_shape is not None:
+                self._accepted_shape = effective_shape
             return
         self._running_failures += 1
         if self._running_failures >= self._attempts:
@@ -828,6 +865,7 @@ class Registry:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
+            check_for_stop()
             if login.returncode != 0:
                 detail = " ".join(login.stderr.split())
                 raise ExecutorError(
@@ -837,9 +875,13 @@ class Registry:
             # unencrypted, which is advice about an operator's lasting configuration; here
             # the token is short-lived and its directory is removed after the push.
             yield environment
+        check_for_stop()
 
     def tag(self, source: str, target: str) -> None:
-        if subprocess.run([self.tool, "tag", source, target]).returncode != 0:
+        check_for_stop()
+        returncode = subprocess.run([self.tool, "tag", source, target]).returncode
+        check_for_stop()
+        if returncode != 0:
             raise ExecutorError(f"cannot tag {target}")
 
     def push(self, image: str, environment: dict[str, str]) -> str:
@@ -848,11 +890,13 @@ class Registry:
         The reference names the pushed content by digest when the tool reports one, so
         the job runs exactly the image built for it.
         """
+        check_for_stop()
         pushed = subprocess.run(
             [self.tool, "push", "--quiet", image],
             env=environment,
             stdout=subprocess.DEVNULL,
         )
+        check_for_stop()
         if pushed.returncode != 0:
             raise ExecutorError(f"cannot push {image}")
         inspected = subprocess.run(
@@ -860,6 +904,7 @@ class Registry:
             stdout=subprocess.PIPE,
             text=True,
         )
+        check_for_stop()
         repository = image.rsplit(":", 1)[0]
         try:
             digests = json.loads(inspected.stdout or "[]") or []
