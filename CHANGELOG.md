@@ -5,6 +5,16 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- Fixed: `agcoord-broker host-recover-hold` (used by `agc host recover`) no longer fails transiently
+  with `host-recovery-invalid: missing process group` or `host-recovery-worker-live` (`ESRCH`) when
+  a process in `/proc` exits or detaches its kernel signal and process-group state (`pgrp = -1` in
+  `/proc/<pid>/stat`, or `ESRCH` after reap) while worker-absence inspection scans `/proc`. Live or
+  unreadable worker and process-group entries, and malformed `/proc/<pid>/stat` records, still fail
+  closed. See
+  [Guarded recovery when the outgoing broker cannot drain](docs/native_host.md#guarded-recovery-when-the-outgoing-broker-cannot-drain).
+  #686 — Rust test `recovery_preserves_queued_work_and_guards_admission_across_restarts` flakes with
+  missing process group.
+
 - Documentation: added a dedicated technical report on adaptive land batching covering the
   group-testing objective and latency tradeoffs, the Sobel-Groll / Hwang / Ungar golden-ratio
   doubling curve, the recency-weighted pure-Laplace failure-rate estimator, worked recovery and
