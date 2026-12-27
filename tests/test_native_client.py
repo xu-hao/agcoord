@@ -1897,3 +1897,63 @@ def test_ping_budgets_identity_socket_fallback_and_subprocess(monkeypatch, tmp_p
     assert CoordinatorClient(state_dir=state, autostart=False).ping(timeout=2)["broker_pid"] == os.getpid()
     assert timeouts == pytest.approx([2.0, 1.0])
     assert deadlines == pytest.approx([2.0])
+
+
+def test_snapshot_retries_owner_replacement_starting_after_preflight_inspect(
+    monkeypatch, tmp_path
+):
+    from agcoord import queue
+
+    state = tmp_path / "state"
+    executable = native_broker_executable()
+    write_broker_config(
+        state,
+        native_broker={"path": str(executable), "allow_development": True},
+    )
+    client = CoordinatorClient(state_dir=state, autostart=False)
+    clock = [0.0]
+    phase = ["outgoing-serving"]
+    calls = []
+
+    def fake_inspect_ready(*, admitted_callback=False):
+        assert not admitted_callback
+        calls.append(("inspect", phase[0]))
+        if phase[0] == "outgoing-serving":
+            # Outgoing owner served during preflight, then replacement took over in `starting`.
+            phase[0] = "replacement-starting"
+            return {"protocol": 5, "owner": {"pid": 111}, "maintenance": None}
+        if phase[0] == "replacement-starting":
+            raise CoordinatorError(
+                "native broker is starting; phase=starting; retry shortly",
+                code="broker-starting",
+            )
+        return {"protocol": 5, "owner": {"pid": 222}, "maintenance": None}
+
+    def fake_native_invoke(command, arguments=(), *, timeout=None):
+        assert command == "snapshot"
+        calls.append(("snapshot", phase[0]))
+        if phase[0] == "replacement-starting":
+            raise CoordinatorError(
+                "native broker is starting; phase=starting; retry shortly",
+                code="broker-starting",
+            )
+        return {"broker_pid": 222, "active": [], "queued": [], "recent": []}
+
+    def advance(_interval):
+        clock[0] += 0.5
+        if clock[0] >= 1.0:
+            phase[0] = "replacement-serving"
+
+    monkeypatch.setattr(
+        queue,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=advance),
+    )
+    monkeypatch.setattr(client, "_inspect_ready", fake_inspect_ready)
+    monkeypatch.setattr(client, "_native_invoke", fake_native_invoke)
+
+    assert client.snapshot()["broker_pid"] == 222
+    assert calls[0] == ("inspect", "outgoing-serving")
+    assert calls[1] == ("snapshot", "replacement-starting")
+    assert calls[-1] == ("snapshot", "replacement-serving")
+
