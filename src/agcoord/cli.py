@@ -215,7 +215,12 @@ def _format_run_show(row: dict) -> str:
     else:
         pub_text = "—"
     if isinstance(pool_val, str) and pool_val:
-        execution_line = f"Execution: overflow ({pool_val})"
+        shape_val = row.get("placement_shape")
+        execution_line = (
+            f"Execution: overflow ({pool_val}) · Shape: {shape_val}"
+            if isinstance(shape_val, str) and shape_val
+            else f"Execution: overflow ({pool_val})"
+        )
     elif row.get("local_image"):
         image_id = row.get("local_image_id") or "—"
         execution_line = f"Execution: local image · Image: {image_id}"

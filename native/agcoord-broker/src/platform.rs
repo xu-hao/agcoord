@@ -320,7 +320,8 @@ pub fn prepare_private_directory(path: &Path) -> Result<()> {
 }
 
 fn process_identity(pid: u32) -> Option<(String, u32, u32, String)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let raw = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let stat = String::from_utf8_lossy(&raw);
     let closing = stat.rfind(')')?;
     let fields: Vec<_> = stat.get(closing + 2..)?.split_whitespace().collect();
     Some((
@@ -360,7 +361,7 @@ pub fn group_members(group: &Path) -> std::io::Result<Vec<GroupMember>> {
         let Some((state, ..)) = process_identity(pid) else {
             continue;
         };
-        if !matches!(state.as_str(), "Z" | "X") {
+        if !matches!(state.as_str(), "Z" | "X" | "x") {
             members.push(GroupMember {
                 pid,
                 command: process_command(pid),
@@ -388,7 +389,7 @@ pub fn process_start_token(pid: u32) -> Option<String> {
 
 pub fn same_process(pid: u32, token: &str) -> bool {
     process_identity(pid).is_some_and(|(state, _parent, _process_group, observed)| {
-        !matches!(state.as_str(), "Z" | "X") && observed == token
+        !matches!(state.as_str(), "Z" | "X" | "x") && observed == token
     })
 }
 
@@ -400,7 +401,10 @@ pub fn direct_child_of(pid: u32, token: &str, parent_pid: u32, parent_token: &st
     let Some((state, observed_parent, _group, observed)) = process_identity(pid) else {
         return false;
     };
-    if matches!(state.as_str(), "Z" | "X") || observed != token || observed_parent != parent_pid {
+    if matches!(state.as_str(), "Z" | "X" | "x")
+        || observed != token
+        || observed_parent != parent_pid
+    {
         return false;
     }
     same_process(parent_pid, parent_token)
@@ -420,7 +424,7 @@ pub fn is_descendant_process(
         else {
             return false;
         };
-        if matches!(state.as_str(), "Z" | "X") || observed != expected_token {
+        if matches!(state.as_str(), "Z" | "X" | "x") || observed != expected_token {
             return false;
         }
         if current_pid == ancestor_pid {
@@ -441,7 +445,9 @@ pub fn same_worker_process(pid: Option<u32>, token: Option<&str>) -> bool {
     match (pid, token) {
         (Some(pid), Some(token)) => {
             process_identity(pid).is_some_and(|(state, _parent, process_group, observed)| {
-                !matches!(state.as_str(), "Z" | "X") && process_group == pid && observed == token
+                !matches!(state.as_str(), "Z" | "X" | "x")
+                    && process_group == pid
+                    && observed == token
             })
         }
         _ => false,

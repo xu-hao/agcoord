@@ -847,8 +847,11 @@ while the recovery guard temporarily blocks ordinary accepted-job admission for 
 refuses recovery; neither a retry nor repair may replace its identity or reset proof attempts.
 
 The command stages the verified replacement and stops the failed service. The staged native
-holder takes the exclusive owner/maintenance lock, proves every recorded worker identity is
-gone, and establishes a durable `recovery-` ID followed by 12 hexadecimal digits. It holds the
+holder takes the exclusive owner/maintenance lock, proves every recorded worker identity and
+process group is gone (treating `/proc` entries that vanish during inspection or have already
+detached their kernel signal and process-group state during exit teardown as gone, while still
+refusing unreadable or live entries), and establishes a durable `recovery-` ID followed by 12
+hexadecimal digits. It holds the
 lock through activation and installed-identity verification. The restarted replacement
 settles dead running rows as `interrupted`, without an execution verdict. Queued job IDs and
 their work, terminal history, and the spool remain intact; recovery never reruns an interrupted

@@ -771,7 +771,13 @@ pub fn drain_check(state_dir: &Path) -> Result<Value> {
     drained_database(state_dir)
 }
 
-pub fn recover_hold(state_dir: &Path, probe: &Path) -> Result<()> {
+pub fn recover_hold(state_dir: &Path, probe: &Path, proc_fixture: Option<&Path>) -> Result<()> {
+    if proc_fixture.is_some() && !cfg!(debug_assertions) {
+        return Err(refusal(
+            "host-fixture-forbidden",
+            "host fixture options are unavailable in release builds",
+        ));
+    }
     let state = validate_state_directory(state_dir)?;
     let _lock = maintenance_lock(state_dir, &state)?;
     // The privileged installer's child drops to the spool owner before opening SQLite.
@@ -789,7 +795,11 @@ pub fn recover_hold(state_dir: &Path, probe: &Path) -> Result<()> {
         ));
     }
     let paths = crate::store::Paths::new(state_dir).configured()?;
-    let result = crate::recovery::prepare(&paths, probe)?;
+    let result = crate::recovery::prepare(
+        &paths,
+        probe,
+        proc_fixture.unwrap_or_else(|| Path::new("/proc")),
+    )?;
     hold_report(&result)
 }
 
