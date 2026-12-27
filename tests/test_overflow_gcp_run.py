@@ -541,6 +541,48 @@ def test_a_stop_signal_that_leaves_the_wait_between_polls_running_still_ends_it(
         process.communicate()
 
 
+def test_a_stop_signal_delivered_in_subprocess_finalizer_still_reports_not_started(cloud: Cloud):
+    cloud.deliver_stop_in_subprocess_finalizer()
+    cloud.answer("states", ["PENDING"])
+    process = cloud.start("sleep", "600")
+    try:
+        cloud.wait_for_gcloud("logging", "read")
+        assert process.poll() is None
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 123
+        stderr = process.stderr.read()
+        assert "stopped before the Cloud Run execution started" in stderr
+        assert "Traceback" not in stderr
+        assert "Exception ignored" not in stderr
+        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == execution(cloud)
+        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == cloud.job_name()
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == cloud.job_image()
+    finally:
+        cloud.reap(process)
+
+
+def test_a_stop_signal_that_leaves_an_in_flight_gcloud_wait_running_still_ends_it(cloud: Cloud):
+    cloud.stop_signal_leaves_waits_uninterrupted()
+    cloud.hold_logging_reads()
+    cloud.answer("states", ["PENDING"])
+    process = cloud.start("sleep", "600")
+    try:
+        cloud.wait_until_logging_read_held(process)
+
+        process.send_signal(signal.SIGTERM)
+
+        assert process.wait(timeout=10) == 123
+        assert "stopped before the Cloud Run execution started" in process.stderr.read()
+        assert cloud.wait_for_gcloud("run", "jobs", "executions", "cancel")[4] == execution(cloud)
+        assert cloud.wait_for_gcloud("run", "jobs", "delete")[3] == cloud.job_name()
+        assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == cloud.job_image()
+    finally:
+        cloud.release_logging_reads()
+        cloud.reap(process)
+
+
 def test_stopping_fails_closed_when_final_prestart_state_check_fails(cloud: Cloud):
     process = cloud.start("sleep", "600", options=("--poll-interval=60",))
     try:
