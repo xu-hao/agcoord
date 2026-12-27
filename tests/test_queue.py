@@ -67,6 +67,7 @@ ROW_KEYS = {
     "allowed_runtimes",
     "required_capabilities",
     "pool",
+    "placement_shape",
     "attempts",
     "preempted_by",
     "gate_run_id",
@@ -4481,4 +4482,169 @@ def test_a_hung_check_ends_at_the_repository_limit_and_a_silent_one_is_pointed_o
     finally:
         release.touch()
         (tmp_path / "never").touch()
+        running.stop()
+
+
+def test_csp_discrete_pool_shapes_cli_show_list_and_unsatisfiable_refusals(tmp_path: Path):
+    gib = 1024 * 1024 * 1024
+    for bad_shapes_pool in (
+        {
+            "name": "bad-empty",
+            "capacities": {"cpu": 16, "jobs": 2},
+            "shapes": [],
+            "executor": ["true"],
+            "max_runtime": 60,
+        },
+        {
+            "name": "bad-bucket",
+            "capacities": {"cpu": 16, "jobs": 2},
+            "shapes": [
+                {
+                    "name": "s1",
+                    "supply": {"cpu": 8, "memory": 32 * gib},
+                    "consume": {"cpu": 8, "jobs": 1, "family:unknown:cpu": 8},
+                    "cost": 8.0,
+                }
+            ],
+            "executor": ["true"],
+            "max_runtime": 60,
+        },
+        {
+            "name": "bad-max-claim-combo",
+            "capacities": {"cpu": 16, "jobs": 2},
+            "max_claim": {"cpu": 8},
+            "shapes": [
+                {
+                    "name": "s1",
+                    "supply": {"cpu": 8},
+                    "consume": {"cpu": 8, "jobs": 1},
+                    "cost": 8.0,
+                }
+            ],
+            "executor": ["true"],
+            "max_runtime": 60,
+        },
+    ):
+        bad_state = tmp_path / bad_shapes_pool["name"]
+        write_broker_config(bad_state, overflow_pools=[bad_shapes_pool])
+        with pytest.raises(CoordinatorError):
+            broker_config(bad_state)
+
+    state_dir = tmp_path / "state"
+    records = tmp_path / "shape-records"
+    records.mkdir()
+    executor = tmp_path / "executor"
+    executor.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s:%s\\n" "$AGCOORD_OVERFLOW_POOL" "$AGCOORD_PLACEMENT_SHAPE" >"{records}/$AGCOORD_RUN_ID"\n'
+        'while [ "$1" != -- ]; do shift; done\n'
+        "shift\n"
+        'exec "$@"\n',
+        encoding="utf-8",
+    )
+    executor.chmod(0o755)
+    write_broker_config(
+        state_dir,
+        overflow_pools=[
+            {
+                "name": "cloud-batch",
+                "capacities": {
+                    "cpu": 32,
+                    "jobs": 4,
+                    "family:c3d:cpu": 16,
+                    "family:n2d:cpu": 16,
+                },
+                "shapes": [
+                    {
+                        "name": "c3d-highcpu-8",
+                        "supply": {"cpu": 8, "memory": 16 * gib},
+                        "consume": {"cpu": 8, "jobs": 1, "family:c3d:cpu": 8},
+                        "cost": 6.0,
+                    },
+                    {
+                        "name": "c3d-standard-8",
+                        "supply": {"cpu": 8, "memory": 32 * gib},
+                        "consume": {"cpu": 8, "jobs": 1, "family:c3d:cpu": 8},
+                        "cost": 8.0,
+                    },
+                    {
+                        "name": "n2d-gpu-8",
+                        "supply": {"cpu": 8, "memory": 64 * gib},
+                        "capabilities": ["gpu"],
+                        "consume": {"cpu": 8, "jobs": 1, "family:n2d:cpu": 8},
+                        "cost": 14.0,
+                    },
+                ],
+                "executor": [str(executor)],
+                "max_runtime": 120,
+            }
+        ],
+    )
+    running = RunningCoordinator(state_dir, capacities={"jobs": 2, "cpu": 2})
+    client = running.start()
+    repository = _repository(tmp_path / "repository")
+    (repository / ".agcoord").mkdir()
+    (repository / ".agcoord" / "overflow.json").write_text(
+        '{"image": "example/toolchain:1"}',
+        encoding="utf-8",
+    )
+    try:
+        # 8 CPU / 24 GiB is accepted even though `cloud-batch.capacities` has no `memory` key,
+        # skips `c3d-highcpu-8` (16 GiB), and chooses `c3d-standard-8` (cost 8.0 < 14.0).
+        run_id = client.submit(
+            _python("None"),
+            checkout=str(repository),
+            label="discrete shape check",
+            resources={"cpu": 8, "memory": 24 * gib},
+            environment=caller_environment(),
+        )
+        row = _row(client, run_id, "passed")
+        assert set(row) == ROW_KEYS
+        assert row["pool"] == "cloud-batch"
+        assert row["placement_shape"] == "c3d-standard-8"
+        assert (records / run_id).read_text(encoding="utf-8") == "cloud-batch:c3d-standard-8\n"
+
+        shown_text = subprocess.run(
+            [sys.executable, "-m", "agcoord", "--state-dir", str(state_dir), "show", run_id],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=caller_environment(),
+        ).stdout
+        assert "Execution: overflow (cloud-batch) · Shape: c3d-standard-8" in shown_text
+
+        snapshot = client.snapshot()
+        assert snapshot["recent"][0]["placement_shape"] == "c3d-standard-8"
+
+        # Shape-specific capability selects `n2d-gpu-8`.
+        gpu_id = client.submit(
+            _python("None"),
+            checkout=str(repository),
+            label="shape capability check",
+            resources={"cpu": 4, "memory": 16 * gib},
+            environment=caller_environment(),
+            require_capabilities=["gpu"],
+        )
+        gpu_row = _row(client, gpu_id, "passed")
+        assert gpu_row["placement_shape"] == "n2d-gpu-8"
+
+        # Statically unsatisfiable demands fail closed immediately.
+        with pytest.raises(CoordinatorError, match="memory"):
+            client.submit(
+                _python("None"),
+                checkout=str(repository),
+                label="oversized memory",
+                resources={"cpu": 4, "memory": 128 * gib},
+                environment=caller_environment(),
+            )
+        with pytest.raises(CoordinatorError, match="capability|tpu"):
+            client.submit(
+                _python("None"),
+                checkout=str(repository),
+                label="missing capability",
+                resources={"cpu": 4},
+                environment=caller_environment(),
+                require_capabilities=["tpu"],
+            )
+    finally:
         running.stop()

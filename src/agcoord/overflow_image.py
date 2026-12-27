@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import contextlib
 import io
 import json
+import locale
 import os
 from pathlib import Path
 import re
@@ -22,7 +23,9 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tarfile
+import threading
 import time
 from typing import IO, Callable, Mapping, Sequence
 
@@ -79,7 +82,7 @@ class BuildContextError(ExecutorError):
     """Writing the working tree's build context failed before anything ran remotely."""
 
 
-class Stopped(Exception):
+class Stopped(BaseException):
     """The broker asked this executor to stop."""
 
 
@@ -87,6 +90,37 @@ class Stopped(Exception):
 #: (``CANCEL_GRACE`` in the broker).  It repeats the signal on every pass of its loop until
 #: then, about forty times a second, so an executor's whole stop has to fit inside it.
 BROKER_STOP_GRACE_SECONDS = 2.0
+_STOP_SIGNALS = frozenset({int(signal.SIGTERM), int(signal.SIGINT)})
+_monotonic = time.monotonic
+_unraisable_hook_installed = False
+
+
+def _install_unraisable_hook() -> None:
+    """Silence unraisable reports for :class:`Stopped` while a stop is still pending.
+
+    CPython delivers a pending signal at the next bytecode check, which can land inside an
+    object finalizer such as ``subprocess.Popen.__del__``.  The finalizer boundary discards
+    the raised :class:`Stopped` and reports it through ``sys.unraisablehook``; keeping the
+    stop pending in :class:`StopSignals` raises it at the next checkpoint without writing an
+    ignored-exception traceback to the job's log.
+    """
+    global _unraisable_hook_installed
+    if _unraisable_hook_installed:
+        return
+    previous = sys.unraisablehook
+
+    def hook(unraisable: sys.UnraisableHookArgs) -> None:
+        if (
+            unraisable.exc_type is not None
+            and issubclass(unraisable.exc_type, Stopped)
+            and _stop_signals is not None
+            and _stop_signals.pending()
+        ):
+            return
+        previous(unraisable)
+
+    sys.unraisablehook = hook
+    _unraisable_hook_installed = True
 
 
 class StopSignals:
@@ -94,34 +128,71 @@ class StopSignals:
 
     Python runs a signal's handler at the interpreter's next check for signals.  A stop
     signal that arrives after that check, just before a wait begins, leaves the wait
-    uninterrupted, so an executor waiting for its next check of a remote job would sleep
-    through the whole poll interval however early it was stopped.  Every stop signal is
-    therefore also written to a pipe, and :meth:`sleep` waits on that pipe.
+    uninterrupted, so an executor waiting for its next check of a remote job or for a child
+    ``gcloud`` call would wait on however early it was stopped.  Every stop signal is
+    therefore also written to a pipe, and :meth:`sleep` and :meth:`run` wait on that pipe.
 
-    Only the first stop signal raises.  The broker repeats its signal until the executor
-    ends, and a repeat that raised again inside the code handling the stop would end the
-    executor with a traceback before it had handed off its cleanup.
+    A signal delivered while CPython is running a finalizer (such as ``Popen.__del__`` or an
+    I/O stream finalizer at the end of ``subprocess.run``) has its raised :class:`Stopped`
+    discarded by the finalizer boundary.  The stop request therefore stays latched until
+    :func:`ignore_stop_signals` acknowledges it in the executor's ``except Stopped:`` block,
+    while a repeat signal arriving while :class:`Stopped` is already unwinding or being
+    handled before :func:`ignore_stop_signals` does not raise a second time.
     """
 
     def __init__(self) -> None:
         self._readable, self._written = os.pipe()
         os.set_blocking(self._readable, False)
         os.set_blocking(self._written, False)
-        self._accepted = False
+        self._requested = False
+        self._ignored = False
+        self._handler: Callable[[int, object], None] | None = None
 
     def install(self) -> None:
-        self._drain()
-        self._accepted = False
+        _install_unraisable_hook()
+        self._clear_pipe()
+        self._requested = False
+        self._ignored = False
         signal.set_wakeup_fd(self._written, warn_on_full_buffer=False)
 
         def stop(_signal: int, _frame: object) -> None:
-            if self._accepted:
+            if self._ignored:
                 return
-            self._accepted = True
+            self._requested = True
+            if isinstance(sys.exception(), Stopped):
+                return
             raise Stopped()
 
+        self._handler = stop
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
+
+    def ignore(self) -> None:
+        """Acknowledge the stop so neither checkpoints nor repeated signals raise again."""
+        self._ignored = True
+        self._requested = False
+        self._clear_pipe()
+
+    def active(self) -> bool:
+        """Whether this process's main thread currently turns stop signals into :class:`Stopped`."""
+        return (
+            not self._ignored
+            and self._handler is not None
+            and threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGTERM) is self._handler
+        )
+
+    def pending(self) -> bool:
+        """Whether a stop signal arrived and has not yet been acknowledged."""
+        return self._requested and not self._ignored
+
+    def check(self) -> None:
+        """Raise :class:`Stopped` if a stop signal arrived and is not already unwinding."""
+        if not self.active():
+            return
+        self._drain()
+        if self._requested and not self._ignored and not isinstance(sys.exception(), Stopped):
+            raise Stopped()
 
     def sleep(self, seconds: float) -> None:
         """Wait ``seconds``, unless a stop signal raises :class:`Stopped` first.
@@ -129,16 +200,189 @@ class StopSignals:
         A stop signal that arrived before the wait began ends it at once, like one during it.
         Nothing else ends it early, such as another signal Python handles.
         """
+        self.check()
         deadline = time.monotonic() + max(seconds, 0.0)
         wait = select.poll()
         wait.register(self._readable, select.POLLIN)
         while (remaining := deadline - time.monotonic()) > 0:
             if wait.poll(remaining * 1000):
-                # A stop signal's handler raises Stopped as the wait returns.  A byte that
-                # outlives that records another signal, or a stop already handled.
                 self._drain()
+                self.check()
+        self.check()
+
+    def run(
+        self,
+        command: Sequence[str],
+        *,
+        stdin: str | None = None,
+        umask: int | None = None,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run ``command`` with captured text output, waking at once on a stop signal."""
+        self.check()
+        encoding = locale.getencoding()
+        deadline = None if timeout is None else _monotonic() + timeout
+        encoded_input = None if stdin is None else stdin.encode(encoding)
+        input_view = memoryview(encoded_input) if encoded_input else None
+        input_offset = 0
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+
+        def decode_captured(chunks: Sequence[bytes], *, errors: str = "strict") -> str:
+            return (
+                b"".join(chunks)
+                .decode(encoding, errors=errors)
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+            )
+
+        def timeout_expired(command_args: object) -> subprocess.TimeoutExpired:
+            return subprocess.TimeoutExpired(
+                command_args,  # type: ignore[arg-type]
+                timeout if timeout is not None else 0.0,
+                output=decode_captured(stdout_chunks, errors="replace"),
+                stderr=decode_captured(stderr_chunks, errors="replace"),
+            )
+
+        process = subprocess.Popen(
+            list(command),
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            umask=-1 if umask is None else umask,
+        )
+        try:
+            assert process.stdout is not None and process.stderr is not None
+            wait = select.poll()
+            open_pipes = 2
+            stdout_fd = process.stdout.fileno()
+            stderr_fd = process.stderr.fileno()
+            os.set_blocking(stdout_fd, False)
+            os.set_blocking(stderr_fd, False)
+            wait.register(stdout_fd, select.POLLIN)
+            wait.register(stderr_fd, select.POLLIN)
+            wait.register(self._readable, select.POLLIN)
+
+            stdin_fd = -1
+            if process.stdin is not None:
+                if input_view:
+                    stdin_fd = process.stdin.fileno()
+                    os.set_blocking(stdin_fd, False)
+                    wait.register(stdin_fd, select.POLLOUT)
+                    open_pipes += 1
+                else:
+                    with contextlib.suppress(OSError):
+                        process.stdin.close()
+
+            while open_pipes > 0:
+                self.check()
+                poll_timeout: float | None = None
+                if deadline is not None:
+                    remaining = deadline - _monotonic()
+                    if remaining <= 0:
+                        raise timeout_expired(process.args)
+                    poll_timeout = remaining * 1000.0
+                events = wait.poll(poll_timeout)
+                if not events and deadline is not None and deadline - _monotonic() <= 0:
+                    raise timeout_expired(process.args)
+                for descriptor, event_mask in events:
+                    if descriptor == self._readable:
+                        self._drain()
+                        self.check()
+                        continue
+                    if descriptor == stdin_fd:
+                        assert input_view is not None and process.stdin is not None
+                        if event_mask & (select.POLLERR | select.POLLHUP) and not (
+                            event_mask & select.POLLOUT
+                        ):
+                            wait.unregister(stdin_fd)
+                            with contextlib.suppress(OSError):
+                                process.stdin.close()
+                            stdin_fd = -1
+                            open_pipes -= 1
+                            continue
+                        try:
+                            written = os.write(
+                                stdin_fd, input_view[input_offset : input_offset + 4096]
+                            )
+                        except BlockingIOError:
+                            continue
+                        except BrokenPipeError:
+                            wait.unregister(stdin_fd)
+                            with contextlib.suppress(OSError):
+                                process.stdin.close()
+                            stdin_fd = -1
+                            open_pipes -= 1
+                            continue
+                        input_offset += written
+                        if input_offset >= len(input_view):
+                            wait.unregister(stdin_fd)
+                            with contextlib.suppress(OSError):
+                                process.stdin.close()
+                            stdin_fd = -1
+                            open_pipes -= 1
+                        continue
+                    target = stdout_chunks if descriptor == stdout_fd else stderr_chunks
+                    stream = process.stdout if descriptor == stdout_fd else process.stderr
+                    try:
+                        chunk = os.read(descriptor, 32768)
+                    except BlockingIOError:
+                        continue
+                    if chunk:
+                        target.append(chunk)
+                    else:
+                        wait.unregister(descriptor)
+                        with contextlib.suppress(OSError):
+                            stream.close()
+                        open_pipes -= 1
+
+            reap_wait = select.poll()
+            reap_wait.register(self._readable, select.POLLIN)
+            while process.poll() is None:
+                self.check()
+                step_ms = 5.0
+                if deadline is not None:
+                    remaining = deadline - _monotonic()
+                    if remaining <= 0:
+                        raise timeout_expired(process.args)
+                    step_ms = min(step_ms, remaining * 1000.0)
+                if reap_wait.poll(step_ms):
+                    self._drain()
+                    self.check()
+        except BaseException:
+            process.kill()
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+            process.wait()
+            raise
+        finally:
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+
+        completed_args = process.args
+        returncode = process.returncode if process.returncode is not None else process.wait()
+        del process
+        self.check()
+        return subprocess.CompletedProcess(
+            completed_args,
+            returncode,
+            decode_captured(stdout_chunks),
+            decode_captured(stderr_chunks),
+        )
 
     def _drain(self) -> None:
+        try:
+            while chunk := os.read(self._readable, 64):
+                if not self._ignored and any(byte in _STOP_SIGNALS for byte in chunk):
+                    self._requested = True
+        except BlockingIOError:
+            pass
+
+    def _clear_pipe(self) -> None:
         try:
             while os.read(self._readable, 64):
                 pass
@@ -162,12 +406,42 @@ def stop_on_signals() -> StopSignals:
     return _stop_signals
 
 
+def check_for_stop() -> None:
+    """Raise :class:`Stopped` when an active stop request was swallowed by a finalizer."""
+    if _stop_signals is not None:
+        _stop_signals.check()
+
+
+def run_interruptibly(
+    command: Sequence[str],
+    *,
+    stdin: str | None = None,
+    umask: int | None = None,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``command`` with captured text output, waking at once when stop signals are active."""
+    if _stop_signals is not None and _stop_signals.active():
+        return _stop_signals.run(command, stdin=stdin, umask=umask, timeout=timeout)
+    return subprocess.run(
+        list(command),
+        input=stdin,
+        stdin=None if stdin is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        umask=-1 if umask is None else umask,
+        timeout=timeout,
+    )
+
+
 def ignore_stop_signals() -> None:
     """Let cleanup proceed once a stop has been accepted.
 
     Processes started afterwards inherit the setting, so the broker's repeated signal to the
     executor's whole process group does not end a call the stop still has to make.
     """
+    if _stop_signals is not None:
+        _stop_signals.ignore()
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
@@ -939,6 +1213,7 @@ def build_toolchain(
     assert config.dockerfile is not None
     context = config.context if config.context is not None else config.dockerfile.parent
     deadline = None if timeout is None else time.monotonic() + timeout
+    check_for_stop()
     completed = subprocess.run(
         [tool, "build", "-q", "-f", str(config.dockerfile), str(context)],
         stdin=subprocess.DEVNULL,
@@ -946,6 +1221,7 @@ def build_toolchain(
         text=True,
         timeout=timeout,
     )
+    check_for_stop()
     image_id = completed.stdout.strip().removeprefix("sha256:")
     if completed.returncode != 0 or not image_id:
         raise ExecutorError(f"cannot build the toolchain image from {config.dockerfile}")
@@ -965,6 +1241,7 @@ def build_toolchain(
         errors="replace",
         timeout=remaining,
     )
+    check_for_stop()
     if tagged.returncode != 0:
         detail = tagged.stderr.strip()
         raise ExecutorError(
@@ -983,6 +1260,7 @@ def build_job_image(
     exact_head: str | bool = False,
 ) -> int:
     """Build the job's image on this machine and return the number of source files in it."""
+    check_for_stop()
     build = subprocess.Popen(
         [tool, "build", "-q", "-t", image, "-"],
         stdin=subprocess.PIPE,
@@ -1002,7 +1280,10 @@ def build_job_image(
             build.stdin.close()
         build.wait()
         raise
-    if build.wait() != 0:
+    returncode = build.wait()
+    del build
+    check_for_stop()
+    if returncode != 0:
         raise ExecutorError("cannot build the job's image")
     return count
 

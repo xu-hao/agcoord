@@ -754,11 +754,20 @@ are frozen when the broker starts:
 ```
 
 Each pool has only these keys. `name` follows the resource-name rules, is unique, and may not
-be `local` (reserved for the host runtime). `capacities` lists every resource the pool offers
-as positive integers, `jobs` included; a claim on a name the pool does not list can never be
-placed there. `max_claim` is optional and gives, per listed resource, the largest amount one
-job may claim there, for a target that can run many jobs but only up to a certain size each; a
-job above it skips this pool and is offered to the next one. `executor` is a non-empty command.
+be `local` (reserved for the host runtime). `capacities` lists every named quota bucket the
+pool tracks (such as `jobs`, `cpu`, `memory`, or per-family buckets like `family:c3d:cpu`) as
+positive integers. `shapes` is an optional non-empty list of execution-shape objects
+`{"name", "supply", "consume", "cost", "capabilities"?}` defining per-job resource ceilings
+(`supply`), pool bucket deductions (`consume`, either a non-empty bucket map referencing keys
+in `capacities` or `"pass-through"`), non-negative numeric selection `cost` (tie-broken by
+pool priority and shape order), and optional extra shape `capabilities`; see the
+[constrained-placement CSP report](placement_csp.md) for the exact formulation and worked
+examples. When `shapes` is omitted (on `local` or an overflow pool), the broker synthesizes
+one continuous pass-through `"host"` shape (`cost = 0.0`) whose `supply` is `capacities`
+bounded by `max_claim` and whose `consume` deducts the job's claimed resources directly
+(`jobs` defaulted to `1`). `max_claim` is optional (valid only when `shapes` is omitted) and
+gives, per listed resource, the largest amount one job may claim there; a job above it skips
+this pool and is offered to the next one. `executor` is a non-empty command.
 `wait_threshold` is whole seconds, default `0`. `max_runtime` is required positive whole
 seconds and bounds the command once it is running. `max_start_wait` is optional positive whole
 seconds and bounds the wait from placement until the command is running; it defaults to `900`,
@@ -793,10 +802,12 @@ remains the single source of truth for container privilege. Submission fails clo
 queuing when an identifier or runtime is unknown, when selecting only overflow runtimes
 conflicts with `--no-overflow` or lacks a valid `.agcoord/overflow.json`, or when no single
 allowed runtime offers every requested resource and capability together. A pool with a `budget`
-counts as such a runtime only when the claim's worst-case reservation (below) fits the pool's
-whole daily budget, since no budget day could place it otherwise; when only such pools would
-offer the claim, the refusal names each of them with the reservation and the budget, for
-example, for a pool with a 24 CPU-hour budget, `overflow pool cloud can never hold this claim: it reserves 25 CPU-hours (20 CPUs for
+counts as such a runtime only when at least one eligible execution shape's worst-case
+reservation—charging the chosen shape's provisioned CPUs (`consume.cpu`, not raw `claim.cpu`)
+across `max_start_wait + max_runtime`—fits the pool's whole daily budget, since no budget day
+could place it otherwise; when only such pools would offer the claim, the refusal names each
+of them with the reservation and the budget, for example, for a pool with a 24 CPU-hour
+budget, `overflow pool cloud can never hold this claim: it reserves 25 CPU-hours (20 CPUs for
 the 900-second start wait plus the 3600-second runtime), more than the pool's daily budget of
 24 CPU-hours`. A retained `merge` never overflows.
 
@@ -805,10 +816,12 @@ capability. In each scheduling pass the broker first admits everything that fits
 excluded from `local` by `--runtime` or `--require-capability` report `runtime:local` and/or
 `capability:<name>` in `blocked_by` and never preempt local work. Next, the broker
 takes the earliest queued job that allowed overflow, is blocked only by `resource:*`,
-`preemption:*`, `runtime:local`, and/or `capability:*` reasons, and has been queued for at
-least a matching pool's `wait_threshold`, and places it in the first configured pool that is
-allowed by `--runtime`, that the job is not excluded from after a pre-start failure there (below),
-holds every required capability, and has room for its complete claim and enough budget. Lane and barrier rules are unchanged: a placed job
+`preemption:*`, `runtime:local`, `local-image-prepare:*`, and/or `capability:*` reasons, and
+has been queued for at least a matching pool's `wait_threshold`, and places it onto the
+lowest-`cost` feasible `(pool, shape)` pair (tie-broken by configured pool order and shape
+order) that is allowed by `--runtime`, that the job is not excluded from after a pre-start
+failure there (below), whose shape supplies every requested resource and capability, and whose
+pool has room for the shape's `consume` vector and enough daily budget for `consume.cpu`. Lane and barrier rules are unchanged: a placed job
 still counts as active work in its repository and worktree, and a job waiting for a land or for
 its worktree never overflows around it. For an eligible job, a claim larger than this machine's
 capacity or requiring a capability `local` lacks is accepted at submission when one allowed pool
@@ -821,14 +834,14 @@ the preemption serves. A starving job preempts local checks only when no pool ca
 allocations are excluded from local shortages, and a job placed in a pool is never a preemption
 victim, while its repository and worktree exclusions still apply.
 
-A placed job's row moves to `running` with its `pool` set. Its worker on this machine is
-`EXECUTOR... -- COMMAND...`, started in the executed checkout (the gate tree for
-`full`/`land`) with the usual admission
-environment (after stripping any caller-supplied `AGCOORD_OVERFLOW_*` variables) plus
-`AGCOORD_OVERFLOW_POOL`, `AGCOORD_OVERFLOW_MAX_RUNTIME` and `AGCOORD_OVERFLOW_MAX_START_WAIT` in
-seconds,
-`AGCOORD_OVERFLOW_RESOURCES` (the claim as a JSON object), `AGCOORD_OVERFLOW_CONTRACT` (the
-row's `resource_contract`, which gives each claim's kind and unit), and
+A placed job's row moves to `running` with its `pool` and `placement_shape` set. Its worker on
+this machine is `EXECUTOR... -- COMMAND...`, started in the executed checkout (the gate tree
+for `full`/`land`) with the usual admission environment (after stripping any caller-supplied
+`AGCOORD_OVERFLOW_*` variables and `AGCOORD_PLACEMENT_SHAPE`) plus `AGCOORD_OVERFLOW_POOL`,
+`AGCOORD_PLACEMENT_SHAPE` (the chosen shape's `name`, `"host"` when `shapes` is omitted; unset
+on `local` runs), `AGCOORD_OVERFLOW_MAX_RUNTIME` and `AGCOORD_OVERFLOW_MAX_START_WAIT` in
+seconds, `AGCOORD_OVERFLOW_RESOURCES` (the claim as a JSON object), `AGCOORD_OVERFLOW_CONTRACT`
+(the row's `resource_contract`, which gives each claim's kind and unit), and
 `AGCOORD_OVERFLOW_PRIVILEGED` (`1` when placed onto a `"privileged": true` pool, `0` on an
 unprivileged pool; unset on `local` runs). Variables a submission reserves for a run on this
 machine, such as the workstation key described under [GCP result cache](#gcp-result-cache), are
@@ -2678,7 +2691,7 @@ Each row contains exactly:
 run_id · sequence · status · kind · label · agent
 repository_id · repository · worktree_id · checkout · branch · head_sha
 barrier · resources · resource_contract · resource_receipt · blocked_by
-allowed_runtimes · required_capabilities · pool
+allowed_runtimes · required_capabilities · pool · placement_shape
 overflow_stages · attempts · preempted_by
 gate_run_id · publication · failure_reason · phase · gate_exit_status
 caller_pid · command · created_at · started_at · finished_at
@@ -2721,7 +2734,9 @@ describe the submitter's restriction, not what is free now: `blocked_by` still n
 a queued job waiting, and a pool the job was excluded from after a pre-start failure stays in
 `allowed_runtimes`. `pool` is the
 name of the overflow pool the job was placed in, or null for a job that ran or will run on this
-machine. `overflow_stages` holds the stage times of the job's current or latest placement,
+machine. `placement_shape` is the name of the execution shape chosen for a placed job
+(such as `"c3d-standard-8"`, or `"host"` on a pool that omits `shapes`), or null when the job
+is queued, ran on `local`, or finished under an earlier release that recorded no shape. `overflow_stages` holds the stage times of the job's current or latest placement,
 the same object `agc --json show` reports, or null for a job that never used a pool (see
 [preparing jobs](#preparing-jobs)). `attempts` is the number of the row's current or next attempt: `1` until a
 [preemption](#first-fit-admission-and-preemption) requeues the row, and one more after
@@ -3297,8 +3312,8 @@ target branch, normalized gate command, compatible resource envelope, and
 [identical gate environment](#one-gate-environment-per-batch), the coordinator bounds the
 batch to an adaptive power-of-two size $B = 2^k$ (clamped by `land_max_batch_size`, default `8`,
 or bounded only by the queue when `land_max_batch_size` is `null`). $B$ follows the
-repository's recent gate-bearing `land` outcomes on that `repository_id`, newest first in
-submission (`sequence`) order: `status = 'passed'` rows, plus `status = 'failed'` rows whose
+repository's recent gate-bearing `land` outcomes on that `repository_id`, newest first:
+`status = 'passed'` rows, plus `status = 'failed'` rows whose
 `failure_reason` is a genuine gate or claim-limit failure (`gate-failed`, `memory-oom`,
 `runtime-exceeded`, or `overflow-runtime-exceeded`). Pre-gate merge/preflight refusals such as
 `merge-error`, `stale-main`, `head-changed`, `pr-not-ready`, `avoided-commit`, and
@@ -3306,15 +3321,26 @@ submission (`sequence`) order: `status = 'passed'` rows, plus `status = 'failed'
 such as `resource-enforcement-failed`, `gate-tree-setup-failed`, `gate-tree-checkout-missing`,
 `batch-leader-failed`, or `interrupted` rows are left out, so they neither count as failures nor break a clean streak.
 
-With fewer than 4 gate-bearing outcomes, cold start uses $B = 4$ (clamped by
-`land_max_batch_size`). From 4 outcomes on, the coordinator estimates the failure rate over
-every horizon at once and keeps the largest estimate. Let $s$ be the current clean streak (passes
-since the most recent gate failure) and $d_1 < d_2 < \dots \le 4096$ the ages of the gate failures
-among the last 4096 outcomes, counting the newest outcome as age `1`:
+"Newest" means last finished: rows sort by `COALESCE(finished_at, created_at)` (every passed or
+failed gate write sets `finished_at`), then by `sequence` for a tie. So a
+[promoted](#first-fit-admission-and-preemption) land that finishes first never hides the later
+failure of a land submitted before it.
+
+The coordinator estimates the current failure rate from those outcomes, weighting recent failures
+most, so a resolved outage is forgotten instead of limiting batches for thousands of lands. One
+formula covers every history, including an empty one: a repository earns batching by passing its
+gate. Count the newest outcome as age `1`. A failure of age $a$ weighs $\gamma^{a-1}$, where
+$\gamma = 0.5^{1/8}$: its weight halves every 8 gate-bearing outcomes. Let $s$ be the current clean
+streak (passes since the most recent gate failure), $d$ range over the ages of the gate failures
+among the last 4096 outcomes, $c_d$ be the summed weight of the failures no older than $d$, and
+$n_d = (1 - \gamma^d) / (1 - \gamma)$ be the discounted number of outcomes in that span (never more
+than about `12`). The estimate is the largest over every span:
 
 ```text
-p_hat = max( 1 / (max(4, s) + 2),  max over j of (j + 1) / (max(4, d_j) + 2) )
+p_hat = max( 1 / (s + 2),  max over d of min(1, 1 / (d + 2) + c_d / (n_d + 2)) )
 ```
+
+A further pass never raises $\hat{p}$, so clean lands only ever keep or grow $B$.
 
 $B$ is then the largest power of two on the exact deductive binary-splitting golden-ratio doubling
 curve (Sobel-Groll / Hwang / Ungar): doubling from $B/2$ to $B$ reduces expected gate runs per PR
@@ -3323,8 +3349,9 @@ $\hat{p} < 1 - \phi^{-2/B}$, and $B = 1$ for $\hat{p} \ge 1 - 1/\phi \approx 0.3
 
 | Batch $B$ | Exact doubling threshold $1 - \phi^{-2/B}$ | Clean streak $s$ that reaches $B$ |
 | --- | --- | --- |
-| `2` | `0.381966` | — (cold start begins at `4`) |
-| `4` | `0.213849` | `4` (`1/6 = 0.1667`, continuous with cold start) |
+| `1` | — | `0` (a new repository, `1/2`) |
+| `2` | `0.381966` | `1` (`1/3 = 0.3333`) |
+| `4` | `0.213849` | `3` (`1/5 = 0.2000`) |
 | `8` | `0.113348` | `7` (`1/9 = 0.1111`) |
 | `16` | `0.058378` | `16` (`1/18 = 0.0556`) |
 | `32` | `0.029628` | `32` (`1/34 = 0.0294`) |
@@ -3334,15 +3361,20 @@ $\hat{p} < 1 - \phi^{-2/B}$, and $B = 1$ for $\hat{p} \ge 1 - 1/\phi \approx 0.3
 | `512` | `0.001878` | `531` |
 | `1024` | `0.000939` | `1063` |
 | `2048` | `0.000470` | `2127` |
-| `4096` | `0.000235` | `4256` |
+| `4096` | `0.000235` | `4255` |
 
-The suffix terms make the estimate react to a failure at once, however long the clean history
-before it: the first gate failure gives $\hat{p} = 2/6$ and $B = 2$, and a second failure within
-four outcomes gives $3/6$ and $B = 1$. After an isolated failure the clean streak doubles $B$ back
-(`8` clean outcomes earn `4`, `16` earn `8`, `32` earn `16`, `66` earn `32`, `132` earn `64`), and a
-failure stops counting once it is older than 4096 outcomes. A clean streak has no upper bound: when
-all of the last 4096 outcomes passed and more than 2048 lands could share the batch, the
-coordinator keeps counting the streak past 4096, only as far as that batch could use. When $Q$
+The failure terms make the estimate react at once: whenever the newest outcome is a gate failure,
+$\hat{p} \ge 2/3$ and $B = 1$, however long the clean history before it. After an isolated failure
+following a long clean streak, clean lands earn `2` after 2, `4` after 6, `8` after 11, `16` after
+20, `32` after 36, `64` after 66, and `128` after 132. A burst of failures decays the same way:
+after 18 failures in 45 lands, `3` clean outcomes earn `2`, `8` earn `4`, `16` earn `8`, `25` earn
+`16`, and `66` earn `64`, however many failures came before the burst. A steady failure rate keeps
+batches small at every point of its cycle: one failure in every 2 lands holds $B = 1$, one in 3 or
+4 holds $B \le 2$, one in 10 holds $B \le 4$, one in 20 holds $B \le 8$, and one in 100 holds
+$B \le 64$. When all of the last 4096 outcomes passed and more than 2048 lands could share the
+batch, the coordinator keeps counting the streak past 4096, only as far as that batch could use and
+never past `1 << 24` outcomes, so a clean streak earns $B$ up to $2^{23}$ (`8,388,608`), before any
+`land_max_batch_size` cap. When $Q$
 ready compatible `land` requests are available, the leader claims the
 largest power of two $\le \min(Q, B)$ (leaving trailing requests queued for the next batch):
 
@@ -3408,6 +3440,10 @@ largest power of two $\le \min(Q, B)$ (leaving trailing requests queued for the 
    `attributed` `[{run_id, units}]` in batch history) without solo confirmation gates, and the
    remaining unblamed members proceed in a fresh slice (`known_bad=False`). Missing, malformed,
    zero-match, or multi-member-match receipts fall back safely to deductive binary splitting.
+
+For the complete mathematical derivation, recency-weighted pure-Laplace failure-rate estimator,
+worked scenarios, and honest model limits, see
+[Adaptive land batching](adaptive_land_batching.md).
 
 #### One gate environment per batch
 

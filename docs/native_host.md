@@ -735,7 +735,11 @@ While the selected executable is still starting, client commands retry for their
 bound and then report `native broker <version> (<build>) is starting; phase=starting; retry
 shortly`. This message describes the new broker, even when the previous owner was another
 release. A version or build mismatch is reported only against a live owner with that different
-identity. Clients do not treat a dead previous owner's lock record as the current identity.
+identity. Clients do not treat a dead previous owner's lock record as the current identity:
+read-only ownership probes share `broker.lock` with `LOCK_SH | LOCK_NB` and retry the bounded
+250-millisecond handoff window before a new holder's atomic `broker.owner` rename or an exiting
+holder's lock release, while Python read commands (`agc list`, `agc show`, `agc log`) re-run
+preflight inspection within their connection bound if an owner replacement begins mid-read.
 
 Ordinary `inspect` refuses a starting broker with `broker-starting`, including for a released
 0.17.1 client, so that client cannot mistake startup for readiness or submit the host proof
@@ -843,8 +847,11 @@ while the recovery guard temporarily blocks ordinary accepted-job admission for 
 refuses recovery; neither a retry nor repair may replace its identity or reset proof attempts.
 
 The command stages the verified replacement and stops the failed service. The staged native
-holder takes the exclusive owner/maintenance lock, proves every recorded worker identity is
-gone, and establishes a durable `recovery-` ID followed by 12 hexadecimal digits. It holds the
+holder takes the exclusive owner/maintenance lock, proves every recorded worker identity and
+process group is gone (treating `/proc` entries that vanish during inspection or have already
+detached their kernel signal and process-group state during exit teardown as gone, while still
+refusing unreadable or live entries), and establishes a durable `recovery-` ID followed by 12
+hexadecimal digits. It holds the
 lock through activation and installed-identity verification. The restarted replacement
 settles dead running rows as `interrupted`, without an execution verdict. Queued job IDs and
 their work, terminal history, and the spool remain intact; recovery never reruns an interrupted

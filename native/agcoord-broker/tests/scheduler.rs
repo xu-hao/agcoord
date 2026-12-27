@@ -1844,6 +1844,84 @@ fn copy_claim_decisions(connection: &Connection, prefix: &str, copies: i64, temp
         .unwrap();
 }
 
+/// Record `count` passed lands of `repository`, finished now, as copies of the finished run
+/// `template`.
+fn record_passed_lands(state: &Path, template: &str, repository: &str, count: i64) {
+    let writer = lock_queue_writes(state);
+    let prefix = format!("{template}-{repository}-");
+    let recorded: i64 = writer
+        .query_row(
+            "SELECT COUNT(*) FROM runs WHERE run_id >= ?1 AND run_id < ?1 || '~'",
+            params![prefix],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let columns = writer
+        .prepare(
+            "SELECT name FROM pragma_table_info('runs')
+             WHERE name NOT IN ('sequence', 'run_id', 'kind', 'repository_id', 'finished_at')
+             ORDER BY cid",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join(", ");
+    for number in recorded..recorded + count {
+        let run_id = format!("{prefix}{number}");
+        writer
+            .execute(
+                &format!(
+                    "INSERT INTO runs (run_id, kind, repository_id, finished_at, {columns})
+                     SELECT ?1, 'land', ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), {columns}
+                     FROM runs WHERE run_id = ?3"
+                ),
+                params![run_id, repository, template],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO run_claims (run_id, decision_json)
+                 SELECT ?1, json_set(decision_json, '$.identity.kind', 'land',
+                                     '$.identity.repository', ?2)
+                 FROM run_claims WHERE run_id = ?3",
+                params![run_id, repository, template],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO run_placement_scopes
+                     (run_id, allowed_runtimes_json, required_capabilities_json)
+                 SELECT ?1, allowed_runtimes_json, required_capabilities_json
+                 FROM run_placement_scopes WHERE run_id = ?2",
+                params![run_id, template],
+            )
+            .unwrap();
+    }
+    writer.execute_batch("COMMIT").unwrap();
+}
+
+/// Give `repository` the three passed lands that earn it batches of four. Needs a free job
+/// slot.
+fn earn_batches_of_four(state: &Path, temporary: &Path, repository: &str) {
+    let checkout = temporary.join("clean-history");
+    fs::create_dir(&checkout).unwrap();
+    submit_ok(
+        state,
+        &Submission {
+            run_id: "clean-history",
+            kind: "check",
+            repository: "repo-clean-history",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+    );
+    wait_status(state, "clean-history", "passed");
+    record_passed_lands(state, "clean-history", repository, 3);
+}
+
 /// Queue `copies` more rows exactly like `template`, behind it, in one external commit.
 fn queue_copies(state: &Path, template: &str, prefix: &str, copies: i64) {
     let writer = lock_queue_writes(state);
@@ -2663,6 +2741,265 @@ fn broker_start_retries_a_transient_owner_lock_probe() {
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
     let mut broker = RunningBroker::wait_until_ready(&state, child);
     assert!(broker.terminate().success());
+}
+
+#[test]
+fn read_only_commands_share_ownership_probes_without_false_owner_refusal() {
+    let temporary = TestDirectory::new("shared-owner-lock-probe");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    let submitted = submit_with_resources(
+        &state,
+        &Submission {
+            run_id: "check-1",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+        &[],
+    );
+    assert!(submitted.status.success());
+    wait_status(&state, "check-1", "passed");
+    let drained = json_output(&[
+        "drain",
+        "--state-dir",
+        state_argument(&state),
+        "--drain-id",
+        "drain-684000000001",
+        "--reason",
+        "concurrent read probe",
+    ]);
+    assert_eq!(drained["drain_id"], "drain-684000000001");
+    assert!(broker.terminate().success());
+
+    // Another concurrent read-only command holds a shared probe lock on `broker.lock` while
+    // `broker.owner` still records the exited broker's PID.
+    let probe = File::open(state.join("broker.lock")).unwrap();
+    // SAFETY: `probe` owns a live descriptor for the duration of this test block.
+    assert_eq!(
+        unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+        0
+    );
+
+    assert_eq!(status(&state, "check-1")["status"], "passed");
+    let maintenance = json_output(&["drain-status", "--state-dir", state_argument(&state)]);
+    assert!(maintenance["broker_pid"].is_null());
+    assert_eq!(maintenance["state"], "drained");
+    let inspected = json_output(&["inspect", "--state-dir", state_argument(&state)]);
+    assert!(inspected["owner"].is_null());
+    assert_eq!(inspected["maintenance"]["state"], "drained");
+    let listed = json_output(&["snapshot", "--state-dir", state_argument(&state)]);
+    assert!(listed["broker_pid"].is_null());
+
+    // SAFETY: releases the shared probe lock acquired on `probe` above.
+    assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) }, 0);
+}
+
+#[test]
+fn read_only_commands_ride_out_bounded_owner_publication_and_exit_handoff() {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+
+    let temporary = TestDirectory::new("owner-handoff-window");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    let submitted = submit_with_resources(
+        &state,
+        &Submission {
+            run_id: "check-1",
+            kind: "check",
+            repository: "repo-a",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+        &[],
+    );
+    assert!(submitted.status.success());
+    wait_status(&state, "check-1", "passed");
+    json_output(&[
+        "drain",
+        "--state-dir",
+        state_argument(&state),
+        "--drain-id",
+        "drain-684000000002",
+        "--reason",
+        "owner handoff check",
+    ]);
+    assert!(broker.terminate().success());
+
+    let owner_path = state.join("broker.owner");
+    let dead_record = fs::read_to_string(&owner_path).unwrap();
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(state.join("broker.lock"))
+        .unwrap();
+
+    let run_across_handoff = |arguments: &[&str], on_stale_read: &dyn Fn()| -> Output {
+        // SAFETY: `inotify_init1` takes only documented flags and returns a new owned fd or -1.
+        let raw_watch = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        assert!(raw_watch >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `raw_watch` is a freshly created owned descriptor.
+        let mut watch_file = unsafe { File::from_raw_fd(raw_watch) };
+        let c_owner = CString::new(owner_path.to_str().unwrap()).unwrap();
+        // SAFETY: `watch_file` is open and `c_owner` is a NUL-terminated path string.
+        let descriptor = unsafe {
+            libc::inotify_add_watch(
+                watch_file.as_raw_fd(),
+                c_owner.as_ptr(),
+                libc::IN_CLOSE_NOWRITE,
+            )
+        };
+        assert!(descriptor >= 0, "{}", std::io::Error::last_os_error());
+
+        let mut child = Command::new(BROKER)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let read_pipe = |mut pipe: Box<dyn Read + Send>| {
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                pipe.read_to_end(&mut bytes).map(|_| bytes)
+            })
+        };
+        let stdout = read_pipe(Box::new(child.stdout.take().unwrap()));
+        let stderr = read_pipe(Box::new(child.stderr.take().unwrap()));
+
+        let mut poll_fd = libc::pollfd {
+            fd: watch_file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = i32::try_from(HANG_GUARD.as_millis()).unwrap();
+        // SAFETY: `poll_fd` points to one live stack `pollfd` for the duration of the call.
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+        assert!(ready > 0, "reader never inspected stale broker.owner");
+        let mut buffer = [0_u8; 256];
+        let _ = watch_file.read(&mut buffer).unwrap();
+
+        on_stale_read();
+
+        let deadline = Instant::now() + HANG_GUARD;
+        let exit = loop {
+            if let Some(exit) = child.try_wait().unwrap() {
+                break exit;
+            }
+            assert!(Instant::now() < deadline, "reader hung after handoff");
+            thread::sleep(Duration::from_millis(10));
+        };
+        Output {
+            status: exit,
+            stdout: stdout.join().unwrap().unwrap(),
+            stderr: stderr.join().unwrap().unwrap(),
+        }
+    };
+
+    // 1. Outgoing owner teardown: lock was still held when probed, `broker.owner` named the
+    //    exited process, and the kernel releases `broker.lock` immediately afterwards.
+    // SAFETY: `lock` owns a live descriptor for this test.
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let teardown_status = run_across_handoff(
+        &[
+            "status",
+            "--state-dir",
+            state_argument(&state),
+            "--run-id",
+            "check-1",
+        ],
+        &|| {
+            // SAFETY: releases the exclusive lock held on `lock` above.
+            assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+        },
+    );
+    assert!(
+        teardown_status.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&teardown_status.stdout),
+        String::from_utf8_lossy(&teardown_status.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&teardown_status.stdout).unwrap()["status"],
+        "passed"
+    );
+
+    // 2. Incoming replacement owner publication: `broker.lock` is acquired first while
+    //    `broker.owner` still names the dead predecessor, then atomic rename publishes the new
+    //    live starting owner record.
+    fs::write(&owner_path, &dead_record).unwrap();
+    // SAFETY: `lock` owns a live descriptor for this test.
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let own_pid = std::process::id();
+    let own_token = process_start_token(u64::from(own_pid));
+    let mut replacement_lines = Vec::new();
+    for line in dead_record.lines() {
+        if line.starts_with("pid=") {
+            replacement_lines.push(format!("pid={own_pid}"));
+        } else if line.starts_with("process_start_token=") {
+            replacement_lines.push(format!("process_start_token={own_token}"));
+        } else if line.starts_with("phase=") {
+            replacement_lines.push("phase=starting".to_owned());
+        } else {
+            replacement_lines.push(line.to_owned());
+        }
+    }
+    let replacement_record = format!("{}\n", replacement_lines.join("\n"));
+    let staged_owner = state.join(".broker.owner-test.tmp");
+    let replacement_inspect = run_across_handoff(
+        &[
+            "inspect",
+            "--state-dir",
+            state_argument(&state),
+            "--include-starting",
+        ],
+        &|| {
+            fs::write(&staged_owner, &replacement_record).unwrap();
+            fs::rename(&staged_owner, &owner_path).unwrap();
+        },
+    );
+    assert!(
+        replacement_inspect.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&replacement_inspect.stdout),
+        String::from_utf8_lossy(&replacement_inspect.stderr)
+    );
+    let inspected: Value = serde_json::from_slice(&replacement_inspect.stdout).unwrap();
+    assert_eq!(inspected["owner"]["pid"], json!(own_pid));
+    assert_eq!(inspected["owner"]["phase"], "starting");
+
+    // 3. Bounded end of retries: if an exclusive lock holder never publishes a live owner
+    //    record, inspection still fails closed with `broker-owner-metadata-invalid`.
+    fs::write(&owner_path, &dead_record).unwrap();
+    let wedged = run(&[
+        "inspect",
+        "--state-dir",
+        state_argument(&state),
+        "--include-starting",
+    ]);
+    assert!(!wedged.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&wedged.stderr).unwrap()["code"],
+        "broker-owner-metadata-invalid"
+    );
+    // SAFETY: releases the exclusive lock held on `lock` above.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
 }
 
 #[test]
@@ -13938,6 +14275,7 @@ fn land_batch_selects_compatible_candidates_and_manages_claims() {
         fs::create_dir(wt).unwrap();
     }
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    earn_batches_of_four(&state, temporary.path(), "repo-batch");
 
     let entered_hold = temporary.path().join("hold-entered");
     let release_hold = temporary.path().join("hold-release");
@@ -14506,6 +14844,7 @@ fn land_batch_members_share_the_environment_their_gate_receives() {
         fs::create_dir(worktree).unwrap();
     }
     let _broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    earn_batches_of_four(&state, temporary.path(), "repo-batch");
     let entered_hold = temporary.path().join("hold-entered");
     let release_hold = temporary.path().join("hold-release");
     let entered_gate = temporary.path().join("gate-entered");
@@ -14657,6 +14996,7 @@ fn a_batch_follower_keeps_no_environment_once_it_ends_or_leaves_the_batch() {
         fs::create_dir(worktree).unwrap();
     }
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    earn_batches_of_four(&state, temporary.path(), "repo-batch");
     let entered_hold = temporary.path().join("hold-entered");
     let release_hold = temporary.path().join("hold-release");
     let entered_gate = temporary.path().join("gate-entered");
@@ -15059,6 +15399,11 @@ fn exercise_batch_member_log_retry(restart_broker: bool) {
     for worktree in &worktrees {
         fs::create_dir(worktree).unwrap();
     }
+    {
+        let mut seeding = RunningBroker::start(&state, &[("jobs", 1)]);
+        earn_batches_of_four(&state, temporary.path(), "repo-batch");
+        assert!(seeding.terminate().success());
+    }
     // The broker stops itself right after each commit that ends a run.
     let mut broker = RunningBroker::start_with_options(
         &state,
@@ -15420,6 +15765,7 @@ print(json.dumps({'remote': str(remote), 'state': str(state), 'bin': str(bin_dir
         )
         .unwrap();
         let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+        earn_batches_of_four(&state, base, "repo-slice");
         let hold_release = base.join("hold-release");
         let _releases = ReleaseFiles(vec![hold_release.clone()]);
         submit_ok(
@@ -16088,6 +16434,7 @@ fn land_batch_retains_history_across_bisect_follower_views_and_requeue() {
         fs::create_dir(wt).unwrap();
     }
     let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    earn_batches_of_four(&state, temporary.path(), "repo-batch-history");
 
     let entered_hold = temporary.path().join("hold-entered");
     let release_hold = temporary.path().join("hold-release");
@@ -16491,6 +16838,8 @@ fn land_batch_retains_history_across_bisect_follower_views_and_requeue() {
     // Requeued land-4 has batch == null before claiming a new batch, and can claim land-5 cleanly!
     let row4 = status(&state, "land-4");
     assert!(row4["batch"].is_null());
+    // The fresh gate failure dropped the batch size to 1; later passes earn batches again.
+    record_passed_lands(&state, "clean-history", "repo-batch-history", 6);
     let pid4 = row4["worker_pid"].as_u64().unwrap().to_string();
     let db = rusqlite::Connection::open(state.join("queue.sqlite3")).unwrap();
     let token4: String = db
@@ -16661,7 +17010,8 @@ fn land_batch_retains_history_across_bisect_follower_views_and_requeue() {
     assert!(recent_by_id["land-3"]["batch"].is_null());
 
     // Deduced step outcomes ("deduced-bisected", "deduced-gate-failed") and adaptive B = 2^k clamping:
-    // After 1 failed ("land-2") + 2 passed ("land-4", "land-5") = 3 runs (< 4 cold-start), B is 4.
+    // Six passes recorded after the failed "land-2", plus "land-3", earned B = 4 before this batch
+    // was claimed.
     assert_eq!(recent_by_id["land-4"]["batch"]["max_batch_size"], 4);
     assert_eq!(
         recent_by_id["land-4"]["batch"]["steps"][0]["attributed"],
@@ -23810,6 +24160,7 @@ fn start_batch_leader(
     limits: [&str; 2],
     never: &Path,
 ) -> BatchLeader {
+    earn_batches_of_four(state, temporary, "repo-a");
     let entered = temporary.join("leader-entered");
     for (run_id, limit) in ["land-1", "land-2"].into_iter().zip(limits) {
         submit_limited_ok(
@@ -24197,5 +24548,464 @@ fn a_land_does_not_pass_one_that_waits_for_more_than_its_worktree() {
     wait_for(|| entered("land-a"));
     fs::write(path("land-a-release"), "go").unwrap();
     wait_status(&state, "land-a", "passed");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn csp_placement_selects_cheapest_discrete_shape_omits_shared_ram_and_falls_back_across_families() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let temporary = TestDirectory::new("csp-discrete-shapes");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let records = temporary.path().join("records");
+    fs::create_dir(&records).unwrap();
+    let executor = temporary.path().join("shape-executor");
+    fs::write(
+        &executor,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s:%s\\n' \"$AGCOORD_OVERFLOW_POOL\" \"$AGCOORD_PLACEMENT_SHAPE\" \
+             >'{records}'/\"$AGCOORD_RUN_ID\"\n\
+             while [ \"$1\" != -- ]; do shift; done\n\
+             shift\n\
+             exec \"$@\"\n",
+            records = records.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "batch",
+            "capacities": {
+                "cpu": 24,
+                "jobs": 4,
+                "family:c3d:cpu": 16,
+                "family:n2d:cpu": 16,
+            },
+            "shapes": [
+                {
+                    "name": "c3d-highcpu-8",
+                    "supply": {"cpu": 8, "memory": 16 * GIB},
+                    "consume": {"cpu": 8, "jobs": 1, "family:c3d:cpu": 8},
+                    "cost": 6.0,
+                },
+                {
+                    "name": "c3d-highcpu-16",
+                    "supply": {"cpu": 16, "memory": 32 * GIB},
+                    "consume": {"cpu": 16, "jobs": 1, "family:c3d:cpu": 16},
+                    "cost": 12.0,
+                },
+                {
+                    "name": "c3d-standard-8",
+                    "supply": {"cpu": 8, "memory": 32 * GIB},
+                    "consume": {"cpu": 8, "jobs": 1, "family:c3d:cpu": 8},
+                    "cost": 8.0,
+                },
+                {
+                    "name": "n2d-standard-8",
+                    "supply": {"cpu": 8, "memory": 32 * GIB},
+                    "consume": {"cpu": 8, "jobs": 1, "family:n2d:cpu": 8},
+                    "cost": 8.5,
+                },
+            ],
+            "executor": [executor.to_str().unwrap()],
+            "wait_threshold": 0,
+            "max_runtime": 3600,
+        }),
+    );
+
+    let path = |name: &str| temporary.path().join(name);
+    let _releases = ReleaseFiles(vec![path("rel-1"), path("rel-2"), path("rel-3")]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 2), ("cpu", 2)]);
+
+    // 1. 8 CPU / 24 GiB skips `c3d-highcpu-8` (16 GiB) and picks `c3d-standard-8` (cost 8.0)
+    //    over `n2d-standard-8` (cost 8.5) and `c3d-highcpu-16` (cost 12.0).
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-csp-1",
+            kind: "check",
+            repository: "repo-1",
+            checkout: &checkout,
+            command: blocking_command(&path("ent-1"), &path("rel-1"), None),
+            gate_run_id: None,
+        },
+        &[("cpu", 8), ("memory", 24 * GIB)],
+    );
+    wait_for(|| path("ent-1").exists());
+    assert_eq!(
+        fs::read_to_string(records.join("check-csp-1")).unwrap(),
+        "batch:c3d-standard-8\n"
+    );
+    let row1 = status(&state, "check-csp-1");
+    assert_eq!(row1["pool"], "batch");
+    assert_eq!(row1["placement_shape"], "c3d-standard-8");
+    let snap1 = snapshot(&state).unwrap();
+    assert_eq!(snap1["active"][0]["placement_shape"], "c3d-standard-8");
+    assert_eq!(
+        snap1["overflow_pools"][0]["allocations"],
+        json!({
+            "cpu": 8,
+            "family:c3d:cpu": 8,
+            "family:n2d:cpu": 0,
+            "jobs": 1,
+        })
+    );
+
+    // 2. 5 CPU / 24 GiB runs concurrently (no fake shared RAM cap across independent VMs)
+    //    and deducts the shape's full 8 vCPUs from `cpu` and `family:c3d:cpu`.
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-csp-2",
+            kind: "check",
+            repository: "repo-2",
+            checkout: &checkout,
+            command: blocking_command(&path("ent-2"), &path("rel-2"), None),
+            gate_run_id: None,
+        },
+        &[("cpu", 5), ("memory", 24 * GIB)],
+    );
+    wait_for(|| path("ent-2").exists());
+    assert_eq!(
+        fs::read_to_string(records.join("check-csp-2")).unwrap(),
+        "batch:c3d-standard-8\n"
+    );
+    assert_eq!(
+        snapshot(&state).unwrap()["overflow_pools"][0]["allocations"],
+        json!({
+            "cpu": 16,
+            "family:c3d:cpu": 16,
+            "family:n2d:cpu": 0,
+            "jobs": 2,
+        })
+    );
+
+    // 3. With `family:c3d:cpu` full (16/16), a third 8 CPU / 24 GiB job falls back to
+    //    `n2d-standard-8` (`family:n2d:cpu`).
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-csp-3",
+            kind: "check",
+            repository: "repo-3",
+            checkout: &checkout,
+            command: blocking_command(&path("ent-3"), &path("rel-3"), None),
+            gate_run_id: None,
+        },
+        &[("cpu", 8), ("memory", 24 * GIB)],
+    );
+    wait_for(|| path("ent-3").exists());
+    assert_eq!(
+        fs::read_to_string(records.join("check-csp-3")).unwrap(),
+        "batch:n2d-standard-8\n"
+    );
+    assert_eq!(
+        status(&state, "check-csp-3")["placement_shape"],
+        "n2d-standard-8"
+    );
+    assert_eq!(
+        snapshot(&state).unwrap()["overflow_pools"][0]["allocations"],
+        json!({
+            "cpu": 24,
+            "family:c3d:cpu": 16,
+            "family:n2d:cpu": 8,
+            "jobs": 3,
+        })
+    );
+
+    for rel in ["rel-1", "rel-2", "rel-3"] {
+        fs::write(path(rel), "go").unwrap();
+    }
+    for id in ["check-csp-1", "check-csp-2", "check-csp-3"] {
+        wait_status(&state, id, "passed");
+    }
+    let final_snap = snapshot(&state).unwrap();
+    assert_eq!(
+        final_snap["overflow_pools"][0]["allocations"],
+        json!({
+            "cpu": 0,
+            "family:c3d:cpu": 0,
+            "family:n2d:cpu": 0,
+            "jobs": 0,
+        })
+    );
+    assert_eq!(
+        status(&state, "check-csp-3")["placement_shape"],
+        "n2d-standard-8"
+    );
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn csp_placement_charges_provisioned_shape_vcpus_against_budget_and_refuses_unsatisfiable_claims() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let temporary = TestDirectory::new("csp-budget-and-refusal");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let go = temporary.path().join("go");
+    let attempts = temporary.path().join("attempts");
+    let executor = write_reporting_executor(temporary.path(), &go, &attempts);
+
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "budgeted-batch",
+            "capacities": {
+                "cpu": 16,
+                "jobs": 4,
+                "family:c3d:cpu": 16,
+            },
+            "shapes": [
+                {
+                    "name": "c3d-standard-8",
+                    "supply": {"cpu": 8, "memory": 32 * GIB},
+                    "consume": {"cpu": 8, "jobs": 1, "family:c3d:cpu": 8},
+                    "cost": 8.0,
+                },
+                {
+                    "name": "c3d-standard-16",
+                    "supply": {"cpu": 16, "memory": 64 * GIB},
+                    "consume": {"cpu": 16, "jobs": 1, "family:c3d:cpu": 16},
+                    "cost": 16.0,
+                },
+            ],
+            "executor": [executor.to_str().unwrap()],
+            "wait_threshold": 0,
+            "max_start_wait": 900,
+            "max_runtime": 3600,
+            "budget": {"cpu_hours_per_day": 15.0},
+        }),
+    );
+    set_overflow_clock(&state, 0);
+    let _releases = ReleaseFiles(vec![
+        temporary.path().join("rel-first"),
+        temporary.path().join("rel-second"),
+    ]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 2), ("cpu", 1)]);
+
+    // 1. Statically unsatisfiable memory (> 64 GiB) is refused immediately.
+    let too_much_ram = submit_in_worktree(
+        &state,
+        &Submission {
+            run_id: "check-unsat-ram",
+            kind: "check",
+            repository: "repo-u1",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+        &[("cpu", 4), ("memory", 128 * GIB)],
+        &[("_AGCOORD_OVERFLOW", "1")],
+        None,
+    );
+    assert!(!too_much_ram.status.success());
+    let ram_err = String::from_utf8_lossy(&too_much_ram.stderr);
+    assert!(ram_err.contains("broker-resource-unavailable"), "{ram_err}");
+    assert!(ram_err.contains("memory="), "{ram_err}");
+
+    // 2. 12 CPU / 48 GiB rounds up to `c3d-standard-16` (16 vCPUs * 4500 s = 20 CPU-h > 15 CPU-h),
+    //    even though naive raw-claim `12 * 1.25 = 15.0` CPU-h would have fitted!
+    let upsized_over_budget = submit_in_worktree(
+        &state,
+        &Submission {
+            run_id: "check-unsat-budget",
+            kind: "check",
+            repository: "repo-u2",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+        &[("cpu", 12), ("memory", 48 * GIB)],
+        &[("_AGCOORD_OVERFLOW", "1")],
+        None,
+    );
+    assert!(!upsized_over_budget.status.success());
+    let budget_err = String::from_utf8_lossy(&upsized_over_budget.stderr);
+    assert!(
+        budget_err.contains("broker-resource-unavailable"),
+        "{budget_err}"
+    );
+    assert!(budget_err.contains("c3d-standard-16"), "{budget_err}");
+    assert!(budget_err.contains("20 CPU-hours"), "{budget_err}");
+
+    // 3. A 5-CPU / 24-GiB claim places on `c3d-standard-8` and reserves 8 * (900 + 3600) =
+    //    36,000 CPU-s (10.0 CPU-h), NOT 5 * 4500 = 22,500 CPU-s (6.25 CPU-h).
+    let ent_first = temporary.path().join("ent-first");
+    let rel_first = temporary.path().join("rel-first");
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-first",
+            kind: "check",
+            repository: "repo-b1",
+            checkout: &checkout,
+            command: blocking_command(&ent_first, &rel_first, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 5), ("memory", 24 * GIB)],
+    );
+    wait_for(|| line_count(&attempts) == 1);
+    let snap_placed = snapshot(&state).unwrap();
+    let reserved_hours = snap_placed["overflow_pools"][0]["budget"]["reserved_cpu_hours"]
+        .as_f64()
+        .unwrap();
+    assert!((reserved_hours - 10.0).abs() < 1e-6, "{reserved_hours}");
+
+    // Because 10.0 of 15.0 CPU-h are reserved, a second 5-CPU / 24-GiB job (needing another 10.0)
+    // waits on `budget:budgeted-batch` (whereas naive 6.25 + 6.25 = 12.5 <= 15.0 would have placed it!).
+    let ent_second = temporary.path().join("ent-second");
+    let rel_second = temporary.path().join("rel-second");
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-second",
+            kind: "check",
+            repository: "repo-b2",
+            checkout: &checkout,
+            command: blocking_command(&ent_second, &rel_second, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 5), ("memory", 24 * GIB)],
+    );
+    complete_a_broker_pass(&state, &checkout, "budget-hold");
+    let second_queued = status(&state, "check-second");
+    assert_eq!(second_queued["status"], "queued");
+    assert!(
+        second_queued["blocked_by"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("budget:budgeted-batch")),
+        "{second_queued}"
+    );
+
+    // Report `running` at +120 s: reservation lowers using 8 provisioned vCPUs.
+    set_overflow_clock(&state, 120);
+    fs::write(&go, "go").unwrap();
+    wait_for(|| ent_first.exists());
+    let stages = status(&state, "check-first")["overflow_stages"].clone();
+    let started_after = seconds_between(
+        stages["placed"].as_str().unwrap(),
+        stages["running"].as_str().unwrap(),
+    );
+    let lowered_seconds = snapshot(&state).unwrap()["overflow_pools"][0]["budget"]["used_cpu_hours"]
+        .as_f64()
+        .unwrap() * 3600.0;
+    assert!(
+        (8.0 * (started_after + 3600.0) - 0.1..=8.0 * (started_after + 1.0 + 3600.0) + 0.1)
+            .contains(&lowered_seconds),
+        "{lowered_seconds} vs started_after={started_after}"
+    );
+
+    // Settle `check-first` at +1800 s: charges 8 * (~1801 s) = ~4.0 CPU-h, leaving ~11.0 CPU-h,
+    // which immediately unblocks and places `check-second` (10.0 CPU-h reservation)!
+    set_overflow_clock(&state, 1800);
+    fs::write(&rel_first, "go").unwrap();
+    wait_status(&state, "check-first", "passed");
+    wait_for(|| ent_second.exists());
+    assert_eq!(
+        status(&state, "check-second")["placement_shape"],
+        "c3d-standard-8"
+    );
+    fs::write(&rel_second, "go").unwrap();
+    wait_status(&state, "check-second", "passed");
+    assert!(broker.terminate().success());
+}
+
+#[test]
+fn omitted_shapes_pass_host_placement_shape_and_strip_forged_caller_shape_on_local() {
+    let temporary = TestDirectory::new("csp-host-compat");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let overflow_record = temporary.path().join("overflow-shape.txt");
+    let local_record = temporary.path().join("local-shape.txt");
+    let executor = temporary.path().join("compat-executor");
+    fs::write(
+        &executor,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s' \"$AGCOORD_PLACEMENT_SHAPE\" >'{record}'\n\
+             while [ \"$1\" != -- ]; do shift; done\n\
+             shift\n\
+             exec \"$@\"\n",
+            record = overflow_record.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executor, fs::Permissions::from_mode(0o755)).unwrap();
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "legacy-ssh",
+            "capacities": {"jobs": 2, "cpu": 8},
+            "max_claim": {"cpu": 4},
+            "executor": [executor.to_str().unwrap()],
+            "wait_threshold": 0,
+            "max_runtime": 600,
+        }),
+    );
+    let mut broker = RunningBroker::start(&state, &[("jobs", 2), ("cpu", 2)]);
+
+    // Local run strips caller-supplied AGCOORD_PLACEMENT_SHAPE and keeps placement_shape null.
+    assert_submitted(
+        &Submission {
+            run_id: "check-local-forged",
+            kind: "check",
+            repository: "repo-loc",
+            checkout: &checkout,
+            command: vec![],
+            gate_run_id: None,
+        },
+        submit_in_worktree(
+            &state,
+            &Submission {
+                run_id: "check-local-forged",
+                kind: "check",
+                repository: "repo-loc",
+                checkout: &checkout,
+                command: vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    format!(
+                        "printf '%s' \"${{AGCOORD_PLACEMENT_SHAPE:-unset}}\" >'{}'",
+                        local_record.display()
+                    ),
+                ],
+                gate_run_id: None,
+            },
+            &[("cpu", 1)],
+            &[("AGCOORD_PLACEMENT_SHAPE", "forged-shape")],
+            None,
+        ),
+    );
+    let local_done = wait_status(&state, "check-local-forged", "passed");
+    assert_eq!(local_done["pool"], Value::Null);
+    assert_eq!(local_done["placement_shape"], Value::Null);
+    assert_eq!(fs::read_to_string(&local_record).unwrap(), "unset");
+
+    // Legacy pool without `shapes` synthesizes `"host"`, sets AGCOORD_PLACEMENT_SHAPE=host,
+    // and exposes `"placement_shape": "host"`.
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "check-legacy-host",
+            kind: "check",
+            repository: "repo-ov",
+            checkout: &checkout,
+            command: vec!["/bin/true".to_owned()],
+            gate_run_id: None,
+        },
+        &[("cpu", 4)],
+    );
+    let ov_done = wait_status(&state, "check-legacy-host", "passed");
+    assert_eq!(ov_done["pool"], "legacy-ssh");
+    assert_eq!(ov_done["placement_shape"], "host");
+    assert_eq!(fs::read_to_string(&overflow_record).unwrap(), "host");
     assert!(broker.terminate().success());
 }

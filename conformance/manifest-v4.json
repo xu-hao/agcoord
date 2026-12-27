@@ -615,7 +615,8 @@
           "host_recovery::parking_cancels_only_the_active_proof_and_allows_a_bounded_retry",
           "host_recovery::stranded_normal_drain_can_enter_recovery_without_releasing_accepted_work",
           "host_recovery::verified_recovery_restores_original_drain_and_replays_without_an_owner",
-          "host_recovery::malformed_original_drain_cannot_be_read_or_reused_as_a_recovery_guard"
+          "host_recovery::malformed_original_drain_cannot_be_read_or_reused_as_a_recovery_guard",
+          "host_recovery::recovery_ignores_tearing_down_proc_entries_without_process_group_while_refusing_live_members"
         ]
       }
     },

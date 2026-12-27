@@ -16,6 +16,7 @@ from agcoord.queue import CoordinatorClient, CoordinatorError
 
 from conftest import RunningCoordinator, caller_environment, wait_for, write_broker_config
 from test_land_batch import (
+    _earn_batches_of_four,
     _env_with_gh,
     _git,
     _head,
@@ -499,6 +500,7 @@ with Path(sys.argv[1]).open("a", encoding="utf-8") as fh:
 """,
             gate_log,
         )
+        _earn_batches_of_four(client, checkouts[1])
         hold, release = _submit_hold(client, attr_dir, checkouts[1], "attr")
         # Different worktree-specific vars (PWD, VIRTUAL_ENV) with matching declared gate_environment.
         env1 = _env_with_gh(bin_dir, {"CI": "1", "VIRTUAL_ENV": "/venv/one", "HOST_TAG": "wt1"})
@@ -587,6 +589,7 @@ with Path(sys.argv[1]).open("a", encoding="utf-8") as fh:
 """,
             b_gate_log,
         )
+        _earn_batches_of_four(client, checkouts_b[1])
         hold_b, release_b = _submit_hold(client, bisect_dir, checkouts_b[1], "bisect")
         env_b = _env_with_gh(bin_b, {"CI": "1"})
         rb1 = client.submit_land(
@@ -637,6 +640,7 @@ while not Path(sys.argv[2]).exists():
             entered_m,
             release_m_gate,
         )
+        _earn_batches_of_four(client, checkouts_m[1])
         hold_m, release_m = _submit_hold(client, mm_dir, checkouts_m[1], "mismatch")
         rm1 = client.submit_land(
             "github", 1, wait_gate, checkout=str(checkouts_m[1]), label="mismatch #1",
@@ -717,6 +721,7 @@ if Path("r2.txt").exists():
         assert _wait_terminal(client, full_r1, "passed")["status"] == "passed"
         assert r_gate_log.read_text(encoding="utf-8").splitlines() == ["gate"]
 
+        _earn_batches_of_four(client, checkouts_r[1])
         hold_r, release_r = _submit_hold(client, rb_dir, checkouts_r[1], "batch-reuse")
         rr1 = client.submit_land(
             "github", 1, r_gate, checkout=str(checkouts_r[1]), label="batch reuse #1",
@@ -804,6 +809,7 @@ if Path("bad.txt").exists():
             'agcoord_vars=[$(env | grep \'^_*AGCOORD_\' || true)]"; '
             'test "$git_state" = masked && test -z "${HOST_FORGE_SECRET:-}"'
         )
+        _earn_batches_of_four(client, checkouts[1])
         hold_id, hold_release = _submit_hold(client, tmp_path, checkouts[1], "local-image-batch")
         run_ids = {
             pr: client.submit_land(
@@ -996,6 +1002,7 @@ with Path(sys.argv[1]).open("a", encoding="utf-8") as fh:
             gate_log,
         )
 
+        _earn_batches_of_four(client, checkouts[1])
         hold, release = _submit_hold(client, repo_dir, checkouts[1], "cancel-hook")
         r1 = client.submit_land(
             "github", 1, gate_cmd, checkout=str(checkouts[1]), label="land #1 keep",
@@ -1098,6 +1105,7 @@ if Path("reuse2.txt").exists():
             slice2_release,
         )
 
+        _earn_batches_of_four(client, checkouts[1])
         hold, release = _submit_hold(client, repo_dir, checkouts[1], "cancel-reuse")
         r1 = client.submit_land(
             "github", 1, gate_cmd, checkout=str(checkouts[1]), label="land #1 bad leader",
@@ -1334,6 +1342,7 @@ if len(log.read_text(encoding="utf-8").splitlines()) == int(sys.argv[3]) + 1:
             str(int(published_first)),
         )
 
+        _earn_batches_of_four(client, checkouts[1])
         hold, release = _submit_hold(client, repo_dir, checkouts[1], "non-verdict")
         runs = [
             client.submit_land(
