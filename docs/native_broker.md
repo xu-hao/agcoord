@@ -349,8 +349,10 @@ and are no longer exposed as client commands.
 
 Where a row may run is kept the same way, in the coordinator-private `run_placement_scopes`
 table: the transaction that accepts a row records the runtimes it may use and the capabilities
-it requires, and `snapshot` and `status` report that record as the row's
-[`allowed_runtimes` and `required_capabilities`](coordinator.md#durable-job-shape). A row
+it requires, `snapshot` and `status` report that record as the row's
+[`allowed_runtimes` and `required_capabilities`](coordinator.md#durable-job-shape), and land
+batch claiming (`claim-batch`) and gate reuse (`reuse-gate` and `batch-reuse-gate`) consult it
+once a started or completed row has dropped `environment_json`. A row
 without a record is a damaged spool (`broker-state-invalid`), never an unrestricted row: a
 starting owner records the rows an earlier release accepted before it serves, and clearing
 terminal history removes their records.

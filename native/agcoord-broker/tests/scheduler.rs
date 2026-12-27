@@ -22162,6 +22162,606 @@ exit 0
     assert_eq!(parse_candidates(&bwrap1_argv), vec!["on-bwrap-2"]);
 }
 
+#[test]
+fn local_image_bwrap_claim_batch_and_reuse_gate_survive_environment_scrubbing() {
+    let temporary = TestDirectory::new("local-image-bwrap-scrub");
+    let init_git_wt = |path: &Path| {
+        fs::create_dir_all(path).unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "AGCoord test"],
+            vec!["config", "user.email", "test@example.invalid"],
+            vec!["commit", "-q", "--allow-empty", "-m", "initial"],
+        ] {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let rev = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(rev.stdout).unwrap().trim().to_owned()
+    };
+
+    let wt_b1 = temporary.path().join("wt-b1");
+    let wt_b2 = temporary.path().join("wt-b2");
+    let wt_b3 = temporary.path().join("wt-b3");
+    let wt_p1 = temporary.path().join("wt-p1");
+    let h_b1 = init_git_wt(&wt_b1);
+    let h_b2 = init_git_wt(&wt_b2);
+    let h_b3 = init_git_wt(&wt_b3);
+    let h_p1 = init_git_wt(&wt_p1);
+
+    let fake_img_py = temporary.path().join("fake_img_py.sh");
+    write_fake_local_image_python(&fake_img_py);
+    let image_id = "ab".repeat(32);
+
+    let fixture_raw = temporary.path().join("quota-fs");
+    fs::create_dir(&fixture_raw).unwrap();
+    let fixture = fs::canonicalize(&fixture_raw).unwrap();
+    let state = fixture.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        state.join("config.json"),
+        json!({
+            "capacities": {"jobs": 1, "cpu": 1, "disk": 64 * 1024 * 1024, "disk_inodes": 512},
+            "bindings": {
+                "disk": {"kind": "storage", "unit": "bytes", "mode": "required", "backend": "project-quota"},
+                "disk_inodes": {"kind": "inodes", "unit": "inodes", "mode": "required", "backend": "project-quota"},
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(state.join("config.json"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    let rel_hold = temporary.path().join("rel-hold");
+    let rel_b1 = temporary.path().join("rel-b1");
+    let rel_b2 = temporary.path().join("rel-b2");
+    let rel_p1 = temporary.path().join("rel-p1");
+    let rel_b3 = temporary.path().join("rel-b3");
+    let _releases = ReleaseFiles(vec![
+        rel_hold.clone(),
+        rel_b1.clone(),
+        rel_b2.clone(),
+        rel_p1.clone(),
+        rel_b3.clone(),
+    ]);
+
+    let _broker = RunningBroker::start_with_options(
+        &state,
+        &[
+            ("jobs", 1),
+            ("cpu", 1),
+            ("disk", 64 * 1024 * 1024),
+            ("disk_inodes", 512),
+        ],
+        &[
+            "--project-quota-fixture",
+            fixture.to_str().unwrap(),
+            "--local-userns",
+            "available",
+            "--local-bwrap",
+            "available",
+            "--local-image-bwrap",
+            "available",
+        ],
+    );
+
+    let submit_img_full =
+        |run_id: &str, wt_id: &str, wt: &Path, head: &str, branch: &str, require_bwrap: bool| {
+            let mut args = vec![
+                "submit".to_owned(),
+                "--state-dir".to_owned(),
+                state_argument(&state).to_owned(),
+                "--run-id".to_owned(),
+                run_id.to_owned(),
+                "--kind".to_owned(),
+                "full".to_owned(),
+                "--label".to_owned(),
+                run_id.to_owned(),
+                "--repository-id".to_owned(),
+                "repo-bwrap-scrub".to_owned(),
+                "--repository".to_owned(),
+                "repo-bwrap-scrub".to_owned(),
+                "--worktree-id".to_owned(),
+                wt_id.to_owned(),
+                "--checkout".to_owned(),
+                wt.to_str().unwrap().to_owned(),
+                "--branch".to_owned(),
+                branch.to_owned(),
+                "--head".to_owned(),
+                head.to_owned(),
+                "--resource".to_owned(),
+                "jobs=1".to_owned(),
+                "--resource".to_owned(),
+                "cpu=1".to_owned(),
+                "--resource".to_owned(),
+                "disk=1048576".to_owned(),
+                "--resource".to_owned(),
+                "disk_inodes=64".to_owned(),
+                "--caller-pid".to_owned(),
+                std::process::id().to_string(),
+                "--local-image".to_owned(),
+                "--env".to_owned(),
+                format!("_AGCOORD_LOCAL_IMAGE_PYTHON={}", fake_img_py.display()),
+                "--env".to_owned(),
+                "_AGCOORD_GATE_ENVIRONMENT=[\"GATE_MODE\"]".to_owned(),
+                "--env".to_owned(),
+                "GATE_MODE=shared".to_owned(),
+            ];
+            if require_bwrap {
+                args.extend([
+                    "--env".to_owned(),
+                    "_AGCOORD_CAPABILITIES=[\"bwrap\"]".to_owned(),
+                ]);
+            }
+            args.extend(["--".to_owned(), "/bin/true".to_owned()]);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = run(&refs);
+            assert!(
+                out.status.success(),
+                "{run_id}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            wait_status(&state, run_id, "passed");
+        };
+
+    // Complete full runs so the live broker scrubs their `runs.environment_json` to `{}`:
+    // - wt-b1 has ONLY a plain full receipt -> bwrap land-bwrap-1 must refuse it.
+    // - wt-b2 has a plain full receipt followed by a bwrap full receipt -> bwrap follower land-bwrap-2 must reuse full-bwrap-b2.
+    // - wt-b3 has a bwrap full receipt -> solo bwrap land-bwrap-3 must reuse full-bwrap-b3.
+    // - wt-p1 has a plain full receipt followed by a newer bwrap full receipt -> plain land-plain-1 must skip full-bwrap-p1 and reuse full-plain-p1.
+    submit_img_full("full-plain-b1", "wt-b1", &wt_b1, &h_b1, "feat/b1", false);
+    submit_img_full("full-plain-b2", "wt-b2", &wt_b2, &h_b2, "feat/b2", false);
+    submit_img_full("full-bwrap-b2", "wt-b2", &wt_b2, &h_b2, "feat/b2", true);
+    submit_img_full("full-bwrap-b3", "wt-b3", &wt_b3, &h_b3, "feat/b3", true);
+    submit_img_full("full-plain-p1", "wt-p1", &wt_p1, &h_p1, "feat/p1", false);
+    submit_img_full("full-bwrap-p1", "wt-p1", &wt_p1, &h_p1, "feat/p1", true);
+
+    {
+        let db = rusqlite::Connection::open(state.join("queue.sqlite3")).unwrap();
+        for full_id in [
+            "full-plain-b1",
+            "full-plain-b2",
+            "full-bwrap-b2",
+            "full-bwrap-b3",
+            "full-plain-p1",
+            "full-bwrap-p1",
+        ] {
+            let env_json: String = db
+                .query_row(
+                    "SELECT environment_json FROM runs WHERE run_id = ?1",
+                    params![full_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(env_json, "{}", "{full_id} must be scrubbed on completion");
+        }
+    }
+
+    record_passed_lands(&state, "full-plain-b1", "repo-bwrap-scrub", 3);
+
+    // Hold the single slot so lands queue together and screen/claim deterministically.
+    let hold_entered = temporary.path().join("hold-entered");
+    let hold_out = run(&[
+        "submit",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "hold-scrub",
+        "--kind",
+        "check",
+        "--label",
+        "hold",
+        "--repository-id",
+        "repo-other",
+        "--repository",
+        "repo-other",
+        "--worktree-id",
+        "wt-other",
+        "--checkout",
+        wt_p1.to_str().unwrap(),
+        "--branch",
+        "main",
+        "--head",
+        &h_p1,
+        "--resource",
+        "jobs=1",
+        "--resource",
+        "cpu=1",
+        "--resource",
+        "disk=1048576",
+        "--resource",
+        "disk_inodes=64",
+        "--caller-pid",
+        &std::process::id().to_string(),
+        "--",
+        "/bin/sh",
+        "-c",
+        &format!(
+            ": > '{}' && while [ ! -e '{}' ]; do sleep 0.02; done",
+            hold_entered.display(),
+            rel_hold.display()
+        ),
+    ]);
+    assert!(hold_out.status.success());
+    wait_for_path_while_live(&state, "hold-scrub", &hold_entered);
+
+    let land_py = temporary.path().join("blocking_land_worker.sh");
+    fs::write(
+        &land_py,
+        format!(
+            r#"#!/bin/sh
+set -eu
+argv_out="$1"
+entered="$2"
+release="$3"
+shift 3
+run_id=""
+prev=""
+for a in "$@"; do
+    printf '%s\n' "$a" >> "$argv_out"
+    if [ "$prev" = "--run-id" ]; then
+        run_id="$a"
+    fi
+    prev="$a"
+done
+: > "$entered"
+while [ ! -e "$release" ]; do
+    sleep 0.02
+done
+token=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+'{broker}' report \
+    --state-dir "$AGCOORD_STATE_DIR" \
+    --run-id "$run_id" \
+    --worker-pid $$ \
+    --worker-start-token "$token" \
+    --exit-status 0 >/dev/null
+exit 0
+"#,
+            broker = BROKER,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&land_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+    #[allow(clippy::too_many_arguments)]
+    let submit_blocking_land = |run_id: &str,
+                                wt_id: &str,
+                                wt: &Path,
+                                head: &str,
+                                branch: &str,
+                                pr: &str,
+                                require_bwrap: bool,
+                                argv_out: &Path,
+                                entered: &Path,
+                                release: &Path| {
+        let wrapper = temporary.path().join(format!("wrap-{run_id}.sh"));
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexec '{}' '{}' '{}' '{}' \"$@\"\n",
+                land_py.display(),
+                argv_out.display(),
+                entered.display(),
+                release.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut args = vec![
+            "submit".to_owned(),
+            "--state-dir".to_owned(),
+            state_argument(&state).to_owned(),
+            "--run-id".to_owned(),
+            run_id.to_owned(),
+            "--kind".to_owned(),
+            "land".to_owned(),
+            "--label".to_owned(),
+            run_id.to_owned(),
+            "--repository-id".to_owned(),
+            "repo-bwrap-scrub".to_owned(),
+            "--repository".to_owned(),
+            "repo-bwrap-scrub".to_owned(),
+            "--worktree-id".to_owned(),
+            wt_id.to_owned(),
+            "--checkout".to_owned(),
+            wt.to_str().unwrap().to_owned(),
+            "--branch".to_owned(),
+            branch.to_owned(),
+            "--head".to_owned(),
+            head.to_owned(),
+            "--resource".to_owned(),
+            "jobs=1".to_owned(),
+            "--resource".to_owned(),
+            "cpu=1".to_owned(),
+            "--resource".to_owned(),
+            "disk=1048576".to_owned(),
+            "--resource".to_owned(),
+            "disk_inodes=64".to_owned(),
+            "--caller-pid".to_owned(),
+            std::process::id().to_string(),
+            "--publication-adapter".to_owned(),
+            "github".to_owned(),
+            "--publication-request-json".to_owned(),
+            pr.to_owned(),
+            "--local-image".to_owned(),
+            "--env".to_owned(),
+            format!("_AGCOORD_LOCAL_IMAGE_PYTHON={}", fake_img_py.display()),
+            "--env".to_owned(),
+            format!("_AGCOORD_LAND_PYTHON={}", wrapper.display()),
+            "--env".to_owned(),
+            "_AGCOORD_GATE_ENVIRONMENT=[\"GATE_MODE\"]".to_owned(),
+            "--env".to_owned(),
+            "GATE_MODE=shared".to_owned(),
+            "--env".to_owned(),
+            "_AGCOORD_LAND_REUSE_FULL=1".to_owned(),
+        ];
+        if require_bwrap {
+            args.extend([
+                "--env".to_owned(),
+                "_AGCOORD_CAPABILITIES=[\"bwrap\"]".to_owned(),
+            ]);
+        }
+        args.extend(["--".to_owned(), "/bin/true".to_owned()]);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run(&refs);
+        assert!(
+            out.status.success(),
+            "{run_id}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let b1_argv = temporary.path().join("b1.argv");
+    let b2_argv = temporary.path().join("b2.argv");
+    let p1_argv = temporary.path().join("p1.argv");
+    let b3_argv = temporary.path().join("b3.argv");
+    let b1_entered = temporary.path().join("b1.entered");
+    let b2_entered = temporary.path().join("b2.entered");
+    let p1_entered = temporary.path().join("p1.entered");
+    let b3_entered = temporary.path().join("b3.entered");
+
+    submit_blocking_land(
+        "land-bwrap-1",
+        "wt-b1",
+        &wt_b1,
+        &h_b1,
+        "feat/b1",
+        "1",
+        true,
+        &b1_argv,
+        &b1_entered,
+        &rel_b1,
+    );
+    submit_blocking_land(
+        "land-bwrap-2",
+        "wt-b2",
+        &wt_b2,
+        &h_b2,
+        "feat/b2",
+        "2",
+        true,
+        &b2_argv,
+        &b2_entered,
+        &rel_b2,
+    );
+    submit_blocking_land(
+        "land-plain-1",
+        "wt-p1",
+        &wt_p1,
+        &h_p1,
+        "feat/p1",
+        "3",
+        false,
+        &p1_argv,
+        &p1_entered,
+        &rel_p1,
+    );
+
+    fs::write(&rel_hold, b"").unwrap();
+    wait_status(&state, "hold-scrub", "passed");
+    wait_for_path_while_live(&state, "land-bwrap-1", &b1_entered);
+
+    let worker_identity = |run_id: &str| -> (String, String, String, String) {
+        let row = status(&state, run_id);
+        let checkout_str = row["checkout"].as_str().unwrap().to_owned();
+        let head_str = row["head_sha"].as_str().unwrap().to_owned();
+        let db = rusqlite::Connection::open(state.join("queue.sqlite3")).unwrap();
+        let (pid, token, env_json): (i64, String, String) = db
+            .query_row(
+                "SELECT worker_pid, worker_start_token, environment_json FROM runs WHERE run_id = ?1",
+                params![run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(env_json, "{}", "{run_id} must be scrubbed once running");
+        (pid.to_string(), token, checkout_str, head_str)
+    };
+
+    let (b1_pid, b1_tok, b1_checkout, b1_head) = worker_identity("land-bwrap-1");
+
+    // 1. After leader start scrubs `runs.environment_json = '{}'`, `claim-batch` MUST still
+    //    claim compatible `bwrap` follower `land-bwrap-2` and reject non-`bwrap` `land-plain-1`.
+    let claimed = json_output(&[
+        "claim-batch",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-bwrap-1",
+        "--worker-pid",
+        &b1_pid,
+        "--worker-start-token",
+        &b1_tok,
+        "--checkout",
+        &b1_checkout,
+        "--head",
+        &b1_head,
+        "--target-branch",
+        "main",
+        "--members-json",
+        r#"["land-bwrap-2","land-plain-1"]"#,
+    ]);
+    let claimed_ids: Vec<&str> = claimed["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(claimed_ids, vec!["land-bwrap-1", "land-bwrap-2"]);
+    assert_eq!(claimed["members"][0]["environment_options"], Value::Null);
+    assert_eq!(
+        claimed["members"][1]["environment_options"]["reuse_full"],
+        json!(true)
+    );
+    assert_eq!(
+        status(&state, "land-plain-1")["not_batched"],
+        json!("execution mode differs (local-image bwrap)")
+    );
+
+    // 2. `reuse-gate` on `land-bwrap-1` MUST refuse `full-plain-b1` (non-bwrap),
+    //    and `batch-reuse-gate` on `land-bwrap-2` MUST reuse `full-bwrap-b2` (bwrap).
+    let b1_reuse = json_output(&[
+        "reuse-gate",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-bwrap-1",
+        "--worker-pid",
+        &b1_pid,
+        "--worker-start-token",
+        &b1_tok,
+        "--checkout",
+        &b1_checkout,
+        "--head",
+        &b1_head,
+        "--image-id",
+        &image_id,
+    ]);
+    assert_eq!(b1_reuse["reused"], json!(false), "{b1_reuse}");
+
+    let b2_reuse = json_output(&[
+        "batch-reuse-gate",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-bwrap-1",
+        "--worker-pid",
+        &b1_pid,
+        "--worker-start-token",
+        &b1_tok,
+        "--checkout",
+        &b1_checkout,
+        "--head",
+        &b1_head,
+        "--member-run-id",
+        "land-bwrap-2",
+        "--image-id",
+        &image_id,
+    ]);
+    assert_eq!(b2_reuse["reused"], json!(true), "{b2_reuse}");
+    assert_eq!(b2_reuse["run_id"], json!("full-bwrap-b2"));
+
+    // Finish follower `land-bwrap-2` and release leader `land-bwrap-1`.
+    let _ = json_output(&[
+        "batch-finish",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-bwrap-1",
+        "--worker-pid",
+        &b1_pid,
+        "--worker-start-token",
+        &b1_tok,
+        "--checkout",
+        &b1_checkout,
+        "--head",
+        &b1_head,
+        "--member-run-id",
+        "land-bwrap-2",
+        "--exit-status",
+        "0",
+    ]);
+    fs::write(&rel_b1, b"").unwrap();
+    wait_status(&state, "land-bwrap-1", "passed");
+    wait_status(&state, "land-bwrap-2", "passed");
+
+    // 3. Now `land-plain-1` starts: `reuse-gate` MUST skip newer `full-bwrap-p1` and reuse `full-plain-p1`.
+    wait_for_path_while_live(&state, "land-plain-1", &p1_entered);
+    let (p1_pid, p1_tok, p1_checkout, p1_head) = worker_identity("land-plain-1");
+    let p1_reuse = json_output(&[
+        "reuse-gate",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-plain-1",
+        "--worker-pid",
+        &p1_pid,
+        "--worker-start-token",
+        &p1_tok,
+        "--checkout",
+        &p1_checkout,
+        "--head",
+        &p1_head,
+        "--image-id",
+        &image_id,
+    ]);
+    assert_eq!(p1_reuse["reused"], json!(true), "{p1_reuse}");
+    assert_eq!(p1_reuse["run_id"], json!("full-plain-p1"));
+    fs::write(&rel_p1, b"").unwrap();
+    wait_status(&state, "land-plain-1", "passed");
+
+    // 4. Solo `bwrap` land `land-bwrap-3` reuses completed `bwrap` `full-bwrap-b3` after both are scrubbed.
+    submit_blocking_land(
+        "land-bwrap-3",
+        "wt-b3",
+        &wt_b3,
+        &h_b3,
+        "feat/b3",
+        "4",
+        true,
+        &b3_argv,
+        &b3_entered,
+        &rel_b3,
+    );
+    wait_for_path_while_live(&state, "land-bwrap-3", &b3_entered);
+    let (b3_pid, b3_tok, b3_checkout, b3_head) = worker_identity("land-bwrap-3");
+    let b3_reuse = json_output(&[
+        "reuse-gate",
+        "--state-dir",
+        state_argument(&state),
+        "--run-id",
+        "land-bwrap-3",
+        "--worker-pid",
+        &b3_pid,
+        "--worker-start-token",
+        &b3_tok,
+        "--checkout",
+        &b3_checkout,
+        "--head",
+        &b3_head,
+        "--image-id",
+        &image_id,
+    ]);
+    assert_eq!(b3_reuse["reused"], json!(true), "{b3_reuse}");
+    assert_eq!(b3_reuse["run_id"], json!("full-bwrap-b3"));
+    fs::write(&rel_b3, b"").unwrap();
+    wait_status(&state, "land-bwrap-3", "passed");
+}
+
 fn promote(state: &Path, run_id: &str) -> Value {
     json_output(&[
         "promote",
