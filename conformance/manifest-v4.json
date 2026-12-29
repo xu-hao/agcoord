@@ -188,6 +188,16 @@
       }
     },
     {
+      "id": "publication.batch-screening-outcomes",
+      "domain": "publication",
+      "description": "The broker names the screening outcomes it can record, so a batch leader reports no other; each becomes the reason why the queued request was not batched, an unknown outcome refuses the whole claim with nothing recorded, and a request that was kept out stays queued.",
+      "tests": {
+        "rust_native": [
+          "scheduler::a_batch_leader_learns_which_screening_outcomes_it_may_report"
+        ]
+      }
+    },
+    {
       "id": "tui.real-snapshot-refresh",
       "domain": "tui",
       "description": "The real Textual application renders public queue identity and refreshes a live native snapshot.",

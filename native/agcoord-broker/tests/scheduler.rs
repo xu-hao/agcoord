@@ -2,7 +2,7 @@ mod support;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -24876,6 +24876,104 @@ fn a_publishing_land_is_never_stopped_but_a_later_batch_gate_is() {
     assert_eq!(gated["failure_reason"], "runtime-exceeded");
     assert_eq!(gated["exit_status"], 124);
     assert!(broker.terminate().success());
+}
+
+#[test]
+fn a_batch_leader_learns_which_screening_outcomes_it_may_report() {
+    let temporary = TestDirectory::new("batch-screening-outcomes");
+    let state = temporary.path().join("state");
+    let held = temporary.path().join("held");
+    let hold = temporary.path().join("hold");
+    let entered = temporary.path().join("leader-entered");
+    let never = temporary.path().join("never-released");
+    let _releases = ReleaseFiles(vec![hold.clone(), never.clone()]);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    earn_batches_of_four(&state, temporary.path(), "repo-a");
+    let submit = |run_id: &str, kind: &str, command: Vec<String>| {
+        submit_limited_ok(
+            &state,
+            &LimitedJob {
+                run_id,
+                kind,
+                repository: "repo-a",
+                worktree: &temporary.path().join(run_id),
+                branch: run_id,
+                command,
+                resources: &[],
+                max_runtime: None,
+            },
+        );
+    };
+    // A leader is offered only what already waits when it starts.
+    submit("check-hold", "check", blocking_command(&held, &hold, None));
+    wait_for(|| held.exists());
+    let gate = blocking_command(&entered, &never, None);
+    submit("land-1", "land", gate.clone());
+    submit("land-2", "land", touch_command(&held));
+    let reports = [
+        ("land-2", "excluded", "gate command differs"),
+        ("land-3", "readiness", "merge or readiness screening failed"),
+        ("land-4", "size", "batch size reached"),
+        ("land-5", "refused", "fast check refused this combination"),
+        ("land-6", "leader-refused", "fast check refused the leader"),
+        ("land-7", "no-verdict", "fast check gave no verdict"),
+    ];
+    for (land, _, _) in &reports[1..] {
+        submit(land, "land", gate.clone());
+    }
+    fs::write(&hold, "go").unwrap();
+    wait_for(|| entered.exists());
+
+    let leader = BatchLeader::new(&state, "land-1");
+    let ask = |operation: &str, options: &[&str]| {
+        let mut command = Command::new(BROKER);
+        command.arg(operation).args(&leader.arguments).args(options);
+        output_within_hang_guard(&mut command)
+    };
+    let offer: Value = serde_json::from_slice(&ask("batch-status", &[]).stdout).unwrap();
+    assert_eq!(
+        offer["screened_outcomes"],
+        json!(reports.map(|(_, outcome, _)| outcome))
+    );
+
+    // An outcome that the broker never named is refused, and with it the whole report.
+    let unknown = ask(
+        "claim-batch",
+        &[
+            "--members-json",
+            "[]",
+            "--target-branch",
+            "main",
+            "--screened-json",
+            r#"{"land-3": "size", "land-4": "disliked"}"#,
+        ],
+    );
+    assert_eq!(unknown.status.code(), Some(2));
+    let refusal: Value = serde_json::from_slice(&unknown.stderr).unwrap();
+    assert_eq!(refusal["code"], "broker-command-invalid", "{refusal}");
+    assert!(status(&state, "land-3")["not_batched"].is_null());
+
+    let screened: BTreeMap<_, _> = reports
+        .iter()
+        .map(|(land, outcome, _)| (land, outcome))
+        .collect();
+    leader.call(
+        "claim-batch",
+        &[
+            "--members-json",
+            "[]",
+            "--target-branch",
+            "main",
+            "--screened-json",
+            &json!(screened).to_string(),
+        ],
+    );
+    for (land, outcome, reason) in reports {
+        let row = status(&state, land);
+        assert_eq!(row["not_batched"], reason, "{outcome}");
+        assert_eq!(row["status"], "queued", "{outcome}");
+    }
+    assert!(broker.is_running());
 }
 
 #[test]

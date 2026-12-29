@@ -224,6 +224,72 @@ active. [Child CPU leases](coordinator.md#child-cpu-leases-for-parallel-tools) d
 fairness, timeout, and process-identity rules. A remote container cannot call the local
 broker: for overflow, size parallel tools explicitly within the remote claim instead.
 
+## Keep bad combinations out of a batch
+
+AGCoord lands several waiting pull requests with [one gate](coordinator.md#batching-and-bisecting-queued-lands).
+Some of them may be fine alone and wrong together. If a fast script can tell, declare it, and
+the land that leads the batch runs it before it adds anyone. A request that does not fit stays in
+the queue, and the next one is tried in its place.
+
+Add `.agcoord/batch-screen.json`:
+
+```json
+{
+  "command": ["python3", "-I", "-B", "scripts/check_batch.py"],
+  "max_runtime": 60
+}
+```
+
+This example refuses a batch that would add two migrations with the same number:
+
+```python
+"""Refuse a batch that adds two migrations with one number."""
+
+from collections import Counter
+import os
+from pathlib import Path
+import sys
+import traceback
+
+
+def migrations(root: str) -> set[str]:
+    return {path.name for path in Path(os.environ[root], "migrations").glob("*.sql")}
+
+
+def main() -> int:
+    candidate = migrations("AGCOORD_BATCH_SCREEN_CANDIDATE_ROOT")
+    added = candidate - migrations("AGCOORD_BATCH_SCREEN_TARGET_ROOT")
+    numbers = Counter(name.partition("_")[0] for name in added)
+    repeated = sorted(number for number, count in numbers.items() if count > 1)
+    print("migration numbers added twice:", ", ".join(repeated) or "none")
+    return 1 if repeated else 0
+
+
+try:
+    status = main()
+except Exception:
+    # Python itself would exit with 1, which means "refused".
+    traceback.print_exc()
+    status = 2
+sys.exit(status)
+```
+
+Exit status `0` accepts the combination and `1` refuses it. Anything else means that the check
+could not decide, and then nobody more is added. The script runs from the target branch and only
+reads the candidate. Never import or run a file from there: it has not passed any gate yet.
+
+Validate the declaration with `agc repo-config`. Both files take effect once they are on the
+target branch. The [contract](coordinator.md#fast-check-before-a-claim) lists everything the
+script receives, and the [report](batch_screening.md#3-when-the-check-pays) helps to judge
+whether a check is worth its time.
+
+| | Fast check | [`host_preflight_command`](coordinator.md#host-side-land-preflight-hook) | Gate |
+| --- | --- | --- | --- |
+| Runs | Before a batch is claimed | Before every gate, on the exact tree | After the preflight |
+| A refusal | Leaves one request out of this batch | Fails the land, or splits the batch | Fails the land, or splits the batch |
+| Code comes from | The target branch | The merged tree | The merged tree |
+| Good for | Rules about combinations | Pull-request metadata, Git state | Everything else |
+
 ## 3. Connect coding agents
 
 Install the [native skill](skills.md), then add the [persistent agent trigger](agents.md)

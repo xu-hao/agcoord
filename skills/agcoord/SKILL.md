@@ -30,4 +30,5 @@ submitter (or `environment = []` if none are needed; native gates leave `PATH` t
 declaration on a native gate the whole submitter environment is compared, so different shells or
 worktrees prevent batching. Read `Not batched` in `agc show <id>` or the TUI detail while a
 land waits alone. The JSON field `not_batched` gives the latest reason and names differing
-variables.
+variables. A `fast check` reason comes from the repository's own check of combinations: the land
+keeps its place and gets its own gate later, so neither cancel nor resubmit it.

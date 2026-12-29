@@ -40,6 +40,8 @@ Canonical contracts, schemas, and architecture. Guides link here for exact rules
 - [Adaptive land batching](adaptive_land_batching.md) — group-testing objective, golden-ratio
   doubling curve, recency-weighted Laplace failure-rate estimator, worked scenarios, and model
   limits.
+- [Screening batch additions](batch_screening.md) — how a repository's fast check keeps bad
+  combinations out of a batch, when it pays, whom it trusts, worked scenarios, and limits.
 - [Constrained-placement CSP](placement_csp.md) — unified quota-bucket and execution-shape
   formulation, Filter/Score selection, discrete vs. continuous packing, worked scenarios, and
   model limits.
@@ -91,6 +93,7 @@ troubleshooting
 
 coordinator
 adaptive_land_batching
+batch_screening
 placement_csp
 reference
 native_broker

@@ -12,6 +12,22 @@ pub const SIZE: &str = "batch size reached";
 pub const READINESS: &str = "merge or readiness screening failed";
 pub const RESOURCES: &str = "resource envelope differs";
 
+/// Every outcome a leader may report, and the reason it records. An excluded request keeps
+/// the reason that the broker staged for it.
+const OUTCOMES: [(&str, Option<&str>); 6] = [
+    ("excluded", None),
+    ("readiness", Some(READINESS)),
+    ("size", Some(SIZE)),
+    ("refused", Some("fast check refused this combination")),
+    ("leader-refused", Some("fast check refused the leader")),
+    ("no-verdict", Some("fast check gave no verdict")),
+];
+
+/// Tells a leader which outcomes this broker records, so that a newer client can fall back.
+pub fn outcomes() -> Vec<&'static str> {
+    OUTCOMES.iter().map(|(name, _)| *name).collect()
+}
+
 // The path captured at admission is host configuration, never a submitter's PATH.
 // A surviving worker keeps that path even if the next broker starts with another.
 const SCHEMA: &str = "
@@ -209,19 +225,21 @@ pub fn environment_difference(
 }
 
 pub fn parse_screened(raw: &str) -> Result<BTreeMap<String, Option<&'static str>>> {
-    let invalid =
-        || AppError::usage("--screened-json must map run IDs to excluded, readiness or size");
-    let outcomes: BTreeMap<String, String> = serde_json::from_str(raw).map_err(|_| invalid())?;
-    outcomes
+    let invalid = || {
+        AppError::usage(format!(
+            "--screened-json must map run IDs to one of {}",
+            outcomes().join(", ")
+        ))
+    };
+    let screened: BTreeMap<String, String> = serde_json::from_str(raw).map_err(|_| invalid())?;
+    screened
         .into_iter()
         .map(|(id, outcome)| {
-            let reason = match outcome.as_str() {
-                "excluded" => None,
-                "readiness" => Some(READINESS),
-                "size" => Some(SIZE),
-                _ => return Err(invalid()),
-            };
-            Ok((id, reason))
+            OUTCOMES
+                .iter()
+                .find(|(name, _)| *name == outcome)
+                .map(|(_, reason)| (id, *reason))
+                .ok_or_else(invalid)
         })
         .collect()
 }

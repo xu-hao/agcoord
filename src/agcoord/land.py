@@ -15,6 +15,7 @@ import sys
 import tempfile
 from typing import Callable, Mapping, Sequence, TextIO
 
+from .batch_screen import Request, ScreeningRound
 from .merge import (
     EXIT_AVOIDED,
     EXIT_HEAD_CHANGED,
@@ -477,6 +478,11 @@ def _largest_power_of_two_lt(value: int) -> int:
     if value <= 2:
         return 1
     return _largest_power_of_two_le(value - 1)
+
+
+def _can_enlarge_claim(total: int, waiting: int, limit: int) -> bool:
+    """Whether ``waiting`` more requests could lift the power-of-two claim above ``total``."""
+    return _largest_power_of_two_le(min(total + waiting, limit)) > total
 
 
 BATCH_ATTRIBUTION_FILE_ENV = "AGCOORD_BATCH_ATTRIBUTION_FILE"
@@ -2153,8 +2159,19 @@ def _execute_batch_if_applicable(
         claim([])
         return None
 
-    selected_ids: list[str] = []
-    for entry in raw_candidates:
+    # The target branch, never a queued request, says whether and how merges are screened.
+    screening: ScreeningRound | None = ScreeningRound(
+        checkout=checkout_path,
+        target_branch=target_branch,
+        target_sha=t0_sha,
+        leader=Request(args.run_id, request, args.branch, args.head_sha.lower()),
+        environment=host_preflight_environment,
+        out=sys.stdout,
+    )
+    if not screening.open():
+        screening = None
+    selected: list[Request] = []
+    for index, entry in enumerate(raw_candidates):
         cand_run_id = entry["run_id"]
         try:
             cand_pr_num = int(entry["publication_request"])
@@ -2199,17 +2216,37 @@ def _execute_batch_if_applicable(
         merged_tip = _merge_in_object_store(checkout_path, acc_tip, cand_head)
         if merged_tip is None:
             continue
-        if len(selected_ids) >= max_batch_size - 1:
+        if len(selected) >= max_batch_size - 1 or (
+            screening is not None
+            and screening.closed is None
+            and not _can_enlarge_claim(
+                1 + len(selected), len(raw_candidates) - index, max_batch_size
+            )
+        ):
             screened[cand_run_id] = "size"
             continue
+        addition = Request(cand_run_id, cand_pr_num, cand_branch, cand_head.lower())
+        if screening is not None:
+            outcome = screening.admit(addition, base_sha=acc_tip, tip=merged_tip)
+            if outcome is not None:
+                # An older broker can record only its general readiness reason.
+                if outcome in status.get("screened_outcomes", ()):
+                    screened[cand_run_id] = outcome
+                continue
         acc_tip = merged_tip
         del screened[cand_run_id]
-        selected_ids.append(cand_run_id)
+        selected.append(addition)
 
-    target_total = _largest_power_of_two_le(min(1 + len(selected_ids), max_batch_size))
-    for run_id in selected_ids[target_total - 1:]:
-        screened[run_id] = "size"
-    claimed = claim(selected_ids[: target_total - 1])
+    if screening is not None:
+        unmoved = screening.unmoved_followers()
+        for item in selected[len(unmoved):]:
+            screened[item.run_id] = "readiness"
+        selected = unmoved
+
+    target_total = _largest_power_of_two_le(min(1 + len(selected), max_batch_size))
+    for item in selected[target_total - 1:]:
+        screened[item.run_id] = "size"
+    claimed = claim([item.run_id for item in selected[: target_total - 1]])
     if len(claimed) <= 1:
         return None
 
