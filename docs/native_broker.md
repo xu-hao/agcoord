@@ -509,7 +509,9 @@ each rather than mutating live processes:
   authenticates with its admitted run ID, worker PID and start token, persists active membership in
   `land_batch_members` plus durable batch and slice/bisect history in `land_batches`,
   `land_batch_entries`, and `land_batch_steps`, and reconciles any un-finalized followers and open
-  steps on leader exit.
+  steps on leader exit. `batch-status` lists in `screened_outcomes` which results of the leader's
+  screening this broker can record, and the leader reports no other. A `claim-batch` with an
+  unknown one is refused whole (`broker-command-invalid`), before it records or claims anything.
 
 Every mutation is committed before success is returned. The broker independently validates the
 complete row before acting. Client code never performs admission, attaches resources, releases

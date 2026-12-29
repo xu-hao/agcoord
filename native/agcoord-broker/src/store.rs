@@ -8516,6 +8516,7 @@ pub fn batch_status(paths: &Paths, request: &BatchStatusRequest) -> Result<Value
         "leader_run_id": leader.run_id,
         "cancel_requested": leader.cancel_requested,
         "excluded": batch_wait::exclusions(&connection, &leader.run_id)?,
+        "screened_outcomes": batch_wait::outcomes(),
         "members": members,
     }))
 }

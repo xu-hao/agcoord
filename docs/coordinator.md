@@ -2936,13 +2936,16 @@ agc repo-config [--checkout PATH] [--state-dir PATH] [--json]
 
 `--json` prints `root`, `source` (`null` when the repository declares nothing), and the
 normalized `gate` and `run` sections, with every byte string converted to an integer and every
-scalar default expanded to a rule. The command checks the tmpfs policy of the defaults that
-would apply in each section. It treats a required resource without a default as caller-supplied
-and checks its size when a value is available. Offline validation uses the managed host names
-`tmpfs`, `tmpfs_inodes`, and `memory`. Pass `--state-dir` to validate against the bindings in
-an existing operator configuration, including custom resource names. Submission always uses
-the live broker's bindings. When a merged claim violates the tmpfs policy, the CLI identifies
-each contributing repository default with its value, section, and source file.
+scalar default expanded to a rule. `batch_screen` holds the `command` and `max_runtime` of the
+checkout's [fast check](#fast-check-before-a-claim), or `null` when it declares none.
+
+The command checks the tmpfs policy of the defaults that would apply in each section. It treats
+a required resource without a default as caller-supplied and checks its size when a value is
+available. Offline validation uses the managed host names `tmpfs`, `tmpfs_inodes`, and
+`memory`. Pass `--state-dir` to validate against the bindings in an existing operator
+configuration, including custom resource names. Submission always uses the live broker's
+bindings. When a merged claim violates the tmpfs policy, the CLI identifies each contributing
+repository default with its value, section, and source file.
 
 A file that cannot be used is refused with exit status 2 and the code `repo-config-invalid`
 before anything is queued: malformed TOML, text that is not UTF-8, an unreadable path
@@ -2950,7 +2953,8 @@ before anything is queued: malformed TOML, text that is not UTF-8, an unreadable
 includes a malformed `pyproject.toml` when there is no `agcoord.toml`, because `agc` cannot
 tell whether it declares `[tool.agcoord]`. A submission whose merged claims break a rule is
 refused the same way with `repo-config-resource-refused`; the message names the resource, the
-section, and the file.
+section, and the file. `agc repo-config` refuses an unusable `.agcoord/batch-screen.json` with
+the same code, but a submission never reads that file.
 
 ### Declared gate environment
 
@@ -3462,7 +3466,9 @@ largest power of two $\le \min(Q, B)$ (leaving trailing requests queued for the 
    and synthetic commits in the object store, without changing `HEAD`, the index, or worktree.
    Candidates failing readiness (`pr-not-ready`), changed-head (`head-changed`),
    disabled target-sync (`stale-main`), avoided-commit, or mergeability screening stay queued;
-   later compatible requests can fill their places. The leader claims a power-of-two batch
+   later compatible requests can fill their places. If the target branch declares a
+   [fast check](#fast-check-before-a-claim), the leader and then each remaining candidate must
+   also pass it on the accumulated merge. The leader claims a power-of-two batch
    $\le B$ from the screened requests, checks out the current target, and sequentially runs
    `git merge --no-ff` in the gate tree.
    If target movement after claiming or a later slice re-merge introduces a conflict, the
@@ -3592,6 +3598,9 @@ which describes what currently prevents admission.
 | `resource envelope differs` | Check that the leader covers the claims, resource contracts and runtime requirements. |
 | `merge or readiness screening failed` | Check the request's state, head, mergeability, target synchronization, avoided commits and queue conflicts. |
 | `batch size reached` | The current limit or power-of-two rounding left this request for the next batch. |
+| `fast check refused this combination` | The target branch's [fast check](#fast-check-before-a-claim) refused this request on top of those accepted before it. It says nothing about the request alone. The leader's log names them and holds the check's output. |
+| `fast check refused the leader` | The check refused the leader's own merge, so the leader landed alone. Your request was not checked. |
+| `fast check gave no verdict` | The check could not run, took too long, or ended with an unexpected status, so nobody more was added. Read the leader's log for the cause. |
 
 A claimed follower's own submitted environment is kept in the owner-only spool only while it
 may be requeued unchanged: until it is published, fails, or is cancelled, or its leader ends.
@@ -3623,6 +3632,152 @@ host-preflight failures (`host-preflight-failed`),
 merge-conflict drops, `--reuse-full` substitutions, stale-target or changed-head handbacks,
 publication failures, and cancellations.
 
+### Fast check before a claim
+
+Requests that are fine one by one can be wrong together: two add a migration with the same
+number, or several together exceed a size limit. A repository can give the leader a fast check
+to run on each tentative merge, so that such a combination is never claimed and never costs a
+full gate. [Screening batch additions](batch_screening.md) explains when that pays and works
+through examples; the [repository guide](repository.md#keep-bad-combinations-out-of-a-batch) has
+a complete one to copy.
+
+The check is off until the **target branch** contains `.agcoord/batch-screen.json`:
+
+```json
+{
+  "command": ["python3", "-I", "-B", "scripts/check_batch.py"],
+  "max_runtime": 60
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `command` | Required. The program and its arguments, as a list of strings. No shell interprets it. |
+| `max_runtime` | How many seconds one run of the command may take, a whole number from `1` to `300`. Default `60`. |
+
+The leader reads this file, and everything the command uses, from the target commit it merges
+onto. A pull request that adds or changes any of it has no effect until it has landed.
+`agc repo-config` validates the copy in a checkout.
+
+The file is separate from `agcoord.toml` because an `agc` refuses keys that it does not know. An
+older `agc` ignores this file, so a repository can add it at any time. A land submitted with an
+older `agc` then batches without the check.
+
+**What is checked.** Nothing, while no other request could join. Otherwise the leader first
+runs the command on its own merge with the target. It then goes through the candidates that
+passed every other test, in queue order, and runs the command on the merge of each with all
+those accepted before it.
+
+| The command ends with | For a candidate | For the leader itself |
+| --- | --- | --- |
+| Exit status `0` | It joins, and the next candidate is merged on top of it | The first candidate is checked |
+| Exit status `1`, a refusal | It is left out, and the next candidate is tried in its place | Nobody is added, and the leader lands alone |
+| Anything else: another status, a signal, `max_runtime`, or a command that cannot start | It is left out and nobody more is tried. Those accepted before it can still be claimed | Nobody is added, and the leader lands alone |
+
+For example, the capacity is four and the lands A to E wait. A and A+B pass, A+B+C is refused,
+A+B+D and A+B+D+E pass. The leader claims B, D and E, and C stays queued.
+
+A refusal concerns a combination, not a request. The request keeps its place in the queue, is
+refused at most once for each land that starts ahead of it, and then leads a land of its own.
+A refusal never fails a land: a leader that is refused still gets its full gate. A request also
+stays out unchecked, as `batch size reached`, when too few are left to reach the next power of
+two.
+
+A declaration that cannot be read or is not valid counts as a check without a verdict: the
+lands go alone until the target branch holds a valid one or none.
+
+Before claiming, the leader asks the remote once more for the target and every accepted branch.
+It claims only the requests ahead of the first branch that moved, and nobody if the target or
+its own branch did. Everything after the claim works as it does without the check. The
+[host preflight](#host-side-land-preflight-hook) and the full gate judge every slice that is
+really gated, including one that was rebuilt on a moved target. The fast check replaces neither.
+
+#### What the command receives
+
+It starts at the top of the target checkout, with an empty standard input. Its output goes to
+the leader's log. It gets these variables and no others:
+
+| Variable | Value |
+| --- | --- |
+| `AGCOORD_BATCH_SCREEN_TARGET_ROOT` | The checkout of the target commit, which is also the working directory |
+| `AGCOORD_BATCH_SCREEN_CANDIDATE_ROOT` | The checkout of the tentative merge |
+| `AGCOORD_BATCH_SCREEN_FILE` | The JSON file described below |
+| `TMPDIR`, `TMP`, `TEMP` | An empty directory for temporary files |
+| `AGCOORD_RUN_ID`, `AGCOORD_RUN_KIND`, `AGCOORD_STATE_DIR` | Those of the leader. A nested `agc` submission is refused, as in every job |
+| `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TZ`, `LC_*` | Those of the leader's submitter. Empty and relative `PATH` entries are removed |
+| `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`, `GIT_ATTR_NOSYSTEM`, `GIT_TERMINAL_PROMPT` | Fixed values that keep user and system settings out of Git |
+
+```json
+{
+  "format": "agcoord-batch-screen-v1",
+  "target_branch": "main",
+  "target_sha": "<commit of the target checkout>",
+  "base_sha": "<merge accepted before this one>",
+  "head_sha": "<commit of the candidate checkout>",
+  "addition": {
+    "run_id": "land-1a2b3c4d5e6f",
+    "publication_request": 124,
+    "branch": "feat/retry",
+    "head_sha": "<head of that request>"
+  },
+  "accepted": []
+}
+```
+
+`addition` is the request being checked, and `accepted` lists those before it in the same form,
+the leader first. For the leader's own check `accepted` is empty and `base_sha` is the target.
+A later AGCoord may add fields.
+
+Each root is a Git checkout with a detached `HEAD`, so `git log` and `git diff` work in it. Git
+finds the objects of the leader's checkout there, but no remote. Files hold the exact stored
+bytes: no filter, line-ending conversion or hook of the repository runs. In the candidate, a
+symbolic link that leads outside the tree is a regular file that holds the link's target.
+Submodules are empty directories. Both roots, the temporary directory and the JSON file are new
+for every check and are removed after it. They count against the leader's scratch claim when it
+has one. Such scratch may be mounted `noexec`, so start scripts through their interpreter.
+
+#### Whom the fast check trusts
+
+The command runs on the host with the rights of the leader's submitter. It is trusted because
+the target branch supplies it. The candidate is not: it holds other people's changes that no
+gate has passed yet. AGCoord keeps the candidate from choosing what runs, but the script has to
+do its part:
+
+- Read the candidate's files, and never run or import them.
+- Start Python with `-I`, so that it imports nothing from the directories it works in. The
+  script then has to add its own directory if it needs a module from there:
+  `sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))`.
+- Exit with `2` when something unexpected happens. An uncaught Python exception exits with `1`,
+  which reads as a refusal.
+- Compare the candidate with the target, rather than with a fixed limit. A target that already
+  breaks the rule would otherwise make every land go alone.
+
+This is not a sandbox. The command can read whatever the submitter can, including files under
+`HOME`.
+
+#### Limits of the fast check
+
+A round has `300` s. They start before the declaration is read and include every checkout and
+the forge lookups between checks. When they are used up, the running check gets no verdict. The
+last look at the branches has `30` s of its own. The checks run while the leader holds its lane,
+and they use its claim.
+
+When a check ends, for whatever reason, the worker kills every process it started, including
+those that moved to another session. Cancelling the land does the same. A process that survives
+for `5` s ends the land with `merge-error` before its gate. AGCoord cannot reach a program that
+changes its user, or work that the check hands to a daemon such as a container service. When the
+worker itself is killed outright, its private directory can stay behind and, on a host without
+cgroup enforcement, so can the check it was running.
+
+In a partial clone, Git may have to fetch the files of a candidate while checking it out. That
+is not possible here, so the check usually gets no verdict; submit lands from a full or a
+shallow clone. A submitter whose access to the remote exists only in `GIT_CONFIG_COUNT`
+variables cannot confirm the branches either, and lands alone. Put such settings into a file
+named by `GIT_CONFIG_GLOBAL`, or into the user's own Git configuration.
+
+With a broker released before this check, the three `fast check` reasons are recorded as `merge or
+readiness screening failed`. The log of the leader always has the full account.
+
 ### Host-side land preflight hook
 
 When a repository runs land gates inside an isolated `--local-image` container or an overflow
@@ -3640,6 +3795,10 @@ command = ["pytest", "-q"]
 host_preflight_command = ["python3", "scripts/check_land_hygiene.py"]
 local_image = true
 ```
+
+The hook runs the copy of its script that is in the merged tree, so like the gate it trusts
+every request in the batch. A [fast check](#fast-check-before-a-claim) runs only what the target
+branch holds, and runs before anybody is claimed.
 
 Repositories that do not declare `host_preflight_command` see zero behavior change. The hook
 applies only to `agc land` (including when the command line supplies an explicit gate command);

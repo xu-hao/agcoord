@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from typing import Mapping
 
 import pytest
 
@@ -57,11 +58,18 @@ def _wait_terminal(client, run_id: str, expected_status: str | None = None) -> d
     return result
 
 
-def _setup_remote_and_worktrees(tmp_path: Path, specs: list[dict[str, object]]):
+def _setup_remote_and_worktrees(
+    tmp_path: Path,
+    specs: list[dict[str, object]],
+    *,
+    base_files: Mapping[str, str] | None = None,
+):
     """Create a bare origin remote, base checkouts, and one PR branch/worktree per spec.
 
-    Each spec is ``{"pr": int, "base": str, "branch": str, "files": {path: text}}``.
+    Each spec is ``{"pr": int, "base": str, "branch": str, "files": {path: text}}``. An
+    optional ``"prepare"`` callable changes the worktree further before its commit.
     If ``base`` is not ``main``, a branch off initial ``main`` is created for it too.
+    ``base_files`` are part of the initial commit.
     """
     tmp_path.mkdir(parents=True, exist_ok=True)
     remote = tmp_path / "origin.git"
@@ -72,8 +80,11 @@ def _setup_remote_and_worktrees(tmp_path: Path, specs: list[dict[str, object]]):
     _git(seed, "init", "-b", "main")
     _git(seed, "config", "user.name", "AGCoord batch test")
     _git(seed, "config", "user.email", "batch@example.invalid")
-    (seed / "base.txt").write_text("base\n", encoding="utf-8")
-    _git(seed, "add", "base.txt")
+    for rel, content in {"base.txt": "base\n", **(base_files or {})}.items():
+        target = seed / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    _git(seed, "add", "-A")
     _git(seed, "commit", "-m", "initial")
     _git(seed, "remote", "add", "origin", str(remote))
     _git(seed, "push", "-u", "origin", "main")
@@ -109,6 +120,9 @@ def _setup_remote_and_worktrees(tmp_path: Path, specs: list[dict[str, object]]):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
             _git(wt, "add", rel)
+        if "prepare" in spec:
+            spec["prepare"](wt)  # type: ignore[operator]
+            _git(wt, "add", "-A")
         _git(wt, "commit", "-m", f"PR #{pr_number}")
         head_sha = _head(wt)
         _git(wt, "push", "-u", "origin", branch)

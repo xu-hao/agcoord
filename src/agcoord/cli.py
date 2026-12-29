@@ -11,10 +11,12 @@ import shlex
 import shutil
 import sys
 from collections.abc import Callable, Iterable
+from dataclasses import asdict
 from pathlib import Path
 from typing import TextIO
 
 from . import __version__
+from .batch_screen import DECLARATION_PATH, DeclarationError, working_tree_declaration
 from .claims import format_claims
 from .config import config_path
 from .native_host import (
@@ -48,7 +50,7 @@ from .queue import (
     queue_paths,
     wait,
 )
-from .repo_config import REFUSED_CODE, RepoConfig, load_repo_config
+from .repo_config import INVALID_CODE, REFUSED_CODE, RepoConfig, load_repo_config
 from .resources import (
     ResourceContractError,
     placement_summary,
@@ -1252,10 +1254,23 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
                 except ResourceContractError as exc:
                     raise CoordinatorError(str(exc)) from exc
         config.validate_tmpfs_defaults(bindings)
+        try:
+            screen = working_tree_declaration(config.root)
+        except DeclarationError as exc:
+            raise CoordinatorError(
+                f"repository configuration {config.root / DECLARATION_PATH} {exc}",
+                code=INVALID_CODE,
+            ) from exc
         if emit:
-            emit(config.as_dict())
+            emit({**config.as_dict(), "batch_screen": None if screen is None else asdict(screen)})
         else:
             print(_repo_config_text(config), file=out)
+            if screen is not None:
+                print(
+                    f"AGCoord: {config.root / DECLARATION_PATH} is valid; lands are screened "
+                    "by the copy on their target branch",
+                    file=out,
+                )
         return 0
 
     if args.command == "verify-admission":

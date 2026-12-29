@@ -5,6 +5,23 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: a repository can keep bad combinations out of land batches with a fast check of its own.
+  When the target branch holds `.agcoord/batch-screen.json` (`command`, and `max_runtime` up to
+  300 s), a batch leader runs that command on its own merge and then on the merge with each
+  waiting request, in queue order, before it claims anyone. Exit status 0 lets the request join.
+  Exit status 1 leaves it out and tries the next one in its place. Anything else adds nobody
+  more. A request that was left out keeps its place and later gets its own gate; a refusal never
+  fails a land. The command, its files and its working directory come from the target branch, and
+  the merge under test is only data beside them, so a queued request cannot choose what runs. The
+  host preflight and the full gate still judge every slice that is gated. `not_batched` reports
+  `fast check refused this combination`, `fast check refused the leader` or `fast check gave no
+  verdict`, and `agc repo-config` validates the file and prints it as `batch_screen`. Without the
+  file nothing changes, and an older `agc` ignores it. See
+  [fast check before a claim](docs/coordinator.md#fast-check-before-a-claim),
+  [an example](docs/repository.md#keep-bad-combinations-out-of-a-batch) and
+  [when it pays](docs/batch_screening.md).
+  #724 — Screen each proposed batch addition with a fast repository check before claiming it.
+
 ## 0.22.0 — 2026-12-27
 
 - **Upgrade:** crossing from 0.21.x to 0.22.0 crosses a release line, so upgrade the Python

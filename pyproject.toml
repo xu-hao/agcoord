@@ -186,7 +186,9 @@ inputs = [
 [tool.pytest_telescope.dependency_graph.overrides]
 "tests/test_agents_snippet.py" = { bundles = ["repository"] }
 "tests/test_avoid.py" = { bundles = ["broker"] }
+"tests/test_batch_screen_check.py" = { bundles = ["broker"] }
 "tests/test_batch_screening.py" = { bundles = ["broker", "overflow-stand-in"] }
+"tests/test_batch_screening_report.py" = { bundles = ["broker", "repository"] }
 "tests/test_blocked_options.py" = { bundles = ["broker"] }
 "tests/test_broker_stop_cleanup.py" = { bundles = ["broker"] }
 "tests/test_check_docs.py" = { bundles = ["repository"] }

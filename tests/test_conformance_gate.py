@@ -37,7 +37,7 @@ def test_versioned_conformance_manifest_passes_its_public_validator():
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == (
-        "conformance manifest v4 passed: 49 behaviors, 1 intentional difference"
+        "conformance manifest v4 passed: 50 behaviors, 1 intentional difference"
     )
     assert completed.stderr == ""
 
@@ -48,7 +48,7 @@ def test_public_checker_lists_both_implementation_selector_sets():
     assert completed.returncode == 0, completed.stderr
     selectors = json.loads(completed.stdout)
     assert set(selectors) == {"rust_native"}
-    assert len(selectors["rust_native"]) == 158
+    assert len(selectors["rust_native"]) == 159
     assert (
         "scheduler::starting_owner_refuses_ordinary_commands_and_readiness_until_serving_is_published"
         in selectors["rust_native"]

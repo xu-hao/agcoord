@@ -1,6 +1,6 @@
 # Adaptive land batching
 
-When multiple `agc land` requests wait on the same repository and target branch, AGCoord can merge a power-of-two batch `B = 2^k` into a single gate tree, run the repository's full test suite once, and publish every member atomically—falling back to binary bisection when the combined gate fails. Operational rules, pre-claim screening, environment matching, and causal failure-attribution receipts are specified in [Batching and bisecting queued lands](coordinator.md#batching-and-bisecting-queued-lands).
+When multiple `agc land` requests wait on the same repository and target branch, AGCoord can merge a power-of-two batch `B = 2^k` into a single gate tree, run the repository's full test suite once, and publish every member atomically—falling back to binary bisection when the combined gate fails. Operational rules, pre-claim screening, environment matching, and causal failure-attribution receipts are specified in [Batching and bisecting queued lands](coordinator.md#batching-and-bisecting-queued-lands). A repository can also keep known bad combinations out of a batch with a fast check; [Screening batch additions](batch_screening.md) covers that mechanism.
 
 This technical report derives the mathematics and systems design behind the native broker's batch-sizing functions (`adaptive_batch_size_for_failure_rate`, `land_batch_failure_estimate`, and `compute_adaptive_land_batch_size` in `native/agcoord-broker/src/store.rs`): what quantity they optimize, why the golden ratio `phi` governs every doubling step, how the recency-weighted pure-Laplace estimator avoids both cold-start shortcuts and outage lock-in, and where real workloads depart from the model.
 
@@ -463,7 +463,7 @@ Notice the recency asymmetry between `PF` (`0.666667`) and `FP` (`0.484109`): bo
 - **Only one compatible land is ready (`Q = 1`):** `largest_power_of_two_le(min(1, B)) = 1`. AGCoord never delays an admitted leader waiting for a second PR.
 - **Host batching disabled (`"land_max_batch_size": 1`):** `compute_adaptive_land_batch_size` returns `1` immediately before querying SQLite.
 - **Empty history or `p_hat >= 0.381966`:** including every state whose newest gate-bearing outcome failed (`d_1 = 1` alone forces `p_hat >= 2 / 3 = 0.666667`).
-- **Incompatible or unscreened peers:** queued lands targeting a different repository, branch, gate command, execution mode (`--local-image` vs. native), resource envelope, or effective `[gate] environment`, or failing pre-claim readiness / three-way `git merge-tree --write-tree` conflict checks, remain queued rather than joining the batch.
+- **Incompatible or unscreened peers:** queued lands targeting a different repository, branch, gate command, execution mode (`--local-image` vs. native), resource envelope, or effective `[gate] environment`, or failing pre-claim readiness, three-way `git merge-tree --write-tree` conflict checks, or the repository's own [fast check](batch_screening.md), remain queued rather than joining the batch.
 
 ### 4.3 Sudden failure onset after 1,000 passes and clean recovery
 
