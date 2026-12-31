@@ -1703,7 +1703,8 @@ def test_a_machine_that_cannot_be_had_gives_way_to_the_next_before_anything_runs
     reason: str,
     cancels: bool,
 ):
-    cloud.answer_for_job(0, states=states, events=events)
+    # The first job never runs its command, so it prints nothing.
+    cloud.answer_for_job(0, states=states, events=events, logs=[[]])
     cloud.answer_for_job(
         1,
         states=["QUEUED", "SCHEDULED", "RUNNING", "SUCCEEDED"],

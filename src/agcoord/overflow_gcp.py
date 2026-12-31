@@ -229,6 +229,8 @@ LOG_DRAIN_MAX_FAILURES = 4
 #: Longest pause between post-finish reads while no line of the command has arrived yet.  All
 #: jobs of a project share Google's quota of 60 log reads a minute, so the pauses grow to it.
 LOG_DRAIN_MAX_PAUSE = 10.0
+#: The JSON records that AGCoord itself writes to a job's output log.
+OWN_RECORDS = frozenset({"agcoord_preparation", "agcoord_memory"})
 
 
 def new_log_token() -> str:
@@ -322,9 +324,8 @@ class LogRelay:
     def has_command_output(self) -> bool:
         """Return whether any line of the command itself has arrived.
 
-        The command's lines are text entries of its output log.  The records AGCoord writes
-        beside them (preparation evidence, a memory reading) are JSON entries, and what the
-        platform reports is no output entry, so neither counts.
+        The records AGCoord writes beside the command's lines (preparation evidence, a memory
+        reading) do not count, and neither does what the platform reports about the job.
         """
         return self._command_output
 
@@ -379,7 +380,8 @@ class LogRelay:
                 wrote_stderr = True
                 received += 1
                 continue
-            if isinstance(entry.get("textPayload"), str):
+            record = entry.get("jsonPayload")
+            if not (isinstance(record, dict) and OWN_RECORDS & record.keys()):
                 self._command_output = True
             lines = text[:-1].split("\n") if text.endswith("\n") else text.split("\n")
             for line in lines:
