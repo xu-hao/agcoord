@@ -106,27 +106,19 @@ def test_container_command_enforces_umask_and_preserves_arguments():
     ids=["claim", "value-of-the-image", "no-claim", "empty-value"],
 )
 def test_pytest_starts_as_many_automatic_workers_as_the_job_claims(
-    tmp_path, monkeypatch, cpus, own, workers, log_token,
+    monkeypatch, cpus, own, workers, log_token,
 ):
-    # A job in a container has no broker to lease worker tokens from.
-    for name in list(os.environ):
-        if name.startswith(("AGCOORD_", "PYTEST_")):
-            monkeypatch.delenv(name)
+    monkeypatch.delenv("PYTEST_XDIST_AUTO_NUM_WORKERS", raising=False)
     if own is not None:
         monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", own)
-    tmp_path.joinpath("test_workers.py").write_text(
-        "import os\n\n\ndef test_workers():\n"
-        "    assert not os.environ['PYTEST_XDIST_WORKER_COUNT']\n"
-    )
-    wrapped = container_command(
-        [sys.executable, "-m", "pytest", "-n", "auto", "-q", "-p", "no:cacheprovider"],
-        cpus=cpus, log_token=log_token,
-    )
+    # What `-n auto` asks pytest-xdist for, without a session that would start the workers.
+    ask = "from xdist.plugin import pytest_xdist_auto_num_workers as ask; print(ask(None))"
+    wrapped = container_command([sys.executable, "-c", ask], cpus=cpus, log_token=log_token)
 
-    completed = subprocess.run(wrapped, cwd=tmp_path, capture_output=True, text=True)
+    completed = subprocess.run(wrapped, capture_output=True, text=True)
 
-    assert completed.returncode == 1, completed.stdout
-    assert f"AssertionError: assert not '{workers}'" in completed.stdout
+    assert completed.returncode == 0, completed.stdout
+    assert completed.stdout.strip().removeprefix("abc123:0:c:") == workers
 
 
 def test_a_job_without_a_cpu_claim_gets_no_worker_count(monkeypatch):
