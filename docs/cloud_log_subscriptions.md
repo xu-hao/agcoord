@@ -19,8 +19,9 @@ At each state poll, the executor tries a copy if a lease is fresh, if the last c
 at least 300 seconds ago, or if the last copy left output behind because it reached its limit of
 requests. The executor measures the interval with a **monotonic clock**, which measures elapsed
 time. A copy at second 25 makes the next unattended copy due at second
-325 even if the wall clock, which supplies the lease timestamp, changes. If a due copy fails,
-it remains due at the next poll. A plain `agc log` uses the last successful copy time for its
+325 even if the wall clock, which supplies the lease timestamp, changes. If a
+five-minute copy fails, it remains due at the next poll. If the copy for a reader fails and the
+reader then closes, the next copy is due on the five-minute schedule. A plain `agc log` uses the last successful copy time for its
 freshness hint.
 
 | Elapsed time | Example | Result |
