@@ -42,6 +42,7 @@ Canonical contracts, schemas, and architecture. Guides link here for exact rules
   limits.
 - [Screening batch additions](batch_screening.md) — how a repository's fast check keeps bad
   combinations out of a batch, when it pays, whom it trusts, worked scenarios, and limits.
+- [Cloud log subscriptions](cloud_log_subscriptions.md) — leases, read rates, and output delay.
 - [Constrained-placement CSP](placement_csp.md) — unified quota-bucket and execution-shape
   formulation, Filter/Score selection, discrete vs. continuous packing, worked scenarios, and
   model limits.
@@ -94,6 +95,7 @@ troubleshooting
 coordinator
 adaptive_land_batching
 batch_screening
+cloud_log_subscriptions
 placement_csp
 reference
 native_broker

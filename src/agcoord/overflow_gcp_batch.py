@@ -1373,9 +1373,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
             if relayed_on_poll:
                 relayed_on_poll = False
                 return 0
-            return relay_live()
+            return relay_live() if job.log_poll_due() else 0
 
         while True:
+            job.start_log_polls(options.poll_interval)
             try:
                 state = follow_job(
                     state=job.state,

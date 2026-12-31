@@ -8,6 +8,7 @@ projects that belong to different Google accounts run side by side.
 
 from __future__ import annotations
 
+import atexit
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -23,6 +24,12 @@ import tempfile
 import time
 from typing import Callable, Collection, Iterator, Sequence
 
+from agcoord.log_subscription import (
+    IDLE_COPY_SECONDS,
+    forget_cloud_copy,
+    has_log_subscriber,
+    record_cloud_copy,
+)
 from agcoord.overflow_image import (
     BROKER_STOP_GRACE_SECONDS,
     ExecutorError,
@@ -501,6 +508,37 @@ class CloudJobOutput:
     def __init__(self) -> None:
         self.log_token = new_log_token()
         self.output: LogRelay | None = None
+        state_dir = os.environ.get("AGCOORD_STATE_DIR")
+        self._log_state_dir = Path(state_dir) if state_dir else None
+        self._log_run_id = os.environ.get("AGCOORD_RUN_ID", "")
+        self._log_pool = os.environ.get("AGCOORD_OVERFLOW_POOL", "")
+        self._log_poll_interval: float | None = None
+        self._last_log_copy = 0.0
+        self._log_poll_started = 0.0
+
+    def start_log_polls(self, poll_interval: float) -> None:
+        if self._log_poll_interval is None:
+            # The record says how old a running job's copy is. No later run reads it.
+            atexit.register(forget_cloud_copy, self._log_state_dir, self._log_run_id)
+        self._log_poll_interval = poll_interval
+        self._last_log_copy = time.monotonic()
+        self._log_poll_started = time.time()
+        self._record_copy(None)
+
+    def log_poll_due(self) -> bool:
+        return (
+            # A copy reads a limited number of pages, so a busy log takes several polls.
+            self.has_more_output()
+            or time.monotonic() - self._last_log_copy >= IDLE_COPY_SECONDS
+            or has_log_subscriber(self._log_state_dir, self._log_run_id)
+        )
+
+    def _record_copy(self, copied: float | None) -> None:
+        if self._log_poll_interval is not None:
+            record_cloud_copy(
+                self._log_state_dir, self._log_run_id, self._log_pool,
+                self._log_poll_interval, self._log_poll_started, copied,
+            )
 
     def relay_output(
         self,
@@ -512,7 +550,10 @@ class CloudJobOutput:
         """Relay newly arrived Cloud Logging entries; return how many arrived."""
         if self.output is None:
             return 0
-        return self.output.relay(timeout=timeout, deadline=deadline, max_pages=max_pages)
+        count = self.output.relay(timeout=timeout, deadline=deadline, max_pages=max_pages)
+        self._last_log_copy = time.monotonic()
+        self._record_copy(time.time())
+        return count
 
     def has_pending_output(self) -> bool:
         """Say whether any sequence-tagged chunks are waiting for an earlier sequence."""
@@ -760,6 +801,7 @@ def follow_job(
     poll_interval: float,
     sleep: Callable[[float], None],
     say: Callable[[str], None],
+    relay_due: Callable[[], bool] = lambda: True,
     has_pending: Callable[[], bool] = lambda: False,
     has_more: Callable[[], bool] = lambda: False,
     flush: Callable[[], bool] = lambda: False,
@@ -803,6 +845,8 @@ def follow_job(
             on_state(current)
             if current in finished and not drain_finished:
                 break
+            if current not in finished and not relay_due():
+                continue
             try:
                 relay()
             except ExecutorError as error:

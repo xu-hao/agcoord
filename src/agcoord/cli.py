@@ -19,6 +19,7 @@ from . import __version__
 from .batch_screen import DECLARATION_PATH, DeclarationError, working_tree_declaration
 from .claims import format_claims
 from .config import config_path
+from .log_subscription import read_cloud_copy
 from .native_host import (
     compare_versions,
     host_config,
@@ -1457,6 +1458,17 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
         remainder = text.finish()
         if remainder:
             print(remainder, end="", file=out)
+        paths = getattr(client, "paths", None)
+        if paths is not None:
+            copy = read_cloud_copy(paths.state_dir, args.run_id)
+            if copy is not None and (notice := copy.stale_notice()) is not None:
+                try:
+                    row = client.status(args.run_id)
+                except CoordinatorError:
+                    pass  # The log was read. Its freshness hint is optional.
+                else:
+                    if row["status"] == "running" and row.get("pool") == copy.pool:
+                        print(notice, file=sys.stderr)
         return 0
 
     if not checkout.is_dir():

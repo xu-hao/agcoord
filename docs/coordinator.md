@@ -1726,7 +1726,8 @@ above. The task carries the pool's `max_start_wait` plus `max_runtime` plus 60 s
 own maximum run duration (see [Start wait and runtime](#start-wait-and-runtime)) and is never
 retried, so a lost broker cannot leave a machine running and the command never runs twice.
 
-The job's output is relayed from Cloud Logging, so it appears a few seconds late. To preserve
+The executor checks the job's state at each poll. It copies output from Cloud Logging at each
+poll while a reader has [subscribed](#live-cloud-logs), or every five minutes otherwise. To preserve
 the same line-for-line order as a local row (`stdout` and `stderr` merged onto one log file), the
 container wrapper merges standard error into standard output at capture and tags each emitted line
 or chunk with a per-run token and monotonic sequence number (splitting long lines under 16 KiB).
@@ -1990,7 +1991,8 @@ claimed (a 2-CPU job saw 6), and the cgroup limit files are not readable. A comm
 its parallelism from the visible processor count oversubscribes its claim and runs slower, so
 give it the count to use, for example `pytest -n 2` rather than `pytest -n auto`.
 
-Output is relayed from Cloud Logging: the command's standard output and standard error as the
+Output is relayed from Cloud Logging on the [same subscription schedule](#live-cloud-logs) as
+Batch. The relay copies the command's standard output and standard error as the
 job's output, and what Cloud Run itself reports about the job on standard error. A line the
 command printed as JSON is relayed as JSON. Reads page, catch up, report transient failures, and
 print a recovery `gcloud logging read` command exactly as for Batch, output of which no line has
@@ -4126,6 +4128,22 @@ the coordinator is inactive, it removes terminal rows and their run logs but pre
 spool, ownership protocol, broker diagnostics, and migration records. There is no `--all`
 shortcut that deletes coordinator state.
 
+### Live cloud logs
+
+The TUI's log view of a running job subscribes to the run. `agc log <run-id> --follow` and
+`agc run`, `agc full`, or `agc land` streaming their own job subscribe when standard output is a
+terminal. Each reader renews a lease of its own in the state directory every five seconds, and
+removes it when it closes. A lease that is not renewed expires after 15 seconds. If the file is
+unavailable, the reader can still show the local log.
+
+Batch and Cloud Run copy a subscribed job's output on the next poll, five seconds by default.
+Without a subscriber they try a copy every five minutes, so a chatty job can keep its local log
+fresh, and go on at the next polls while more output is waiting. They still check job state at
+every poll and collect output after the job ends. For a running cloud job whose copy is older
+than a poll, a plain `agc log <run-id>` reports the last copy on standard error and points to
+`--follow`. SSH pools stream over their own connection.
+See [how the schedule limits reads](cloud_log_subscriptions.md).
+
 ## Terminal UI
 
 `agc tui` is a credential-free live view over the same client API on every supported Python
@@ -4166,7 +4184,7 @@ The expected key map is:
 | --- | --- |
 | `r` | refresh from the durable snapshot |
 | `Enter` | inspect the selected job and exact fields, or the selected runtime in the utilization view |
-| `l` | read the selected job log |
+| `l` | open the selected job's live log |
 | `c` | request cancellation; a publishing land explains why it cannot be cancelled |
 | `h` | hide or restore terminal history without deleting it or rereading the spool |
 | `k` | open the searchable kind picker |
@@ -4194,8 +4212,10 @@ Refresh reconciles keyed rows in place, preserving the selected run and both vie
 when that row still exists without first painting a reset-to-top frame. Periodic refreshes wait
 the full `refresh_interval` after each completed snapshot (and yield while a log read is in
 flight) so slow snapshots never chain back-to-back, while explicit `r`
-refreshes and filter selections still queue an immediate update. Pressing `l` reads up to 1 MiB
-of the selected job's log under a single spool preflight.
+refreshes and filter selections still queue an immediate update. Pressing `l` opens the selected
+job's log. A finished job's log shows its first 1 MiB. A running job's log shows its last
+128 KiB and follows new output until the job has finished, also after the job has left the list.
+Scroll up to stop following, and press `End` to go on. `agc log <run-id>` prints the whole log.
 At 80 columns the compact table is exactly
 `STATE · KIND · REPO · RUN · POOL · BRANCH · LABEL · AGE · DUR` and does not require horizontal
 navigation, including when a long queue also needs its vertical scrollbar. Adjacent columns

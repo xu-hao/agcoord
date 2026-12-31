@@ -22,3 +22,14 @@ Use `agc drain --cancel-queued --json` to read `cancelled_queued_ids` and
 [host upgrade procedure](native_host.md#upgrade-recovery-and-rollback) for receipt and
 ownership details, and [unpacked repository images](coordinator.md#unpacked-repository-images)
 for what `agc image` keeps and deletes.
+
+## Job logs
+
+| Command | Effect |
+| --- | --- |
+| `agc log RUN_ID` | Print the copied log. A stale copy for a running Google Cloud job is reported on standard error. |
+| `agc log RUN_ID --follow` | Stream the log until the run ends. A terminal stream requests live Google Cloud output. |
+| `agc tui` then `l` | Open the selected log and append new output while it is open. |
+
+`agc run`, `agc full`, and `agc land` also request live cloud output when streaming to a
+terminal. See [live cloud logs](coordinator.md#live-cloud-logs).

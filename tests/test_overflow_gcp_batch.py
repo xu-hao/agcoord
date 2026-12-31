@@ -7,6 +7,7 @@ contacts a cloud API: running a real Batch job is a benchmark, not a test.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import io
 import json
 from pathlib import Path
@@ -18,6 +19,7 @@ import time
 
 import pytest
 
+from agcoord.log_subscription import LEASES, subscribe
 from gcp_fakes import (
     ATTEMPT,
     BROKER_STOP_GRACE_SECONDS,
@@ -29,6 +31,7 @@ from gcp_fakes import (
     REGISTRY,
     RESOURCES,
     RUNNER,
+    RUN_ID,
     TOOLCHAIN_IMAGE,
     Cloud,
     entry,
@@ -43,6 +46,13 @@ def job_path(cloud: Cloud) -> str:
 @pytest.fixture
 def cloud(tmp_path: Path) -> Cloud:
     return Cloud(tmp_path, "overflow-gcp-batch")
+
+
+@pytest.fixture
+def open_log(cloud: Cloud) -> Iterator[None]:
+    """A reader has the job's log open, so the executor reads it at each poll."""
+    with subscribe(cloud.broker_state, RUN_ID):
+        yield
 
 
 def test_the_command_runs_as_one_batch_job_sized_to_the_claim(cloud: Cloud):
@@ -344,6 +354,7 @@ def test_scratch_mount_and_environment_reach_batch(cloud: Cloud, executable):
     }
 
 
+@pytest.mark.usefixtures("open_log")
 def test_stopping_the_executor_deletes_the_batch_job(cloud: Cloud):
     cloud.answer("states", ["RUNNING"])
     process = cloud.start("sleep", "600")
@@ -363,6 +374,7 @@ def test_stopping_the_executor_deletes_the_batch_job(cloud: Cloud):
         process.communicate()
 
 
+@pytest.mark.usefixtures("open_log")
 def test_stopping_the_executor_before_the_batch_job_runs_reports_not_started(cloud: Cloud):
     cloud.answer("states", ["QUEUED"])
     process = cloud.start("sleep", "600")
@@ -419,6 +431,7 @@ def test_a_stop_signal_that_leaves_the_wait_between_polls_running_still_ends_it(
         process.communicate()
 
 
+@pytest.mark.usefixtures("open_log")
 def test_a_stop_signal_delivered_in_subprocess_finalizer_still_reports_not_started(cloud: Cloud):
     cloud.deliver_stop_in_subprocess_finalizer()
     cloud.answer("states", ["QUEUED"])
@@ -440,6 +453,7 @@ def test_a_stop_signal_delivered_in_subprocess_finalizer_still_reports_not_start
         cloud.reap(process)
 
 
+@pytest.mark.usefixtures("open_log")
 def test_a_stop_signal_that_leaves_an_in_flight_gcloud_wait_running_still_ends_it(cloud: Cloud):
     cloud.stop_signal_leaves_waits_uninterrupted()
     cloud.hold_logging_reads()
@@ -2630,8 +2644,10 @@ def test_batch_memory_reading_timeout_still_shows_complete_output(
 
 
 def test_batch_live_log_read_timeouts_report_and_catch_up_page_by_page_without_duplicates(
-    cloud: Cloud,
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ):
+    from agcoord import overflow_gcp_batch as batch, overflow_image
+
     # Produce 1,250 lines (more than two 500-entry pages), including shared timestamps across
     # page boundaries, and make the first reads during the run fail before catching up.
     total_lines = 1250
@@ -2657,19 +2673,24 @@ def test_batch_live_log_read_timeouts_report_and_catch_up_page_by_page_without_d
     # First two live output reads fail, then catch-up reads page by page.
     cloud.fail_logging_reads(kind="output", times=2, error="DEADLINE_EXCEEDED: slow log read")
 
-    completed = cloud.run(
-        "pytest",
-        "-q",
-        AGCOORD_OVERFLOW_PREPARATION=str(cloud.state / "preparation"),
-        AGCOORD_OVERFLOW_READING=str(cloud.state / "reading"),
-        AGCOORD_OVERFLOW_ATTEMPT="catchup-attempt",
-    )
+    lease = cloud.broker_state / LEASES / f"{RUN_ID}.reader"
+    lease.parent.mkdir()
+    lease.touch()
+    renewed = lease.stat().st_mtime
+    monkeypatch.setattr(time, "time", lambda: renewed)
+    monkeypatch.setattr(overflow_image.StopSignals, "sleep", lambda self, _seconds: self.check())
+    monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(cloud.state / "reading"))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "catchup-attempt")
+    monkeypatch.setattr(batch, "report_stage", lambda *_args, **_options: True)
+    rc = cloud.run_in_process(monkeypatch, batch, "pytest", "-q")
+    captured = capsys.readouterr()
 
-    assert completed.returncode == 1, completed.stderr
+    assert rc == 1, captured.err
     expected_lines = [f"output-line-{index:04d}" for index in range(total_lines)]
-    assert completed.stdout.splitlines() == expected_lines
-    # Transient read failures during the run must be reported in the log, at least once.
-    assert "DEADLINE_EXCEEDED" in completed.stderr
+    assert captured.out.splitlines() == expected_lines
+    live_log = captured.err.split("job is FAILED", 1)[0]
+    assert "DEADLINE_EXCEEDED" in live_log
+    assert "resumed reading job output" in live_log
     output_reads = [
         call
         for call in cloud.called("logging", "read")
