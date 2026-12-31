@@ -448,7 +448,8 @@ def test_the_command_runs_in_a_container_sized_to_the_claim(destination: Destina
         f"agcoord-run:{attempt}",
         "/bin/sh",
         "-c",
-        'umask 0077 && exec 2>&1 && exec "$@"',
+        'umask 0077 && export PYTEST_XDIST_AUTO_NUM_WORKERS="${PYTEST_XDIST_AUTO_NUM_WORKERS:-2}"'
+        ' && exec 2>&1 && exec "$@"',
         "agcoord",
         "python",
         "-m",

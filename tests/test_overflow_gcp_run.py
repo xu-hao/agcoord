@@ -99,7 +99,9 @@ def test_the_command_runs_once_as_one_cloud_run_job_sized_to_the_claim(cloud: Cl
     spec = _task(cloud)
     token_match = re.search(r"-v t='([0-9a-f]+)'", spec["containers"][0]["args"][1])
     assert token_match is not None
-    expected_wrapped = container_command(["python", "-m", "pytest", "-q"], log_token=token_match.group(1))
+    expected_wrapped = container_command(
+        ["python", "-m", "pytest", "-q"], cpus=4, log_token=token_match.group(1)
+    )
     assert spec == {
         # Cloud Run never runs the command a second time.  It stops the command only after
         # the pool's 600-second start wait, its 900-second runtime, and a minute, so the

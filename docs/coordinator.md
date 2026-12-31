@@ -1989,7 +1989,8 @@ Cloud Run applies the CPU limit from outside the container, and the container ca
 `nproc` and the processor count Python or a test runner sees can be larger than the CPUs the job
 claimed (a 2-CPU job saw 6), and the cgroup limit files are not readable. A command that sizes
 its parallelism from the visible processor count oversubscribes its claim and runs slower, so
-give it the count to use, for example `pytest -n 2` rather than `pytest -n auto`.
+give it the count to use, for example `make -j2`. For `pytest -n auto` the executor does that, as
+[every overflow executor](#pytest-workers-in-an-overflow-job) does.
 
 Output is relayed from Cloud Logging on the [same subscription schedule](#live-cloud-logs) as
 Batch. The relay copies the command's standard output and standard error as the
@@ -3254,6 +3255,23 @@ controllers and wants them to overlap instead of allowing the first automatic co
 take the complete budget, give each an appropriate `--maxprocesses` cap. Across all cases the
 adapter only sizes worker processes; cgroup CPU and PID limits remain the aggregate enforcement
 boundary.
+
+#### pytest workers in an overflow job
+
+An overflow job runs in a container on another machine. It has no broker to lease tokens from, and
+its CPU limit does not change the processor count that a program sees there. pytest-xdist would
+therefore start a worker for each processor of that machine: a job that claimed two CPUs got 16
+workers on a machine with 32 logical processors, and slow tests ran into their time limits.
+
+The SSH, Batch, and Cloud Run executors set `PYTEST_XDIST_AUTO_NUM_WORKERS` in the container to the
+job's `cpu` claim, so `-n auto` and `-n logical` start that many workers. pytest-xdist reads the
+variable itself, with or without `agcoord[xdist]` in the image. `-n N` starts `N` workers as
+before, and `--maxprocesses` still caps the count. A value that the image sets, or that the pool
+passes with `--env PYTEST_XDIST_AUTO_NUM_WORKERS`, is kept. A job without a `cpu` claim gets no
+value. The count is for one pytest: if a job runs several at once, give each its own `-n`.
+
+A check in a [local image](#running-local-jobs-in-an-unpacked-image-agc-run---local-image) has no broker to ask
+either, and its worker count is not set. Pass `-n` there.
 
 ### Inline scripts for `run` and `full`
 

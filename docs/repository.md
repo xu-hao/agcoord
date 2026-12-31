@@ -203,7 +203,9 @@ The adapter leases up to the parent claim and starts the granted number of worke
 If two controllers run together, cap each with `--maxprocesses=2` so one does not
 reserve the entire four-CPU budget. The
 [adapter contract](coordinator.md#optional-pytest-xdist-adapter) defines exact and
-automatic worker modes.
+automatic worker modes. In an overflow job, `-n auto` starts
+[as many workers as the job claims CPUs](coordinator.md#pytest-workers-in-an-overflow-job),
+without the adapter.
 
 For another local tool, use the public client inside its admitted wrapper:
 

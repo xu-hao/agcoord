@@ -434,13 +434,14 @@ class SshExecutor:
         name: str,
         image: str,
         limits: ContainerLimits,
+        cpus: int | None,
         max_runtime: int,
         command: Sequence[str],
     ) -> int:
         """Run the command in its limited container and return its exit status."""
         measured = overflow_memory.enabled() and limits.memory is not None
         environment = container_environment(os.environ, self.passed_environment, limits)
-        wrapped_command = container_command(command)
+        wrapped_command = container_command(command, cpus=cpus)
         overflow_memory.record_preparation(True)
         self.containers.add(name)
         process = self.remote(
@@ -690,6 +691,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             name=name,
             image=image,
             limits=placed.limits,
+            cpus=placed.machine_cpus(),
             max_runtime=placed.max_runtime,
             command=command,
         )
