@@ -1137,7 +1137,9 @@ def build_app(
 
         def on_mount(self) -> None:
             self.subscription.enter_context(subscribe_to_log(self.client, self.run_id))
-            # Stays at the end as output arrives, until the reader scrolls up.
+            # Stays at the end as output arrives, until the reader scrolls up. A log shorter than
+            # the view fills it, or its anchor would push the text down to the last row.
+            self.query_one("#show-body", Static).styles.min_height = "100%"
             self.query_one("#show-scroll", VerticalScroll).anchor()
             self.query_one("#show-keys", Static).update("Enter close · End follow new output")
 

@@ -2101,7 +2101,9 @@ async def test_an_open_log_shows_the_last_output_of_a_job_that_left_the_list(tmp
     log = _LiveLog(tmp_path)
     log.write_lines("line", 5)
     async with log.app.run_test(size=(100, 30)) as pilot:
-        await log.open(pilot)
+        scroll = await log.open(pilot)
+        body = log.app.screen.query_one("#show-body", Static)
+        assert body.region.y == scroll.region.y, "a short log does not begin at the top"
 
         # The job finishes, and newer jobs take its place in the list, before the next refresh.
         log.write(b"the job's last line\n")
