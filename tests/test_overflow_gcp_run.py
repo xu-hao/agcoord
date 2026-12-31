@@ -7,6 +7,7 @@ contacts a cloud API: running a real Cloud Run job is a benchmark, not a test.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import json
 from pathlib import Path
 import signal
@@ -14,6 +15,7 @@ import subprocess
 
 import pytest
 
+from agcoord.log_subscription import subscribe
 from agcoord.overflow_gcp_run import GIB, MIB, run_size
 from agcoord.overflow_image import ContainerLimits, ExecutorError, Placement
 from gcp_fakes import (
@@ -48,6 +50,13 @@ SYSTEM = "run.googleapis.com%2Fvarlog%2Fsystem"
 @pytest.fixture
 def cloud(tmp_path: Path) -> Cloud:
     return Cloud(tmp_path, "overflow-gcp-run")
+
+
+@pytest.fixture
+def open_log(cloud: Cloud) -> Iterator[None]:
+    """A reader has the job's log open, so the executor reads it at each poll."""
+    with subscribe(cloud.broker_state, RUN_ID):
+        yield
 
 
 def _task(cloud: Cloud) -> dict[str, object]:
@@ -458,6 +467,7 @@ def test_a_cloud_run_execution_that_ends_before_running_reports_not_started(
     assert cloud.wait_for_gcloud("artifacts", "docker", "images", "delete")[4] == cloud.job_image()
 
 
+@pytest.mark.usefixtures("open_log")
 def test_stopping_the_executor_cancels_the_execution_and_deletes_the_job(cloud: Cloud):
     cloud.answer("states", ["RUNNING"])
     process = cloud.start("sleep", "600")
@@ -482,6 +492,7 @@ def test_stopping_the_executor_cancels_the_execution_and_deletes_the_job(cloud: 
         process.communicate()
 
 
+@pytest.mark.usefixtures("open_log")
 def test_stopping_the_executor_before_cloud_run_starts_reports_not_started(cloud: Cloud):
     cloud.answer("states", ["PENDING"])
     process = cloud.start("sleep", "600")
@@ -541,6 +552,7 @@ def test_a_stop_signal_that_leaves_the_wait_between_polls_running_still_ends_it(
         process.communicate()
 
 
+@pytest.mark.usefixtures("open_log")
 def test_a_stop_signal_delivered_in_subprocess_finalizer_still_reports_not_started(cloud: Cloud):
     cloud.deliver_stop_in_subprocess_finalizer()
     cloud.answer("states", ["PENDING"])
@@ -563,6 +575,7 @@ def test_a_stop_signal_delivered_in_subprocess_finalizer_still_reports_not_start
         cloud.reap(process)
 
 
+@pytest.mark.usefixtures("open_log")
 def test_a_stop_signal_that_leaves_an_in_flight_gcloud_wait_running_still_ends_it(cloud: Cloud):
     cloud.stop_signal_leaves_waits_uninterrupted()
     cloud.hold_logging_reads()

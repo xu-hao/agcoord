@@ -241,7 +241,7 @@ def test_running_log_reads_follow_the_lease_and_keep_unwatched_output_fresh(
     assert rc == 0, captured.err
     assert polls == list(range(5, duration + 1, 5))
     assert live_reads == expected
-    assert output.getvalue().splitlines() == [f"output at {second}s" for second in polls]
+    assert output.getvalue().splitlines() == [f"output at {second:g}s" for second in polls]
     if fail_at is not None:
         assert "temporarily unable to read job output" in captured.err
         assert "resumed reading job output" in captured.err

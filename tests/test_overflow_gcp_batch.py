@@ -7,6 +7,7 @@ contacts a cloud API: running a real Batch job is a benchmark, not a test.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import io
 import json
 from pathlib import Path
@@ -18,6 +19,7 @@ import time
 
 import pytest
 
+from agcoord.log_subscription import subscribe
 from gcp_fakes import (
     ATTEMPT,
     BROKER_STOP_GRACE_SECONDS,
@@ -44,6 +46,13 @@ def job_path(cloud: Cloud) -> str:
 @pytest.fixture
 def cloud(tmp_path: Path) -> Cloud:
     return Cloud(tmp_path, "overflow-gcp-batch")
+
+
+@pytest.fixture
+def open_log(cloud: Cloud) -> Iterator[None]:
+    """A reader has the job's log open, so the executor reads it at each poll."""
+    with subscribe(cloud.broker_state, RUN_ID):
+        yield
 
 
 def test_the_command_runs_as_one_batch_job_sized_to_the_claim(cloud: Cloud):
@@ -345,6 +354,7 @@ def test_scratch_mount_and_environment_reach_batch(cloud: Cloud, executable):
     }
 
 
+@pytest.mark.usefixtures("open_log")
 def test_stopping_the_executor_deletes_the_batch_job(cloud: Cloud):
     cloud.answer("states", ["RUNNING"])
     process = cloud.start("sleep", "600")
@@ -364,6 +374,7 @@ def test_stopping_the_executor_deletes_the_batch_job(cloud: Cloud):
         process.communicate()
 
 
+@pytest.mark.usefixtures("open_log")
 def test_stopping_the_executor_before_the_batch_job_runs_reports_not_started(cloud: Cloud):
     cloud.answer("states", ["QUEUED"])
     process = cloud.start("sleep", "600")
@@ -420,6 +431,7 @@ def test_a_stop_signal_that_leaves_the_wait_between_polls_running_still_ends_it(
         process.communicate()
 
 
+@pytest.mark.usefixtures("open_log")
 def test_a_stop_signal_delivered_in_subprocess_finalizer_still_reports_not_started(cloud: Cloud):
     cloud.deliver_stop_in_subprocess_finalizer()
     cloud.answer("states", ["QUEUED"])
@@ -441,6 +453,7 @@ def test_a_stop_signal_delivered_in_subprocess_finalizer_still_reports_not_start
         cloud.reap(process)
 
 
+@pytest.mark.usefixtures("open_log")
 def test_a_stop_signal_that_leaves_an_in_flight_gcloud_wait_running_still_ends_it(cloud: Cloud):
     cloud.stop_signal_leaves_waits_uninterrupted()
     cloud.hold_logging_reads()
