@@ -1960,6 +1960,15 @@ async def test_slow_periodic_refresh_waits_after_completion_and_log_uses_read_lo
         assert "single-preflight log" in _screen_text(app)
 
 
+async def _scroll_by_key(pilot, scroll: VerticalScroll, key: str) -> float:
+    """Scroll as a reader does, and return where the view came to rest."""
+    scroll.focus()
+    await pilot.press(key)
+    await pilot.wait_for_scheduled_animations()
+    await pilot.pause()
+    return scroll.scroll_y
+
+
 @pytest.mark.asyncio
 async def test_open_log_subscribes_and_appends_lines_without_moving_a_reader(tmp_path):
     client = FakeClient()
@@ -1978,18 +1987,17 @@ async def test_open_log_subscribes_and_appends_lines_without_moving_a_reader(tmp
         await _settled(pilot)
         assert (client.paths.logs / f"{run_id}.subscription").is_file()
         scroll = app.screen.query_one("#show-scroll", VerticalScroll)
-        scroll.scroll_to(y=10, animate=False, immediate=True)
-        await pilot.pause()
-        assert scroll.scroll_y == 10
+        assert scroll.is_vertical_scroll_end
+        place = await _scroll_by_key(pilot, scroll, "home")
+        assert place == 0
 
         print_lines("line added while reading\n")
         app.action_refresh()
         await _settled(pilot)
         assert "line added while reading" in _screen_text(app)
-        assert scroll.scroll_y == 10
+        assert scroll.scroll_y == place
 
-        scroll.scroll_end(animate=False, immediate=True)
-        await pilot.pause()
+        await _scroll_by_key(pilot, scroll, "end")
         assert scroll.is_vertical_scroll_end
         previous_end = scroll.scroll_y
         print_lines("line added while tailing\n")
@@ -2046,14 +2054,14 @@ async def test_a_long_running_log_opens_at_its_end_and_stays_bounded(tmp_path, m
         assert scroll.is_vertical_scroll_end
 
         # Shortening the text would move a reader who has scrolled up, so it waits.
-        scroll.scroll_to(y=10, animate=False, immediate=True)
-        await pilot.pause()
+        place = await _scroll_by_key(pilot, scroll, "pageup")
+        assert not scroll.is_vertical_scroll_end
         print_lines("later", 150)
         app.action_refresh()
         await _settled(pilot)
         grown = str(app.screen.query_one("#show-body", Static).content)
         assert grown.startswith(shown)
-        assert scroll.scroll_y == 10
+        assert scroll.scroll_y == place
 
 
 def _utilization_snapshot() -> dict[str, object]:

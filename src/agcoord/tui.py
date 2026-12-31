@@ -1125,9 +1125,8 @@ def build_app(
 
         def on_mount(self) -> None:
             self.subscription.enter_context(subscribe_to_log(self.client, self.run_id))
-            self.call_after_refresh(
-                self.query_one("#show-scroll", VerticalScroll).scroll_end, animate=False,
-            )
+            # Stays at the end as output arrives, until the reader scrolls up.
+            self.query_one("#show-scroll", VerticalScroll).anchor()
 
         def on_unmount(self) -> None:
             self.subscription.close()
@@ -1136,16 +1135,13 @@ def build_app(
             self.next_offset = result["next_offset"]
             if not result["text"]:
                 return
-            scroll = self.query_one("#show-scroll", VerticalScroll)
-            at_end = scroll.is_vertical_scroll_end
             self.output += result["text"]
+            at_end = self.query_one("#show-scroll", VerticalScroll).is_vertical_scroll_end
             if at_end and len(self.output) > _LOG_VIEW_BYTES:
                 # Only at the end: shortening the text would move a reader who scrolled up.
                 kept = self.output[-_LOG_VIEW_BYTES:]
                 self.output = _EARLIER_OUTPUT + kept.partition("\n")[2]
             self.update_body(self.output)
-            if at_end:
-                scroll.scroll_end(animate=False, x_axis=False)
 
     class Confirm(ModalScreen[bool]):
         BINDINGS = [
