@@ -1118,7 +1118,7 @@ def build_app(
                 f"{row['label']} · {row['run_id']}", text or "(no output yet)", wide=True,
             )
             self.run_id = row["run_id"]
-            self.offset = result["next_offset"]
+            self.next_offset = result["next_offset"]
             self.output = text
             self.client = client
             self.subscription = ExitStack()
@@ -1133,7 +1133,7 @@ def build_app(
             self.subscription.close()
 
         def append_output(self, result: dict) -> None:
-            self.offset = result["next_offset"]
+            self.next_offset = result["next_offset"]
             if not result["text"]:
                 return
             scroll = self.query_one("#show-scroll", VerticalScroll)
@@ -2050,13 +2050,13 @@ def build_app(
                 return
             if row["status"] in TERMINAL_STATUSES:
                 view.subscription.close()
-            if row.get("log_bytes", 0) <= view.offset:
+            if row.get("log_bytes", 0) <= view.next_offset:
                 return
 
             async def work() -> None:
                 try:
                     result = await _off_loop(lambda: view.client.read_log(
-                        view.run_id, offset=view.offset, max_bytes=_LOG_VIEW_BYTES,
+                        view.run_id, offset=view.next_offset, max_bytes=_LOG_VIEW_BYTES,
                     ))
                     if self.is_running and self.screen is view:
                         view.append_output(result)
