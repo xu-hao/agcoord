@@ -152,6 +152,9 @@ class StopSignals:
     :func:`ignore_stop_signals` acknowledges it in the executor's ``except Stopped:`` block,
     while a repeat signal arriving while :class:`Stopped` is already unwinding or being
     handled before :func:`ignore_stop_signals` does not raise a second time.
+
+    A signal delivered while :meth:`run` starts its command raises once the started process
+    is known, so the stop also ends that process.
     """
 
     def __init__(self) -> None:
@@ -160,6 +163,7 @@ class StopSignals:
         os.set_blocking(self._written, False)
         self._requested = False
         self._ignored = False
+        self._starting = False
         self._handler: Callable[[int, object], None] | None = None
 
     def install(self) -> None:
@@ -173,7 +177,7 @@ class StopSignals:
             if self._ignored:
                 return
             self._requested = True
-            if isinstance(sys.exception(), Stopped):
+            if self._starting or isinstance(sys.exception(), Stopped):
                 return
             raise Stopped()
 
@@ -258,14 +262,25 @@ class StopSignals:
                 stderr=decode_captured(stderr_chunks, errors="replace"),
             )
 
-        process = subprocess.Popen(
-            list(command),
-            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            umask=-1 if umask is None else umask,
-        )
+        def close_streams(child: subprocess.Popen[bytes]) -> None:
+            for stream in (child.stdin, child.stdout, child.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+
+        process: subprocess.Popen[bytes] | None = None
         try:
+            self._starting = True
+            try:
+                process = subprocess.Popen(
+                    list(command),
+                    stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    umask=-1 if umask is None else umask,
+                )
+            finally:
+                self._starting = False
             assert process.stdout is not None and process.stderr is not None
             wait = select.poll()
             open_pipes = 2
@@ -364,18 +379,12 @@ class StopSignals:
                     self._drain()
                     self.check()
         except BaseException:
-            process.kill()
-            for stream in (process.stdin, process.stdout, process.stderr):
-                if stream is not None:
-                    with contextlib.suppress(OSError):
-                        stream.close()
-            process.wait()
+            if process is not None:
+                process.kill()
+                close_streams(process)
+                process.wait()
             raise
-        finally:
-            for stream in (process.stdin, process.stdout, process.stderr):
-                if stream is not None:
-                    with contextlib.suppress(OSError):
-                        stream.close()
+        close_streams(process)
 
         completed_args = process.args
         returncode = process.returncode if process.returncode is not None else process.wait()
