@@ -129,9 +129,10 @@ def test_pytest_starts_as_many_automatic_workers_as_the_job_claims(
     assert f"AssertionError: assert not '{workers}'" in completed.stdout
 
 
-def test_a_job_without_a_cpu_claim_gets_no_worker_count():
+def test_a_job_without_a_cpu_claim_gets_no_worker_count(monkeypatch):
+    monkeypatch.delenv("PYTEST_XDIST_AUTO_NUM_WORKERS", raising=False)
     wrapped = container_command([sys.executable, "-c", "import os; print(sorted(os.environ))"])
-    completed = subprocess.run(wrapped, env={"PATH": os.environ["PATH"]}, capture_output=True, text=True)
+    completed = subprocess.run(wrapped, capture_output=True, text=True)
     assert completed.returncode == 0, completed.stdout
     assert "PYTEST_XDIST_AUTO_NUM_WORKERS" not in completed.stdout
 
