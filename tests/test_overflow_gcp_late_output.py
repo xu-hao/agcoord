@@ -22,9 +22,9 @@ import pytest
 
 from agcoord import overflow_gcp, overflow_gcp_batch, overflow_gcp_run, overflow_image
 from agcoord.log_subscription import (
+    LEASES,
     has_log_subscriber,
     read_cloud_copy,
-    record_cloud_copy,
     subscribe,
 )
 from agcoord.queue import quiet_notice
@@ -178,7 +178,7 @@ def test_running_log_reads_follow_the_lease_and_keep_unwatched_output_fresh(
     last_delivered = last_written = 0.0
     duration = 1205
     epoch = 1_800_000_000
-    lease = executor.cloud.broker_state / "logs" / f"{RUN_ID}.subscription"
+    lease = executor.cloud.broker_state / LEASES / f"{RUN_ID}.reader"
     lease.parent.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(time, "time", lambda: epoch + executor.waited[0])
 
@@ -297,21 +297,22 @@ def test_a_reader_that_closes_leaves_the_others_subscribed_until_the_executor_en
     tmp_path: Path, module: str,
 ):
     cloud = Cloud(tmp_path, module)
-    logs = cloud.broker_state / "logs"
-    # The record of an executor that copies the log of the job.
-    record_cloud_copy(cloud.broker_state, RUN_ID, "cloud", 5, time.time(), None)
+    logs, leases = cloud.broker_state / "logs", cloud.broker_state / LEASES
 
+    # The job may still be queued, so no executor has begun to copy its log.
     with subscribe(cloud.broker_state, RUN_ID):
         with subscribe(cloud.broker_state, RUN_ID):
             pass
         assert has_log_subscriber(cloud.broker_state, RUN_ID)
+    assert list(leases.iterdir()) == [], "a reader that closed left its lease"
+
+    # What a reader leaves that was killed.
+    (leases / f"{RUN_ID}.killed").touch()
     completed = cloud.run("pytest", "-q")
 
     assert completed.returncode == 0, completed.stderr
-    assert list(logs.iterdir()) == [], "the executor left files of its log behind"
-    with subscribe(cloud.broker_state, RUN_ID):
-        assert has_log_subscriber(cloud.broker_state, RUN_ID)
-    assert list(logs.iterdir()) == [], "a reader of a log that nothing copies left its lease"
+    assert logs.is_dir(), "the executor kept no record of its copies while it ran"
+    assert [*logs.iterdir(), *leases.iterdir()] == [], "the executor left files behind"
 
 
 def test_the_records_agcoord_writes_itself_are_not_taken_for_the_commands_output(

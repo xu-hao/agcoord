@@ -6,8 +6,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
+import secrets
 from stat import S_ISREG
 from threading import Event, Thread
 import time
@@ -19,27 +21,44 @@ LEASE_SECONDS = 15
 IDLE_COPY_SECONDS = 300
 
 
-def _path(state_dir: Path | None, run_id: str, suffix: str) -> Path | None:
+# The leases have a directory of their own: an executor lists it at every poll, and ``logs`` can
+# hold the logs of many thousand runs.
+LEASES = "log-readers"
+
+
+def _path(state_dir: Path | None, directory: str, run_id: str, suffix: str) -> Path | None:
     if state_dir is None or not re.fullmatch(r"[a-zA-Z0-9_-]+", run_id):
         return None
-    return state_dir / "logs" / f"{run_id}.{suffix}"
+    return state_dir / directory / f"{run_id}.{suffix}"
+
+
+def _leases(state_dir: Path | None, run_id: str) -> list[Path]:
+    """Return the leases on a run's log. Each reader has its own."""
+    path = _path(state_dir, LEASES, run_id, "")
+    if path is None:
+        return []
+    try:
+        names = os.listdir(path.parent)
+    except OSError:
+        return []
+    return [path.with_name(name) for name in names if name.startswith(path.name)]
 
 
 def has_log_subscriber(state_dir: Path | None, run_id: str) -> bool:
-    path = _path(state_dir, run_id, "subscription")
-    if path is not None:
+    for path in _leases(state_dir, run_id):
         try:
             info = path.stat()
-            return S_ISREG(info.st_mode) and 0 <= time.time() - info.st_mtime < LEASE_SECONDS
         except OSError:
-            pass
+            continue
+        if S_ISREG(info.st_mode) and 0 <= time.time() - info.st_mtime < LEASE_SECONDS:
+            return True
     return False
 
 
 @contextmanager
 def subscribe(state_dir: Path | None, run_id: str) -> Iterator[None]:
     """Renew while a reader is open, including while it blocks in a broker wait."""
-    path = _path(state_dir, run_id, "subscription")
+    path = _path(state_dir, LEASES, run_id, secrets.token_hex(8))
     if path is None:
         yield
         return
@@ -71,10 +90,7 @@ def subscribe(state_dir: Path | None, run_id: str) -> Iterator[None]:
         stopped.set()
         if worker is not None:
             worker.join()
-        # While an executor copies this log, another reader may rely on the same lease, so it
-        # is left to expire. The executor removes it when it ends.
-        if read_cloud_copy(state_dir, run_id) is None:
-            _remove(path)
+        _remove(path)
 
 
 def _remove(path: Path) -> None:
@@ -114,7 +130,7 @@ def record_cloud_copy(
     started: float,
     last_copy: float | None,
 ) -> None:
-    path = _path(state_dir, run_id, "cloud-copy")
+    path = _path(state_dir, "logs", run_id, "cloud-copy")
     if path is not None:
         try:
             path.parent.mkdir(exist_ok=True)
@@ -128,16 +144,17 @@ def record_cloud_copy(
 
 
 def forget_cloud_copy(state_dir: Path | None, run_id: str) -> None:
-    """Remove what an executor and the readers of its log kept, once the executor ends."""
-    # The record goes first: a reader that closes after that removes the lease itself.
-    for suffix in ("cloud-copy", "cloud-copy.tmp", "subscription"):
-        path = _path(state_dir, run_id, suffix)
+    """Remove an executor's record once it ends, and the leases that killed readers left."""
+    for suffix in ("cloud-copy", "cloud-copy.tmp"):
+        path = _path(state_dir, "logs", run_id, suffix)
         if path is not None:
             _remove(path)
+    for path in _leases(state_dir, run_id):
+        _remove(path)
 
 
 def read_cloud_copy(state_dir: Path | None, run_id: str) -> CloudCopy | None:
-    path = _path(state_dir, run_id, "cloud-copy")
+    path = _path(state_dir, "logs", run_id, "cloud-copy")
     if path is not None:
         try:
             pool, poll_interval, started, last_copy = json.loads(path.read_text(encoding="utf-8"))

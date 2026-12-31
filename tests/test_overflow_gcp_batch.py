@@ -19,7 +19,7 @@ import time
 
 import pytest
 
-from agcoord.log_subscription import subscribe
+from agcoord.log_subscription import LEASES, subscribe
 from gcp_fakes import (
     ATTEMPT,
     BROKER_STOP_GRACE_SECONDS,
@@ -2673,7 +2673,7 @@ def test_batch_live_log_read_timeouts_report_and_catch_up_page_by_page_without_d
     # First two live output reads fail, then catch-up reads page by page.
     cloud.fail_logging_reads(kind="output", times=2, error="DEADLINE_EXCEEDED: slow log read")
 
-    lease = cloud.broker_state / "logs" / f"{RUN_ID}.subscription"
+    lease = cloud.broker_state / LEASES / f"{RUN_ID}.reader"
     lease.parent.mkdir()
     lease.touch()
     renewed = lease.stat().st_mtime

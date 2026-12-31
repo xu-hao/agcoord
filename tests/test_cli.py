@@ -2405,9 +2405,12 @@ def test_streaming_commands_renew_only_terminal_log_subscriptions(
 ):
     run_id = "check-streamed"
     paths = queue_paths(state_dir=tmp_path)
-    lease = paths.logs / f"{run_id}.subscription"
+
+    def leases():
+        return list((tmp_path / "log-readers").glob(f"{run_id}.*"))
+
     if unwritable:
-        paths.logs.write_text("a file occupies the log directory")
+        (tmp_path / "log-readers").write_text("a file occupies the directory of the leases")
     renew_now = threading.Event()
     renewed = threading.Event()
     finished = threading.Event()
@@ -2417,7 +2420,7 @@ def test_streaming_commands_renew_only_terminal_log_subscriptions(
 
     def touch(path, *args, **kwargs):
         original_touch(path, *args, **kwargs)
-        if path == lease:
+        if path.parent.name == "log-readers":
             os.utime(path, (clock[0], clock[0]))
 
     monkeypatch.setattr(Path, "touch", touch)
@@ -2441,6 +2444,7 @@ def test_streaming_commands_renew_only_terminal_log_subscriptions(
 
         def wait_for_change(self, _run_id, _seen, *, log_offset=None):
             if terminal and not unwritable:
+                [lease] = leases()
                 assert lease.stat().st_mtime == clock[0]
                 clock[0] += 5
                 renew_now.set()
@@ -2448,9 +2452,9 @@ def test_streaming_commands_renew_only_terminal_log_subscriptions(
                 assert lease.stat().st_mtime == clock[0]
             else:
                 if unwritable:
-                    assert paths.logs.is_file()
+                    assert (tmp_path / "log-readers").is_file()
                 else:
-                    assert not lease.exists()
+                    assert not leases()
             return _row(run_id, "passed", "check", "streamed")
 
     # The first wait lets the CLI advance the clock while it is blocked in wait_for_change.
@@ -2485,7 +2489,7 @@ def test_streaming_commands_renew_only_terminal_log_subscriptions(
     assert output.getvalue().endswith("line\n")
     if terminal and not unwritable:
         assert finished.is_set()
-        assert not lease.exists(), "a closed reader left its lease behind"
+        assert not leases(), "a closed reader left its lease behind"
 
 
 @pytest.mark.parametrize(
@@ -2524,7 +2528,7 @@ def test_snapshot_log_reports_the_last_cloud_copy_only_when_it_is_stale(
         assert "--follow" in warning
     else:
         assert warning == ""
-    assert not (paths.logs / f"{run_id}.subscription").exists()
+    assert not (tmp_path / "log-readers").exists()
 
 
 def test_log_follow_ends_with_75_when_the_coordinator_stays_unreachable(monkeypatch, capsys):

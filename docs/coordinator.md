@@ -4130,14 +4130,15 @@ shortcut that deletes coordinator state.
 
 ### Live cloud logs
 
-An open TUI log subscribes to the run. `agc log <run-id> --follow` and `agc run`, `agc full`, or
+The TUI's log view of a running job subscribes to the run. `agc log <run-id> --follow` and `agc run`, `agc full`, or
 `agc land` streaming their own job subscribe when standard output is a terminal. Each reader
-renews a lease in the state directory every five seconds. The lease expires 15 seconds after
-the last reader renewed it. If the file is unavailable, the reader can still show the local log.
+renews a lease of its own in the state directory every five seconds, and removes it when it
+closes. A lease that is not renewed expires after 15 seconds. If the file is unavailable, the
+reader can still show the local log.
 
 Batch and Cloud Run copy a subscribed job's output on the next poll, five seconds by default.
-They try a copy every five minutes without a subscriber so a chatty job can keep its local log
-fresh. They still check job state at every poll and collect output after the job ends.
+Without a subscriber they try a copy every five minutes, so a chatty job can keep its local log
+fresh, and go on at the next polls while more output is waiting. They still check job state at every poll and collect output after the job ends.
 For a running cloud job whose copy is older than a poll, a plain `agc log <run-id>` reports the
 last copy on standard error and points to `--follow`. SSH pools stream over their own connection.
 See [how the schedule limits reads](cloud_log_subscriptions.md).

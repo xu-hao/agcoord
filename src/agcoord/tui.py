@@ -1123,14 +1123,19 @@ def build_app(
 
         def __init__(self, client: CoordinatorClient, row: dict, result: dict) -> None:
             text = result["text"]
-            if result["offset"]:
+            if result["offset"] or len(text.encode()) > _LIVE_LOG_BYTES:
                 text = _live_log_tail(text)
             super().__init__(
                 f"{row['label']} · {row['run_id']}", text or "(no output yet)", wide=True,
             )
             self.run_id = row["run_id"]
             self.next_offset = result["next_offset"]
+            # How much of the log has been read. The view may still wait for the rest of a
+            # character that begins at ``next_offset``.
+            self.read_bytes = max(row.get("log_bytes", 0), result["next_offset"])
             self.output = text
+            # The job's last row, once it has ended.
+            self.ended: dict | None = None
             self.finished = False
             self.client = client
             self.subscription = ExitStack()
@@ -2063,23 +2068,26 @@ def build_app(
             if (
                 listed is not None
                 and listed["status"] not in TERMINAL_STATUSES
-                and listed.get("log_bytes", 0) <= view.next_offset
+                and listed.get("log_bytes", 0) <= view.read_bytes
             ):
                 return
 
             async def work() -> None:
                 try:
                     # Newer jobs can push a finished one off the list while its log is open.
-                    row = listed or await _off_loop(lambda: view.client.status(view.run_id))
+                    row = view.ended or listed or await _off_loop(
+                        lambda: view.client.status(view.run_id)
+                    )
                     ended = row["status"] in TERMINAL_STATUSES
                     if ended:
+                        view.ended = row
                         view.subscription.close()
                     # New output would move a reader who has scrolled up, and grow the view
                     # without a limit, so it is read once they are back at the end.
                     if not self.is_running or self.screen is not view or not view.at_end():
                         return
                     size = row.get("log_bytes", 0)
-                    if size > view.next_offset:
+                    if size > (view.next_offset if ended else view.read_bytes):
                         offset = max(view.next_offset, size - _LIVE_LOG_BYTES)
                         result = await _off_loop(lambda: view.client.read_log(
                             view.run_id, offset=offset, max_bytes=_LIVE_LOG_BYTES,
@@ -2088,6 +2096,7 @@ def build_app(
                         if not self.is_running or self.screen is not view or not view.at_end():
                             return
                         view.append_output(result)
+                        view.read_bytes = max(size, view.next_offset)
                     view.finished = ended and view.next_offset >= size
                 except CoordinatorError:
                     pass  # Try again at the next refresh while the log stays open.

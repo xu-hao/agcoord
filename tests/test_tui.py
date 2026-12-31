@@ -1990,7 +1990,6 @@ class _LiveLog:
         self.client.paths = queue_paths(state_dir=tmp_path)
         self.client.transcripts[self.run_id] = b""
         self.row = self.client.result["active"][0]
-        self.lease = self.client.paths.logs / f"{self.run_id}.subscription"
         self.app = build_app(lambda: self.client, refresh_interval=60)
 
     def write(self, output: bytes) -> None:
@@ -1999,6 +1998,9 @@ class _LiveLog:
 
     def write_lines(self, name: str, count: int) -> None:
         self.write("".join(f"{name} {i:04d}\n" for i in range(count)).encode())
+
+    def leases(self) -> list[Path]:
+        return list((self.client.paths.state_dir / "log-readers").glob(f"{self.run_id}.*"))
 
     async def open(self, pilot) -> VerticalScroll:
         await _settled(pilot)
@@ -2022,7 +2024,7 @@ async def test_open_log_subscribes_and_appends_lines_without_moving_a_reader(tmp
     log.write_lines("first line", 80)
     async with log.app.run_test(size=(100, 30)) as pilot:
         scroll = await log.open(pilot)
-        assert log.lease.is_file()
+        assert len(log.leases()) == 1
         assert scroll.is_vertical_scroll_end
         previous_end = scroll.scroll_y
         log.write(b"line added while tailing\n")
@@ -2043,7 +2045,7 @@ async def test_open_log_subscribes_and_appends_lines_without_moving_a_reader(tmp
 
         await pilot.press("escape")
         await _settled(pilot)
-        assert not log.lease.exists()
+        assert not log.leases()
         log.write(b"line added after close\n")
         read_calls = log.client.calls["log"]
         log.app.action_refresh()
@@ -2097,6 +2099,20 @@ async def test_a_long_running_log_opens_at_its_end_and_stays_bounded(tmp_path, m
 
 
 @pytest.mark.asyncio
+async def test_a_log_whose_bytes_are_not_text_opens_bounded_too(tmp_path, monkeypatch):
+    from agcoord import tui
+
+    monkeypatch.setattr(tui, "_LIVE_LOG_BYTES", 2000)
+    log = _LiveLog(tmp_path)
+    # Each of these bytes is shown as a character that takes three.
+    log.write(b"\xff" * 1900 + b"\n")
+    async with log.app.run_test(size=(100, 30)) as pilot:
+        await log.open(pilot)
+        assert log.shown().endswith("\ufffd\n")
+        assert len(log.shown().encode()) <= 2000 + len("[earlier output not shown]\n")
+
+
+@pytest.mark.asyncio
 async def test_an_open_log_shows_the_last_output_of_a_job_that_left_the_list(tmp_path):
     log = _LiveLog(tmp_path)
     log.write_lines("line", 5)
@@ -2110,12 +2126,34 @@ async def test_an_open_log_shows_the_last_output_of_a_job_that_left_the_list(tmp
         log.client.result["active"].remove(log.row)
         log.client.unlisted[log.run_id] = {**log.row, "status": "passed", "exit_status": 0}
         assert (await log.refresh(pilot)).endswith("line 0004\nthe job's last line\n")
-        assert not log.lease.exists(), "the log of a finished job kept its subscription"
+        assert not log.leases(), "the log of a finished job kept its subscription"
 
         # Nothing more can arrive, so later refreshes ask for nothing.
         calls = (log.client.calls["status"], log.client.calls["log"])
         await log.refresh(pilot)
         assert (log.client.calls["status"], log.client.calls["log"]) == calls
+
+
+@pytest.mark.asyncio
+async def test_a_job_that_ends_while_its_reader_has_scrolled_up_is_asked_for_once(tmp_path):
+    log = _LiveLog(tmp_path)
+    log.write_lines("line", 80)
+    async with log.app.run_test(size=(100, 30)) as pilot:
+        scroll = await log.open(pilot)
+        await _scroll_by_key(pilot, scroll, "home")
+        log.write(b"the job's last line\n")
+        log.client.result["active"].remove(log.row)
+        log.client.unlisted[log.run_id] = {**log.row, "status": "passed", "exit_status": 0}
+        reads = log.client.calls["log"]
+        for _ in range(3):
+            assert (await log.refresh(pilot)).endswith("line 0079\n")
+        assert log.client.calls["status"] == 1
+        assert log.client.calls["log"] == reads
+        assert not log.leases()
+
+        await _scroll_by_key(pilot, scroll, "end")
+        assert (await log.refresh(pilot)).endswith("line 0079\nthe job's last line\n")
+        assert log.client.calls["status"] == 1
 
 
 @pytest.mark.asyncio
@@ -2125,6 +2163,10 @@ async def test_an_open_log_waits_for_the_rest_of_a_character(tmp_path):
     async with log.app.run_test(size=(100, 30)) as pilot:
         await log.open(pilot)
         assert log.shown() == "price "
+        reads = log.client.calls["log"]
+        for _ in range(3):
+            assert await log.refresh(pilot) == "price "
+        assert log.client.calls["log"] == reads, "a log that did not grow was read again"
         log.write(b"\x82")
         assert await log.refresh(pilot) == "price "
         log.write(b"\xac 5\n")

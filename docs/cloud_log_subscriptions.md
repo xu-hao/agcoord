@@ -10,16 +10,15 @@ evidence and the final drain have their own reads.
 
 ## How an executor decides to copy
 
-A **lease** is a file in the coordinator's state directory whose modification time records
-the last renewal. If a reader renews at second 15, the lease is fresh through second 29 and
-expires at second 30. All readers of a log share its lease, so closing one view leaves the lease
-to expire: the executor may copy the output for up to 15 more seconds, and another reader misses
-nothing. The executor removes the lease when it ends. If no executor copies the log, the reader
-that closes removes it.
+A **lease** is a file in the `log-readers` folder of the coordinator's state directory. Its
+modification time records the last renewal. If a reader renews at second 15, the lease is fresh
+through second 29 and expires at second 30. Every reader has a lease of its own and removes it
+when it closes, so a view that closes changes nothing for the other readers of the same log.
 
-At each state poll, the executor tries a copy if the lease is fresh or the last copy finished
-at least 300 seconds ago. The executor measures this interval with a **monotonic clock**,
-which measures elapsed time. A copy at second 25 makes the next unattended copy due at second
+At each state poll, the executor tries a copy if a lease is fresh, if the last copy finished
+at least 300 seconds ago, or if the last copy left output behind because it reached its limit of
+requests. The executor measures the interval with a **monotonic clock**, which measures elapsed
+time. A copy at second 25 makes the next unattended copy due at second
 325 even if the wall clock, which supplies the lease timestamp, changes. If a due copy fails,
 it remains due at the next poll. A plain `agc log` uses the last successful copy time for its
 freshness hint.
@@ -48,9 +47,10 @@ stays younger than the ten-minute silence mark.
 
 - The next poll can be late if a provider call is slow. If the copy interval falls between
   polls, the executor waits for the first poll after it is due.
-- One request returns at most 500 entries, and one copy makes at most four. If more output is
-  waiting, the copy goes on at the next polls: 2,600 new lines at second 300 take four requests
-  then and two at second 305. Unwatched jobs started together can poll
+- While the job runs, one copy makes at most four requests. A request returns at most 500
+  entries, unless more than that share one timestamp. If more output is waiting, the copy goes on
+  at the next polls: 2,600 new lines at second 300 take four requests then and two at second 305.
+  Unwatched jobs started together can poll
   together. The average read rate can hide these bursts, including at job start and end.
   There is no project-wide cap in the executor.
 - Cloud Logging can index lines late or refuse reads. After reads recover, a watched job
@@ -65,8 +65,9 @@ stays younger than the ten-minute silence mark.
   missing locally. With successful copies at five-minute intervals, that gap is up to five
   minutes, and longer for a busy log that is still catching up. The lines remain in Cloud
   Logging.
-- An executor or a reader that is killed outright leaves its small files in the state directory's
-  `logs` folder. An old lease has no effect, because it has expired.
+- An executor that is killed outright leaves its small files in the state directory's `logs`
+  folder. A reader that is killed leaves its lease, which expires. The executor of a cloud job
+  removes such leases when it ends.
 
 The controlled-clock test `test_running_log_reads_follow_the_lease_and_keep_unwatched_output_fresh`
 in `tests/test_overflow_gcp_late_output.py` checks these example poll times for both executors.
