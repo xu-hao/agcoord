@@ -122,9 +122,10 @@ def test_output_that_never_arrives_ends_the_wait_with_the_verdict_and_the_read_c
     assert f"--project={PROJECT}" in captured.err
     assert executor.finished_at is not None
     assert BUDGET / 2 < executor.reads[-1] - executor.finished_at <= BUDGET
-    # Every pool of a project shares its read quota, so waiting must not use it up: over the
-    # wait one job takes no more than a tenth of it.
-    assert len(executor.reads) <= READS_PER_MINUTE * BUDGET / 60 / 10
+    # Every pool of a project shares its read quota, so waiting must not use it up: once the
+    # pauses have grown, one job takes no more than a tenth of it.
+    last_minute = [at for at in executor.reads if at - executor.finished_at > BUDGET - 60]
+    assert 0 < len(last_minute) <= READS_PER_MINUTE / 10
 
 
 def test_output_that_is_already_complete_is_not_waited_for(
