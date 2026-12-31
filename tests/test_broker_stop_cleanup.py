@@ -276,6 +276,15 @@ def _alive(pid: int) -> bool:
     return stat.rsplit(")", 1)[1].split()[0] not in {"Z", "X"}
 
 
+def _waiting_lines(running: RunningCoordinator) -> list[str]:
+    """The complete lines that say the broker waits.
+
+    The broker writes one line in several pieces, so the last line may still be growing.
+    """
+    lines = running.stderr_text().splitlines(keepends=True)
+    return [line for line in lines if line.startswith(WAITING) and line.endswith("\n")]
+
+
 def _client_started(state_dir: Path, monkeypatch: pytest.MonkeyPatch) -> CoordinatorClient:
     """A client that starts the state directory's broker the way ``agc`` does."""
     for variable in ("AGCOORD_RUN_ID", "AGCOORD_RUN_KIND", "AGCOORD_STATE_DIR"):
@@ -345,7 +354,7 @@ def test_a_waiting_broker_exits_only_after_the_cleanup_its_executor_handed_off(
             "the stopped executor never handed off its cleanup",
         )
         wait_for(
-            lambda: not running.is_running() or WAITING in running.stderr_text(),
+            lambda: not running.is_running() or _waiting_lines(running),
             "the broker neither exited nor waited for the handed-off cleanup",
         )
         # The managed service's manager ends whatever is left in the broker's service once
@@ -354,9 +363,8 @@ def test_a_waiting_broker_exits_only_after_the_cleanup_its_executor_handed_off(
             "the broker exited while the cleanup its stopped executor handed off was still "
             f"running: {running.stderr_text()}"
         )
-        stderr = running.stderr_text()
-        waiting = [line for line in stderr.splitlines() if line.startswith(WAITING)]
-        assert len(waiting) == 1 and str(work) in waiting[0], stderr
+        waiting = _waiting_lines(running)
+        assert len(waiting) == 1 and str(work) in waiting[0], running.stderr_text()
         # The waiting broker still answers its clients.
         status = client.status(run_id)
         assert (status["status"], status["failure_reason"]) == ("interrupted", "broker-stopped")

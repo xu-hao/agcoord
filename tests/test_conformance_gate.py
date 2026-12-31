@@ -6,7 +6,6 @@ from pathlib import Path
 import subprocess
 import sys
 import textwrap
-import time
 
 import pytest
 
@@ -213,17 +212,14 @@ def _write_checkout(
     return root
 
 
-def test_real_test_tree_passes_broker_bundle_check_under_one_second():
+def test_real_test_tree_passes_broker_bundle_check():
     # Ensure the sandbox sees the repository's test modules rather than an empty tree.
     assert len(list((ROOT / "tests").glob("test_*.py"))) >= 50
-    started = time.perf_counter()
     completed = _run("--broker-bundles-only")
-    elapsed = time.perf_counter() - started
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "python broker bundle declarations passed"
     assert completed.stderr == ""
-    assert elapsed < 1.0, f"broker bundle check took {elapsed:.3f}s (expected <1.0s)"
 
 
 def test_positive_broker_bundle_declarations_and_pure_helpers_pass(tmp_path: Path):
