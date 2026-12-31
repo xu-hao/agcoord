@@ -1742,7 +1742,17 @@ sequences arrive, drains finished output under a dedicated three-minute budget w
 remaining lines in sequence order on finish (reporting on standard error if a sequence gap
 remained). When output still cannot be read after retries, the executor reports the failure
 and prints the exact `gcloud logging read` command so `agc log` tells the operator how to
-fetch the job's logs later. Once Batch has finished a job with a command verdict, measured or
+fetch the job's logs later. Cloud Logging can hold every line of a finished job and still answer
+a search without them for a while, so three reads in a row without a new entry end the drain only
+once a line of the command has arrived. Until then the executor goes on reading within the
+three-minute budget, with pauses that double from at most one second to 10 seconds, because all
+jobs of a Google Cloud project share its quota of 60 log reads a minute. For example, output that
+can first be found 40 seconds after the job ended is relayed in full. A command that prints
+nothing therefore ends up to three minutes later than its job, with its own exit status and the
+same report. AGCoord's own records in the log do not count as output, and a job that ended without
+a command verdict, or whose verdict the broker did not accept, is not waited for. Output that
+arrived only in part is not recognized as incomplete unless a sequence number is missing inside
+it. Once Batch has finished a job with a command verdict, measured or
 not, the executor reports `command-finished` with that exit status before it drains the
 remaining output, so the broker gives the drain its four-minute collection grace instead of
 stopping it at the pool's runtime bound (see [overflow claims](#overflow-claims)); the output is
@@ -1983,7 +1993,8 @@ give it the count to use, for example `pytest -n 2` rather than `pytest -n auto`
 Output is relayed from Cloud Logging: the command's standard output and standard error as the
 job's output, and what Cloud Run itself reports about the job on standard error. A line the
 command printed as JSON is relayed as JSON. Reads page, catch up, report transient failures, and
-print a recovery `gcloud logging read` command exactly as for Batch, and once the execution
+print a recovery `gcloud logging read` command exactly as for Batch, output of which no line has
+arrived yet is waited for in the same way, and once the execution
 finished with a command verdict the executor reports `command-finished` before draining the
 remaining output, so the drain runs under the broker's four-minute collection grace rather than
 the pool's runtime bound. A finished execution is drained too when it ends without a verdict, as

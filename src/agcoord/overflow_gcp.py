@@ -219,6 +219,11 @@ LOG_DRAIN_SECONDS = 180.0
 LOG_DRAIN_REQUEST_SECONDS = 30.0
 #: Consecutive failed Cloud Logging reads during post-finish drain before giving up.
 LOG_DRAIN_MAX_FAILURES = 4
+#: Longest pause between post-finish reads while no line of the command has arrived yet.  All
+#: jobs of a project share Google's quota of 60 log reads a minute, so the pauses grow to it.
+LOG_DRAIN_MAX_PAUSE = 10.0
+#: The JSON records that AGCoord itself writes to a job's output log.
+OWN_RECORDS = frozenset({"agcoord_preparation", "agcoord_memory"})
 
 
 def new_log_token() -> str:
@@ -280,6 +285,7 @@ class LogRelay:
         )
         self._next_seq = 0
         self._pending: dict[int, str] = {}
+        self._command_output = False
 
     @property
     def since(self) -> str:
@@ -307,6 +313,14 @@ class LogRelay:
     def has_pending(self) -> bool:
         """Return whether out-of-order chunks are still waiting for an earlier sequence."""
         return bool(self._pending)
+
+    def has_command_output(self) -> bool:
+        """Return whether any line of the command itself has arrived.
+
+        The records AGCoord writes beside the command's lines (preparation evidence, a memory
+        reading) do not count, and neither does what the platform reports about the job.
+        """
+        return self._command_output
 
     def flush(self) -> bool:
         """Emit any remaining buffered chunks in sequence order; report if a gap existed."""
@@ -359,6 +373,9 @@ class LogRelay:
                 wrote_stderr = True
                 received += 1
                 continue
+            record = entry.get("jsonPayload")
+            if not (isinstance(record, dict) and OWN_RECORDS & record.keys()):
+                self._command_output = True
             lines = text[:-1].split("\n") if text.endswith("\n") else text.split("\n")
             for line in lines:
                 match = self._tag_pattern.fullmatch(line) if self._tag_pattern is not None else None
@@ -501,6 +518,10 @@ class CloudJobOutput:
         """Say whether any sequence-tagged chunks are waiting for an earlier sequence."""
         return self.output.has_pending() if self.output is not None else False
 
+    def has_command_output(self) -> bool:
+        """Say whether any line of the command itself has arrived."""
+        return self.output.has_command_output() if self.output is not None else False
+
     def has_more_output(self) -> bool:
         """Say whether a multi-page catch-up pass still has pages remaining."""
         return self.output.has_more() if self.output is not None else False
@@ -629,11 +650,18 @@ def drain_job_output(
     has_more: Callable[[], bool] = lambda: False,
     flush: Callable[[], bool] = lambda: False,
     read_command: Callable[[], Sequence[str] | None] = lambda: None,
+    output_missing: Callable[[], bool] = lambda: False,
     budget: float = LOG_DRAIN_SECONDS,
     request_timeout: float = LOG_DRAIN_REQUEST_SECONDS,
     max_failures: int = LOG_DRAIN_MAX_FAILURES,
 ) -> bool:
     """Drain a finished job's remaining Cloud Logging output within its own budget.
+
+    Cloud Logging can hold a finished job's lines and still answer a search without them for a
+    while, so a read that returns nothing says that the output is complete only once some of
+    it has arrived.  While ``output_missing`` says that the command ran and none of its lines
+    has arrived, such reads do not end the drain, and the pauses between them double up to
+    ``LOG_DRAIN_MAX_PAUSE``.
 
     Retries transient read errors up to ``max_failures`` consecutive attempts inside
     ``budget`` seconds.  Always flushes buffered sequence-tagged lines before returning.
@@ -641,6 +669,7 @@ def drain_job_output(
     ``gcloud logging read`` command so the caller can fetch it later.
     """
     deadline = time.monotonic() + budget
+    pause = shortest_pause = min(poll_interval, 1.0)
     quiet_reads = 0
     consecutive_failures = 0
     reported_retry = False
@@ -687,16 +716,24 @@ def drain_job_output(
                 quiet_reads = 0
             else:
                 quiet_reads += 1
-            if (quiet_reads >= LOG_DRAIN_READS and not has_pending()) or (
-                quiet_reads >= MAX_LOG_DRAIN_READS
+            missing = output_missing()
+            if not missing and (
+                (quiet_reads >= LOG_DRAIN_READS and not has_pending())
+                or quiet_reads >= MAX_LOG_DRAIN_READS
             ):
                 completed = True
                 break
-            pause = min(poll_interval, 1.0)
+            if not missing:
+                pause = shortest_pause
             if deadline - time.monotonic() <= pause:
-                last_error = f"drain time limit of {budget:g}s reached"
+                last_error = (
+                    f"none of the command's output arrived within {budget:g}s"
+                    if missing
+                    else f"drain time limit of {budget:g}s reached"
+                )
                 break
             sleep(pause)
+            pause = min(pause * 2, LOG_DRAIN_MAX_PAUSE)
     finally:
         if flush():
             say(

@@ -514,6 +514,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         )
         verdict_error: ExecutorError | None = None
         status: int | None = None
+        completion_accepted = False
         try:
             if state == "SUCCEEDED":
                 status = 0
@@ -530,7 +531,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     "the broker did not accept that the job is running, "
                     "so there is no command verdict"
                 )
-            report_stage("command-finished", _say, exit_status=status)
+            completion_accepted = report_stage("command-finished", _say, exit_status=status)
         except ExecutorError as error:
             verdict_error = error
         drain_job_output(
@@ -544,6 +545,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
             has_more=job.has_more_output,
             flush=job.flush_output,
             read_command=job.output_read_command,
+            # Waited for only once the broker knows the verdict: the drain then runs under its
+            # collection grace, and a job without one may never have run its command.
+            output_missing=lambda: completion_accepted and not job.has_command_output(),
         )
         if verdict_error is not None:
             raise verdict_error
