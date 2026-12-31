@@ -51,6 +51,9 @@ versioning; dates use ISO 8601.
   `PYTEST_XDIST_AUTO_NUM_WORKERS` in the container unless the image or the pool sets it. See
   [pytest workers in an overflow job](docs/coordinator.md#pytest-workers-in-an-overflow-job).
   #734 — Start as many automatic pytest workers in an overflow job as it claims CPUs.
+- Fixed: a stop that arrives while a Google Cloud executor is starting a `gcloud` call also ends that
+  call. Before, the call could keep running after the executor had begun its cleanup.
+  #742 — A stop that arrives while a command starts can leave that command running.
 
 ## 0.22.0 — 2026-12-27
 

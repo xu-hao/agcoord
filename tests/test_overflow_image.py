@@ -367,6 +367,50 @@ def test_a_stop_delivered_in_a_finalizer_or_exception_handler_still_stops_the_ex
     }
 
 
+_STOP_WHILE_STARTING = textwrap.dedent(
+    """
+    import json, os, signal, subprocess
+
+    from agcoord.overflow_image import Stopped, run_interruptibly, stop_on_signals
+
+    started = []
+
+    class StoppedWhileStarting(subprocess.Popen):
+        def __init__(self, *arguments, **options):
+            super().__init__(*arguments, **options)
+            started.append(self.pid)
+            signal.raise_signal(signal.SIGTERM)
+
+    subprocess.Popen = StoppedWhileStarting
+    stop_on_signals()
+    stopped = False
+    try:
+        run_interruptibly(["sleep", "60"], timeout=15)
+    except Stopped:
+        stopped = True
+    try:
+        os.kill(started[0], signal.SIGKILL)
+        left_running = True
+    except ProcessLookupError:
+        left_running = False
+    print(json.dumps({"stopped": stopped, "left_running": left_running}))
+    """
+)
+
+
+def test_a_stop_that_arrives_while_a_command_starts_ends_that_command():
+    completed = subprocess.run(
+        [sys.executable, "-c", _STOP_WHILE_STARTING],
+        env={**os.environ, "PYTHONPATH": str(Path(agcoord.__file__).resolve().parents[1])},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == {"stopped": True, "left_running": False}
+
+
 def test_load_repository_config_validates_read_only_rootfs_strictly(tmp_path: Path):
     repo = tmp_path / "repo"
     (repo / ".agcoord").mkdir(parents=True)
