@@ -573,6 +573,9 @@ class ContainerLimits:
 
 DEFAULT_UMASK = "0077"
 NO_NEW_PRIVILEGES_OPTION = "--security-opt=no-new-privileges"
+#: How many workers ``pytest -n auto`` starts. Without it pytest-xdist counts the processors of the
+#: machine, because the container limits CPU time and hides no processor.
+AUTO_WORKERS_ENV = "PYTEST_XDIST_AUTO_NUM_WORKERS"
 #: Maximum characters per tagged chunk so multibyte lines stay under 16 KiB container log splits.
 _LOG_CHUNK_CHARS = 4000
 
@@ -583,9 +586,12 @@ def container_security_options() -> list[str]:
 
 
 def container_command(
-    command: Sequence[str], *, log_token: str | None = None
+    command: Sequence[str], *, cpus: int | None = None, log_token: str | None = None
 ) -> list[str]:
     """Wrap ``command`` with ``umask 0077`` and capture-time ``stderr`` into ``stdout``.
+
+    ``cpus`` is the job's CPU claim. ``pytest -n auto`` starts that many workers, unless the
+    image or the pool sets the count itself.
 
     When ``log_token`` is set, every emitted line or chunk is tagged at the source with a
     monotonic sequence number so remote log collectors that reorder upload batches or streams
@@ -594,11 +600,14 @@ def container_command(
     items = list(command)
     if not items:
         raise PlacementRefused("an overflow executor needs a command after --")
+    prepare = f"umask {DEFAULT_UMASK}"
+    if cpus:
+        prepare += f' && export {AUTO_WORKERS_ENV}="${{{AUTO_WORKERS_ENV}:-{cpus}}}"'
     if log_token is None:
         return [
             "/bin/sh",
             "-c",
-            f"umask {DEFAULT_UMASK} && exec 2>&1 && exec \"$@\"",
+            f'{prepare} && exec 2>&1 && exec "$@"',
             "agcoord",
             *items,
         ]
@@ -613,7 +622,7 @@ def container_command(
         'printf "%s:%d:c:%s\\n",t,n++,s'
     )
     script = (
-        f"umask {DEFAULT_UMASK} || exit\n"
+        f"{prepare} || exit\n"
         "exec 4>&1\n"
         "rc=$(\n"
         "  {\n"

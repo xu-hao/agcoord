@@ -99,6 +99,44 @@ def test_container_command_enforces_umask_and_preserves_arguments():
     assert completed.stdout.strip() == "0077 ['a b', 'c']"
 
 
+@pytest.mark.parametrize("log_token", [None, "abc123"])
+@pytest.mark.parametrize(
+    ("cpus", "own", "workers"),
+    [(2, None, "2"), (2, "3", "3"), (None, "3", "3"), (2, "", "2")],
+    ids=["claim", "value-of-the-image", "no-claim", "empty-value"],
+)
+def test_pytest_starts_as_many_automatic_workers_as_the_job_claims(
+    tmp_path, monkeypatch, cpus, own, workers, log_token,
+):
+    # A job in a container has no broker to lease worker tokens from.
+    for name in list(os.environ):
+        if name.startswith(("AGCOORD_", "PYTEST_")):
+            monkeypatch.delenv(name)
+    if own is not None:
+        monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", own)
+    tmp_path.joinpath("test_workers.py").write_text(
+        "import os\n\n\ndef test_workers():\n"
+        "    assert not os.environ['PYTEST_XDIST_WORKER_COUNT']\n"
+    )
+    wrapped = container_command(
+        [sys.executable, "-m", "pytest", "-n", "auto", "-q", "-p", "no:cacheprovider"],
+        cpus=cpus, log_token=log_token,
+    )
+
+    completed = subprocess.run(wrapped, cwd=tmp_path, capture_output=True, text=True)
+
+    assert completed.returncode == 1, completed.stdout
+    assert f"AssertionError: assert not '{workers}'" in completed.stdout
+
+
+def test_a_job_without_a_cpu_claim_gets_no_worker_count(monkeypatch):
+    monkeypatch.delenv("PYTEST_XDIST_AUTO_NUM_WORKERS", raising=False)
+    wrapped = container_command([sys.executable, "-c", "import os; print(sorted(os.environ))"])
+    completed = subprocess.run(wrapped, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stdout
+    assert "PYTEST_XDIST_AUTO_NUM_WORKERS" not in completed.stdout
+
+
 def test_container_command_merges_stderr_and_sequence_tags_chunks(tmp_path):
     import subprocess
     import sys

@@ -173,7 +173,9 @@ def job_spec(
     log_token: str | None = None,
 ) -> dict[str, object]:
     """Return the Cloud Run job that runs one command once in one container."""
-    wrapped_command = container_command(command, log_token=log_token)
+    wrapped_command = container_command(
+        command, cpus=placed.machine_cpus(), log_token=log_token
+    )
     container: dict[str, object] = {
         "image": image,
         # The first word replaces the image's entrypoint and the rest are its arguments, so

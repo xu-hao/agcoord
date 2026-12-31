@@ -36,6 +36,11 @@ versioning; dates use ISO 8601.
   stale copy on standard error. `CoordinatorClient.read_log` takes `growing=True` for a log that
   may still end inside a character. See [live cloud logs](docs/coordinator.md#live-cloud-logs).
   #733 — Copy a cloud job's output on demand to reduce Cloud Logging reads.
+- Fixed: `pytest -n auto` in an overflow job starts as many workers as the job claims CPUs, not one
+  for each processor of the remote machine. The SSH, Batch, and Cloud Run executors set
+  `PYTEST_XDIST_AUTO_NUM_WORKERS` in the container unless the image or the pool sets it. See
+  [pytest workers in an overflow job](docs/coordinator.md#pytest-workers-in-an-overflow-job).
+  #734 — Start as many automatic pytest workers in an overflow job as it claims CPUs.
 
 ## 0.22.0 — 2026-12-27
 

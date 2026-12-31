@@ -84,7 +84,9 @@ def test_the_command_runs_as_one_batch_job_sized_to_the_claim(cloud: Cloud):
     container = task["runnables"][0]["container"]
     token_match = re.search(r"-v t='([0-9a-f]+)'", container["commands"][1])
     assert token_match is not None
-    expected_wrapped = container_command(["python", "-m", "pytest", "-q"], log_token=token_match.group(1))
+    expected_wrapped = container_command(
+        ["python", "-m", "pytest", "-q"], cpus=4, log_token=token_match.group(1)
+    )
     assert task["runnables"] == [
         {
             "container": {

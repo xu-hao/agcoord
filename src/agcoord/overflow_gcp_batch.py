@@ -312,7 +312,9 @@ def job_config(
     log_token: str | None = None,
 ) -> dict[str, object]:
     """Return the Batch job that runs one command in one container on one machine."""
-    wrapped_command = container_command(command, log_token=log_token)
+    wrapped_command = container_command(
+        command, cpus=placed.machine_cpus(), log_token=log_token
+    )
     container: dict[str, object] = {
         "imageUri": image,
         # The first word replaces the image's entrypoint and the rest are its arguments, so

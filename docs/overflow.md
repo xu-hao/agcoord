@@ -149,8 +149,9 @@ clean checkout and ship the exact committed source. `run` can ship working chang
 Keep host-bound checks local with `--no-overflow` and split them from portable tests.
 The remote container receives only environment variables the pool executor explicitly
 forwards with `--env NAME`, plus applied scratch variables. It has no local broker
-socket, so do not use local admission callbacks or child leases inside it. Bound tool
-worker counts explicitly for the CPU claim.
+socket, so do not use local admission callbacks or child leases inside it. `pytest -n auto`
+starts [as many workers as the job claims CPUs](coordinator.md#pytest-workers-in-an-overflow-job).
+Bound the worker counts of other tools explicitly for the CPU claim.
 
 ## 3. Choose capabilities and defaults
 
