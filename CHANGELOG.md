@@ -5,6 +5,16 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+## 0.23.0 — 2026-12-31
+
+- **Upgrade:** crossing from 0.22.x to 0.23.0 crosses a release line, so upgrade the Python
+  client and the host's broker together: a 0.22 client refuses a 0.23.0 broker, and a 0.23.0
+  client refuses a 0.22 broker. Drain the running 0.22 broker with the installed 0.22 client
+  (`agc drain`) until `drained`, upgrade the Python client to `agcoord==0.23.0`, then run
+  `agc host upgrade --download`, which keeps the host's nested Bubblewrap setting. Existing
+  spools upgrade in place when the 0.23.0 broker first starts. See
+  [upgrading across release lines](docs/native_host.md#upgrading-across-release-lines).
+
 - New: a repository can keep bad combinations out of land batches with a fast check of its own.
   When the target branch holds `.agcoord/batch-screen.json` (`command`, and `max_runtime` up to
   300 s), a batch leader runs that command on its own merge and then on the merge with each
