@@ -434,9 +434,9 @@ class SshExecutor:
         name: str,
         image: str,
         limits: ContainerLimits,
-        cpus: int | None,
         max_runtime: int,
         command: Sequence[str],
+        cpus: int | None = None,
     ) -> int:
         """Run the command in its limited container and return its exit status."""
         measured = overflow_memory.enabled() and limits.memory is not None
