@@ -270,7 +270,15 @@ elif argv[:2] == ["logging", "read"]:
     of_job = re.search(r'labels\\.job_uid="job-uid-(\\d+)"', query)
     own = f"logs-{{int(of_job.group(1)) - 1}}" if of_job else "logs"
     selected = []
-    for item in next_of(own if (state / (own + ".json")).exists() else "logs", [[]]):
+    # A command prints a line unless a test says otherwise: an executor waits for the output
+    # of a command that finished without any.
+    printed = {{
+        "insertId": "fake-command-line",
+        "timestamp": "2026-11-11T00:00:09Z",
+        "logName": "projects/example-project/logs/run.googleapis.com%2Fstdout",
+        "textPayload": "fake command output",
+    }}
+    for item in next_of(own if (state / (own + ".json")).exists() else "logs", [[printed]]):
         if min_ts and "timestamp" in item and stamp_key(item["timestamp"]) < stamp_key(min_ts.group(1)):
             continue
         if gt_ts and "timestamp" in item and stamp_key(item["timestamp"]) <= stamp_key(gt_ts.group(1)):

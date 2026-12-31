@@ -1419,6 +1419,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
             has_more=job.has_more_output,
             flush=job.flush_output,
             read_command=job.output_read_command,
+            # Waited for only once the broker knows the verdict: the drain then runs under its
+            # collection grace, and a job without one may never have run its command.
+            output_missing=lambda: completion_accepted and not job.has_command_output(),
             budget=LOG_DRAIN_SECONDS,
             request_timeout=LOG_DRAIN_REQUEST_SECONDS,
         )

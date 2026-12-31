@@ -1,0 +1,210 @@
+"""A finished cloud job whose output Cloud Logging shows late, or never.
+
+Cloud Logging can hold every line of a finished job and still answer a search without them for
+a while.  These tests run both Google Cloud executors in this process against the fake cloud of
+``gcp_fakes``, on a clock that a wait moves forward at once, so three minutes of waiting take no
+real time.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import time
+from types import ModuleType
+
+import pytest
+
+from agcoord import overflow_gcp, overflow_gcp_batch, overflow_gcp_run, overflow_image
+from gcp_fakes import MEMORY, PROJECT, Cloud, entry
+
+
+#: The longest the executors read a finished job's output, as the coordinator guide states it.
+BUDGET = 180.0
+#: Google allows one project this many log reads a minute, for all of its jobs together.
+READS_PER_MINUTE = 60
+STDOUT = "run.googleapis.com%2Fstdout"
+OUTPUT = ["collected 7 items", "FAILED tests/test_x.py::test_y", "1 failed, 6 passed in 2.1s"]
+
+
+@dataclass
+class Executor:
+    """One executor, with what it waited and read once its job had finished."""
+
+    cloud: Cloud
+    module: ModuleType
+    log: str
+    #: Seconds by which the waits so far moved the clock.
+    waited: list[float] = field(default_factory=lambda: [0.0])
+    finished_at: float | None = None
+    #: The moment of every read of the job's output after the job finished.
+    reads: list[float] = field(default_factory=list)
+
+    def lines(self) -> list[dict[str, str]]:
+        return [entry(f"a{number}", text, self.log) for number, text in enumerate(OUTPUT, 1)]
+
+    def finish(self, exit_code: int) -> None:
+        """Make the job run once and end with ``exit_code``."""
+        self.cloud.answer("states", ["RUNNING", "FAILED" if exit_code else "SUCCEEDED"])
+        self.cloud.state.joinpath("exit-code").write_text(str(exit_code))
+        self.cloud.state.joinpath("task-result.json").write_text(
+            json.dumps({"exitCode": exit_code})
+        )
+
+
+@pytest.fixture(params=["batch", "run"])
+def executor(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Executor]:
+    if request.param == "batch":
+        chosen = Executor(
+            Cloud(tmp_path, "overflow-gcp-batch"), overflow_gcp_batch, "batch_task_logs"
+        )
+    else:
+        chosen = Executor(Cloud(tmp_path, "overflow-gcp-run"), overflow_gcp_run, STDOUT)
+    real = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real() + chosen.waited[0])
+
+    def sleep(self: overflow_image.StopSignals, seconds: float) -> None:
+        self.check()
+        chosen.waited[0] += seconds
+
+    monkeypatch.setattr(overflow_image.StopSignals, "sleep", sleep)
+
+    def report_stage(stage: str, say, *, exit_status: int | None = None, shape=None) -> bool:
+        if stage == "command-finished":
+            chosen.finished_at = chosen.waited[0]
+        return True
+
+    monkeypatch.setattr(chosen.module, "report_stage", report_stage)
+    original = overflow_gcp.Gcloud.json
+
+    def recording_json(self, *arguments, **kwargs):
+        if arguments[:2] == ("logging", "read") and "agcoord_memory" not in arguments[2]:
+            if chosen.finished_at is not None:
+                chosen.reads.append(chosen.waited[0])
+        return original(self, *arguments, **kwargs)
+
+    monkeypatch.setattr(overflow_gcp.Gcloud, "json", recording_json)
+    yield chosen
+
+
+def test_output_that_the_log_shows_only_after_many_reads_is_relayed_whole(
+    executor: Executor, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    executor.finish(1)
+    # The searches succeed and return nothing for a while, though the lines are stored.
+    executor.cloud.answer("logs", [*[[]] * 9, executor.lines(), []])
+
+    rc = executor.cloud.run_in_process(monkeypatch, executor.module, "pytest", "-q")
+    captured = capsys.readouterr()
+
+    assert rc == 1, captured.err
+    assert captured.out == "\n".join(OUTPUT) + "\n"
+    assert "could not be read" not in captured.err
+
+
+def test_output_that_never_arrives_ends_the_wait_with_the_verdict_and_the_read_command(
+    executor: Executor, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    executor.finish(3)
+    executor.cloud.answer("logs", [[]])
+
+    rc = executor.cloud.run_in_process(monkeypatch, executor.module, "pytest", "-q")
+    captured = capsys.readouterr()
+
+    assert rc == 3, captured.err
+    assert captured.out == ""
+    assert "none of the command's output arrived within 180s" in captured.err
+    assert "read it later with: gcloud logging read" in captured.err
+    assert f"--project={PROJECT}" in captured.err
+    assert executor.finished_at is not None
+    assert BUDGET / 2 < executor.reads[-1] - executor.finished_at <= BUDGET
+    # Every pool of a project shares its read quota, so waiting must not use it up: over the
+    # wait one job takes no more than a tenth of it.
+    assert len(executor.reads) <= READS_PER_MINUTE * BUDGET / 60 / 10
+
+
+def test_output_that_is_already_complete_is_not_waited_for(
+    executor: Executor, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    executor.finish(0)
+    executor.cloud.answer("logs", [executor.lines(), []])
+
+    rc = executor.cloud.run_in_process(monkeypatch, executor.module, "pytest", "-q")
+    captured = capsys.readouterr()
+
+    assert rc == 0, captured.err
+    assert captured.out == "\n".join(OUTPUT) + "\n"
+    assert len(executor.reads) == overflow_gcp.LOG_DRAIN_READS
+    assert "could not be read" not in captured.err
+
+
+def test_the_records_agcoord_writes_itself_are_not_taken_for_the_commands_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    cloud = Cloud(tmp_path, "overflow-gcp-batch")
+    attempt = "late-output-attempt"
+    monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(cloud.state / "reading"))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", attempt)
+    monkeypatch.setattr(overflow_gcp_batch, "report_stage", lambda *_args, **_options: True)
+    monkeypatch.setattr(overflow_image.StopSignals, "sleep", lambda self, seconds: self.check())
+
+    def record(identity: str, label: str, name: str, value: object) -> dict[str, object]:
+        return {
+            "insertId": identity,
+            "timestamp": f"2026-11-11T00:00:0{identity[-1]}Z",
+            "labels": {label: attempt},
+            "jsonPayload": {name: value},
+        }
+
+    records = [
+        record("r1", "agcoord-preparation", "agcoord_preparation",
+               {"attempt": attempt, "prepared": True}),
+        record("r9", "agcoord-reading", "agcoord_memory",
+               {"limit": MEMORY, "peak": MEMORY // 2, "oom_kill": 0}),
+    ]
+    lines = [entry(f"a{number}", text) for number, text in enumerate(OUTPUT, 2)]
+    cloud.answer("states", ["RUNNING", "FAILED"])
+    cloud.state.joinpath("exit-code").write_text("1")
+    # Only AGCoord's own two records can be found at first, then the command's lines too.
+    cloud.answer("logs", [*[records] * 9, [*records, *lines]])
+
+    rc = cloud.run_in_process(monkeypatch, overflow_gcp_batch, "pytest", "-q")
+    captured = capsys.readouterr()
+
+    assert rc == 1, captured.err
+    relayed = captured.out.splitlines()
+    assert [line for line in relayed if not line.startswith("{")] == OUTPUT
+    assert json.loads(cloud.state.joinpath("reading").read_text())["peak"] == MEMORY // 2
+
+
+def test_a_command_that_never_ran_is_not_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    cloud = Cloud(tmp_path, "overflow-gcp-batch")
+    waited = [0.0]
+    monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(cloud.state / "reading"))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_PREPARATION", str(cloud.state / "preparation"))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "refused-attempt")
+    monkeypatch.setattr(overflow_gcp_batch, "report_stage", lambda *_args, **_options: True)
+
+    def sleep(self: overflow_image.StopSignals, seconds: float) -> None:
+        self.check()
+        waited[0] += seconds
+
+    monkeypatch.setattr(overflow_image.StopSignals, "sleep", sleep)
+    cloud.answer("states", ["FAILED"])
+    cloud.answer("preparations", [{"attempt": "refused-attempt", "prepared": False}])
+    cloud.state.joinpath("exit-code").write_text("1")
+    cloud.answer("logs", [[]])
+
+    rc = cloud.run_in_process(monkeypatch, overflow_gcp_batch, "pytest", "-q")
+    captured = capsys.readouterr()
+
+    # The broker places the job again after this status, so the refusal must not be held up.
+    assert rc == 123, captured.err
+    assert waited[0] < 10
+    assert "could not be read" not in captured.err
