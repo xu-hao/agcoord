@@ -13,6 +13,7 @@ import argparse
 import base64
 import binascii
 import codecs
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -35,6 +36,7 @@ from .config import (
     load_broker_config,
     valid_max_runtime,
 )
+from .log_subscription import subscribe
 from .overflow_image import (
     REPOSITORY_CONFIG,
     ExecutorError,
@@ -4196,6 +4198,11 @@ def cancel_interrupted(client: CoordinatorClient, run_id: str) -> dict[str, Any]
     }
 
 
+def subscribe_to_log(client: CoordinatorClient, run_id: str) -> AbstractContextManager[None]:
+    paths = getattr(client, "paths", None)
+    return subscribe(paths.state_dir if paths is not None else None, run_id)
+
+
 def follow(
     client: CoordinatorClient,
     run_id: str,
@@ -4217,8 +4224,11 @@ def follow(
     text = LogText()
     previous_status = ""
     retry: dict[str, float | None] = {"deadline": None}
+    subscription = ExitStack()
     try:
         row = _following_call(lambda: client.status(run_id), run_id, retry)
+        if out.isatty() and row["status"] not in TERMINAL_STATUSES:
+            subscription.enter_context(subscribe_to_log(client, run_id))
         while True:
             status = row["status"]
             if status != previous_status:
@@ -4269,6 +4279,8 @@ def follow(
         outcome = cancel_interrupted(client, run_id)
         print(f"\nGate queue: {outcome['message']}", file=err)
         return EXIT_INTERRUPTED
+    finally:
+        subscription.close()
 
 
 def follow_log(client: CoordinatorClient, run_id: str, *, out=None) -> None:
@@ -4284,15 +4296,18 @@ def follow_log(client: CoordinatorClient, run_id: str, *, out=None) -> None:
     offset = 0
     text = LogText()
     row = client.status(run_id)
-    while True:
-        offset = _print_log(client, run_id, offset, text, retry, out)
-        if row["status"] in TERMINAL_STATUSES:
-            _print_text(text.finish(), out)
-            return
-        seen = row
-        row = _following_call(
-            lambda: client.wait_for_change(run_id, seen, log_offset=offset), run_id, retry
-        )
+    with ExitStack() as subscription:
+        if out.isatty() and row["status"] not in TERMINAL_STATUSES:
+            subscription.enter_context(subscribe_to_log(client, run_id))
+        while True:
+            offset = _print_log(client, run_id, offset, text, retry, out)
+            if row["status"] in TERMINAL_STATUSES:
+                _print_text(text.finish(), out)
+                return
+            seen = row
+            row = _following_call(
+                lambda: client.wait_for_change(run_id, seen, log_offset=offset), run_id, retry
+            )
 
 
 def wait(client: CoordinatorClient, run_id: str) -> dict[str, Any]:

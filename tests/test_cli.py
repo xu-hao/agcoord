@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from copy import deepcopy
+from datetime import datetime, timezone
 from io import BytesIO, StringIO
 import json
 import os
@@ -12,11 +13,12 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
 from agcoord import cli
-from agcoord.queue import NATIVE_PROTOCOL, CoordinatorError
+from agcoord.queue import NATIVE_PROTOCOL, CoordinatorError, queue_paths
 
 from conftest import (
     RunningCoordinator,
@@ -2390,6 +2392,138 @@ def test_cli_log_drains_multipage_output_and_follows_by_waiting_at_its_end(monke
     # Waits once, at the live end of the log, rather than after each of the first three pages.
     assert waits == [len("chunk-1\nchunk-2\nchunk-3\n")]
     assert status_calls == ["live-run", "live-run"]
+
+
+@pytest.mark.parametrize(
+    ("command", "terminal", "unwritable"),
+    [("run", False, False), ("run", True, False), ("log", False, False),
+     ("log", True, False), ("log", True, True)],
+    ids=["piped-run", "terminal-run", "piped-log-follow", "terminal-log-follow", "unwritable-lease"],
+)
+def test_streaming_commands_renew_only_terminal_log_subscriptions(
+    monkeypatch, tmp_path, command, terminal, unwritable,
+):
+    run_id = "check-streamed"
+    paths = queue_paths(state_dir=tmp_path)
+    lease = paths.logs / f"{run_id}.subscription"
+    if unwritable:
+        paths.logs.write_text("a file occupies the log directory")
+    renew_now = threading.Event()
+    renewed = threading.Event()
+    finished = threading.Event()
+    clock = [1_800_000_000]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    original_touch = Path.touch
+
+    def touch(path, *args, **kwargs):
+        original_touch(path, *args, **kwargs)
+        if path == lease:
+            os.utime(path, (clock[0], clock[0]))
+
+    monkeypatch.setattr(Path, "touch", touch)
+
+    class Terminal(StringIO):
+        def isatty(self):
+            return terminal
+
+    class Client:
+        def __init__(self, **_options):
+            self.paths = paths
+
+        def submit(self, _command, **_metadata):
+            return run_id
+
+        def status(self, _run_id):
+            return _row(run_id, "running", "check", "streamed")
+
+        def log(self, _run_id, *, offset=0):
+            return _log_page(run_id, offset, "line\n"[offset:], eof=True)
+
+        def wait_for_change(self, _run_id, _seen, *, log_offset=None):
+            if terminal and not unwritable:
+                assert lease.stat().st_mtime == clock[0]
+                clock[0] += 5
+                renew_now.set()
+                assert renewed.wait(10), "the lease was not renewed during the blocked wait"
+                assert lease.stat().st_mtime == clock[0]
+            else:
+                if unwritable:
+                    assert paths.logs.is_file()
+                else:
+                    assert not lease.exists()
+            return _row(run_id, "passed", "check", "streamed")
+
+    # The first wait lets the CLI advance the clock while it is blocked in wait_for_change.
+    # The second wait acknowledges the renewal and holds until the CLI exits the subscription.
+    class RenewalEvent:
+        first_wait = True
+
+        def wait(self, interval):
+            assert interval == 5
+            if not self.first_wait:
+                renewed.set()
+                return finished.wait(10)
+            self.first_wait = False
+            assert renew_now.wait(10)
+            return False
+
+        def set(self):
+            finished.set()
+            renew_now.set()
+
+    from agcoord import log_subscription
+
+    if not unwritable:
+        monkeypatch.setattr(log_subscription, "Event", RenewalEvent)
+    monkeypatch.setattr(cli, "CoordinatorClient", Client)
+    if command == "run":
+        arguments = _args("run", "--label", "streamed", "--checkout", str(tmp_path), "--", "true")
+    else:
+        arguments = _args("log", run_id, "--follow")
+    output = Terminal()
+    assert cli.run(arguments, out=output) == 0
+    assert output.getvalue().endswith("line\n")
+    if terminal and not unwritable:
+        assert finished.is_set()
+
+
+@pytest.mark.parametrize(
+    ("age", "status", "pool", "warns"),
+    [(6, "running", "cloud", True), (5, "running", "cloud", False),
+     (6, "passed", "cloud", False), (6, "running", "ssh", False)],
+)
+def test_snapshot_log_reports_the_last_cloud_copy_only_when_it_is_stale(
+    monkeypatch, tmp_path, capsys, age, status, pool, warns,
+):
+    from agcoord import log_subscription
+
+    run_id = "check-cloud"
+    paths = queue_paths(state_dir=tmp_path)
+    copied = 1_800_000_000
+    monkeypatch.setattr(time, "time", lambda: copied + age)
+    log_subscription.record_cloud_copy(paths.state_dir, run_id, "cloud", 5, copied, copied)
+
+    class Client:
+        def __init__(self, **_options):
+            self.paths = paths
+
+        def iter_log_pages(self, _run_id, *, offset=0):
+            yield _log_page(run_id, offset, "copied output\n", eof=True)
+
+        def status(self, _run_id):
+            return {**_row(run_id, status, "check", "cloud"), "pool": pool}
+
+    monkeypatch.setattr(cli, "CoordinatorClient", Client)
+    output = StringIO()
+    assert cli.run(_args("log", run_id), out=output) == 0
+    assert output.getvalue() == "copied output\n"
+    warning = capsys.readouterr().err
+    if warns:
+        assert datetime.fromtimestamp(copied, timezone.utc).isoformat() in warning
+        assert "--follow" in warning
+    else:
+        assert warning == ""
+    assert not (paths.logs / f"{run_id}.subscription").exists()
 
 
 def test_log_follow_ends_with_75_when_the_coordinator_stays_unreachable(monkeypatch, capsys):

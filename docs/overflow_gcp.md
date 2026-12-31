@@ -123,13 +123,14 @@ Cloud Run pool from those limits in the target project and region. The Terraform
 `granted_cpu_quota` output covers Batch VMs only. See Google's
 [Cloud Run quotas and limits](https://cloud.google.com/run/quotas).
 
-**Cloud Logging reads** have a quota that both kinds of pool share. The executor reads the log of
-every running job at each poll, every five seconds by default, so one job takes 12 reads a minute.
-Google counts all reads of a project together and by default allows 60 a minute, and 60 for one
-account: five running jobs use that up, and 24 need 288. Refused reads do not change a job's exit
-status, but its log then reports `temporarily unable to read job output from Cloud Logging` and
-shows the output late. Reading log entries costs nothing.
-Show the limits in force:
+**Cloud Logging reads** have a quota that both kinds of pool share. Google allows 60 reads a
+minute per project and 60 per account by default. Executors copy a watched job's log at each
+poll, every five seconds by default. They try a copy every five minutes for an unwatched job.
+For 24 jobs that each need one request per copy, this is about five reads a minute with no logs
+open, or 17 with one open. [The subscription schedule](cloud_log_subscriptions.md) describes
+the assumptions. Reads for preparation evidence and final output are additional. A refused
+read delays output and the log reports the failure. The job keeps its exit status.
+Reading log entries costs nothing. Show the limits in force with the following command.
 
 ```bash
 for quota in ReadRequestsPerMinutePerProject ReadRequestsPerMinutePerUser; do
@@ -139,9 +140,8 @@ done
 ```
 
 Google raises them to [200 a minute at most](https://docs.cloud.google.com/logging/quotas) on a
-standard request, which is not enough for 24 jobs. `--poll-interval SECONDS` in the pool's
-`executor` lowers the use instead: at 30 seconds, 24 jobs need 48 reads a minute, and a job's
-output and end are noticed later.
+standard request. `--poll-interval SECONDS` in the pool's `executor` controls how often the
+executor checks job state and how soon watched output can appear.
 
 Terraform state and variable files name your project and billing account. They are operator
 state, like the broker's `config.json`: keep them in that root, never in a repository. The

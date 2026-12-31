@@ -29,6 +29,11 @@ versioning; dates use ISO 8601.
   ends up to three minutes later than before.
   #732 — A finished Google Batch check loses its whole output when Cloud Logging shows it a few
   seconds late.
+- Changed: Google Cloud overflow copies watched logs at each poll and unwatched logs every
+  five minutes. Open a log in `agc tui` or use `agc log --follow` at a terminal for live output.
+  The TUI appends new lines and keeps the reader's place. A plain `agc log` reports a stale copy
+  on standard error. See [live cloud logs](docs/coordinator.md#live-cloud-logs).
+  #733 — Copy a cloud job's output on demand to reduce Cloud Logging reads.
 
 ## 0.22.0 — 2026-12-27
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import json
 import re
@@ -20,6 +21,7 @@ from .queue import (
     quiet_notice,
     format_batch_history,
     preparation_stage,
+    subscribe_to_log,
 )
 from .claims import format_claims
 from .resources import (
@@ -1103,6 +1105,34 @@ def build_app(
         def action_close(self) -> None:
             self.dismiss(None)
 
+    class LogView(Show):
+        def __init__(self, client: CoordinatorClient, row: dict, result: dict) -> None:
+            super().__init__(
+                f"{row['label']} · {row['run_id']}", result["text"] or "(no output yet)", wide=True,
+            )
+            self.run_id = row["run_id"]
+            self.offset = result["next_offset"]
+            self.output = result["text"]
+            self.client = client
+            self.subscription = ExitStack()
+
+        def on_mount(self) -> None:
+            self.subscription.enter_context(subscribe_to_log(self.client, self.run_id))
+
+        def on_unmount(self) -> None:
+            self.subscription.close()
+
+        def append_output(self, result: dict) -> None:
+            self.offset = result["next_offset"]
+            if not result["text"]:
+                return
+            scroll = self.query_one("#show-scroll", VerticalScroll)
+            at_end = scroll.is_vertical_scroll_end
+            self.output += result["text"]
+            self.update_body(self.output)
+            if at_end:
+                scroll.scroll_end(animate=False, x_axis=False)
+
     class Confirm(ModalScreen[bool]):
         BINDINGS = [
             Binding("escape,n", "cancel", "no"),
@@ -1587,6 +1617,7 @@ def build_app(
                     self._known_pools.add(str(row.get("pool") or "local"))
             self._snapshot = snapshot
             self._render_snapshot(snapshot)
+            self._refresh_open_log(snapshot)
             if self._refresh_pending:
                 self._refresh_pending = False
                 self._start_refresh()
@@ -1958,36 +1989,64 @@ def build_app(
             if row is None:
                 return
             run_id = row["run_id"]
-            label = row["label"]
             self.query_one("#gate-status", Static).update(f"reading log for {run_id} …")
-
-            def read_log() -> str:
-                result = self._client_for_worker().read_log(run_id, max_bytes=1024 * 1024)
-                body = result["text"] or "(no output yet)"
-                if result["truncated"]:
-                    body += "\n\n[log view truncated at 1 MiB]"
-                return body
 
             async def work() -> None:
                 self._log_reads_in_flight += 1
                 try:
-                    try:
-                        body = await _off_loop(read_log)
-                    except CoordinatorError as exc:
-                        self._operation_failed(exc)
-                        return
+                    result = await _off_loop(
+                        lambda: self._client_for_worker().read_log(run_id, max_bytes=1024 * 1024)
+                    )
+                except CoordinatorError as exc:
+                    self._operation_failed(exc)
+                    return
                 finally:
                     self._log_reads_in_flight -= 1
-                self._show_log(label, run_id, str(body))
+                if self.is_running:
+                    self.query_one("#gate-status", Static).update(self._message)
+                    if row["status"] in TERMINAL_STATUSES:
+                        body = result["text"] or "(no output yet)"
+                        if result["truncated"]:
+                            body += "\n\n[log view truncated at 1 MiB]"
+                        self.push_screen(Show(f"{row['label']} · {run_id}", body, wide=True))
+                    else:
+                        self.push_screen(LogView(self._client_for_worker(), row, result))
 
             if self.is_running:
                 self.run_worker(work, group="gate-log", exclusive=True)
 
-        def _show_log(self, label: str, run_id: str, body: str) -> None:
-            if not self.is_running:
+        def _refresh_open_log(self, snapshot: dict) -> None:
+            view = self.screen
+            if not isinstance(view, LogView) or self._log_reads_in_flight:
                 return
-            self.query_one("#gate-status", Static).update(self._message)
-            self.push_screen(Show(f"{label} · {run_id}", body, wide=True))
+            row = next(
+                (
+                    row for group in ("active", "queued", "recent")
+                    for row in snapshot.get(group, ()) if row["run_id"] == view.run_id
+                ),
+                None,
+            )
+            if row is None:
+                return
+            if row["status"] in TERMINAL_STATUSES:
+                view.subscription.close()
+            if row.get("log_bytes", 0) <= view.offset:
+                return
+
+            async def work() -> None:
+                try:
+                    result = await _off_loop(lambda: view.client.read_log(
+                        view.run_id, offset=view.offset, max_bytes=1024 * 1024,
+                    ))
+                    if self.is_running and self.screen is view:
+                        view.append_output(result)
+                except CoordinatorError:
+                    pass  # Try again at the next refresh while the log stays open.
+                finally:
+                    self._log_reads_in_flight -= 1
+
+            self._log_reads_in_flight += 1
+            self.run_worker(work, group="gate-log-update")
 
         def action_cancel(self) -> None:
             row = self._selected()

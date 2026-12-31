@@ -499,9 +499,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     if observed not in FINISHED:
                         raise
 
+        job.start_log_polls(options.poll_interval)
         state = follow_job(
             state=job.state,
             relay=lambda: job.relay_output(max_pages=LIVE_LOG_MAX_PAGES),
+            relay_due=job.log_poll_due,
             finished=FINISHED,
             poll_interval=options.poll_interval,
             sleep=stops.sleep,

@@ -10,15 +10,19 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+import io
 import json
+import os
 from pathlib import Path
+import sys
 import time
 from types import ModuleType
 
 import pytest
 
 from agcoord import overflow_gcp, overflow_gcp_batch, overflow_gcp_run, overflow_image
-from gcp_fakes import MEMORY, PROJECT, Cloud, entry
+from agcoord.queue import quiet_notice
+from gcp_fakes import MEMORY, PROJECT, RUN_ID, Cloud, entry
 
 
 #: The longest the executors read a finished job's output, as the coordinator guide states it.
@@ -138,8 +142,103 @@ def test_output_that_is_already_complete_is_not_waited_for(
 
     assert rc == 0, captured.err
     assert captured.out == "\n".join(OUTPUT) + "\n"
-    assert len(executor.reads) == overflow_gcp.LOG_DRAIN_READS
+    # The first final read copies the unwatched job's output, then the usual quiet reads end it.
+    assert len(executor.reads) == 1 + overflow_gcp.LOG_DRAIN_READS
     assert "could not be read" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("renew_at", "unreadable", "fail_at", "expected"),
+    [
+        ((), False, None, [300, 600, 900, 1200]),
+        ((6, 15), False, None, [10, 15, 20, 25, 325, 625, 925]),
+        ((), True, None, [300, 600, 900, 1200]),
+        ((), False, 300, [300, 305, 605, 905]),
+    ],
+    ids=["unwatched", "lease-renewed-then-expired", "unreadable-lease", "failed-copy"],
+)
+def test_running_log_reads_follow_the_lease_and_keep_unwatched_output_fresh(
+    executor: Executor, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    renew_at: tuple[int, ...], unreadable: bool, fail_at: int | None, expected: list[int],
+):
+    executor.finish(0)
+    job_type = (
+        overflow_gcp_batch.BatchJob if executor.module is overflow_gcp_batch
+        else overflow_gcp_run.RunJob
+    )
+    polls: list[float] = []
+    live_reads: list[float] = []
+    last_delivered = last_written = 0.0
+    duration = 1205
+    epoch = 1_800_000_000
+    lease = executor.cloud.broker_state / "logs" / f"{RUN_ID}.subscription"
+    lease.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(time, "time", lambda: epoch + executor.waited[0])
+
+    class LocalLog(io.StringIO):
+        def write(self, text: str) -> int:
+            nonlocal last_written
+            last_written = executor.waited[0]
+            return super().write(text)
+
+    output = LocalLog()
+    monkeypatch.setattr(sys, "stdout", output)
+    if unreadable:
+        original_stat = Path.stat
+
+        def stat(path, *args, **kwargs):
+            if path == lease:
+                raise PermissionError("lease unreadable")
+            return original_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", stat)
+
+    def state(_job):
+        elapsed = executor.waited[0]
+        polls.append(elapsed)
+        for renewed in (at for at in renew_at if elapsed - 5 < at <= elapsed):
+            lease.touch()
+            os.utime(lease, (epoch + renewed, epoch + renewed))
+        row = {
+            "status": "running", "overflow_stages": {"running": True},
+            "output_age_seconds": int(elapsed - last_written),
+        }
+        assert quiet_notice(row) is None
+        return "SUCCEEDED" if elapsed == duration else "RUNNING"
+
+    monkeypatch.setattr(job_type, "state", state)
+    original_json = overflow_gcp.Gcloud.json
+
+    def json_with_output(gcloud, *args, **kwargs):
+        nonlocal last_delivered
+        if args[:2] != ("logging", "read"):
+            return original_json(gcloud, *args, **kwargs)
+        elapsed = min(executor.waited[0], duration)
+        if executor.finished_at is None:
+            live_reads.append(elapsed)
+        if elapsed == fail_at:
+            raise overflow_image.ExecutorError("temporary read failure")
+        new_output = [
+            entry(f"line-{second}", f"output at {second}s", executor.log)
+            for second in range(int(last_delivered) + 5, int(elapsed) + 1, 5)
+        ]
+        if new_output:
+            last_delivered = elapsed
+        return new_output
+
+    monkeypatch.setattr(overflow_gcp.Gcloud, "json", json_with_output)
+    rc = executor.cloud.run_in_process(
+        monkeypatch, executor.module, "pytest", "-q", options=("--poll-interval=5",)
+    )
+    captured = capsys.readouterr()
+
+    assert rc == 0, captured.err
+    assert polls == list(range(5, duration + 1, 5))
+    assert live_reads == expected
+    assert output.getvalue().splitlines() == [f"output at {second}s" for second in polls]
+    if fail_at is not None:
+        assert "temporarily unable to read job output" in captured.err
+        assert "resumed reading job output" in captured.err
 
 
 def test_the_records_agcoord_writes_itself_are_not_taken_for_the_commands_output(

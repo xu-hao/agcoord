@@ -29,6 +29,7 @@ from gcp_fakes import (
     REGISTRY,
     RESOURCES,
     RUNNER,
+    RUN_ID,
     TOOLCHAIN_IMAGE,
     Cloud,
     entry,
@@ -2629,8 +2630,10 @@ def test_batch_memory_reading_timeout_still_shows_complete_output(
 
 
 def test_batch_live_log_read_timeouts_report_and_catch_up_page_by_page_without_duplicates(
-    cloud: Cloud,
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ):
+    from agcoord import overflow_gcp_batch as batch, overflow_image
+
     # Produce 1,250 lines (more than two 500-entry pages), including shared timestamps across
     # page boundaries, and make the first reads during the run fail before catching up.
     total_lines = 1250
@@ -2656,19 +2659,24 @@ def test_batch_live_log_read_timeouts_report_and_catch_up_page_by_page_without_d
     # First two live output reads fail, then catch-up reads page by page.
     cloud.fail_logging_reads(kind="output", times=2, error="DEADLINE_EXCEEDED: slow log read")
 
-    completed = cloud.run(
-        "pytest",
-        "-q",
-        AGCOORD_OVERFLOW_PREPARATION=str(cloud.state / "preparation"),
-        AGCOORD_OVERFLOW_READING=str(cloud.state / "reading"),
-        AGCOORD_OVERFLOW_ATTEMPT="catchup-attempt",
-    )
+    lease = cloud.broker_state / "logs" / f"{RUN_ID}.subscription"
+    lease.parent.mkdir()
+    lease.touch()
+    renewed = lease.stat().st_mtime
+    monkeypatch.setattr(time, "time", lambda: renewed)
+    monkeypatch.setattr(overflow_image.StopSignals, "sleep", lambda self, _seconds: self.check())
+    monkeypatch.setenv("AGCOORD_OVERFLOW_READING", str(cloud.state / "reading"))
+    monkeypatch.setenv("AGCOORD_OVERFLOW_ATTEMPT", "catchup-attempt")
+    monkeypatch.setattr(batch, "report_stage", lambda *_args, **_options: True)
+    rc = cloud.run_in_process(monkeypatch, batch, "pytest", "-q")
+    captured = capsys.readouterr()
 
-    assert completed.returncode == 1, completed.stderr
+    assert rc == 1, captured.err
     expected_lines = [f"output-line-{index:04d}" for index in range(total_lines)]
-    assert completed.stdout.splitlines() == expected_lines
-    # Transient read failures during the run must be reported in the log, at least once.
-    assert "DEADLINE_EXCEEDED" in completed.stderr
+    assert captured.out.splitlines() == expected_lines
+    live_log = captured.err.split("job is FAILED", 1)[0]
+    assert "DEADLINE_EXCEEDED" in live_log
+    assert "resumed reading job output" in live_log
     output_reads = [
         call
         for call in cloud.called("logging", "read")

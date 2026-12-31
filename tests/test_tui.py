@@ -17,13 +17,14 @@ import time
 
 import pytest
 
-from agcoord.queue import CoordinatorError, NATIVE_PROTOCOL
+from agcoord.queue import CoordinatorError, NATIVE_PROTOCOL, queue_paths
 from conftest import RunningCoordinator, caller_environment, wait_for
 
 
 textual = pytest.importorskip("textual", reason="the TUI dependency is not installed")
 
 from agcoord.tui import build_app  # noqa: E402
+from textual.containers import VerticalScroll  # noqa: E402
 from textual.widgets import Button, DataTable, Input, OptionList, Static  # noqa: E402
 
 
@@ -1919,13 +1920,14 @@ async def test_slow_periodic_refresh_waits_after_completion_and_log_uses_read_lo
             return {
                 "run_id": run_id,
                 "offset": offset,
-                "next_offset": 19,
+                "next_offset": len("single-preflight log"),
                 "text": "single-preflight log",
                 "eof": True,
                 "truncated": False,
             }
 
     client = SlowClient()
+    client.result["active"][0]["log_bytes"] = len("single-preflight log")
     app = build_app(lambda: client, refresh_interval=0.05)
 
     async with app.run_test(size=(100, 30)) as pilot:
@@ -1956,6 +1958,54 @@ async def test_slow_periodic_refresh_waits_after_completion_and_log_uses_read_lo
         await _settled(pilot)
         assert client.read_log_calls == [("check-active", 1024 * 1024)]
         assert "single-preflight log" in _screen_text(app)
+
+
+@pytest.mark.asyncio
+async def test_open_log_subscribes_and_appends_lines_without_moving_a_reader(tmp_path):
+    client = FakeClient()
+    client.paths = queue_paths(state_dir=tmp_path)
+    run_id = "check-active"
+
+    def print_lines(text):
+        client.transcripts[run_id] = client.transcripts.get(run_id, "") + text
+        client.result["active"][0]["log_bytes"] = len(client.transcripts[run_id].encode())
+
+    print_lines("".join(f"first line {i}\n" for i in range(80)))
+    app = build_app(lambda: client, refresh_interval=60)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settled(pilot)
+        await pilot.press("l")
+        await _settled(pilot)
+        assert (client.paths.logs / f"{run_id}.subscription").is_file()
+        scroll = app.screen.query_one("#show-scroll", VerticalScroll)
+        scroll.scroll_to(y=10, animate=False, immediate=True)
+        await pilot.pause()
+        assert scroll.scroll_y == 10
+
+        print_lines("line added while reading\n")
+        app.action_refresh()
+        await _settled(pilot)
+        assert "line added while reading" in _screen_text(app)
+        assert scroll.scroll_y == 10
+
+        scroll.scroll_end(animate=False, immediate=True)
+        await pilot.pause()
+        assert scroll.is_vertical_scroll_end
+        previous_end = scroll.scroll_y
+        print_lines("line added while tailing\n")
+        app.action_refresh()
+        await _settled(pilot)
+        assert "line added while tailing" in _screen_text(app)
+        assert scroll.is_vertical_scroll_end
+        assert scroll.scroll_y > previous_end
+
+        await pilot.press("escape")
+        await _settled(pilot)
+        print_lines("line added after close\n")
+        read_calls = client.calls["log"]
+        app.action_refresh()
+        await _settled(pilot)
+        assert client.calls["log"] == read_calls
 
 
 def _utilization_snapshot() -> dict[str, object]:
