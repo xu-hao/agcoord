@@ -23,8 +23,8 @@ versioning; dates use ISO 8601.
   #724 — Screen each proposed batch addition with a fast repository check before claiming it.
 - Fixed: `agc log` no longer ends without the command's output, and without saying so, when Cloud
   Logging shows a finished Google Cloud job's lines a few seconds late. While no line of the
-  command has arrived, `overflow-gcp-batch` and `overflow-gcp-run` keep reading for the whole
-  three-minute drain budget, less and less often, and then print the `gcloud logging read` command
+  command has arrived, `overflow-gcp-batch` and `overflow-gcp-run` keep reading for up to
+  three minutes, less and less often, and then print the `gcloud logging read` command
   that fetches the log later. The job's exit status does not change. A command that prints nothing
   ends up to three minutes later than before.
   #732 — A finished Google Batch check loses its whole output when Cloud Logging shows it a few
