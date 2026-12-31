@@ -128,8 +128,8 @@ every running job at each poll, every five seconds by default, so one job takes 
 Google counts all reads of a project together and by default allows 60 a minute, and 60 for one
 account: five running jobs use that up, and 24 need 288. Refused reads do not change a job's exit
 status, but its log then reports `temporarily unable to read job output from Cloud Logging` and
-shows the output late. Reading log entries costs nothing, so raise both limits before a pool runs
-more than a few jobs at once. Show the limits in force:
+shows the output late. Reading log entries costs nothing.
+Show the limits in force:
 
 ```bash
 for quota in ReadRequestsPerMinutePerProject ReadRequestsPerMinutePerUser; do
@@ -138,17 +138,10 @@ for quota in ReadRequestsPerMinutePerProject ReadRequestsPerMinutePerUser; do
 done
 ```
 
-Ask for a higher one, once for each name. Google requires a contact address whose account may
-change the project's quotas, and decides on the request itself:
-
-```bash
-gcloud beta quotas preferences create --service=logging.googleapis.com --project=PROJECT \
-  --quota-id=ReadRequestsPerMinutePerProject --preferred-value=600 --email=EMAIL \
-  --justification="Reads the logs of up to 24 concurrent Batch jobs every five seconds"
-```
-
-`--poll-interval SECONDS` in the pool's `executor` is the alternative: at 30 seconds, 24 jobs need
-48 reads a minute, and a job's output and end are noticed later.
+Google raises them to [200 a minute at most](https://docs.cloud.google.com/logging/quotas) on a
+standard request, which is not enough for 24 jobs. `--poll-interval SECONDS` in the pool's
+`executor` lowers the use instead: at 30 seconds, 24 jobs need 48 reads a minute, and a job's
+output and end are noticed later.
 
 Terraform state and variable files name your project and billing account. They are operator
 state, like the broker's `config.json`: keep them in that root, never in a repository. The
