@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import Counter
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -17,7 +18,7 @@ import time
 
 import pytest
 
-from agcoord.queue import CoordinatorError, NATIVE_PROTOCOL, queue_paths
+from agcoord.queue import CoordinatorClient, CoordinatorError, NATIVE_PROTOCOL, queue_paths
 from conftest import RunningCoordinator, caller_environment, wait_for
 
 
@@ -191,7 +192,9 @@ class FakeClient:
         self.calls: Counter[str] = Counter()
         self.threads: dict[str, list[int]] = {}
         self.cancelled: list[str] = []
-        self.transcripts: dict[str, str] = {}
+        # Runs that the snapshot no longer lists.
+        self.unlisted: dict[str, dict[str, object]] = {}
+        self.transcripts: dict[str, bytes] = {}
 
     def _called(self, name: str) -> None:
         self.calls[name] += 1
@@ -219,23 +222,28 @@ class FakeClient:
         )
         return deepcopy(self.result)
 
-    def read_log(
-        self, run_id: str, *, offset: int = 0, max_bytes: int | None = None
-    ) -> dict[str, object]:
+    def read_log(self, run_id: str, **options: object) -> dict[str, object]:
+        """Read as the real client does, from pages of ``transcripts``."""
         self._called("log")
-        text = self.transcripts.get(
-            run_id,
-            f"complete log for {run_id}\n",
-        ).encode()
-        page = text[offset:]
+        return CoordinatorClient.read_log(self, run_id, **options)
+
+    def _ensure_readable_spool(self) -> None:
+        pass
+
+    def _invoke_log_page(self, run_id: str, *, offset: int, limit: int) -> dict[str, object]:
+        log = self.transcripts.get(run_id, f"complete log for {run_id}\n".encode())
+        page = log[offset:offset + limit]
         return {
             "run_id": run_id,
             "offset": offset,
             "next_offset": offset + len(page),
-            "text": page.decode(),
-            "eof": True,
-            "truncated": False,
+            "data": base64.b64encode(page).decode("ascii"),
+            "eof": offset + len(page) >= len(log),
         }
+
+    def status(self, run_id: str) -> dict[str, object]:
+        self._called("status")
+        return deepcopy(self.unlisted[run_id])
 
     def cancel(self, run_id: str) -> dict[str, object]:
         self._called("cancel")
@@ -1264,7 +1272,7 @@ async def test_land_remains_one_selected_run_across_gate_publish_and_transcript(
     client.transcripts["land-active"] = (
         "gate transcript: all checks passed\n"
         "publication transcript: atomic refs updated\n"
-    )
+    ).encode()
     app = build_app(lambda: client, refresh_interval=60)
 
     async with app.run_test(size=(100, 30)) as pilot:
@@ -1915,7 +1923,10 @@ async def test_slow_periodic_refresh_waits_after_completion_and_log_uses_read_lo
             self.windows.append((start, time.monotonic()))
             return result
 
-        def read_log(self, run_id: str, *, offset: int = 0, max_bytes: int | None = None):
+        def read_log(
+            self, run_id: str, *, offset: int = 0, max_bytes: int | None = None,
+            growing: bool = False,
+        ):
             self.read_log_calls.append((run_id, max_bytes))
             return {
                 "run_id": run_id,
@@ -1956,7 +1967,7 @@ async def test_slow_periodic_refresh_waits_after_completion_and_log_uses_read_lo
         # Pressing `l` uses `read_log` in one bounded client call rather than paging `log` with repeated preflights.
         await pilot.press("l")
         await _settled(pilot)
-        assert client.read_log_calls == [("check-active", 1024 * 1024)]
+        assert client.read_log_calls == [("check-active", 128 * 1024)]
         assert "single-preflight log" in _screen_text(app)
 
 
@@ -1969,99 +1980,159 @@ async def _scroll_by_key(pilot, scroll: VerticalScroll, key: str) -> float:
     return scroll.scroll_y
 
 
-@pytest.mark.asyncio
-async def test_open_log_subscribes_and_appends_lines_without_moving_a_reader(tmp_path):
-    client = FakeClient()
-    client.paths = queue_paths(state_dir=tmp_path)
+class _LiveLog:
+    """The log of the running job of a snapshot, open in the TUI."""
+
     run_id = "check-active"
 
-    def print_lines(text):
-        client.transcripts[run_id] = client.transcripts.get(run_id, "") + text
-        client.result["active"][0]["log_bytes"] = len(client.transcripts[run_id].encode())
+    def __init__(self, tmp_path: Path) -> None:
+        self.client = FakeClient()
+        self.client.paths = queue_paths(state_dir=tmp_path)
+        self.client.transcripts[self.run_id] = b""
+        self.row = self.client.result["active"][0]
+        self.lease = self.client.paths.logs / f"{self.run_id}.subscription"
+        self.app = build_app(lambda: self.client, refresh_interval=60)
 
-    print_lines("".join(f"first line {i}\n" for i in range(80)))
-    app = build_app(lambda: client, refresh_interval=60)
-    async with app.run_test(size=(100, 30)) as pilot:
+    def write(self, output: bytes) -> None:
+        self.client.transcripts[self.run_id] += output
+        self.row["log_bytes"] = len(self.client.transcripts[self.run_id])
+
+    def write_lines(self, name: str, count: int) -> None:
+        self.write("".join(f"{name} {i:04d}\n" for i in range(count)).encode())
+
+    async def open(self, pilot) -> VerticalScroll:
         await _settled(pilot)
         await pilot.press("l")
         await _settled(pilot)
-        assert (client.paths.logs / f"{run_id}.subscription").is_file()
-        scroll = app.screen.query_one("#show-scroll", VerticalScroll)
-        assert scroll.is_vertical_scroll_end
-        place = await _scroll_by_key(pilot, scroll, "home")
-        assert place == 0
+        return self.app.screen.query_one("#show-scroll", VerticalScroll)
 
-        print_lines("line added while reading\n")
-        app.action_refresh()
+    async def refresh(self, pilot) -> str:
+        """Refresh as the timer does, and return the whole text of the view."""
+        self.app.action_refresh()
         await _settled(pilot)
-        assert "line added while reading" in _screen_text(app)
-        assert scroll.scroll_y == place
+        return self.shown()
 
-        await _scroll_by_key(pilot, scroll, "end")
+    def shown(self) -> str:
+        return str(self.app.screen.query_one("#show-body", Static).content)
+
+
+@pytest.mark.asyncio
+async def test_open_log_subscribes_and_appends_lines_without_moving_a_reader(tmp_path):
+    log = _LiveLog(tmp_path)
+    log.write_lines("first line", 80)
+    async with log.app.run_test(size=(100, 30)) as pilot:
+        scroll = await log.open(pilot)
+        assert log.lease.is_file()
         assert scroll.is_vertical_scroll_end
         previous_end = scroll.scroll_y
-        print_lines("line added while tailing\n")
-        app.action_refresh()
-        await _settled(pilot)
-        assert "line added while tailing" in _screen_text(app)
+        log.write(b"line added while tailing\n")
+        assert (await log.refresh(pilot)).endswith("\nline added while tailing\n")
         assert scroll.is_vertical_scroll_end
         assert scroll.scroll_y > previous_end
 
+        # New output waits while the reader looks at earlier lines.
+        place = await _scroll_by_key(pilot, scroll, "home")
+        assert place == 0
+        log.write(b"line added while reading\n")
+        assert (await log.refresh(pilot)).endswith("\nline added while tailing\n")
+        assert scroll.scroll_y == place
+
+        await _scroll_by_key(pilot, scroll, "end")
+        assert (await log.refresh(pilot)).endswith("tailing\nline added while reading\n")
+        assert scroll.is_vertical_scroll_end
+
         await pilot.press("escape")
         await _settled(pilot)
-        print_lines("line added after close\n")
-        read_calls = client.calls["log"]
-        app.action_refresh()
+        assert not log.lease.exists()
+        log.write(b"line added after close\n")
+        read_calls = log.client.calls["log"]
+        log.app.action_refresh()
         await _settled(pilot)
-        assert client.calls["log"] == read_calls
+        assert log.client.calls["log"] == read_calls
 
 
 @pytest.mark.asyncio
 async def test_a_long_running_log_opens_at_its_end_and_stays_bounded(tmp_path, monkeypatch):
     from agcoord import tui
 
-    monkeypatch.setattr(tui, "_LOG_VIEW_BYTES", 2000)
-    client = FakeClient()
-    client.paths = queue_paths(state_dir=tmp_path)
-    run_id = "check-active"
-
-    def print_lines(name, count):
-        text = "".join(f"{name} {i:04d}\n" for i in range(count))
-        client.transcripts[run_id] = client.transcripts.get(run_id, "") + text
-        client.result["active"][0]["log_bytes"] = len(client.transcripts[run_id].encode())
-
-    print_lines("early", 1000)
-    app = build_app(lambda: client, refresh_interval=60)
-    async with app.run_test(size=(100, 30)) as pilot:
-        await _settled(pilot)
-        await pilot.press("l")
-        await _settled(pilot)
-        scroll = app.screen.query_one("#show-scroll", VerticalScroll)
+    left_out = "[earlier output not shown]\n"
+    monkeypatch.setattr(tui, "_LIVE_LOG_BYTES", 2000)
+    log = _LiveLog(tmp_path)
+    log.write_lines("early", 1000)
+    async with log.app.run_test(size=(100, 30)) as pilot:
+        scroll = await log.open(pilot)
         assert scroll.is_vertical_scroll_end
-        shown = str(app.screen.query_one("#show-body", Static).content)
-        assert shown.startswith("[earlier output not shown]\nearly ")
+        shown = log.shown()
+        assert shown.startswith(f"{left_out}early ")
         assert shown.endswith("early 0999\n")
         assert "early 0000" not in shown
 
-        print_lines("late", 150)
-        app.action_refresh()
-        await _settled(pilot)
-        shown = str(app.screen.query_one("#show-body", Static).content)
-        assert shown.startswith("[earlier output not shown]\n")
-        assert shown.count("[earlier output not shown]") == 1
-        assert shown.endswith("late 0149\n")
-        assert len(shown) <= 2000 + len("[earlier output not shown]\n")
-        assert scroll.is_vertical_scroll_end
+        def assert_holds_the_end(shown: str, end: str) -> None:
+            assert shown.startswith(left_out)
+            assert shown.count(left_out) == 1
+            assert shown.endswith(end)
+            assert len(shown.encode()) <= 2000 + len(left_out)
+            assert scroll.is_vertical_scroll_end
 
-        # Shortening the text would move a reader who has scrolled up, so it waits.
+        # A little more output than the view has room for, then more than it can hold at all.
+        log.write_lines("late", 50)
+        assert_holds_the_end(await log.refresh(pilot), "early 0999\n" + "".join(
+            f"late {i:04d}\n" for i in range(50)))
+        log.write_lines("later", 5000)
+        assert_holds_the_end(await log.refresh(pilot), "later 4998\nlater 4999\n")
+
+        # The view does not grow while the reader has scrolled up, however much is written.
+        shown = log.shown()
         place = await _scroll_by_key(pilot, scroll, "pageup")
         assert not scroll.is_vertical_scroll_end
-        print_lines("later", 150)
-        app.action_refresh()
-        await _settled(pilot)
-        grown = str(app.screen.query_one("#show-body", Static).content)
-        assert grown.startswith(shown)
+        log.write_lines("unseen", 5000)
+        assert await log.refresh(pilot) == shown
         assert scroll.scroll_y == place
+        await _scroll_by_key(pilot, scroll, "end")
+        assert_holds_the_end(await log.refresh(pilot), "unseen 4999\n")
+
+        # The end of a line that is longer than the view is still shown.
+        log.write(b"." * 5000 + b"done")
+        assert_holds_the_end(await log.refresh(pilot), "....done")
+
+
+@pytest.mark.asyncio
+async def test_an_open_log_shows_the_last_output_of_a_job_that_left_the_list(tmp_path):
+    log = _LiveLog(tmp_path)
+    log.write_lines("line", 5)
+    async with log.app.run_test(size=(100, 30)) as pilot:
+        await log.open(pilot)
+
+        # The job finishes, and newer jobs take its place in the list, before the next refresh.
+        log.write(b"the job's last line\n")
+        log.client.result["active"].remove(log.row)
+        log.client.unlisted[log.run_id] = {**log.row, "status": "passed", "exit_status": 0}
+        assert (await log.refresh(pilot)).endswith("line 0004\nthe job's last line\n")
+        assert not log.lease.exists(), "the log of a finished job kept its subscription"
+
+        # Nothing more can arrive, so later refreshes ask for nothing.
+        calls = (log.client.calls["status"], log.client.calls["log"])
+        await log.refresh(pilot)
+        assert (log.client.calls["status"], log.client.calls["log"]) == calls
+
+
+@pytest.mark.asyncio
+async def test_an_open_log_waits_for_the_rest_of_a_character(tmp_path):
+    log = _LiveLog(tmp_path)
+    log.write(b"price \xe2")
+    async with log.app.run_test(size=(100, 30)) as pilot:
+        await log.open(pilot)
+        assert log.shown() == "price "
+        log.write(b"\x82")
+        assert await log.refresh(pilot) == "price "
+        log.write(b"\xac 5\n")
+        assert await log.refresh(pilot) == "price \u20ac 5\n"
+
+        # Once the job has finished, no later byte can complete a character.
+        log.write(b"cut \xe2\x82")
+        assert await log.refresh(pilot) == "price \u20ac 5\ncut "
+        log.row["status"] = "failed"
+        assert await log.refresh(pilot) == "price \u20ac 5\ncut \ufffd"
 
 
 def _utilization_snapshot() -> dict[str, object]:

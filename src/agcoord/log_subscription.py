@@ -71,9 +71,10 @@ def subscribe(state_dir: Path | None, run_id: str) -> Iterator[None]:
         stopped.set()
         if worker is not None:
             worker.join()
-        # Another reader of the same log creates the file again when it next renews, so the
-        # copying pauses for one renewal at most.
-        _remove(path)
+        # While an executor copies this log, another reader may rely on the same lease, so it
+        # is left to expire. The executor removes it when it ends.
+        if read_cloud_copy(state_dir, run_id) is None:
+            _remove(path)
 
 
 def _remove(path: Path) -> None:
@@ -127,9 +128,12 @@ def record_cloud_copy(
 
 
 def forget_cloud_copy(state_dir: Path | None, run_id: str) -> None:
-    path = _path(state_dir, run_id, "cloud-copy")
-    if path is not None:
-        _remove(path)
+    """Remove what an executor and the readers of its log kept, once the executor ends."""
+    # The record goes first: a reader that closes after that removes the lease itself.
+    for suffix in ("cloud-copy", "cloud-copy.tmp", "subscription"):
+        path = _path(state_dir, run_id, suffix)
+        if path is not None:
+            _remove(path)
 
 
 def read_cloud_copy(state_dir: Path | None, run_id: str) -> CloudCopy | None:

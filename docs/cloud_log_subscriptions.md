@@ -12,8 +12,10 @@ evidence and the final drain have their own reads.
 
 A **lease** is a file in the coordinator's state directory whose modification time records
 the last renewal. If a reader renews at second 15, the lease is fresh through second 29 and
-expires at second 30. Closing a view removes the lease at once. Other readers of the same log
-share it and create it again when they next renew, so closing one view can cost them one poll.
+expires at second 30. All readers of a log share its lease, so closing one view leaves the lease
+to expire: the executor may copy the output for up to 15 more seconds, and another reader misses
+nothing. The executor removes the lease when it ends. If no executor copies the log, the reader
+that closes removes it.
 
 At each state poll, the executor tries a copy if the lease is fresh or the last copy finished
 at least 300 seconds ago. The executor measures this interval with a **monotonic clock**,
@@ -46,19 +48,25 @@ stays younger than the ten-minute silence mark.
 
 - The next poll can be late if a provider call is slow. If the copy interval falls between
   polls, the executor waits for the first poll after it is due.
-- Busy logs can take several requests to copy. Unwatched jobs started together can poll
+- One request returns at most 500 entries, and one copy makes at most four. If more output is
+  waiting, the copy goes on at the next polls: 2,600 new lines at second 300 take four requests
+  then and two at second 305. Unwatched jobs started together can poll
   together. The average read rate can hide these bursts, including at job start and end.
   There is no project-wide cap in the executor.
 - Cloud Logging can index lines late or refuse reads. After reads recover, a watched job
   catches up at a poll and an unwatched job catches up when its next copy is due. The
-  [final drain](coordinator.md#gcp-batch-executor) has its own time budget and reports any
-  output it could not collect.
+  [final drain](coordinator.md#gcp-batch-executor) has its own time budget. It reports a read
+  that failed, output of which no line arrived, and a missing sequence number. It cannot tell
+  that the last lines are missing.
 - A missing or unreadable lease file, an older client, or a non-terminal stream leaves the
   unattended schedule in effect. A closed or crashed reader stops renewing. A system clock
   adjustment can make the lease look old or future-dated until the reader renews it.
 - If the executor stops before the job ends, unwatched output since the last copy can be
   missing locally. With successful copies at five-minute intervals, that gap is up to five
-  minutes. The lines remain in Cloud Logging.
+  minutes, and longer for a busy log that is still catching up. The lines remain in Cloud
+  Logging.
+- An executor or a reader that is killed outright leaves its small files in the state directory's
+  `logs` folder. An old lease has no effect, because it has expired.
 
 The controlled-clock test `test_running_log_reads_follow_the_lease_and_keep_unwatched_output_fresh`
 in `tests/test_overflow_gcp_late_output.py` checks these example poll times for both executors.

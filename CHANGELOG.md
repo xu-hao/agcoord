@@ -31,7 +31,9 @@ versioning; dates use ISO 8601.
   seconds late.
 - Changed: Google Cloud overflow copies watched logs at each poll and unwatched logs every
   five minutes. Open a log in `agc tui` or use `agc log --follow` at a terminal for live output.
-  The TUI appends new lines and keeps the reader's place. A plain `agc log` reports a stale copy
+  The TUI opens a running job's log at its end, shows its last 128 KiB, and follows new output
+  until you scroll up. `CoordinatorClient.read_log` takes `growing=True` for a log that may still
+  end inside a character. A plain `agc log` reports a stale copy
   on standard error. See [live cloud logs](docs/coordinator.md#live-cloud-logs).
   #733 — Copy a cloud job's output on demand to reduce Cloud Logging reads.
 

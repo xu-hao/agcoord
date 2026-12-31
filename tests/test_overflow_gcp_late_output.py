@@ -21,7 +21,12 @@ from types import ModuleType
 import pytest
 
 from agcoord import overflow_gcp, overflow_gcp_batch, overflow_gcp_run, overflow_image
-from agcoord.log_subscription import read_cloud_copy
+from agcoord.log_subscription import (
+    has_log_subscriber,
+    read_cloud_copy,
+    record_cloud_copy,
+    subscribe,
+)
 from agcoord.queue import quiet_notice
 from gcp_fakes import MEMORY, PROJECT, RUN_ID, Cloud, entry
 
@@ -247,16 +252,66 @@ def test_running_log_reads_follow_the_lease_and_keep_unwatched_output_fresh(
         assert "resumed reading job output" in captured.err
 
 
+def test_an_unwatched_job_that_prints_a_lot_is_copied_over_the_next_polls(
+    executor: Executor, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    executor.finish(0)
+    job_type = (
+        overflow_gcp_batch.BatchJob if executor.module is overflow_gcp_batch
+        else overflow_gcp_run.RunJob
+    )
+    monkeypatch.setattr(
+        job_type, "state", lambda _job: "SUCCEEDED" if executor.waited[0] >= 320 else "RUNNING"
+    )
+    # More than one copy fetches: it reads four pages of 500 lines.
+    lines = [
+        {
+            **entry(f"line-{number}", f"output {number}", executor.log),
+            "timestamp": f"2026-11-11T00:{number // 60:02d}:{number % 60:02d}Z",
+        }
+        for number in range(2600)
+    ]
+    executor.cloud.answer("logs", [lines])
+    live_reads: list[float] = []
+    original_json = overflow_gcp.Gcloud.json
+
+    def json_with_time(gcloud, *arguments, **kwargs):
+        if arguments[:2] == ("logging", "read") and executor.finished_at is None:
+            live_reads.append(executor.waited[0])
+        return original_json(gcloud, *arguments, **kwargs)
+
+    monkeypatch.setattr(overflow_gcp.Gcloud, "json", json_with_time)
+
+    rc = executor.cloud.run_in_process(
+        monkeypatch, executor.module, "pytest", "-q", options=("--poll-interval=5",)
+    )
+    captured = capsys.readouterr()
+
+    assert rc == 0, captured.err
+    assert live_reads == [300] * 4 + [305] * 2
+    assert captured.out.splitlines() == [line["textPayload"] for line in lines]
+
+
 @pytest.mark.parametrize("module", ["overflow-gcp-batch", "overflow-gcp-run"])
-def test_a_finished_executor_leaves_no_copy_record(tmp_path: Path, module: str):
+def test_a_reader_that_closes_leaves_the_others_subscribed_until_the_executor_ends(
+    tmp_path: Path, module: str,
+):
     cloud = Cloud(tmp_path, module)
     logs = cloud.broker_state / "logs"
+    # The record of an executor that copies the log of the job.
+    record_cloud_copy(cloud.broker_state, RUN_ID, "cloud", 5, time.time(), None)
 
+    with subscribe(cloud.broker_state, RUN_ID):
+        with subscribe(cloud.broker_state, RUN_ID):
+            pass
+        assert has_log_subscriber(cloud.broker_state, RUN_ID)
     completed = cloud.run("pytest", "-q")
 
     assert completed.returncode == 0, completed.stderr
-    assert logs.is_dir(), "the executor kept no record of its copies while it ran"
-    assert list(logs.iterdir()) == []
+    assert list(logs.iterdir()) == [], "the executor left files of its log behind"
+    with subscribe(cloud.broker_state, RUN_ID):
+        assert has_log_subscriber(cloud.broker_state, RUN_ID)
+    assert list(logs.iterdir()) == [], "a reader of a log that nothing copies left its lease"
 
 
 def test_the_records_agcoord_writes_itself_are_not_taken_for_the_commands_output(

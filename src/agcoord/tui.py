@@ -57,7 +57,17 @@ _WIDE_POOL_WIDTH = 9
 _WIDE_BRANCH_WIDTH = 27
 #: The most output of one log that the log view holds.
 _LOG_VIEW_BYTES = 1024 * 1024
+# A live log is laid out again whenever output arrives. That takes about a tenth of a second
+# for this much text, and more than a second for 1 MiB.
+_LIVE_LOG_BYTES = 128 * 1024
 _EARLIER_OUTPUT = "[earlier output not shown]\n"
+
+
+def _live_log_tail(text: str) -> str:
+    """Return the end of a live log that its view holds, from the start of a line."""
+    kept = text.encode()[-_LIVE_LOG_BYTES:].decode(errors="ignore")
+    # A line that fills the whole view has no earlier line end, so its end is shown.
+    return _EARLIER_OUTPUT + (kept.partition("\n")[2] or kept)
 _LEGACY_PID_AGENT = re.compile(r"pid:[1-9][0-9]*\Z")
 _JOBS_VIEW_ACTIONS = frozenset(
     {"log", "cancel", "history", "kind", "repository", "pool", "agent"}
@@ -1109,17 +1119,19 @@ def build_app(
             self.dismiss(None)
 
     class LogView(Show):
+        """The end of a running job's log, which follows the job until it has finished."""
+
         def __init__(self, client: CoordinatorClient, row: dict, result: dict) -> None:
             text = result["text"]
             if result["offset"]:
-                # The read began inside a line.
-                text = _EARLIER_OUTPUT + text.partition("\n")[2]
+                text = _live_log_tail(text)
             super().__init__(
                 f"{row['label']} · {row['run_id']}", text or "(no output yet)", wide=True,
             )
             self.run_id = row["run_id"]
             self.next_offset = result["next_offset"]
             self.output = text
+            self.finished = False
             self.client = client
             self.subscription = ExitStack()
 
@@ -1127,21 +1139,24 @@ def build_app(
             self.subscription.enter_context(subscribe_to_log(self.client, self.run_id))
             # Stays at the end as output arrives, until the reader scrolls up.
             self.query_one("#show-scroll", VerticalScroll).anchor()
+            self.query_one("#show-keys", Static).update("Enter close · End follow new output")
 
         def on_unmount(self) -> None:
             self.subscription.close()
 
+        def at_end(self) -> bool:
+            return self.query_one("#show-scroll", VerticalScroll).is_vertical_scroll_end
+
         def append_output(self, result: dict) -> None:
+            if result["offset"] > self.next_offset:
+                self.output = _live_log_tail(result["text"])
+            elif result["text"]:
+                self.output += result["text"]
+                if len(self.output.encode()) > _LIVE_LOG_BYTES + len(_EARLIER_OUTPUT):
+                    self.output = _live_log_tail(self.output)
             self.next_offset = result["next_offset"]
-            if not result["text"]:
-                return
-            self.output += result["text"]
-            at_end = self.query_one("#show-scroll", VerticalScroll).is_vertical_scroll_end
-            if at_end and len(self.output) > _LOG_VIEW_BYTES:
-                # Only at the end: shortening the text would move a reader who scrolled up.
-                kept = self.output[-_LOG_VIEW_BYTES:]
-                self.output = _EARLIER_OUTPUT + kept.partition("\n")[2]
-            self.update_body(self.output)
+            if self.output:
+                self.update_body(self.output)
 
     class Confirm(ModalScreen[bool]):
         BINDINGS = [
@@ -2002,15 +2017,16 @@ def build_app(
             self.query_one("#gate-status", Static).update(f"reading log for {run_id} …")
 
             running = row["status"] not in TERMINAL_STATUSES
+            size = _LIVE_LOG_BYTES if running else _LOG_VIEW_BYTES
             # A running log opens at its end, where new output arrives.
-            offset = max(0, row.get("log_bytes", 0) - _LOG_VIEW_BYTES) if running else 0
+            offset = max(0, row.get("log_bytes", 0) - size) if running else 0
 
             async def work() -> None:
                 self._log_reads_in_flight += 1
                 try:
                     result = await _off_loop(
                         lambda: self._client_for_worker().read_log(
-                            run_id, offset=offset, max_bytes=_LOG_VIEW_BYTES,
+                            run_id, offset=offset, max_bytes=size, growing=running,
                         )
                     )
                 except CoordinatorError as exc:
@@ -2033,29 +2049,44 @@ def build_app(
 
         def _refresh_open_log(self, snapshot: dict) -> None:
             view = self.screen
-            if not isinstance(view, LogView) or self._log_reads_in_flight:
+            if not isinstance(view, LogView) or view.finished or self._log_reads_in_flight:
                 return
-            row = next(
+            listed = next(
                 (
                     row for group in ("active", "queued", "recent")
                     for row in snapshot.get(group, ()) if row["run_id"] == view.run_id
                 ),
                 None,
             )
-            if row is None:
-                return
-            if row["status"] in TERMINAL_STATUSES:
-                view.subscription.close()
-            if row.get("log_bytes", 0) <= view.next_offset:
+            if (
+                listed is not None
+                and listed["status"] not in TERMINAL_STATUSES
+                and listed.get("log_bytes", 0) <= view.next_offset
+            ):
                 return
 
             async def work() -> None:
                 try:
-                    result = await _off_loop(lambda: view.client.read_log(
-                        view.run_id, offset=view.next_offset, max_bytes=_LOG_VIEW_BYTES,
-                    ))
-                    if self.is_running and self.screen is view:
+                    # Newer jobs can push a finished one off the list while its log is open.
+                    row = listed or await _off_loop(lambda: view.client.status(view.run_id))
+                    ended = row["status"] in TERMINAL_STATUSES
+                    if ended:
+                        view.subscription.close()
+                    # New output would move a reader who has scrolled up, and grow the view
+                    # without a limit, so it is read once they are back at the end.
+                    if not self.is_running or self.screen is not view or not view.at_end():
+                        return
+                    size = row.get("log_bytes", 0)
+                    if size > view.next_offset:
+                        offset = max(view.next_offset, size - _LIVE_LOG_BYTES)
+                        result = await _off_loop(lambda: view.client.read_log(
+                            view.run_id, offset=offset, max_bytes=_LIVE_LOG_BYTES,
+                            growing=not ended,
+                        ))
+                        if not self.is_running or self.screen is not view or not view.at_end():
+                            return
                         view.append_output(result)
+                    view.finished = ended and view.next_offset >= size
                 except CoordinatorError:
                     pass  # Try again at the next refresh while the log stays open.
                 finally:

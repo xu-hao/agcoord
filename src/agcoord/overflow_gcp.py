@@ -527,7 +527,9 @@ class CloudJobOutput:
 
     def log_poll_due(self) -> bool:
         return (
-            time.monotonic() - self._last_log_copy >= IDLE_COPY_SECONDS
+            # A copy reads a limited number of pages, so a busy log takes several polls.
+            self.has_more_output()
+            or time.monotonic() - self._last_log_copy >= IDLE_COPY_SECONDS
             or has_log_subscriber(self._log_state_dir, self._log_run_id)
         )
 

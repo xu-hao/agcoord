@@ -3825,8 +3825,13 @@ class CoordinatorClient:
         *,
         offset: int = 0,
         max_bytes: int | None = None,
+        growing: bool = False,
     ) -> dict[str, Any]:
-        """Read up to ``max_bytes`` of a run's log with a single spool preflight."""
+        """Read up to ``max_bytes`` of a run's log with a single spool preflight.
+
+        With ``growing``, the run may still add to the log, so a character whose bytes have
+        arrived only in part is left for the read that resumes at ``next_offset``.
+        """
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             raise CoordinatorError("gate log offset must be a non-negative integer")
         if max_bytes is not None and (
@@ -3863,7 +3868,7 @@ class CoordinatorClient:
             current_offset = next_offset
         else:
             truncated = True
-        if eof:
+        if eof and not growing:
             # Stopping at the log's end decodes all it holds.
             pages.append(text.finish())
         else:
