@@ -58,18 +58,29 @@ def subscribe(state_dir: Path | None, run_id: str) -> Iterator[None]:
             renew()
 
     renew()
-    worker = Thread(target=maintain, name="agcoord-log-subscription", daemon=True)
+    worker: Thread | None = Thread(
+        target=maintain, name="agcoord-log-subscription", daemon=True,
+    )
     try:
         worker.start()
     except RuntimeError:
-        yield
-        return
+        worker = None
     try:
         yield
     finally:
-        # Readers share a timestamp. Removing it on close would also unsubscribe other readers.
         stopped.set()
-        worker.join()
+        if worker is not None:
+            worker.join()
+        # Another reader of the same log creates the file again when it next renews, so the
+        # copying pauses for one renewal at most.
+        _remove(path)
+
+
+def _remove(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 @dataclass(frozen=True)
@@ -113,6 +124,12 @@ def record_cloud_copy(
             pending.replace(path)
         except OSError:
             pass
+
+
+def forget_cloud_copy(state_dir: Path | None, run_id: str) -> None:
+    path = _path(state_dir, run_id, "cloud-copy")
+    if path is not None:
+        _remove(path)
 
 
 def read_cloud_copy(state_dir: Path | None, run_id: str) -> CloudCopy | None:

@@ -12,8 +12,8 @@ evidence and the final drain have their own reads.
 
 A **lease** is a file in the coordinator's state directory whose modification time records
 the last renewal. If a reader renews at second 15, the lease is fresh through second 29 and
-expires at second 30. Other readers can renew the same lease. Closing one view leaves the
-remaining readers free to keep it fresh.
+expires at second 30. Closing a view removes the lease at once. Other readers of the same log
+share it and create it again when they next renew, so closing one view can cost them one poll.
 
 At each state poll, the executor tries a copy if the lease is fresh or the last copy finished
 at least 300 seconds ago. The executor measures this interval with a **monotonic clock**,

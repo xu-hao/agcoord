@@ -2485,6 +2485,7 @@ def test_streaming_commands_renew_only_terminal_log_subscriptions(
     assert output.getvalue().endswith("line\n")
     if terminal and not unwritable:
         assert finished.is_set()
+        assert not lease.exists(), "a closed reader left its lease behind"
 
 
 @pytest.mark.parametrize(

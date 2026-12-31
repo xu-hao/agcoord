@@ -8,6 +8,7 @@ projects that belong to different Google accounts run side by side.
 
 from __future__ import annotations
 
+import atexit
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -23,7 +24,12 @@ import tempfile
 import time
 from typing import Callable, Collection, Iterator, Sequence
 
-from agcoord.log_subscription import IDLE_COPY_SECONDS, has_log_subscriber, record_cloud_copy
+from agcoord.log_subscription import (
+    IDLE_COPY_SECONDS,
+    forget_cloud_copy,
+    has_log_subscriber,
+    record_cloud_copy,
+)
 from agcoord.overflow_image import (
     BROKER_STOP_GRACE_SECONDS,
     ExecutorError,
@@ -509,6 +515,9 @@ class CloudJobOutput:
         self._log_poll_started = 0.0
 
     def start_log_polls(self, poll_interval: float) -> None:
+        if self._log_poll_interval is None:
+            # The record says how old a running job's copy is. No later run reads it.
+            atexit.register(forget_cloud_copy, self._log_state_dir, self._log_run_id)
         self._log_poll_interval = poll_interval
         self._last_log_copy = time.monotonic()
         self._log_poll_started = time.time()

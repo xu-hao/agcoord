@@ -55,6 +55,9 @@ _COMPACT_BRANCH_WIDTH = 9
 _COMPACT_LABEL_WIDTH = 12
 _WIDE_POOL_WIDTH = 9
 _WIDE_BRANCH_WIDTH = 27
+#: The most output of one log that the log view holds.
+_LOG_VIEW_BYTES = 1024 * 1024
+_EARLIER_OUTPUT = "[earlier output not shown]\n"
 _LEGACY_PID_AGENT = re.compile(r"pid:[1-9][0-9]*\Z")
 _JOBS_VIEW_ACTIONS = frozenset(
     {"log", "cancel", "history", "kind", "repository", "pool", "agent"}
@@ -1107,17 +1110,24 @@ def build_app(
 
     class LogView(Show):
         def __init__(self, client: CoordinatorClient, row: dict, result: dict) -> None:
+            text = result["text"]
+            if result["offset"]:
+                # The read began inside a line.
+                text = _EARLIER_OUTPUT + text.partition("\n")[2]
             super().__init__(
-                f"{row['label']} · {row['run_id']}", result["text"] or "(no output yet)", wide=True,
+                f"{row['label']} · {row['run_id']}", text or "(no output yet)", wide=True,
             )
             self.run_id = row["run_id"]
             self.offset = result["next_offset"]
-            self.output = result["text"]
+            self.output = text
             self.client = client
             self.subscription = ExitStack()
 
         def on_mount(self) -> None:
             self.subscription.enter_context(subscribe_to_log(self.client, self.run_id))
+            self.call_after_refresh(
+                self.query_one("#show-scroll", VerticalScroll).scroll_end, animate=False,
+            )
 
         def on_unmount(self) -> None:
             self.subscription.close()
@@ -1129,6 +1139,10 @@ def build_app(
             scroll = self.query_one("#show-scroll", VerticalScroll)
             at_end = scroll.is_vertical_scroll_end
             self.output += result["text"]
+            if at_end and len(self.output) > _LOG_VIEW_BYTES:
+                # Only at the end: shortening the text would move a reader who scrolled up.
+                kept = self.output[-_LOG_VIEW_BYTES:]
+                self.output = _EARLIER_OUTPUT + kept.partition("\n")[2]
             self.update_body(self.output)
             if at_end:
                 scroll.scroll_end(animate=False, x_axis=False)
@@ -1991,11 +2005,17 @@ def build_app(
             run_id = row["run_id"]
             self.query_one("#gate-status", Static).update(f"reading log for {run_id} …")
 
+            running = row["status"] not in TERMINAL_STATUSES
+            # A running log opens at its end, where new output arrives.
+            offset = max(0, row.get("log_bytes", 0) - _LOG_VIEW_BYTES) if running else 0
+
             async def work() -> None:
                 self._log_reads_in_flight += 1
                 try:
                     result = await _off_loop(
-                        lambda: self._client_for_worker().read_log(run_id, max_bytes=1024 * 1024)
+                        lambda: self._client_for_worker().read_log(
+                            run_id, offset=offset, max_bytes=_LOG_VIEW_BYTES,
+                        )
                     )
                 except CoordinatorError as exc:
                     self._operation_failed(exc)
@@ -2004,7 +2024,7 @@ def build_app(
                     self._log_reads_in_flight -= 1
                 if self.is_running:
                     self.query_one("#gate-status", Static).update(self._message)
-                    if row["status"] in TERMINAL_STATUSES:
+                    if not running:
                         body = result["text"] or "(no output yet)"
                         if result["truncated"]:
                             body += "\n\n[log view truncated at 1 MiB]"
@@ -2036,7 +2056,7 @@ def build_app(
             async def work() -> None:
                 try:
                     result = await _off_loop(lambda: view.client.read_log(
-                        view.run_id, offset=view.offset, max_bytes=1024 * 1024,
+                        view.run_id, offset=view.offset, max_bytes=_LOG_VIEW_BYTES,
                     ))
                     if self.is_running and self.screen is view:
                         view.append_output(result)

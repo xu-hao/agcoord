@@ -21,6 +21,7 @@ from types import ModuleType
 import pytest
 
 from agcoord import overflow_gcp, overflow_gcp_batch, overflow_gcp_run, overflow_image
+from agcoord.log_subscription import read_cloud_copy
 from agcoord.queue import quiet_notice
 from gcp_fakes import MEMORY, PROJECT, RUN_ID, Cloud, entry
 
@@ -204,6 +205,10 @@ def test_running_log_reads_follow_the_lease_and_keep_unwatched_output_fresh(
             "output_age_seconds": int(elapsed - last_written),
         }
         assert quiet_notice(row) is None
+        copied = [at for at in live_reads if at != fail_at]
+        record = read_cloud_copy(executor.cloud.broker_state, RUN_ID)
+        assert record is not None
+        assert record.last_copy == (epoch + copied[-1] if copied else None)
         return "SUCCEEDED" if elapsed == duration else "RUNNING"
 
     monkeypatch.setattr(job_type, "state", state)
@@ -239,6 +244,18 @@ def test_running_log_reads_follow_the_lease_and_keep_unwatched_output_fresh(
     if fail_at is not None:
         assert "temporarily unable to read job output" in captured.err
         assert "resumed reading job output" in captured.err
+
+
+@pytest.mark.parametrize("module", ["overflow-gcp-batch", "overflow-gcp-run"])
+def test_a_finished_executor_leaves_no_copy_record(tmp_path: Path, module: str):
+    cloud = Cloud(tmp_path, module)
+    logs = cloud.broker_state / "logs"
+
+    completed = cloud.run("pytest", "-q")
+
+    assert completed.returncode == 0, completed.stderr
+    assert logs.is_dir(), "the executor kept no record of its copies while it ran"
+    assert list(logs.iterdir()) == []
 
 
 def test_the_records_agcoord_writes_itself_are_not_taken_for_the_commands_output(

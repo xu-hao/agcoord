@@ -4133,7 +4133,8 @@ shortcut that deletes coordinator state.
 An open TUI log subscribes to the run. `agc log <run-id> --follow` and `agc run`, `agc full`, or
 `agc land` streaming their own job subscribe when standard output is a terminal. Each reader
 renews a lease in the state directory every five seconds. The lease expires 15 seconds after
-the last renewal. If the file is unavailable, the reader can still show the local log.
+the last renewal, or when a reader closes the log. Another reader restores it at its next
+renewal. If the file is unavailable, the reader can still show the local log.
 
 Batch and Cloud Run copy a subscribed job's output on the next poll, five seconds by default.
 They try a copy every five minutes without a subscriber so a chatty job can keep its local log
@@ -4211,8 +4212,9 @@ when that row still exists without first painting a reset-to-top frame. Periodic
 the full `refresh_interval` after each completed snapshot (and yield while a log read is in
 flight) so slow snapshots never chain back-to-back, while explicit `r`
 refreshes and filter selections still queue an immediate update. Pressing `l` opens the selected
-job's log. A live view reads up to 1 MiB at a time and appends output as it arrives. If the view
-is at the end, it scrolls to show the new lines. Otherwise it keeps the reader's place.
+job's log. A finished job's log shows its first 1 MiB. A running job's log opens at its end and
+appends output as it arrives. If the view is at the end, it scrolls to show the new lines and
+keeps the last 1 MiB. Otherwise it keeps the reader's place.
 At 80 columns the compact table is exactly
 `STATE · KIND · REPO · RUN · POOL · BRANCH · LABEL · AGE · DUR` and does not require horizontal
 navigation, including when a long queue also needs its vertical scrollbar. Adjacent columns

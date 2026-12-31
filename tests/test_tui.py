@@ -2008,6 +2008,54 @@ async def test_open_log_subscribes_and_appends_lines_without_moving_a_reader(tmp
         assert client.calls["log"] == read_calls
 
 
+@pytest.mark.asyncio
+async def test_a_long_running_log_opens_at_its_end_and_stays_bounded(tmp_path, monkeypatch):
+    from agcoord import tui
+
+    monkeypatch.setattr(tui, "_LOG_VIEW_BYTES", 2000)
+    client = FakeClient()
+    client.paths = queue_paths(state_dir=tmp_path)
+    run_id = "check-active"
+
+    def print_lines(name, count):
+        text = "".join(f"{name} {i:04d}\n" for i in range(count))
+        client.transcripts[run_id] = client.transcripts.get(run_id, "") + text
+        client.result["active"][0]["log_bytes"] = len(client.transcripts[run_id].encode())
+
+    print_lines("early", 1000)
+    app = build_app(lambda: client, refresh_interval=60)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settled(pilot)
+        await pilot.press("l")
+        await _settled(pilot)
+        scroll = app.screen.query_one("#show-scroll", VerticalScroll)
+        assert scroll.is_vertical_scroll_end
+        shown = str(app.screen.query_one("#show-body", Static).content)
+        assert shown.startswith("[earlier output not shown]\nearly ")
+        assert shown.endswith("early 0999\n")
+        assert "early 0000" not in shown
+
+        print_lines("late", 150)
+        app.action_refresh()
+        await _settled(pilot)
+        shown = str(app.screen.query_one("#show-body", Static).content)
+        assert shown.startswith("[earlier output not shown]\n")
+        assert shown.count("[earlier output not shown]") == 1
+        assert shown.endswith("late 0149\n")
+        assert len(shown) <= 2000 + len("[earlier output not shown]\n")
+        assert scroll.is_vertical_scroll_end
+
+        # Shortening the text would move a reader who has scrolled up, so it waits.
+        scroll.scroll_to(y=10, animate=False, immediate=True)
+        await pilot.pause()
+        print_lines("later", 150)
+        app.action_refresh()
+        await _settled(pilot)
+        grown = str(app.screen.query_one("#show-body", Static).content)
+        assert grown.startswith(shown)
+        assert scroll.scroll_y == 10
+
+
 def _utilization_snapshot() -> dict[str, object]:
     """A machine with one unavailable pool, one pool out of budget, and queued claims."""
     snapshot = _snapshot()
