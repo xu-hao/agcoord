@@ -4328,7 +4328,40 @@ the charged hours that live jobs' worst-case reservations hold, against the same
 a `cpu_hour_price`, `cost $` shows the estimated cost of the charged hours, of the whole
 limit, and of what is left.
 
-The pane under the table describes the selected row's runtime: status with its probe or
+The six-line graph under the table follows the selected **resource** row, for local resources
+and overflow pools. It reads history that the broker records continuously, even without clients.
+It shows allocated claims as a percentage of capacity at each recorded instant, not measured
+CPU or memory consumption. Its horizontal axis is the last five minutes ending at the labeled
+UTC read time; its vertical scale stays at 0–100%. Each column shows the highest **observed**
+percentage in its time bin, with `↑` above 100%, `·` for observed zero, and `?` when no data is
+available. A short unobserved interval can share a bin with an observation; the graph does not
+claim continuous coverage. An absent runtime or resource in a recorded sample makes its bin
+unknown. Color reinforces the shape: blue below 70%, yellow from 70%, red from 90%.
+
+The serving broker records at most once per UTC second, retaining fifteen minutes and at most
+900 observations in its spool. Records include local and overflow capacities and allocations,
+so a capacity change does not reinterpret the past. Existing records survive broker and TUI
+restarts. Downtime and recording failures are gaps; neither restarts nor readers backfill them.
+An unavailable pool with reported allocations still has valid data. Budget rows ask you to
+select a resource because daily budget counters are not allocations.
+
+The TUI never records samples. It requests history only while the utilization view is open,
+once immediately on opening and again alongside subsequent refreshes. Reads run independently
+of the current table; a slow or failed history read does not delay the jobs view. Switching
+views, resizing, or closing the app cannot change broker history. Older brokers without the
+history command show history unavailable while current tables and details remain usable.
+The upgraded broker initializes an older spool when it starts; reading an older spool alone
+returns `not-recorded` and writes nothing.
+
+Outside the TUI, `agc allocation-history [--seconds 1..900]` prints the recorded timestamp,
+runtime, resource, and allocation/capacity. Add `--json` for the structured response. The default
+window is 300 seconds; the command also works while the broker is stopped and never starts it.
+See the [read-only history interface](native_broker.md#reading-recorded-allocations) and the
+[allocation history report](allocation_history.md) for the storage, retry policy, verified
+binning examples, and limits.
+
+The four-line summary below the graph shows the selected runtime's status, capacities,
+allocations, and waiting claims. `Enter` retains its full detail, including its probe or
 backoff time, capacities, units in use, waiting claims, `max_claim` and the start-wait and
 runtime bounds, capabilities, circuit-breaker state with the last error, the budget as
 numbers and percentages with its reset time, and the IDs of the jobs running there. `Enter`
@@ -4341,7 +4374,7 @@ Refresh updates cells in place and keeps the selected row and the scroll positio
 set of rows changes, because the broker restarted with different pools or resources, the
 table is rebuilt around the same selected row. At 80 columns the table fits without
 horizontal scrolling, including beside its vertical scrollbar; a longer runtime or resource
-name ends in an ellipsis, and nothing else is dropped. Wider terminals spend the spare width
+name ends in an ellipsis, and all table columns remain visible. Wider terminals spend the spare width
 in a fixed order: `RUNTIME` and then `RESOURCE` grow until they show whole names (by 92
 columns), then `USED`, `CAP`, and `FREE` widen together to seven cells so that at least four
 blank cells separate neighbouring amounts (by 98 columns), then `STATUS` grows (to its

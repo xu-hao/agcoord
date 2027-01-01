@@ -33,3 +33,11 @@ for what `agc image` keeps and deletes.
 
 `agc run`, `agc full`, and `agc land` also request live cloud output when streaming to a
 terminal. See [live cloud logs](coordinator.md#live-cloud-logs).
+
+## Allocation history
+
+`agc allocation-history [--seconds N]` reads broker-recorded resource allocations without
+starting the broker. `N` is 1–900 seconds, default 300. Plain output lists timestamp, runtime,
+resource, and allocation/capacity; `--json` returns the [history response](native_broker.md#reading-recorded-allocations).
+Records survive clients closing and broker restarts. The [utilization view](coordinator.md#utilization-view)
+plots the same observations when you press `u` in `agc tui`.

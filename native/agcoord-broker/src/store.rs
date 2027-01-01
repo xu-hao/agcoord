@@ -2293,6 +2293,7 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
     ensure_land_batch_schema(&connection)?;
     crate::overflow::record_missing_placement_scopes(&connection)?;
     ensure_snapshot_indexes(&connection)?;
+    crate::allocation_history::ensure_schema(&connection)?;
     ensure_promotion_schema(&connection)?;
     crate::runtime_limit::ensure_schema(&connection)?;
     crate::runtime_limit::adopt_unlimited(
@@ -2330,6 +2331,29 @@ pub fn initialize_native(paths: &Paths, capacities: &BTreeMap<String, u64>) -> R
             format!("cannot protect coordinator database: {error}"),
         )
     })?;
+    Ok(connection)
+}
+
+/// History readers validate the spool without creating files or running migrations.
+pub fn open_protocol5_readonly(paths: &Paths) -> Result<Connection> {
+    if !paths.database.is_file() {
+        return Err(AppError::new(
+            "broker-state-missing",
+            "coordinator database does not exist",
+        ));
+    }
+    let connection = Connection::open_with_flags(&paths.database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(map_database_error)?;
+    connection
+        .busy_timeout(paths.database_timeout)
+        .map_err(map_database_error)?;
+    if protocol(&connection)? != PROTOCOL {
+        return Err(AppError::new(
+            "broker-protocol-unsupported",
+            "history requires a protocol-5 spool",
+        ));
+    }
+    validate_schema(&connection)?;
     Ok(connection)
 }
 
@@ -3013,7 +3037,10 @@ pub fn load_running_state(connection: &Connection) -> Result<RunningState> {
     }
 }
 
-fn load_runs_with_status(connection: &Connection, status: &str) -> Result<Vec<RunRecord>> {
+pub(crate) fn load_runs_with_status(
+    connection: &Connection,
+    status: &str,
+) -> Result<Vec<RunRecord>> {
     let mut statement = connection
         .prepare("SELECT * FROM runs WHERE status = ?1 ORDER BY sequence")
         .map_err(map_database_error)?;

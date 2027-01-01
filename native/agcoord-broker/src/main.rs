@@ -1,3 +1,4 @@
+mod allocation_history;
 mod batch_wait;
 mod broker;
 mod cgroup;
@@ -84,6 +85,7 @@ fn print_help() {
             "  resume           Remove the guard for one exact completed drain\n",
             "  submit           Append one validated immutable run\n",
             "  snapshot         Read the live queue snapshot\n",
+            "  allocation-history Read recorded allocations without starting an owner\n",
             "  status           Read one durable run\n",
             "  wait             Block until one run changes or its log grows past BYTES, then\n",
             "                   read it; ends when input closes\n",
@@ -1878,6 +1880,30 @@ pub(crate) fn dispatch_command(
             let (state_dir, filter) = parse_snapshot(rest)?;
             let paths = Paths::new(&state_dir).configured()?;
             store::snapshot(&paths, &filter)
+        }
+        "allocation-history" => {
+            if matches!(transport, CommandTransport::Socket) {
+                return Err(AppError::new(
+                    "broker-wire-unsupported",
+                    "read allocation history through the subprocess transport",
+                ));
+            }
+            let (remaining, state_dir) = take_option(rest, "--state-dir")?;
+            let seconds = match remaining.as_slice() {
+                [] => allocation_history::DEFAULT_WINDOW,
+                [flag, value] if flag == "--seconds" => value
+                    .parse::<i64>()
+                    .map_err(|_| AppError::usage("history seconds must be an integer"))?,
+                _ => {
+                    return Err(AppError::usage(
+                        "allocation-history accepts only --state-dir and --seconds",
+                    ));
+                }
+            };
+            allocation_history::read(
+                &Paths::new(&PathBuf::from(state_dir)).configured()?,
+                seconds,
+            )
         }
         "inspect" => {
             let include_starting = rest

@@ -222,6 +222,13 @@ class FakeClient:
         )
         return deepcopy(self.result)
 
+    def allocation_history(self) -> dict:
+        self._called("allocation_history")
+        return deepcopy(getattr(self, "history", {
+            "captured_at": self.result["captured_at"], "window_seconds": 300,
+            "interval_seconds": 1, "retention_seconds": 900, "state": "recorded", "incident": None, "samples": [],
+        }))
+
     def read_log(self, run_id: str, **options: object) -> dict[str, object]:
         """Read as the real client does, from pages of ``transcripts``."""
         self._called("log")
@@ -2965,3 +2972,188 @@ async def test_a_running_job_without_output_is_marked_and_its_details_say_for_ho
         shown = _screen_text(app)
         assert "Status: running · no output for 8h 05m" in shown
         assert "Max runtime: 10h" in shown
+
+
+def _recorded_allocations() -> dict:
+    end = datetime(2026, 8, 30, 20, 48, tzinfo=timezone.utc)
+    return {"captured_at": end.isoformat(), "window_seconds": 300, "interval_seconds": 1,
+            "retention_seconds": 900, "state": "recorded", "incident": None,
+            "samples": [
+                {"captured_at": (end - timedelta(seconds=300 - at)).isoformat(), "runtimes": {
+                    "local": {"capacities": {"cpu": 8}, "allocations": {"cpu": used}},
+                    "gcp-batch": {"capacities": {"cpu": 32}, "allocations": {"cpu": 16}},
+                }} for at, used in [(0, 0), (60, 2), (120, 4), (180, 8), (240, 6), (300, 4)]
+            ]}
+
+
+@pytest.mark.asyncio
+async def test_allocation_history_uses_broker_records_and_keeps_navigation_at_both_widths():
+    client = FakeClient(_utilization_snapshot())
+    client.history = _recorded_allocations()
+    before = deepcopy(client.history)
+    app = build_app(lambda: client, refresh_interval=3600)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settled(pilot)
+        graph = app.query_one("#allocation-history", Static)
+        assert not graph.display
+        assert client.calls["allocation_history"] == 0
+        await pilot.press("r")
+        await _settled(pilot)
+        assert client.calls["allocation_history"] == 0
+        await pilot.press("u", "down")
+        await _settled(pilot)
+        assert graph.display
+        assert "local / cpu" in _widget_text(graph)
+        assert "5m ago" in _widget_text(graph) and "20:48:00" in _widget_text(graph)
+        assert "? no data" in _widget_text(graph)
+        assert "·" in _widget_text(graph).splitlines()[3][7:]
+        assert "█" in _widget_text(graph).splitlines()[1][7:]
+        assert _utilization(app).size.height >= 7
+        assert graph.region.bottom <= app.query_one("#gate-detail").region.y
+        assert max(len(line) for line in _widget_text(graph).splitlines()) <= graph.content_size.width
+        calls = dict(client.calls)
+        await pilot.resize_terminal(160, 30)
+        await _settled(pilot)
+        assert len(_widget_text(graph).splitlines()[1]) == 158
+        await pilot.press("tab", "tab", "down", "down", "down", "down")
+        await _settled(pilot)
+        assert "gcp-batch / cpu" in _widget_text(graph)
+        assert "▄" in _widget_text(graph).splitlines()[2]
+        assert client.calls["snapshot"] == calls["snapshot"]
+        assert client.calls["allocation_history"] == calls["allocation_history"] + 1
+        await pilot.press("enter")
+        await _settled(pilot)
+        assert "Runtime gcp-batch" in _screen_text(app) and "quota exceeded" in _screen_text(app)
+        await pilot.press("escape", "down")
+        await _settled(pilot)
+        assert "Select a resource row" in _widget_text(graph)
+        await pilot.resize_terminal(80, 24)
+        await _settled(pilot)
+        assert graph.region.width == 80
+        assert max(len(line) for line in _widget_text(graph).splitlines()) <= 78
+        # Current snapshots cannot add observations, even when their allocations change.
+        client.result["allocations"]["cpu"] = 1
+        await pilot.press("r")
+        await _settled(pilot)
+        assert client.history == before
+    reopened = build_app(lambda: client, refresh_interval=3600)
+    async with reopened.run_test(size=(80, 24)) as pilot:
+        await _settled(pilot)
+        await pilot.press("u", "down")
+        await _settled(pilot)
+        assert "█" in _widget_text(reopened.query_one("#allocation-history", Static)).splitlines()[1]
+        assert client.history == before
+
+
+@pytest.mark.asyncio
+async def test_missing_history_does_not_break_current_allocations_and_recovers():
+    class HistoryClient(FakeClient):
+        fail = True
+
+        def allocation_history(self):
+            if self.fail:
+                raise CoordinatorError("history command unavailable", code="broker-command-invalid")
+            return super().allocation_history()
+
+    client = HistoryClient(_utilization_snapshot())
+    client.history = _recorded_allocations()
+    app = build_app(lambda: client, refresh_interval=3600)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settled(pilot)
+        await pilot.press("u", "down")
+        await _settled(pilot)
+        graph = app.query_one("#allocation-history", Static)
+        assert "History unavailable" in _widget_text(graph)
+        assert _utilization_cells(app)[1][3] == "7"
+        await pilot.press("enter")
+        await _settled(pilot)
+        assert "Runtime local" in _screen_text(app)
+        await pilot.press("escape")
+        client.fail = False
+        await pilot.press("r")
+        await _settled(pilot)
+        assert "History unavailable" not in _widget_text(graph)
+        client.history["state"] = "not-recorded"
+        client.history["samples"] = []
+        await pilot.press("r")
+        await _settled(pilot)
+        assert "No broker history recorded" in _widget_text(graph)
+
+
+@pytest.mark.asyncio
+async def test_real_broker_keeps_recording_with_tui_closed_and_history_reads_never_start_it(tmp_path):
+    import sqlite3
+
+    state = tmp_path / "state"
+    state.mkdir()
+    clock = state / "test-allocation-history-clock"
+    clock.write_text("1800000000")
+    running = RunningCoordinator(state, capacities={"jobs": 2, "cpu": 8}, idle_timeout=None)
+    client = running.start()
+
+    def recorded_at(at):
+        with sqlite3.connect(state / "queue.sqlite3") as db:
+            return db.execute("SELECT EXISTS(SELECT 1 FROM allocation_history WHERE captured_at = ?)", (at,)).fetchone()[0]
+
+    try:
+        wait_for(lambda: recorded_at(1800000000), "headless history was not recorded")
+        app = build_app(lambda: client, refresh_interval=3600)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await _settled(pilot)
+            await pilot.press("u", "down")
+            await _settled(pilot)
+            assert "·" in _widget_text(app.query_one("#allocation-history", Static)).splitlines()[3][7:]
+        # The application is gone; only the serving broker can produce the next observation.
+        next_clock = state / "clock-next"
+        next_clock.write_text("1800000002")
+        next_clock.replace(clock)
+        wait_for(lambda: recorded_at(1800000002), "recording stopped when the TUI closed")
+        running.stop()
+        first = client.allocation_history()
+        assert len(first["samples"]) == 2
+        assert client.allocation_history() == first
+        assert not (state / "broker.sock").exists()
+        result = subprocess.run([sys.executable, "-m", "agcoord", "--state-dir", str(state),
+                                 "--json", "allocation-history"], capture_output=True, text=True,
+                                env=caller_environment(), check=True)
+        assert json.loads(result.stdout) == first
+        assert not (state / "broker.sock").exists()
+    finally:
+        running.stop()
+
+
+@pytest.mark.asyncio
+async def test_slow_history_read_does_not_delay_snapshot_refresh_or_jobs_navigation():
+    started, release = threading.Event(), threading.Event()
+
+    class SlowHistoryClient(FakeClient):
+        def allocation_history(self):
+            started.set()
+            if not release.wait(120):
+                raise CoordinatorError("test history read timed out")
+            return super().allocation_history()
+
+    client = SlowHistoryClient(_utilization_snapshot())
+    client.history = _recorded_allocations()
+    app = build_app(lambda: client, refresh_interval=3600)
+    try:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await _settled(pilot)
+            await pilot.press("u", "down")
+            await asyncio.to_thread(wait_for, started.is_set, "history read never started")
+            client.result["allocations"]["cpu"] = 3
+            await pilot.press("r")
+            await asyncio.to_thread(wait_for, lambda: _utilization_cells(app)[1][3] == "3",
+                                    "current allocations waited for history")
+            await pilot.press("u")
+            await pilot.pause()
+            assert _table(app).has_focus
+            assert not app.query_one("#allocation-history", Static).display
+            release.set()
+            await _settled(pilot)
+            calls = client.calls["allocation_history"]
+            await pilot.press("r")
+            await _settled(pilot)
+            assert client.calls["allocation_history"] == calls
+    finally:
+        release.set()

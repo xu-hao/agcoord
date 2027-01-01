@@ -2806,3 +2806,32 @@ def test_host_install_and_upgrade_forward_local_image_bwrap_opt_in(monkeypatch, 
 
     with pytest.raises(SystemExit):
         _args("host", "upgrade", str(package), "--enable-local-image-bwrap", "--disable-local-image-bwrap")
+
+
+def test_allocation_history_cli_reports_recorded_values_and_recorder_incidents(monkeypatch):
+    receipt = {
+        "captured_at": "2026-12-31T12:00:00Z", "window_seconds": 900,
+        "interval_seconds": 1, "retention_seconds": 900, "state": "recorded",
+        "incident": {"state": "parked", "message": "storage unavailable", "failed_at": 1, "retry_at": 61},
+        "samples": [{"captured_at": "2026-12-31T11:59:00Z", "runtimes": {
+            "local": {"capacities": {"cpu": 8}, "allocations": {"cpu": 4}},
+            "cloud": {"capacities": {"cpu": 32}, "allocations": {"cpu": 0}},
+        }}],
+    }
+    calls = []
+
+    class Client:
+        def allocation_history(self, *, seconds):
+            calls.append(seconds)
+            return deepcopy(receipt)
+
+    monkeypatch.setattr(cli, "_client", lambda *_args: Client())
+    plain = StringIO()
+    assert cli.run(_args("allocation-history", "--seconds", "900"), out=plain) == 0
+    assert "local cpu 4/8" in plain.getvalue()
+    assert "cloud cpu 0/32" in plain.getvalue()
+    assert "Recording parked: storage unavailable" in plain.getvalue()
+    encoded = StringIO()
+    assert cli.run(_args("allocation-history", "--json", "--seconds", "900"), out=encoded) == 0
+    assert json.loads(encoded.getvalue()) == receipt
+    assert calls == [900, 900]

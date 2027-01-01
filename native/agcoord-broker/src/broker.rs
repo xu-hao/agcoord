@@ -121,6 +121,7 @@ pub struct Broker {
     /// before it may reserve capacity in one overflow pool.
     reserve_after: Duration,
     idle_since: Option<Instant>,
+    allocation_recorder: crate::allocation_history::Recorder,
 }
 
 /// The inputs an admission pass that started nothing depended on.  While the spool is
@@ -737,6 +738,7 @@ impl Broker {
             preempt_after,
             reserve_after,
             idle_since: None,
+            allocation_recorder: crate::allocation_history::Recorder::default(),
         })
     }
 
@@ -837,6 +839,14 @@ impl Broker {
             if self.stop_signalled() {
                 return self.graceful_shutdown();
             }
+            // Write on the anchor: its own commits do not change PRAGMA data_version,
+            // so idle history never invalidates the settled admission pass.
+            self.allocation_recorder.tick(
+                &self.spool_anchor,
+                &self.paths,
+                &self.capacities,
+                &self.overflow_pools,
+            );
             let (has_live, drained) = match self.check_idle_drain() {
                 Ok(status) => status,
                 Err(error) if error.code == "broker-database-busy" => {

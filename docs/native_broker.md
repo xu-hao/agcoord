@@ -102,6 +102,55 @@ boundary protects kernel resource controls, publication ordering, unrelated proc
 host from admitted commands; it does not claim to make a user-writable SQLite file tamper-proof.
 A future multi-user service would require a different authenticated IPC and service identity.
 
+### Reading recorded allocations
+
+```text
+agcoord-broker allocation-history --state-dir PATH [--seconds N]
+```
+
+`N` is 1–900 seconds, default 300. The Python equivalent is
+`CoordinatorClient.allocation_history(seconds=300)` and the user command is
+`agc allocation-history --json`. These readers open SQLite read-only, without migrations,
+recording, pruning, or starting a broker. The native command uses the subprocess transport,
+so a large history cannot block the scheduler's socket thread. The existing `snapshot`
+response remains unchanged.
+
+The response contains exactly these fields:
+
+```json
+{
+  "captured_at": "2026-12-31T12:00:00Z",
+  "window_seconds": 300,
+  "interval_seconds": 1,
+  "retention_seconds": 900,
+  "state": "recorded",
+  "incident": null,
+  "samples": [
+    {
+      "captured_at": "2026-12-31T11:59:59Z",
+      "runtimes": {
+        "local": {"capacities": {"cpu": 8}, "allocations": {"cpu": 4}},
+        "cloud": {"capacities": {"cpu": 32}, "allocations": {"cpu": 0}}
+      }
+    }
+  ]
+}
+```
+
+`captured_at` at the top is the broker executable's UTC read time; each sample has its own
+UTC recording time. `runtimes` maps names to their capacity and allocation dictionaries,
+with identical resource keys and nonnegative integer values. Samples are in timestamp order
+and limited to 900. `state` is `not-recorded` with an empty `samples` array when an older
+protocol-5 spool has no history table; this read does not create one. A nonexistent spool is
+`broker-state-missing`. A pre-feature executable refuses the unknown command normally.
+
+The serving owner initializes the optional `allocation_history` table and records independently
+of clients. Its retention and failure handling are described in the
+[allocation history report](allocation_history.md). `incident`, when non-null, is a broker-written
+object with `state` (`retrying` or `parked`), `message`, `failed_at`, and `retry_at` (integer Unix
+seconds). A successful recording clears the incident. If the spool cannot store that incident,
+the broker also reports it on standard error; scheduling continues.
+
 ### Blocking wait for a run
 
 A client waiting for one run uses neither the socket nor a polling loop of short commands. It

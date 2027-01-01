@@ -26248,3 +26248,281 @@ fn csp_placement_reconciles_fallback_shape_buckets_and_budget_on_stage_report() 
     );
     assert!(broker.terminate().success());
 }
+
+fn set_allocation_history_clock(state: &Path, at: i64) {
+    let temporary = state.join("test-allocation-history-clock.next");
+    fs::write(&temporary, at.to_string()).unwrap();
+    fs::rename(temporary, state.join("test-allocation-history-clock")).unwrap();
+}
+
+fn allocation_history(state: &Path, seconds: &str) -> Value {
+    json_output(&[
+        "allocation-history",
+        "--state-dir",
+        state_argument(state),
+        "--seconds",
+        seconds,
+    ])
+}
+
+fn wait_for_allocation_sample(state: &Path, at: i64) {
+    // Observe storage directly: no API, TUI, or reader can be responsible for the write.
+    wait_for(|| {
+        Connection::open(state.join("queue.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM allocation_history WHERE captured_at = ?1)",
+                [at],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+    });
+}
+
+#[test]
+fn allocation_history_records_without_clients_and_survives_restart_and_upgrade() {
+    let temporary = TestDirectory::new("allocation-history-restart");
+    let state = temporary.path().join("state");
+    fs::create_dir(&state).unwrap();
+    set_allocation_history_clock(&state, 1_800_000_000);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 2), ("cpu", 8)]);
+    wait_for_allocation_sample(&state, 1_800_000_000);
+    set_allocation_history_clock(&state, 1_800_000_001);
+    wait_for_allocation_sample(&state, 1_800_000_001);
+    assert!(broker.terminate().success());
+
+    let first = allocation_history(&state, "900");
+    assert_eq!(first["samples"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        first["samples"][0]["runtimes"]["local"]["allocations"]["cpu"],
+        0
+    );
+    let connection = Connection::open(state.join("queue.sqlite3")).unwrap();
+    let version: i64 = connection
+        .query_row("PRAGMA data_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(allocation_history(&state, "900"), first);
+    assert_eq!(
+        connection
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        version
+    );
+    assert!(
+        !state.join("broker.sock").exists(),
+        "reading must not start the owner"
+    );
+
+    // A minute with no owner is a gap, not sixty fabricated zero observations.
+    set_allocation_history_clock(&state, 1_800_000_061);
+    let mut replacement = RunningBroker::start(&state, &[("jobs", 2), ("cpu", 16)]);
+    wait_for_allocation_sample(&state, 1_800_000_061);
+    assert!(replacement.terminate().success());
+    let restarted = allocation_history(&state, "900");
+    let samples = restarted["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 3);
+    assert_eq!(samples[0]["runtimes"]["local"]["capacities"]["cpu"], 8);
+    assert_eq!(samples[2]["runtimes"]["local"]["capacities"]["cpu"], 16);
+
+    // Earlier protocol-5 installations have no history table. Reads remain read-only;
+    // only starting the upgraded serving owner initializes this optional table.
+    connection
+        .execute_batch("DROP TABLE allocation_history")
+        .unwrap();
+    let old = allocation_history(&state, "300");
+    assert_eq!(old["state"], "not-recorded");
+    assert_eq!(old["samples"], json!([]));
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'allocation_history'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    let mut upgraded = RunningBroker::start(&state, &[("jobs", 2)]);
+    wait_for_allocation_sample(&state, 1_800_000_061);
+    assert!(upgraded.terminate().success());
+    assert_eq!(allocation_history(&state, "300")["state"], "recorded");
+}
+
+#[test]
+fn allocation_history_records_local_and_overflow_allocations_and_returns_to_zero() {
+    let temporary = TestDirectory::new("allocation-history-pools");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let executor = write_overflow_executor(temporary.path());
+    write_overflow_config(
+        &state,
+        json!({
+            "name": "cloud", "capacities": {"jobs": 2, "cpu": 8},
+            "executor": [executor], "wait_threshold": 0, "max_runtime": 3600,
+        }),
+    );
+    set_allocation_history_clock(&state, 1_800_000_000);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 2), ("cpu", 2)]);
+    wait_for_allocation_sample(&state, 1_800_000_000);
+    let local_entered = temporary.path().join("local-entered");
+    let local_release = temporary.path().join("local-release");
+    let pool_entered = temporary.path().join("pool-entered");
+    let pool_release = temporary.path().join("pool-release");
+    let _releases = ReleaseFiles(vec![local_release.clone(), pool_release.clone()]);
+    submit_ok_in_worktree(
+        &state,
+        &Submission {
+            run_id: "history-local",
+            kind: "check",
+            repository: "local-repo",
+            checkout: &checkout,
+            command: blocking_command(&local_entered, &local_release, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 2)],
+        None,
+    );
+    submit_overflow_ok(
+        &state,
+        &Submission {
+            run_id: "history-pool",
+            kind: "check",
+            repository: "pool-repo",
+            checkout: &checkout,
+            command: blocking_command(&pool_entered, &pool_release, None),
+            gate_run_id: None,
+        },
+        &[("cpu", 3)],
+    );
+    wait_for(|| local_entered.exists() && pool_entered.exists());
+    set_allocation_history_clock(&state, 1_800_000_001);
+    wait_for_allocation_sample(&state, 1_800_000_001);
+    fs::write(&local_release, "release").unwrap();
+    fs::write(&pool_release, "release").unwrap();
+    wait_status(&state, "history-local", "passed");
+    wait_status(&state, "history-pool", "passed");
+    set_allocation_history_clock(&state, 1_800_000_002);
+    wait_for_allocation_sample(&state, 1_800_000_002);
+    assert!(broker.terminate().success());
+    let history = allocation_history(&state, "300");
+    let samples = history["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 3);
+    assert_eq!(
+        samples[1]["runtimes"]["local"]["allocations"],
+        json!({"jobs": 1, "cpu": 2})
+    );
+    assert_eq!(
+        samples[1]["runtimes"]["cloud"]["allocations"],
+        json!({"jobs": 1, "cpu": 3})
+    );
+    assert_eq!(
+        samples[1]["runtimes"]["cloud"]["capacities"],
+        json!({"jobs": 2, "cpu": 8})
+    );
+    for runtime in ["local", "cloud"] {
+        assert_eq!(
+            samples[2]["runtimes"][runtime]["allocations"],
+            json!({"jobs": 0, "cpu": 0})
+        );
+    }
+}
+
+#[test]
+fn allocation_history_retention_is_bounded_by_age_and_count_and_clock_regression() {
+    let temporary = TestDirectory::new("allocation-history-retention");
+    let state = temporary.path().join("state");
+    fs::create_dir(&state).unwrap();
+    set_allocation_history_clock(&state, 1_800_000_000);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    wait_for_allocation_sample(&state, 1_800_000_000);
+    assert!(broker.terminate().success());
+    let connection = Connection::open(state.join("queue.sqlite3")).unwrap();
+    // Seed retained rows from rapid owner restarts at one timestamp; the next owner must
+    // prune even though none is old enough for age-based eviction.
+    connection.execute("INSERT INTO allocation_history(captured_at, runtimes_json) SELECT captured_at, runtimes_json FROM allocation_history", []).unwrap();
+    for _ in 0..9 {
+        connection.execute("INSERT INTO allocation_history(captured_at, runtimes_json) SELECT captured_at, runtimes_json FROM allocation_history", []).unwrap();
+    }
+    let mut replacement = RunningBroker::start(&state, &[("jobs", 1)]);
+    wait_for(|| {
+        connection
+            .query_row("SELECT COUNT(*) FROM allocation_history", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+            == 900
+    });
+    set_allocation_history_clock(&state, 1_800_000_901);
+    wait_for_allocation_sample(&state, 1_800_000_901);
+    assert_eq!(
+        connection
+            .query_row("SELECT COUNT(*) FROM allocation_history", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    set_allocation_history_clock(&state, 1_800_000_800);
+    wait_for_allocation_sample(&state, 1_800_000_800);
+    assert_eq!(
+        connection
+            .query_row("SELECT COUNT(*) FROM allocation_history", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert!(replacement.terminate().success());
+    let invalid = run(&[
+        "allocation-history",
+        "--state-dir",
+        state_argument(&state),
+        "--seconds",
+        "901",
+    ]);
+    assert!(!invalid.status.success());
+}
+
+#[test]
+fn allocation_history_failures_park_only_recording_and_recover_without_stopping_jobs() {
+    let temporary = TestDirectory::new("allocation-history-incident");
+    let state = temporary.path().join("state");
+    let checkout = temporary.path().join("checkout");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    set_allocation_history_clock(&state, 1_800_000_000);
+    let mut broker = RunningBroker::start(&state, &[("jobs", 1)]);
+    wait_for_allocation_sample(&state, 1_800_000_000);
+    let connection = Connection::open(state.join("queue.sqlite3")).unwrap();
+    connection.execute_batch("CREATE TRIGGER deny_history BEFORE INSERT ON allocation_history BEGIN SELECT RAISE(FAIL, 'test recorder storage failure'); END;").unwrap();
+    for at in 1_800_000_001..=1_800_000_003 {
+        set_allocation_history_clock(&state, at);
+        wait_for(|| {
+            fs::read_to_string(state.join("allocation-history-incident.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .is_some_and(|incident| incident["failed_at"] == at)
+        });
+    }
+    let incident = allocation_history(&state, "300");
+    assert_eq!(incident["incident"]["state"], "parked");
+    assert_eq!(incident["samples"].as_array().unwrap().len(), 1);
+    let ran = temporary.path().join("ran-while-recording-parked");
+    submit_check(
+        &state,
+        &checkout,
+        "history-keeps-scheduling",
+        "repo",
+        touch_command(&ran),
+        &[],
+    );
+    wait_status(&state, "history-keeps-scheduling", "passed");
+    assert!(ran.exists());
+    connection
+        .execute_batch("DROP TRIGGER deny_history")
+        .unwrap();
+    set_allocation_history_clock(&state, 1_800_000_063);
+    wait_for_allocation_sample(&state, 1_800_000_063);
+    wait_for(|| !state.join("allocation-history-incident.json").exists());
+    assert_eq!(allocation_history(&state, "300")["incident"], Value::Null);
+    assert!(broker.terminate().success());
+}

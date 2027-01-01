@@ -45,6 +45,10 @@ def test_the_export_command_renders_both_views_from_the_kept_snapshot(
     assert "utilization" in utilization_text
     assert "gcp-batch" in utilization_text
     assert "cpu-h" in utilization_text
+    assert "Allocation history" in utilization_text
+    assert "local / cpu" in utilization_text
+    assert "5m ago" in utilization_text
+    assert "? no data" in utilization_text
 
 
 def _text(path: Path) -> str:
