@@ -44,7 +44,9 @@ on the next successful recording so the graph cannot display them as future work
 
 ## Retry, incident, and recovery
 
-A failed recording rolls back its transaction. The recorder retries in the next second.
+A failed recording rolls back its transaction. Its write attempt never waits for a busy
+SQLite lock, so recording cannot spend the scheduler's configured lock-wait budget. The
+recorder retries in the next second.
 After three failed attempts it parks for 60 seconds, then makes one probe per 60 seconds
 until a write succeeds. The failed timestamps have no fabricated zero observations. Admission,
 job observation, and cleanup continue; a recorder error never terminates a worker or broker.

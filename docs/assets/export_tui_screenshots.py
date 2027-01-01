@@ -51,6 +51,10 @@ class SnapshotClient:
                 runtimes[name] = {"capacities": capacities, "allocations": {
                     resource: int(capacity * share) for resource, capacity in capacities.items()
                 }}
+            if elapsed == 300:
+                runtimes["local"]["allocations"] = deepcopy(self._snapshot["allocations"])
+                for pool in self._snapshot.get("overflow_pools", []):
+                    runtimes[pool["name"]]["allocations"] = deepcopy(pool["allocations"])
             samples.append({"captured_at": (end - timedelta(seconds=300 - elapsed)).isoformat(), "runtimes": runtimes})
         return {"captured_at": end.isoformat(), "window_seconds": 300,
                 "interval_seconds": 1, "retention_seconds": 900, "state": "recorded", "incident": None, "samples": samples}

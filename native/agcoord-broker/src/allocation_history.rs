@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const RETENTION_SECONDS: i64 = 900;
 pub const MAX_SAMPLES: i64 = 900;
@@ -92,7 +92,16 @@ impl Recorder {
             return;
         }
         self.last_attempt = Some(at);
-        match record(connection, at, capacities, pools) {
+        // History is auxiliary: never spend the scheduler's spool-lock wait budget.
+        // Restore the anchor's normal bound even when this transaction fails.
+        let outcome = connection
+            .busy_timeout(Duration::ZERO)
+            .map_err(map_database_error)
+            .and_then(|()| record(connection, at, capacities, pools));
+        let restored = connection
+            .busy_timeout(paths.busy_bound())
+            .map_err(map_database_error);
+        match outcome.and(restored) {
             Ok(()) => {
                 self.failures = 0;
                 self.retry_at = None;

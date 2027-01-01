@@ -43,24 +43,28 @@ branch names and fixed timestamps. Regenerate both images from the current `agc 
 command, from a checkout with the package installed:
 
 ```bash
-python docs/assets/export_tui_screenshots.py
+env -u NO_COLOR python docs/assets/export_tui_screenshots.py
 ```
 
 [`export_tui_screenshots.py`](export_tui_screenshots.py) starts the application against that
-snapshot (no broker, credentials, or network), drives it through Textual's test pilot, and
+snapshot and a separate synthetic broker history (no broker, credentials, or network), drives
+it through Textual's test pilot, and
 overwrites the two SVGs next to it; `--output-dir` writes them elsewhere and `--snapshot` reads
-another snapshot. Rerun it whenever the layout of either view changes, update the record below,
+another snapshot. `--width` and `--height` set the terminal size. The history fixture in the
+exporter supplies two-second observations over five minutes with rises, falls, and observed
+zero; the final observation matches the current snapshot. The export command clears `NO_COLOR`
+so the canonical assets retain the application palette. Rerun it whenever the layout of either view changes, update the record below,
 and edit the snapshot rather than the SVG to change their content. Rerunning on the same
 Textual release writes identical files.
 
 ### Generation record
 
-- Date: 2026-12-19
+- Date: 2027-01-01
 - Tool: Textual 8.2.8, `App.save_screenshot` inside `App.run_test(size=(100, 24))`, driving
-  `agcoord.tui.build_app` from AGCoord 0.16 with `tui-snapshot.json` served by an in-memory
+  `agcoord.tui.build_app` from AGCoord 0.23 with `tui-snapshot.json` served by an in-memory
   client; the jobs image presses `down` once to select the second row, and the utilization
-  image then presses `u`
-- Command: `python docs/assets/export_tui_screenshots.py`
+  image then presses `u` and `down` to select local CPU and its recorded allocation graph
+- Command: `env -u NO_COLOR python docs/assets/export_tui_screenshots.py`
 - Content: repositories `github.com/acme/api` and `github.com/acme/web`; agents `claude-a`,
   `claude-c`, and `codex-b`; rows `land-8c1f2a9d4e07` (gating, `local`), `check-5d2e77b1c3a9`
   (running, `local`), `check-3c9e8d7f6a51` (running, `gcp-batch`), `full-0a3b6c9d2e5f` and
@@ -70,9 +74,9 @@ Textual release writes identical files.
   `120` CPU-hours/day budget at `$0.04`/CPU-hour, `41.5` used and `10.0` reserved); rows placed
   on `gcp-batch` may run on any runtime that fits and the others are local only; the snapshot
   was captured at `2026-09-05T09:41:12Z`
-- SHA-256 of `agcoord-tui.svg`: `bbeece90b30b8b95a2f8134f02efc2ee8b6c214612edfc6a742e3154646de9a9`
+- SHA-256 of `agcoord-tui.svg`: `a0e21e789284093df63624720257f92c905d21589bd48467de222f2bc8be15fa`
 - SHA-256 of `agcoord-tui-utilization.svg`:
-  `42c4de7d943dc155a7d4c5e7412854f2a9e117bb2a37d3f3bac027f9bab24d88`
+  `b7a74653c14db3acce434e7bcde1c66281847649981167712fb4e8472acbdc98`
 
 Any later replacement must retain its editable source or generation record,
 license/provenance, and accessible description here rather than silently overwriting the
