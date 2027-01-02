@@ -31,6 +31,7 @@ from .resources import (
     waiting_summary,
 )
 from . import frame
+from .tui_history import render_history
 
 try:
     from textual.app import App, ComposeResult
@@ -1316,6 +1317,9 @@ def build_app(
         CSS = frame.CSS + """
         #gates { height: 1fr; }
         #utilization { height: 1fr; display: none; }
+        #allocation-history { height: 7; display: none; background: #ffffff;
+                              color: #111111; padding: 0 1; }
+        #gate-detail.with-history { height: 4; min-height: 4; max-height: 4; }
         #gate-detail { height: 10; min-height: 10; max-height: 10; }
         #gate-status { height: auto; max-height: 2; }
         #filter-picker { width: 76%; max-width: 96; height: 80%; max-height: 32;
@@ -1366,6 +1370,9 @@ def build_app(
             self._refresh_timer = None
             self._log_reads_in_flight = 0
             self._view = "jobs"
+            self._allocation_history: dict | None = None
+            self._history_error: str | None = None
+            self._history_reading = False
             self._jobs_subject = "MACHINE │ AGCOORD │ loading"
             self._utilization_subject = "MACHINE │ AGCOORD │ utilization · loading"
             self._utilization_runtimes: dict[str, str] = {}
@@ -1381,6 +1388,7 @@ def build_app(
                 yield RunTable(id="gates", cursor_type="row")
                 yield RunTable(id="utilization", cursor_type="row")
                 yield Static("", markup=False, classes="detail-rule", id="gate-rule")
+                yield Static("", markup=False, id="allocation-history")
                 yield Static(
                     "loading AGCoord …",
                     markup=False,
@@ -1532,10 +1540,13 @@ def build_app(
             utilization = self.query_one("#utilization", RunTable)
             jobs.display = self._view == "jobs"
             utilization.display = self._view == "utilization"
+            self.query_one("#allocation-history").display = self._view == "utilization"
+            self.query_one("#gate-detail").set_class(self._view == "utilization", "with-history")
             (jobs if self._view == "jobs" else utilization).focus()
             self.refresh_bindings()
             self._update_subject()
             self._update_detail()
+            self._start_history_refresh()
 
         def _update_subject(self) -> None:
             self.query_one("#gate-subject", Static).update(
@@ -1650,6 +1661,7 @@ def build_app(
             self._snapshot = snapshot
             self._render_snapshot(snapshot)
             self._refresh_open_log(snapshot)
+            self._start_history_refresh()
             if self._refresh_pending:
                 self._refresh_pending = False
                 self._start_refresh()
@@ -1911,7 +1923,43 @@ def build_app(
                 self._render_snapshot(self._snapshot)
             self.action_refresh()
 
+        def _start_history_refresh(self) -> None:
+            if self._view != "utilization" or self._history_reading or not self.is_running:
+                return
+            self._history_reading = True
+
+            async def work() -> None:
+                try:
+                    result = await _off_loop(lambda: self._client_for_worker().allocation_history())
+                except CoordinatorError as exc:
+                    self._allocation_history = None
+                    self._history_error = str(exc)
+                else:
+                    self._allocation_history = result
+                    self._history_error = None
+                finally:
+                    self._history_reading = False
+                if self.is_running and self._view == "utilization":
+                    self._render_allocation_history()
+
+            self.run_worker(work, group="allocation-history")
+
+        def _render_allocation_history(self) -> None:
+            table = self.query_one("#utilization", DataTable)
+            selected = self._cursor_key(table)
+            key = None
+            label = "select a resource"
+            if selected is not None:
+                cells = table.get_row(selected)
+                label = f"{cells[0]} / {cells[2]}"
+                if selected.startswith(f"{cells[0]}/resource:"):
+                    key = selected
+            graph = self.query_one("#allocation-history", Static)
+            graph.update(render_history(self._allocation_history, key, label, self.size.width - 2, self._history_error))
+
         def _update_detail(self) -> None:
+            if self._view == "utilization":
+                self._render_allocation_history()
             row = self._selected()
             if self._view == "utilization":
                 runtime = self._selected_runtime()

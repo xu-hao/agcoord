@@ -2798,6 +2798,17 @@ class CoordinatorClient:
 
         return self._read_from_readable_spool(read_snapshot)
 
+    def allocation_history(self, *, seconds: int = 300) -> dict[str, Any]:
+        """Read broker-recorded allocations, including while no broker is running."""
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or not 1 <= seconds <= 900:
+            raise CoordinatorError("history seconds must be between 1 and 900")
+        result = self._native_invoke("allocation-history", ["--seconds", str(seconds)])
+        from .allocation_history import validate_history
+
+        if not validate_history(result):
+            raise CoordinatorError("native broker returned invalid allocation history")
+        return result
+
     def status(self, run_id: str) -> dict[str, Any]:
         return self._status(run_id, admitted_callback=False)
 

@@ -5,6 +5,14 @@ versioning; dates use ISO 8601.
 
 ## [Unreleased]
 
+- New: the broker records local and overflow resource allocations with their capacities once
+  per second, retaining fifteen minutes across client and broker restarts. `agc allocation-history`
+  reads them without starting a broker; the TUI's utilization view draws a five-minute Braille
+  capacity graph for the selected resource, with UTC time ticks, observed zero, and missing-data
+  gaps. `Enter` retains full runtime details. Recording failures park the recorder without
+  interrupting jobs.
+  #744 — Record local and overflow allocation history in the broker and display it in the terminal.
+
 ## 0.23.0 — 2026-12-31
 
 - **Upgrade:** crossing from 0.22.x to 0.23.0 crosses a release line, so upgrade the Python

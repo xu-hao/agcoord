@@ -46,6 +46,19 @@
       }
     },
     {
+      "id": "resources.recorded-allocation-history",
+      "domain": "resources",
+      "description": "The broker records timestamped local and overflow allocations without client activity, preserves bounded history across owner replacement, and offers a read-only history interface. Recording failures park only the recorder and recover independently of admission.",
+      "tests": {
+        "rust_native": [
+          "scheduler::allocation_history_records_without_clients_and_survives_restart_and_upgrade",
+          "scheduler::allocation_history_records_local_and_overflow_allocations_and_returns_to_zero",
+          "scheduler::allocation_history_retention_is_bounded_by_age_and_count_and_clock_regression",
+          "scheduler::allocation_history_failures_park_only_recording_and_recover_without_stopping_jobs"
+        ]
+      }
+    },
+    {
       "id": "repositories.lanes-and-capacity",
       "domain": "repositories",
       "description": "A full is ordinary lane work rather than a barrier, and queued lane work packs by declared resources while unrelated repositories share available capacity.",

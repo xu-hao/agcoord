@@ -1271,8 +1271,9 @@ def test_native_client_uses_owner_socket_and_preserves_refusal_and_fallback(tmp_
     }
 
 
+@pytest.mark.parametrize("command", ["snapshot", "allocation-history"])
 def test_native_client_reads_a_snapshot_of_any_size_from_the_spool_not_the_socket(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, command
 ):
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -1283,7 +1284,7 @@ def test_native_client_reads_a_snapshot_of_any_size_from_the_spool_not_the_socke
     executable = _identity_executable(tmp_path / "broker")
     script = executable.read_text(encoding="utf-8")
     executable.write_text(
-        script.replace("exit 97\n", f'[ "$1" = snapshot ] && exec cat "{document}"\nexit 97\n'),
+        script.replace("exit 97\n", f'[ "$1" = {command} ] && exec cat "{document}"\nexit 97\n'),
         encoding="utf-8",
     )
     selected = NativeBrokerCommand.select(
@@ -1294,7 +1295,7 @@ def test_native_client_reads_a_snapshot_of_any_size_from_the_spool_not_the_socke
         pytest.fail("a snapshot was asked of the broker's serving thread")
 
     monkeypatch.setattr(NativeBrokerCommand, "_socket_invoke", stall_the_scheduler)
-    assert selected.invoke("snapshot", state_dir=state_dir) == {"queued": queued}
+    assert selected.invoke(command, state_dir=state_dir) == {"queued": queued}
 
 
 def test_native_client_falls_back_when_socket_closes_before_reply_on_readonly_command(
@@ -1968,3 +1969,18 @@ def test_snapshot_retries_owner_replacement_starting_after_preflight_inspect(
     assert calls[1] == ("snapshot", "replacement-starting")
     assert calls[-1] == ("snapshot", "replacement-serving")
 
+
+
+@pytest.mark.parametrize("seconds", [0, 901, True, "300"])
+def test_allocation_history_refuses_invalid_windows_before_invoking_broker(tmp_path, monkeypatch, seconds):
+    client = CoordinatorClient(state_dir=tmp_path / "state", autostart=False)
+    monkeypatch.setattr(client, "_native_invoke", lambda *_args: pytest.fail("invalid history window reached broker"))
+    with pytest.raises(CoordinatorError, match="history seconds"):
+        client.allocation_history(seconds=seconds)
+
+
+def test_allocation_history_refuses_malformed_internal_records(tmp_path, monkeypatch):
+    client = CoordinatorClient(state_dir=tmp_path / "state", autostart=False)
+    monkeypatch.setattr(client, "_native_invoke", lambda *_args: {"samples": []})
+    with pytest.raises(CoordinatorError, match="invalid allocation history"):
+        client.allocation_history()

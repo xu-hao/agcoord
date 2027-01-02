@@ -336,6 +336,8 @@ def build_parser() -> argparse.ArgumentParser:
     list_cmd.add_argument("--kind", help="filter runs by run kind")
     list_cmd.add_argument("--pool", help="filter runs by pool (or local)")
     list_cmd.add_argument("--limit", type=int, help="maximum number of recent runs to return")
+    history = state(commands.add_parser("allocation-history", help="read broker-recorded resource allocations"))
+    history.add_argument("--seconds", type=int, default=300, help="recent window in seconds (1–900, default 300)")
     show = state(commands.add_parser("show", help="show one run"))
     show.add_argument("run_id")
     wait_cmd = state(
@@ -1331,6 +1333,20 @@ def run(args: argparse.Namespace, *, out: TextIO = sys.stdout) -> int:
         return run_tui(client_factory)
 
     client = client_factory()
+    if args.command == "allocation-history":
+        history = client.allocation_history(seconds=args.seconds)
+        if emit:
+            emit(history)
+        else:
+            print(f"Allocation history: {history['state']} · last {history['window_seconds']}s · as of {history['captured_at']}", file=out)
+            if history["incident"] is not None:
+                incident = history["incident"]
+                print(f"Recording {incident['state']}: {incident['message']} (retry at Unix second {incident['retry_at']})", file=out)
+            for sample in history["samples"]:
+                for runtime, values in sample["runtimes"].items():
+                    for resource, capacity in values["capacities"].items():
+                        print(f"{sample['captured_at']} {runtime} {resource} {values['allocations'][resource]}/{capacity}", file=out)
+        return 0
     if args.command == "list":
         snapshot = client.snapshot(
             repository=args.repository,

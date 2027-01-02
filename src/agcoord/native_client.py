@@ -250,9 +250,10 @@ class NativeBrokerCommand:
                 max_stdout_bytes=None, timeout=None,
             )
         # A snapshot has one row for every live run, so no frame or receipt limit fits it.  Read
-        # it from the spool in a subprocess: every row arrives, and the broker's one serving
+        # it from the spool in a subprocess, as with bounded resource history, whose size
+        # also grows with the number of resources: every row arrives, and the broker's one serving
         # thread never stops to build or send the answer.
-        if command == "snapshot":
+        if command in {"snapshot", "allocation-history"}:
             remaining = _remaining(deadline) if deadline is not None else 30.0
             return self._subprocess_invoke(
                 command, state_dir=state_dir, arguments=arguments,
