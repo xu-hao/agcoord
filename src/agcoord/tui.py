@@ -1317,7 +1317,7 @@ def build_app(
         CSS = frame.CSS + """
         #gates { height: 1fr; }
         #utilization { height: 1fr; display: none; }
-        #allocation-history { height: 6; display: none; background: #ffffff;
+        #allocation-history { height: 7; display: none; background: #ffffff;
                               color: #111111; padding: 0 1; }
         #gate-detail.with-history { height: 4; min-height: 4; max-height: 4; }
         #gate-detail { height: 10; min-height: 10; max-height: 10; }

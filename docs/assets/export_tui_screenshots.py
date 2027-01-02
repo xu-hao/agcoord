@@ -38,7 +38,7 @@ class SnapshotClient:
         end = datetime.fromisoformat(self._snapshot["captured_at"])
         samples = []
         # A synthetic persisted broker history, independent of the application's reads.
-        for elapsed in range(0, 301, 2):
+        for elapsed in range(0, 301):
             phase = min(5, elapsed // 50)
             local_share = (0, .25, .5, 1, .75, .5)[phase]
             pool_share = (.25, .5, 1, .5, 0, .25)[phase]

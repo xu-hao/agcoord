@@ -66,30 +66,38 @@ Each observation uses its own capacity, so changing capacity never rescales old 
 Zero allocation against positive capacity is known zero; zero capacity has no defined
 percentage and is missing.
 
-The graph divides its five-minute window into equal **time bins**, one per horizontal cell.
-Five columns each cover 60 seconds. The left endpoint is included; the right endpoint belongs
-to the next bin, except that the newest observation belongs to the final bin. **Peak
-aggregation** keeps the largest observed share, preserving a short observed burst that an
-average could hide. A bin with no observations is missing. If a recorded sample omits the
-selected resource or runtime, that bin is unknown even if other samples contain it. A gap
-shorter than a bin can share a known peak: the legend says *observed peak*, not continuous
-coverage. There is no interpolation or assumed hold between observations.
+The graph divides its five-minute window into equal **time sub-bins**, two horizontal 2×4
+Unicode Braille sub-columns per terminal cell. Five cells provide ten 30-second sub-bins (and
+each cell's own 60-second span is verified directly by `history_columns`). The left endpoint
+is included; the right endpoint belongs to the next sub-bin, except that the newest observation
+belongs to the final sub-bin. **Peak aggregation** keeps the largest observed share in each
+sub-bin, preserving a short observed burst that an average could hide. A sub-bin with no
+observations is missing. If a recorded sample omits the selected resource or runtime, that
+sub-bin is unknown even if other samples contain it. Adjacent observed sub-bins connect as a
+Braille curve (and on wide terminals whose sub-bins are narrower than the one-second recording
+interval, consecutive one-second observations connect without aliasing gaps). Missing
+observations break the curve as blank space: there is no `?` fill across empty intervals and no
+interpolation or assumed hold between separated observations. A gap shorter than a sub-bin can
+still share a known peak: the header says *observed peak*, not continuous coverage.
 
-This sequence, rendered at time 300 seconds into five columns, is verified by
+This sequence, rendered at time 300 seconds across five cells, is verified by
 `test_capacity_shares_peak_bins_zero_missing_and_overflow`:
 
-| Recording time (seconds) | Allocated / capacity | Share | Displayed share |
+| Recording time (seconds) | Allocated / capacity | Share | Five-cell display |
 | --- | --- | --- | --- |
-| 0 | 0 / 8 | 0% | 0% |
-| 60, 61 | 2 / 8, 4 / 8 | 25%, 50% | 50% |
-| 120 | runtime absent | unknown | missing |
-| 180 | 8 / 8 | 100% | 100% |
-| 240, 300 | 10 / 8, 10 / 8 | 125%, 125% | 125%, marked `↑` |
+| 0 | 0 / 8 | 0% | `⡀` on the `0% ┼` row |
+| 60, 61 | 2 / 8, 4 / 8 | 25%, 50% | `⠁` on the `50% ┼` row |
+| 120 | runtime absent | unknown | blank gap across all rows |
+| 180 | 8 / 8 | 100% | `⠁` on the `100% ┼` row |
+| 240, 300 | 10 / 8, 10 / 8 | 125%, 125% | `↑` on the `100% ┼` row |
 
-Three vertical cells provide 24 eighth-cell levels. Fifty percent uses twelve levels: one
-whole bottom cell and half the middle cell. Positive values paint at least one level; exact
-zero gets `·`, missing data gets `?`, and above 100% gets `↑`. Color supplements these shapes.
-The table retains current allocations and capacity, and `Enter` opens exact unit counts.
+Four vertical Braille rows (`100% ┼`, `│`, `50% ┼`, `0% ┼`) provide sixteen subpixel levels
+above a `└─┴─` horizontal axis with non-colliding UTC time tick labels. Exact zero draws along
+the bottom Braille dot row (`⣀` across paired sub-columns), positive values paint at least one
+subpixel above zero, missing data leaves an empty gap, and values above 100% mark `↑` on the
+top row. Color supplements these shapes (`#12437a` blue below 70%, yellow from 70%, red from
+90%, and bold red for `↑` and recording incidents). The table retains current allocations and
+capacity, and `Enter` opens exact unit counts.
 
 ## Worked boundaries and limits
 

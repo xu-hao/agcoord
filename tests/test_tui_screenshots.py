@@ -47,8 +47,14 @@ def test_the_export_command_renders_both_views_from_the_kept_snapshot(
     assert "cpu-h" in utilization_text
     assert "Allocation history" in utilization_text
     assert "local / cpu" in utilization_text
-    assert "5m ago" in utilization_text
-    assert "? no data" in utilization_text
+    assert "100% ┼" in utilization_text
+    assert "50% ┼" in utilization_text
+    assert "0% ┼" in utilization_text
+    assert "└┴" in utilization_text
+    assert "09:36:12Z" in utilization_text
+    assert "09:41:12Z" in utilization_text
+    assert "⣀" in utilization_text and "⠉" in utilization_text
+    assert "? no data" not in utilization_text
 
 
 def _text(path: Path) -> str:

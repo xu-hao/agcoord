@@ -4328,15 +4328,18 @@ the charged hours that live jobs' worst-case reservations hold, against the same
 a `cpu_hour_price`, `cost $` shows the estimated cost of the charged hours, of the whole
 limit, and of what is left.
 
-The six-line graph under the table follows the selected **resource** row, for local resources
-and overflow pools. It reads history that the broker records continuously, even without clients.
-It shows allocated claims as a percentage of capacity at each recorded instant, not measured
-CPU or memory consumption. Its horizontal axis is the last five minutes ending at the labeled
-UTC read time; its vertical scale stays at 0–100%. Each column shows the highest **observed**
-percentage in its time bin, with `↑` above 100%, `·` for observed zero, and `?` when no data is
-available. A short unobserved interval can share a bin with an observation; the graph does not
-claim continuous coverage. An absent runtime or resource in a recorded sample makes its bin
-unknown. Color reinforces the shape: blue below 70%, yellow from 70%, red from 90%.
+The seven-line graph under the table follows the selected **resource** row, for local
+resources and overflow pools. It reads history that the broker records continuously, even
+without clients. It shows allocated claims as a percentage of capacity at each recorded
+instant, not measured CPU or memory consumption. Four 2×4 Unicode Braille rows provide sixteen
+vertical levels on a fixed 0–100% `┼`/`│` scale above a `└─┴─` horizontal axis spanning the
+last five minutes with non-colliding UTC time ticks. Each cell's two time sub-bins take the
+highest **observed** percentage in that sub-bin: adjacent observations connect along the
+Braille curve, observed zero draws along the bottom Braille dot row, missing observations
+break the curve as blank gaps without interpolating, and values above 100% mark `↑` on the top
+row. A short unobserved interval can share a sub-bin with an observation; the graph does not
+claim continuous coverage. An absent runtime or resource in a recorded sample makes its
+sub-bin unknown. Color reinforces the shape: blue below 70%, yellow from 70%, red from 90%.
 
 The serving broker records at most once per UTC second, retaining fifteen minutes and at most
 900 observations in its spool. Records include local and overflow capacities and allocations,

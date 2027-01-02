@@ -2976,14 +2976,29 @@ async def test_a_running_job_without_output_is_marked_and_its_details_say_for_ho
 
 def _recorded_allocations() -> dict:
     end = datetime(2026, 8, 30, 20, 48, tzinfo=timezone.utc)
-    return {"captured_at": end.isoformat(), "window_seconds": 300, "interval_seconds": 1,
-            "retention_seconds": 900, "state": "recorded", "incident": None,
-            "samples": [
-                {"captured_at": (end - timedelta(seconds=300 - at)).isoformat(), "runtimes": {
+    samples = []
+    for at in range(0, 301):
+        if 60 <= at < 120:
+            continue
+        used = 0 if at < 60 else 4 if at < 180 else 8 if at < 240 else 6 if at < 300 else 4
+        samples.append(
+            {
+                "captured_at": (end - timedelta(seconds=300 - at)).isoformat(),
+                "runtimes": {
                     "local": {"capacities": {"cpu": 8}, "allocations": {"cpu": used}},
                     "gcp-batch": {"capacities": {"cpu": 32}, "allocations": {"cpu": 16}},
-                }} for at, used in [(0, 0), (60, 2), (120, 4), (180, 8), (240, 6), (300, 4)]
-            ]}
+                },
+            }
+        )
+    return {
+        "captured_at": end.isoformat(),
+        "window_seconds": 300,
+        "interval_seconds": 1,
+        "retention_seconds": 900,
+        "state": "recorded",
+        "incident": None,
+        "samples": samples,
+    }
 
 
 @pytest.mark.asyncio
@@ -3003,14 +3018,22 @@ async def test_allocation_history_uses_broker_records_and_keeps_navigation_at_bo
         await pilot.press("u", "down")
         await _settled(pilot)
         assert graph.display
-        assert "local / cpu" in _widget_text(graph)
-        assert "5m ago" in _widget_text(graph) and "20:48:00" in _widget_text(graph)
-        assert "? no data" in _widget_text(graph)
-        assert "·" in _widget_text(graph).splitlines()[3][7:]
-        assert "█" in _widget_text(graph).splitlines()[1][7:]
+        text = _widget_text(graph)
+        lines = text.splitlines()
+        assert len(lines) == 7
+        assert "local / cpu" in lines[0]
+        assert "?" not in text
+        assert lines[1].startswith("100% ┼") and "⠉" in lines[1][6:]
+        assert lines[2].startswith("     │")
+        assert lines[3].startswith(" 50% ┼") and "⠉" in lines[3][6:]
+        assert lines[4].startswith("  0% ┼") and "⣀" in lines[4][6:]
+        assert lines[5].startswith("     └") and "┴" in lines[5][6:]
+        assert "20:43:00Z" in lines[6] and "20:48:00Z" in lines[6]
+        # Unobserved 60..120s window breaks the Braille curve instead of interpolating.
+        assert all(lines[row][6 + 20] == " " for row in (1, 2, 3, 4))
         assert _utilization(app).size.height >= 7
         assert graph.region.bottom <= app.query_one("#gate-detail").region.y
-        assert max(len(line) for line in _widget_text(graph).splitlines()) <= graph.content_size.width
+        assert max(len(line) for line in lines) <= graph.content_size.width
         calls = dict(client.calls)
         await pilot.resize_terminal(160, 30)
         await _settled(pilot)
@@ -3018,7 +3041,7 @@ async def test_allocation_history_uses_broker_records_and_keeps_navigation_at_bo
         await pilot.press("tab", "tab", "down", "down", "down", "down")
         await _settled(pilot)
         assert "gcp-batch / cpu" in _widget_text(graph)
-        assert "▄" in _widget_text(graph).splitlines()[2]
+        assert "⠉" in _widget_text(graph).splitlines()[3][6:]
         assert client.calls["snapshot"] == calls["snapshot"]
         assert client.calls["allocation_history"] == calls["allocation_history"] + 1
         await pilot.press("enter")
@@ -3041,7 +3064,7 @@ async def test_allocation_history_uses_broker_records_and_keeps_navigation_at_bo
         await _settled(pilot)
         await pilot.press("u", "down")
         await _settled(pilot)
-        assert "█" in _widget_text(reopened.query_one("#allocation-history", Static)).splitlines()[1]
+        assert "⠉" in _widget_text(reopened.query_one("#allocation-history", Static)).splitlines()[1]
         assert client.history == before
 
 
@@ -3102,7 +3125,9 @@ async def test_real_broker_keeps_recording_with_tui_closed_and_history_reads_nev
             await _settled(pilot)
             await pilot.press("u", "down")
             await _settled(pilot)
-            assert "·" in _widget_text(app.query_one("#allocation-history", Static)).splitlines()[3][7:]
+            zero_row = _widget_text(app.query_one("#allocation-history", Static)).splitlines()[4]
+            assert zero_row.startswith("  0% ┼")
+            assert any(ch in zero_row[6:] for ch in ("⡀", "⢀", "⣀"))
         # The application is gone; only the serving broker can produce the next observation.
         next_clock = state / "clock-next"
         next_clock.write_text("1800000002")

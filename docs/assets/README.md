@@ -51,7 +51,7 @@ snapshot and a separate synthetic broker history (no broker, credentials, or net
 it through Textual's test pilot, and
 overwrites the two SVGs next to it; `--output-dir` writes them elsewhere and `--snapshot` reads
 another snapshot. `--width` and `--height` set the terminal size. The history fixture in the
-exporter supplies two-second observations over five minutes with rises, falls, and observed
+exporter supplies one-second observations over five minutes with rises, falls, and observed
 zero; the final observation matches the current snapshot. The export command clears `NO_COLOR`
 so the canonical assets retain the application palette. Rerun it whenever the layout of either view changes, update the record below,
 and edit the snapshot rather than the SVG to change their content. Rerunning on the same
@@ -59,7 +59,7 @@ Textual release writes identical files.
 
 ### Generation record
 
-- Date: 2027-01-01
+- Date: 2027-01-02
 - Tool: Textual 8.2.8, `App.save_screenshot` inside `App.run_test(size=(100, 24))`, driving
   `agcoord.tui.build_app` from AGCoord 0.23 with `tui-snapshot.json` served by an in-memory
   client; the jobs image presses `down` once to select the second row, and the utilization
@@ -76,7 +76,7 @@ Textual release writes identical files.
   was captured at `2026-09-05T09:41:12Z`
 - SHA-256 of `agcoord-tui.svg`: `a0e21e789284093df63624720257f92c905d21589bd48467de222f2bc8be15fa`
 - SHA-256 of `agcoord-tui-utilization.svg`:
-  `b7a74653c14db3acce434e7bcde1c66281847649981167712fb4e8472acbdc98`
+  `1260d6a090642cc98a7d7616832b2397a8d452ee333a2a7f2131e677c58607e9`
 
 Any later replacement must retain its editable source or generation record,
 license/provenance, and accessible description here rather than silently overwriting the
